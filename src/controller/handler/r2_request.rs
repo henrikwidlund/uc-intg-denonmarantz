@@ -85,10 +85,9 @@ impl Handler<R2RequestMsg> for Controller {
         }
 
         let req_id = msg.req_id;
-        // Answered with an event, so it has no response message. Sent from here, so that a later
-        // `device_state` event cannot come first.
+        // Answered with an event, so it has no response message.
         if msg.request == R2Request::GetDeviceState {
-            let event = super::super::device_state_event(self.device_state);
+            let event = super::super::device_state_event();
             self.send_r2_response(event, &msg.ws_id);
             return_fut_ok!(None);
         }

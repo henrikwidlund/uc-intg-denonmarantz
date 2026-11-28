@@ -142,8 +142,6 @@ impl R2Session {
 pub struct Controller {
     /// Connected Remotes.
     sessions: HashMap<Arc<str>, R2Session>,
-    /// Driver state reported to the Remote. Receiver availability is shown with the entity states.
-    device_state: DeviceState,
     drv_metadata: IntegrationDriverUpdate,
     /// State machine for the driver state: setup flow or running.
     machine: operation_mode::StateMachine,
@@ -175,7 +173,6 @@ impl Controller {
         let store = ConfigStore::new(settings.config_home);
         Self {
             sessions: HashMap::default(),
-            device_state: DeviceState::Connected,
             drv_metadata,
             machine: operation_mode::StateMachine::new(),
             setup_timeout: None,
@@ -243,8 +240,8 @@ impl Controller {
 
     /// Send a `device_state` event to a Remote.
     fn send_device_state(&self, ws_id: &str) {
-        debug!("[{ws_id}] sending device_state: {}", self.device_state);
-        self.send_r2_msg(device_state_event(self.device_state), ws_id);
+        debug!("[{ws_id}] sending device_state");
+        self.send_r2_msg(device_state_event(), ws_id);
     }
 
     /// Perform a state machine transition for the given input.
@@ -324,11 +321,13 @@ fn response_text<T: Serialize>(
         .map_err(|e| ServiceError::InternalServerError(format!("Error serializing {msg}: {e}")))
 }
 
-fn device_state_event(state: DeviceState) -> WsMessage {
+/// The `device_state` of the driver is always `CONNECTED`. Receiver availability is shown with the
+/// entity states.
+fn device_state_event() -> WsMessage {
     WsMessage::event(
         "device_state",
         EventCategory::Device,
-        json!({ "state": state }),
+        json!({ "state": DeviceState::Connected }),
     )
 }
 

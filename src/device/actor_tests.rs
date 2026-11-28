@@ -1098,7 +1098,6 @@ async fn the_host_name_is_resolved_when_the_stored_address_fails() {
         .find(|c| c.address == RESOLVED)
         .expect("saved");
     assert_eq!(Some("localhost"), saved.host.as_deref());
-    assert_eq!(0, status_count(&events, DeviceStatus::Error));
 }
 
 /// The last state of an entity that the actor sent.
@@ -1935,7 +1934,6 @@ async fn connects_to_the_own_receiver(rig: &OtherAtStored) {
         rig.other.1.connections(),
         "the other receiver is not used"
     );
-    assert_eq!(0, status_count(&rig.events, DeviceStatus::Error));
 }
 
 #[actix::test]

@@ -166,30 +166,6 @@ async fn an_entity_states_answer_comes_before_a_later_change() {
 }
 
 #[actix::test]
-async fn a_device_state_answer_comes_before_a_later_device_state() {
-    use_closed_port();
-    let controller = controller("device-state-order", Some(LOOPBACK_CONFIG));
-    let remote = connect(&controller, "a").await;
-    let key = device_key(&controller).await;
-    settle(&controller, &[&remote]).await;
-    remote.clear();
-
-    let answer = controller.send(request_msg(8, R2Request::GetDeviceState));
-    controller.do_send(DeviceEvent::Status {
-        key,
-        status: DeviceStatus::Error,
-    });
-    let answer = answer.await.expect("send").expect("ok");
-    assert!(answer.is_none(), "the controller sends the answer");
-    settle(&controller, &[&remote]).await;
-
-    assert_eq!(
-        vec![json!({ "state": "CONNECTED" }), json!({ "state": "ERROR" })],
-        remote.filter("device_state")
-    );
-}
-
-#[actix::test]
 async fn a_subscribe_answer_comes_before_the_states_it_sends() {
     use_closed_port();
     let controller = controller("subscribe-order", Some(LOOPBACK_CONFIG));

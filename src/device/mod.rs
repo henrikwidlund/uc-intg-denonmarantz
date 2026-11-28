@@ -35,9 +35,6 @@ pub enum DeviceStatus {
     Disconnected,
     Connecting,
     Connected,
-    /// The receiver cannot be used until the next connect request, for example it is not a
-    /// receiver of this driver.
-    Error,
 }
 
 /// Event from a device actor to the controller.

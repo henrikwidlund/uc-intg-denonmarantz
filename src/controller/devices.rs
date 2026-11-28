@@ -21,7 +21,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
 use uc_api::EntityType;
-use uc_api::intg::{AvailableIntgEntity, DeviceState, EntityCommand};
+use uc_api::intg::{AvailableIntgEntity, EntityCommand};
 use uc_api::ws::{EventCategory, WsMessage, WsResultMsgData};
 
 /// Attribute that changes with each new position.
@@ -164,8 +164,6 @@ impl Controller {
         device.addr.do_send(Stop);
         self.entities
             .retain(|id, _| EntityKind::parse(id).is_none_or(|(k, _)| k != key));
-        // The removed device might have had an error.
-        self.update_device_state();
         Some(device.cfg)
     }
 
@@ -505,25 +503,6 @@ impl Controller {
             self.send_r2_msg(SendWsMessage::Text(text.clone()), target);
         }
     }
-
-    /// Driver state: error while one device has an error.
-    fn update_device_state(&mut self) {
-        let state = if self
-            .devices
-            .values()
-            .any(|d| d.status == DeviceStatus::Error)
-        {
-            DeviceState::Error
-        } else {
-            DeviceState::Connected
-        };
-        if state != self.device_state {
-            self.device_state = state;
-            for ws_id in self.sessions.keys() {
-                self.send_device_state(ws_id);
-            }
-        }
-    }
 }
 
 /// Merge new attributes into the cache. Returns the names of the attributes that changed if
@@ -656,7 +635,6 @@ impl Handler<DeviceEvent> for Controller {
             DeviceEvent::Status { key, status } => {
                 if let Some(device) = self.devices.get_mut(&*key) {
                     device.status = status;
-                    self.update_device_state();
                 }
             }
         }

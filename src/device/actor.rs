@@ -1510,9 +1510,6 @@ impl DenonActor {
             return;
         }
         self.want = true;
-        if self.status == DeviceStatus::Error {
-            self.set_status(DeviceStatus::Disconnected);
-        }
         if self.status == DeviceStatus::Disconnected {
             if let Some(handle) = self.timers.reconnect.take() {
                 ctx.cancel_future(handle);
