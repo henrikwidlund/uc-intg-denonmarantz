@@ -304,8 +304,10 @@ pub enum SetupState {
     Restore,
     /// Reconfigure: device and action.
     ConfigMode,
-    /// List of found devices and the options for the new device.
+    /// List of found devices. With one device, also the options for it.
     ChooseDevice { found: Vec<Found> },
+    /// Options for the chosen new device, after a choice from more than one device.
+    DeviceOptions { found: Found },
     /// Options of a configured device.
     Configure { key: String },
 }
@@ -722,21 +724,26 @@ impl Controller {
                         "Unknown device".into(),
                     ));
                 };
-                let options = match Options::for_found(&found[i]).read(values) {
-                    Ok(o) => o,
-                    Err(e) => {
-                        return Err(InputError::Invalid(
-                            Box::new(SetupState::ChooseDevice { found }),
-                            e,
-                        ));
-                    }
-                };
+                let several = found.len() > 1;
                 let found = found.swap_remove(i);
-                ctx.run_later(ACK_DELAY, move |act, ctx| {
-                    if act.is_setup_flow(flow, &ws_id) {
-                        act.add_found(ws_id, found, options, ctx);
-                    }
-                });
+                if several {
+                    ctx.run_later(ACK_DELAY, move |act, ctx| {
+                        if act.is_setup_flow(flow, &ws_id) {
+                            let page = device_options_page(&found);
+                            act.setup = Some(SetupState::DeviceOptions { found });
+                            act.request_input(&ws_id, page, ctx);
+                        }
+                    });
+                    return Ok(());
+                }
+                self.read_options_and_add(ws_id, found, values, ctx, |found| {
+                    SetupState::ChooseDevice { found: vec![found] }
+                })?;
+            }
+            SetupState::DeviceOptions { found } => {
+                self.read_options_and_add(ws_id, found, values, ctx, |found| {
+                    SetupState::DeviceOptions { found }
+                })?;
             }
             SetupState::Configure { key } => {
                 let address = match parse_address(values.get("address").map(String::as_str)) {
@@ -878,6 +885,29 @@ impl Controller {
         );
     }
 
+    /// Read the options of the chosen new receiver from `values`, then add it. Invalid options
+    /// show the page of `step(found)` again.
+    fn read_options_and_add(
+        &self,
+        ws_id: String,
+        found: Found,
+        values: &HashMap<String, String>,
+        ctx: &mut Context<Self>,
+        step: impl FnOnce(Found) -> SetupState,
+    ) -> Result<(), InputError> {
+        let options = match Options::for_found(&found).read(values) {
+            Ok(o) => o,
+            Err(e) => return Err(InputError::Invalid(Box::new(step(found)), e)),
+        };
+        let flow = self.setup_flow;
+        ctx.run_later(ACK_DELAY, move |act, ctx| {
+            if act.is_setup_flow(flow, &ws_id) {
+                act.add_found(ws_id, found, options, ctx);
+            }
+        });
+        Ok(())
+    }
+
     /// Read the data of the chosen receiver and save it.
     fn add_found(&self, ws_id: String, found: Found, options: Options, ctx: &mut Context<Self>) {
         info!("[{ws_id}] adding {} ({})", found.name, found.model);
@@ -918,7 +948,7 @@ impl Controller {
                         use_telnet: options.use_telnet,
                         volume_step: 0.5,
                         is_denon: options.is_denon,
-                        is_dirac_supported: Some(identified.is_dirac_supported),
+                        is_dirac_supported: Some(options.is_dirac_supported),
                         signal_poll_secs: Some(options.signal_poll_secs),
                         receiver_type: identified.kind.receiver_type,
                         update_method: identified.kind.update_method,
@@ -1315,6 +1345,7 @@ impl Controller {
                 .map(backup_page),
             Some(SetupState::ConfigMode) => Some(self.config_mode_page()),
             Some(SetupState::ChooseDevice { found }) => Some(choose_device_page(found)),
+            Some(SetupState::DeviceOptions { found }) => Some(device_options_page(found)),
             Some(SetupState::Configure { key }) => self
                 .devices
                 .get(key.as_str())
@@ -1509,7 +1540,7 @@ fn discover_page() -> Value {
             {
                 "id": "info",
                 "label": { "en": "" },
-                "field": { "label": { "value": { "en": "Leave empty to search the network and click _Next_.\n\nThe search finds receivers only on the same network as the Remote. Enter the address of a receiver on another network." } } }
+                "field": { "label": { "value": { "en": "Leave empty to search the network and click _Next_.\n\nThe search finds receivers only on the same network as this integration (the Remote, or the computer it runs on). Enter the address of a receiver on another network." } } }
             },
             {
                 "id": "address",
@@ -1544,10 +1575,21 @@ fn choose_device_page(found: &[Found]) -> Value {
         "label": { "en": "Choose your Denon or Marantz AVR" },
         "field": { "dropdown": { "value": first.address, "items": items } }
     })];
-    settings.extend(Options::for_found(first).fields());
+    // With more than one device, the options come on the next page, with the defaults of the
+    // chosen device.
+    if let [only] = found {
+        settings.extend(Options::for_found(only).fields());
+    }
     json!({
         "title": { "en": "Please choose your Denon or Marantz AVR" },
         "settings": settings
+    })
+}
+
+fn device_options_page(found: &Found) -> Value {
+    json!({
+        "title": { "en": format!("Options for {}", device_label(found)) },
+        "settings": Options::for_found(found).fields()
     })
 }
 
@@ -1893,6 +1935,52 @@ mod tests {
         assert!(!options.signal_check);
     }
 
+    pub(super) fn found_at(address: &str, has_tuner: Option<bool>) -> Found {
+        Found {
+            address: address.into(),
+            host: None,
+            name: "N".into(),
+            model: "M".into(),
+            serial: None,
+            mac: None,
+            is_denon: true,
+            is_dirac_supported: false,
+            has_tuner,
+            signal_check: true,
+        }
+    }
+
+    #[test]
+    fn the_choose_page_has_the_options_only_with_one_device() {
+        let ids = |page: &Value| -> Vec<String> {
+            page["settings"]
+                .as_array()
+                .expect("settings")
+                .iter()
+                .map(|f| f["id"].as_str().expect("id").to_owned())
+                .collect()
+        };
+        let one = ids(&choose_device_page(&[found_at("a", None)]));
+        assert_eq!("choice", one[0]);
+        assert!(one.iter().any(|id| id == "has_tuner"), "{one:?}");
+        let two = ids(&choose_device_page(&[
+            found_at("a", None),
+            found_at("b", None),
+        ]));
+        assert_eq!(vec!["choice"], two);
+        let options = device_options_page(&found_at("b", Some(false)));
+        let shown = ids(&options);
+        assert!(!shown.iter().any(|id| id == "choice"), "{shown:?}");
+        let tuner = options["settings"]
+            .as_array()
+            .expect("settings")
+            .iter()
+            .find(|f| f["id"] == "has_tuner")
+            .expect("tuner field");
+        assert_eq!(json!("False"), tuner["field"]["dropdown"]["value"]);
+        assert_eq!(json!("Options for N (M - b)"), options["title"]["en"]);
+    }
+
     #[test]
     fn the_search_uses_the_signal_check_rule_of_the_configuration() {
         let check = |version: Option<&str>| {
@@ -1942,8 +2030,8 @@ mod tests {
         use crate::config_store::DeviceConfig;
         use crate::config_store::backup_json;
         use crate::controller::handler::setup::{
-            DeviceChange, Entered, Options, ReceiverIds, SetDriverUserDataMsg, SetupDriverMsg,
-            TEST_RESOLVE, identify_entered,
+            DeviceChange, Entered, Found, Options, ReceiverIds, SetDriverUserDataMsg,
+            SetupDriverMsg, SetupState, TEST_RESOLVE, identify_entered,
         };
         use crate::controller::test_util::{
             DeviceAddr, FlushStore, Subscribed, SubscribesAll, TestRemote, config_file, connect,
@@ -3153,6 +3241,157 @@ mod tests {
                     .await
                     .iter()
                     .any(|id| id == "media_player.0123456789AB")
+            );
+        }
+
+        /// Replace the found receivers of the choose page.
+        #[derive(actix::Message)]
+        #[rtype(result = "()")]
+        struct SetFound(Vec<Found>);
+
+        impl actix::Handler<SetFound> for Controller {
+            type Result = ();
+            fn handle(&mut self, msg: SetFound, _: &mut actix::Context<Self>) {
+                assert!(matches!(self.setup, Some(SetupState::ChooseDevice { .. })));
+                self.setup = Some(SetupState::ChooseDevice { found: msg.0 });
+            }
+        }
+
+        #[actix::test]
+        async fn a_choice_from_several_receivers_shows_the_options_of_the_chosen_one() {
+            let _fake = fake_receiver().await;
+            let controller = controller("choose-several", None);
+            let events = connect(&controller, "a").await;
+            setup_fake(&controller, &events, false).await;
+            let other = super::found_at("192.0.2.1", Some(true));
+            let chosen = super::found_at(FAKE_HOST, Some(false));
+            controller
+                .send(SetFound(vec![other, chosen]))
+                .await
+                .expect("send");
+            controller
+                .send(values("a", &[("choice", FAKE_HOST)]))
+                .await
+                .expect("send")
+                .expect("ok");
+            pause().await;
+            let page = &last(&events)["require_user_action"]["input"];
+            assert_eq!(
+                json!(format!("Options for N (M - {FAKE_HOST})")),
+                page["title"]["en"]
+            );
+            let tuner = page["settings"]
+                .as_array()
+                .expect("settings")
+                .iter()
+                .find(|f| f["id"] == "has_tuner")
+                .expect("tuner field");
+            // The default of the chosen receiver, not of the first one.
+            assert_eq!(json!("False"), tuner["field"]["dropdown"]["value"]);
+            // Invalid options show the options page again.
+            controller
+                .send(values("a", &[("signal_poll_secs", "1")]))
+                .await
+                .expect("send")
+                .expect("ok");
+            pause().await;
+            let event = last(&events);
+            assert_eq!(json!("INVALID_INPUT"), event["error"]);
+            assert!(
+                event["error_message"]["en"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("signal check time")),
+                "{event}"
+            );
+            assert_eq!(
+                json!(format!("Options for N (M - {FAKE_HOST})")),
+                event["require_user_action"]["input"]["title"]["en"]
+            );
+            controller
+                .send(values(
+                    "a",
+                    &[
+                        ("connection_mode", "use_http"),
+                        ("is_dirac_supported", "True"),
+                    ],
+                ))
+                .await
+                .expect("send")
+                .expect("ok");
+            wait_state(&events, "OK").await;
+            let device = &config_file("choose-several")[0];
+            assert_eq!(json!(true), device["is_dirac_supported"]);
+            assert_eq!(json!(false), device["tuner"]);
+        }
+
+        #[actix::test]
+        async fn invalid_options_of_the_only_receiver_show_the_choose_page_again() {
+            let _fake = fake_receiver().await;
+            let controller = controller("choose-invalid", None);
+            let events = connect(&controller, "a").await;
+            setup_fake(&controller, &events, false).await;
+            controller
+                .send(values(
+                    "a",
+                    &[("choice", FAKE_HOST), ("signal_poll_secs", "1")],
+                ))
+                .await
+                .expect("send")
+                .expect("ok");
+            pause().await;
+            let event = last(&events);
+            assert_eq!(json!("INVALID_INPUT"), event["error"]);
+            assert!(
+                event["error_message"]["en"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("signal check time")),
+                "{event}"
+            );
+            let settings = &event["require_user_action"]["input"]["settings"];
+            assert_eq!(json!("choice"), settings[0]["id"], "{settings}");
+            assert!(
+                settings
+                    .as_array()
+                    .is_some_and(|s| s.iter().any(|f| f["id"] == "has_tuner")),
+                "{settings}"
+            );
+            controller
+                .send(values(
+                    "a",
+                    &[("choice", FAKE_HOST), ("connection_mode", "use_http")],
+                ))
+                .await
+                .expect("send")
+                .expect("ok");
+            wait_state(&events, "OK").await;
+            assert_eq!(
+                Some(1),
+                config_file("choose-invalid").as_array().map(Vec::len)
+            );
+        }
+
+        #[actix::test]
+        async fn a_new_receiver_gets_the_chosen_dirac_option() {
+            let _fake = fake_receiver().await;
+            let controller = controller("add-dirac", None);
+            let events = connect(&controller, "a").await;
+            setup_fake(&controller, &events, false).await;
+            controller
+                .send(values(
+                    "a",
+                    &[
+                        ("choice", FAKE_HOST),
+                        ("connection_mode", "use_http"),
+                        ("is_dirac_supported", "True"),
+                    ],
+                ))
+                .await
+                .expect("send")
+                .expect("ok");
+            wait_state(&events, "OK").await;
+            assert_eq!(
+                json!(true),
+                config_file("add-dirac")[0]["is_dirac_supported"]
             );
         }
 

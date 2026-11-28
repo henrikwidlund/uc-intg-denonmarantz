@@ -32,7 +32,7 @@ use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// A connection that stayed up this long resets the reconnect delay.
 const STABLE_CONNECTION: Duration = Duration::from_secs(60);
-/// Changes come in bursts. Entity attributes are sent once after the last one.
+/// Changes come in bursts. Entity attributes are sent once, this long after the first change.
 const EMIT_DELAY: Duration = Duration::from_millis(50);
 /// The wait after the last answer with a name before the names are saved.
 const NAMES_SAVE_DELAY: Duration = Duration::from_secs(1);

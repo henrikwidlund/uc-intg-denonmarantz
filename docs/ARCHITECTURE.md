@@ -1,0 +1,198 @@
+# Architecture
+
+How the driver works. The diagrams show the main paths only. The code is the reference.
+
+## Components
+
+```mermaid
+flowchart LR
+    remote["Remote Two/3<br/>(core)"]
+    subgraph driver["uc-intg-denonmarantz"]
+        ws["WebSocket server<br/>server/ws"]
+        mdns["mDNS publish<br/>server/mdns.rs"]
+        ctrl["Controller actor<br/>controller/*<br/>sessions, operation mode,<br/>setup, entity state cache"]
+        store[("config.json, settings.json<br/>config_store.rs")]
+        dev["DenonActor<br/>one per receiver<br/>device/actor.rs"]
+        disc["Discovery, identify<br/>device/discovery.rs"]
+        heos["HEOS player<br/>device/heos.rs"]
+    end
+    lib["denon-marantz library"]
+    avr["Receiver<br/>telnet, HTTP, HEOS"]
+
+    mdns -. "driver found" .-> remote
+    remote <-- "WebSocket: requests, responses, events" --> ws
+    ws <--> ctrl
+    ctrl <--> store
+    ctrl -- "Connect, Disconnect, Stop,<br/>Command, UpdateConfig" --> dev
+    dev -- "DeviceEvent:<br/>Changes, Status, Config" --> ctrl
+    ctrl -- "setup: find, identify" --> disc
+    dev -- "connect, look up" --> disc
+    dev <--> heos
+    dev <--> lib
+    disc <--> lib
+    heos <--> lib
+    lib <--> avr
+```
+
+- `EntityKind` in `src/entities/mod.rs` lists the entities of a receiver: media player, remote,
+  selects, sensors, switches and numbers. The entity id holds the device key.
+- The controller connects a receiver when an awake Remote subscribed one of its entities
+  (`update_connections`). It disconnects the receiver when no awake Remote uses it. A Remote is
+  awake when it is not in standby and did not send `disconnect`.
+- A command for a receiver that is not connected starts a connect, except during the reconnect
+  wait.
+- `config_store` writes the files on one background thread, so the actors do not wait for the
+  disk. `logging` turns the debug log on and off from the setup. `RUST_LOG` overrides it.
+- `tools/remote-sim` runs the driver against a simulated Remote for tests.
+
+## Operation mode
+
+The `operation_mode` state machine in `src/controller/mod.rs` (`rust_fsm`). Labels on the arrows
+are the inputs. `[timer start]` and `[timer stop]` are the `SetupFlowTimer` and
+`CancelSetupFlowTimer` outputs.
+
+```mermaid
+stateDiagram-v2
+    [*] --> RequireSetup
+    RequireSetup --> Running: ConfigurationAvailable
+    RequireSetup --> RequireSetup: AbortSetup
+    RequireSetup --> SetupFlow: SetupDriverRequest [timer start]
+    Running --> SetupFlow: SetupDriverRequest [timer start]
+    Running --> RequireSetup: AbortSetup
+    SetupFlow --> WaitSetupUserData: RequestUserInput
+    SetupFlow --> Running: Successful [timer stop]
+    SetupFlow --> SetupError: SetupError [timer stop]
+    SetupFlow --> RequireSetup: AbortSetup [timer stop]
+    WaitSetupUserData --> SetupFlow: SetupUserData
+    WaitSetupUserData --> SetupError: SetupError [timer stop]
+    WaitSetupUserData --> RequireSetup: AbortSetup [timer stop]
+    SetupError --> Running: ConfigurationAvailable
+    SetupError --> RequireSetup: AbortSetup
+    SetupError --> SetupFlow: SetupDriverRequest [timer start]
+    SetupError --> SetupError: SetupError
+```
+
+- At start, `ConfigurationAvailable` comes when `config.json` has receivers.
+- After an abort or a failed setup, the controller sends `ConfigurationAvailable` again when
+  receivers are configured, so the mode goes back to `Running`. The configured receivers stay
+  usable during a setup.
+- When the setup timer ends (`UC_SETUP_TIMEOUT`, default 3600 s, 0 turns it off), the setup
+  ends with `SetupError`.
+
+## Setup pages
+
+`SetupState` in `src/controller/handler/setup.rs` is the page that the setup waits for. Input
+that is not valid shows the same page again with an error.
+
+```mermaid
+stateDiagram-v2
+    state "Setup ends: Ok or error" as Done
+
+    [*] --> RestoreChoice: first setup
+    [*] --> ConfigMode: reconfigure
+
+    RestoreChoice --> Restore: restore from backup
+    RestoreChoice --> Discover: continue
+
+    ConfigMode --> Discover: add, reset
+    ConfigMode --> Configure: configure device
+    ConfigMode --> Backup: backup
+    ConfigMode --> Restore: restore
+    ConfigMode --> Done: settings, remove
+
+    Discover --> ChooseDevice: receivers found
+    Discover --> Done: none found, discovery failed
+    ChooseDevice --> DeviceOptions: more than one receiver to choose from
+    ChooseDevice --> Done: receiver identified, config saved
+    DeviceOptions --> Done: receiver identified, config saved
+    Configure --> Done: config saved
+    Restore --> Done: config saved
+    Backup --> Done
+    Done --> [*]
+```
+
+- `Discover` takes an optional address. With one receiver to choose from, `ChooseDevice` also
+  shows its options. With more, the options of the chosen receiver come on the `DeviceOptions`
+  page. The chosen receiver is read again (`identify_host`). A failed read ends the setup with an
+  error.
+- `Configure` first asks the receiver for Dirac, and for the tuner when it was never set
+  (`detect_opt`). A new host name is resolved before the save.
+- Every page that changes receivers writes `config.json` first (`apply_after_save`). If the
+  write fails, nothing changes and the setup ends with an error.
+- A first setup and `reset` replace all receivers, but only when the setup ends with a
+  receiver. Restore always replaces all receivers.
+
+## Device connection
+
+`DeviceStatus` in `src/device/mod.rs`, changed by `DenonActor` in `src/device/actor.rs`.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Disconnected
+    Disconnected --> Connecting: Connect, command, reconnect timer
+    Connecting --> Connected: started (on_connected)
+    Connecting --> Disconnected: failed, not found [reconnect timer]
+    Connecting --> Disconnected: Disconnect
+    Connected --> Disconnected: Disconnect [waits up to 2 s for a running command]
+    Connected --> Connecting: 3 failed HTTP reads (HTTP mode, or telnet down)
+    Connected --> Connecting: setup change: address, telnet, signal, or missing sources cleared
+    Connected --> Connecting: type, port or read method changed, another receiver answers
+```
+
+- Reconnect timer: 2 s times the number of tries, at most 30 s. A `Connect`, a reconnect after a
+  setup change or after failed HTTP reads, or a connection that stayed up for 60 s resets the
+  count. The timer runs only while the receiver is wanted.
+- A command during the reconnect wait fails at once and does not start a connect.
+- A setup change also restarts a running connect or a reconnect wait.
+- A connect with a stored address uses the stored receiver values. If that fails, the receiver
+  is looked up: first at the stored address, then at the addresses of its host name, then on
+  the network by its ids.
+- In HTTP mode the actor reads the state over HTTP every 10 s.
+- A lost telnet link does not change the status. The actor then reads the state over HTTP at
+  once and every 10 s, until telnet is back.
+- After a requested `Disconnect`, the entities keep their state until the next connect.
+  Otherwise they become unavailable when the receiver does not answer on telnet or HTTP, or the
+  connection is lost.
+
+## Entity command
+
+```mermaid
+sequenceDiagram
+    participant R as Remote
+    participant C as Controller
+    participant D as DenonActor
+    participant L as denon-marantz
+
+    R->>C: entity_command
+    C->>D: Command (deadline 9 s)
+    D->>D: connect if needed
+    D->>D: wait for the connect and the commands before it
+    D->>L: commands::run (telnet or HTTP)
+    L-->>D: Ok or error
+    D-->>C: Ok or error
+    C-->>R: result
+    L->>D: Change
+    D->>C: DeviceEvent::Changes
+    C->>R: entity_change (subscribed Remotes not in standby)
+```
+
+- The result comes after the send. A send that is not done at the deadline answers with a
+  timeout and ends in the background. The wait for the connect and the commands before it
+  ends 1 s before the deadline.
+- A command that was surely not sent (no receiver yet, or the library answers `NotConnected`)
+  is sent once more (`send_again`).
+- A remote command with more than one step answers at once and runs in the background. A stop
+  command ends it.
+- Play, pause, stop, next, previous, repeat and shuffle go to HEOS while the media player shows
+  HEOS.
+
+## State changes
+
+- The library sends a `Change` for each changed receiver value. HEOS sends its own changes.
+- The actor collects changes for 50 ms (`EMIT_DELAY`). Then it builds the attributes of the
+  entities that the changes can touch, from the library `State` (`View`, `build_changes`).
+- The controller merges the attributes into its cache and sends only the changed ones as
+  `entity_change`. A Remote in standby gets the missed entities at `exit_standby`.
+- Entity states go out in this order: media players, then remotes, then the other entities.
+- New names and receiver values come as `DeviceEvent::Config`. The controller saves them in
+  `config.json`.

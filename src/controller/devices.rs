@@ -571,9 +571,9 @@ fn stamp_first_position(attrs: &mut Map<String, Value>) {
 
 /// The order in which entity states are sent: first all media players, then all remotes, then all
 /// other entities. Media players and remotes are the most important on the Remote. Inside each
-/// group: by receiver name, receiver key and entity id, so that the order does not change between
-/// calls. The names are read only when the keys differ. An entity id that does not parse is in the
-/// last group.
+/// group: in the order of [`DeviceConfig::cmp_list_order`], then by entity id, so that the order
+/// does not change between calls. The names are read only when the keys differ. A receiver that is
+/// not in `devices` comes first. An entity id that does not parse is in the last group.
 fn send_order(devices: &HashMap<Arc<str>, Device>, a: &str, b: &str) -> Ordering {
     let (rank_a, key_a) = rank_and_key(a);
     let (rank_b, key_b) = rank_and_key(b);
@@ -581,8 +581,13 @@ fn send_order(devices: &HashMap<Arc<str>, Device>, a: &str, b: &str) -> Ordering
         if key_a == key_b {
             return a.cmp(b);
         }
-        let name = |key: &str| devices.get(key).map_or("", |d| d.cfg.name.as_str());
-        name(key_a).cmp(name(key_b)).then_with(|| key_a.cmp(key_b))
+        match (devices.get(key_a), devices.get(key_b)) {
+            (Some(da), Some(db)) => da.cfg.cmp_list_order(&db.cfg),
+            (da, db) => da
+                .is_some()
+                .cmp(&db.is_some())
+                .then_with(|| key_a.cmp(key_b)),
+        }
     })
 }
 
@@ -787,7 +792,7 @@ mod tests {
             ("E", "Same"),
             ("B", "Same"),
             ("G", "Same"),
-            ("C", "Alpha"),
+            ("C", "alpha"),
             ("D", "Same"),
             ("F", "Same"),
             ("A", "Same"),
@@ -877,7 +882,7 @@ mod tests {
             "not an id",
         ];
         ids.sort_unstable_by(|a, b| send_order(&controller.devices, a, b));
-        // A receiver that is not in the list has no name, so it comes before "A".
+        // A receiver that is not in `devices` comes first.
         assert_eq!(
             [
                 "media_player.A",
