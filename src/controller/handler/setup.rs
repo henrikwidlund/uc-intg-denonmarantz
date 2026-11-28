@@ -1261,7 +1261,7 @@ impl Controller {
         }
         self.driver_settings.debug_log = on;
         logging::set_debug(on);
-        if logging::env_filter() {
+        if logging::rust_log_sets_filter() {
             info!(
                 "[{ws_id}] debug log {}, RUST_LOG is used instead",
                 if on { "saved" } else { "off" }

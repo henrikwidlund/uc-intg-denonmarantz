@@ -96,13 +96,16 @@ async fn search_part(ctx: &mut Ctx, config: &Value, address: &str, option: Optio
 }
 
 /// Send the current dimmer option again while the driver still connects. The answer must be OK
-/// and come in less than 10 s.
+/// and come in less than 10 s. Skips if the connect line of the driver log starts before the
+/// command was sent.
 async fn command_during_connect(ctx: &mut Ctx, from: u64, option: Option<&str>) -> Check {
+    const ENDED: &str = "the connect ended before the command";
     let option = option.ok_or_else(|| Fail::skip("no dimmer option"))?;
     if log_after(ctx, from).await.contains(CONNECTED_LINE) {
-        return Err(Fail::skip("the connect ended before the command"));
+        return Err(Fail::skip(ENDED));
     }
     let dimmer = ctx.select("dimmer");
+    let sent = ctx.driver.log_size().await;
     let start = Instant::now();
     ctx.client
         .command_ok(
@@ -112,10 +115,24 @@ async fn command_during_connect(ctx: &mut Ctx, from: u64, option: Option<&str>) 
             json!({ "option": option }),
         )
         .await?;
+    let ms = start.elapsed().as_millis();
+    let (log, _) = ctx.driver.log_lines(from).await;
+    if connected_before(&log, from, sent) {
+        return Err(Fail::skip(ENDED));
+    }
     Ok(format!(
-        "dimmer {option} sent during the connect, answer in {} ms",
-        start.elapsed().as_millis()
+        "dimmer {option} sent during the connect, answer in {ms} ms"
     ))
+}
+
+/// The first connect line of `log` starts before the log offset `sent`. `log` is the driver log
+/// from the offset `from`. Its byte offsets are the offsets in the log file, which is true for a
+/// log in UTF-8.
+fn connected_before(log: &str, from: u64, sent: u64) -> bool {
+    log.find(CONNECTED_LINE).is_some_and(|at| {
+        let line = log[..at].rfind('\n').map_or(0, |i| i + 1);
+        from + (line as u64) < sent
+    })
 }
 
 /// Stop the driver, write `config` and start the driver again with a new Remote. Gives the log
@@ -206,6 +223,19 @@ fn combine<const N: usize>(parts: [(&str, Check); N]) -> Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connected_before_compares_the_line_start_with_the_send_offset() {
+        let log = "[1 INFO] start\n[2 INFO] connected in 5 ms\n";
+        // The connect line starts at offset 100 + 15.
+        assert!(connected_before(log, 100, 116));
+        assert!(!connected_before(log, 100, 115));
+        // A line cut at the send offset started before it.
+        assert!(connected_before(log, 100, 120));
+        assert!(!connected_before("[1 INFO] start\n", 100, 200));
+        assert!(connected_before("[2 INFO] connected in 5 ms\n", 0, 1));
+        assert!(!connected_before("[2 INFO] connected in 5 ms\n", 0, 0));
+    }
 
     fn config() -> Value {
         json!([

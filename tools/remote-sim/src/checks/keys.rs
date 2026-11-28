@@ -270,7 +270,7 @@ fn channel_skip(tuner: bool, code: Option<&str>, preset: Option<u8>) -> Option<S
 
 /// Send `channel_up`, then `channel_down`, and check that the tuner preset changes and comes back.
 /// Runs only while the tuner is the source: a tuner command can select the tuner. Skips if the
-/// preset and the frequency do not change in [`CHANGE_SECS`] after `channel_up`: the tuner may
+/// preset and the frequency do not change after `channel_up` (see [`wait_tuner`]): the tuner may
 /// have only one preset.
 async fn channel_part(ctx: &mut Ctx) -> Check {
     let Some(oracle) = ctx.oracle.as_ref() else {
@@ -372,28 +372,44 @@ fn tuner_oracle(ctx: &Ctx) -> Result<&Oracle, Fail> {
 
 /// Wait until `accept` takes the tuner preset and frequency of the second connection. Returns
 /// them in `Ok(Ok(..))`, or the last values in `Ok(Err(..))` if `accept` does not take them in
-/// [`CHANGE_SECS`].
+/// [`CHANGE_SECS`] and in [`TUNER_ANSWER_SECS`] after a tuner query. The query is sent because
+/// the second connection can miss an event of the receiver.
 async fn wait_tuner(
     ctx: &mut Ctx,
     accept: impl Fn(Option<u8>, Option<TunerFrequency>) -> bool,
 ) -> Result<Result<Tuner, Tuner>, Fail> {
-    let deadline = Instant::now() + Duration::from_secs(CHANGE_SECS);
+    let mut deadline = Instant::now() + Duration::from_secs(CHANGE_SECS);
+    let mut asked = false;
     loop {
         let now = tuner_now(tuner_oracle(ctx)?);
         if accept(now.0, now.1) {
             return Ok(Ok(now));
         }
         if Instant::now() >= deadline {
-            return Ok(Err(now));
+            if asked {
+                return Ok(Err(now));
+            }
+            // Read-only queries for the frequency, the preset and the tuning mode.
+            tuner_oracle(ctx)?
+                .avr()
+                .tuner()
+                .request()
+                .await
+                .map_err(|e| Fail::new(format!("tuner query: {e}")))?;
+            asked = true;
+            deadline = Instant::now() + Duration::from_secs(TUNER_ANSWER_SECS);
         }
         ctx.client.listen_ms(200).await?;
     }
 }
 
+/// Seconds to wait for the answer to the tuner query of [`wait_tuner`].
+const TUNER_ANSWER_SECS: u64 = 2;
+
 /// The note for a [`wait_tuner`] timeout with the last values `now`.
 fn timed_out(now: Tuner) -> String {
     format!(
-        "preset {} at {} after {CHANGE_SECS} s",
+        "preset {} at {} after {CHANGE_SECS} s and a tuner query",
         show(now.0),
         show_frequency(now.1)
     )

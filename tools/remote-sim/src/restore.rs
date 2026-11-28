@@ -205,6 +205,39 @@ fn is_saved(line: &str) -> bool {
             .is_none_or(|code| source_code(code).is_some())
 }
 
+/// The kinds of answer (see [`answer_kind`]) that the saved settings have, sorted. See
+/// [`Answered::can_set_back`].
+pub struct Answered<'a>(Vec<(usize, &'a str)>);
+
+impl<'a> Answered<'a> {
+    /// The kinds of answer of the saved settings `saved`. Only lines that pass [`sendable`]
+    /// count.
+    pub fn new(saved: &'a [String]) -> Self {
+        let mut kinds: Vec<_> = saved
+            .iter()
+            .filter(|line| sendable(line))
+            .filter_map(|line| answer_kind(line))
+            .collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        Self(kinds)
+    }
+
+    /// Returns false if a query of [`QUERIES`] reads the value of the command `text`, but the
+    /// saved settings have no line of the same kind (see [`answer_kind`]): then [`write()`] cannot
+    /// set it back. The saved settings can miss a value: some receivers do not answer a query in
+    /// some modes, for example `PSAUROPR ?` outside the Auro modes, a query in
+    /// [`ON_OFF_AND_VALUE`] can come without its value line, and a sleep timer that counts down is
+    /// not saved. Source commands are always allowed: the caller has its own source rule.
+    pub fn can_set_back(&self, text: &str) -> bool {
+        match answer_kind(text) {
+            None => true,
+            Some((i, _)) if QUERIES[i] == "SI?" => true,
+            Some(kind) => self.0.binary_search(&kind).is_ok(),
+        }
+    }
+}
+
 /// Send the saved lines that differ from the receiver, read with `queries`. Lines that did not come
 /// back are sent once more. A source and a speaker preset that differ are sent first, each alone,
 /// and the receiver is read again after each. Nothing is sent, or nothing more, if the source
@@ -217,7 +250,7 @@ fn is_saved(line: &str) -> bool {
 /// the marked ones are returned as [`Missed::NotSent`], with the reason. Else returns as
 /// [`Missed::Lines`] the lines that the receiver did not take: they have a different value when
 /// read again. Every read asks for the source when the lines hold one: `SI?` is added to `queries`
-/// if it is missing.
+/// if it is missing. Lines that do not pass [`sendable`] are never sent, returned or compared.
 pub async fn write(
     avr: &Avr,
     queries: &[&str],
@@ -225,14 +258,16 @@ pub async fn write(
     source: SourceSend,
 ) -> Result<Missed, Fail> {
     if mixed_sources(lines) {
-        let unmarked = lines.iter().filter(|l| !l.starts_with(MARKED_SOURCE));
+        let unmarked = lines
+            .iter()
+            .filter(|l| !l.starts_with(MARKED_SOURCE) && sendable(l));
         return Ok(Missed::NotSent(unmarked.cloned().collect(), MIXED_SOURCES));
     }
     let marked = lines.iter().any(|l| l.starts_with(MARKED_SOURCE));
     let start = single_code(lines, MARKED_SOURCE);
     let lines: Vec<String> = lines
         .iter()
-        .filter(|l| !l.starts_with(MARKED_SOURCE))
+        .filter(|l| !l.starts_with(MARKED_SOURCE) && sendable(l))
         .cloned()
         .collect();
     let lines = lines.as_slice();
@@ -699,17 +734,10 @@ pub async fn after_early_stop(opt: &Options) -> Option<String> {
     })
 }
 
-/// The number of `lines` that [`write()`] can send: a marked source line and a source line without
-/// a code are never sent.
+/// The number of `lines` that pass [`sendable`]: [`write()`] can send only these. A marked source
+/// line does not pass.
 pub fn sent_count(lines: &[String]) -> usize {
-    lines
-        .iter()
-        .filter(|l| {
-            !l.starts_with(MARKED_SOURCE)
-                && l.strip_prefix(SOURCE)
-                    .is_none_or(|c| source_code(c).is_some())
-        })
-        .count()
+    lines.iter().filter(|l| sendable(l)).count()
 }
 
 // `lower_to` sends the limit with `Volume::from_db_rounded`: a limit with a whole or a half dB
@@ -794,12 +822,7 @@ fn load(text: &str) -> (Vec<String>, Vec<String>) {
             }
             None => true,
         };
-        if first
-            && after_mark.is_none()
-            && is_saved(line)
-            && all_zone_stereo_ok(line)
-            && !sleep_counts(line)
-        {
+        if first && after_mark.is_none() && sendable(line) {
             kept.push(line.to_owned());
         } else {
             left_out.push(line.to_owned());
@@ -809,15 +832,23 @@ fn load(text: &str) -> (Vec<String>, Vec<String>) {
     (kept, left_out)
 }
 
+/// The line can be sent by [`write()`]: it sets a saved setting (see [`is_saved`]), it is not an
+/// All Zone Stereo line other than `MNZST OFF` (see [`all_zone_stereo_ok`]), and it is not a sleep
+/// timer that counts down (see [`sleep_counts`]).
+fn sendable(line: &str) -> bool {
+    is_saved(line) && all_zone_stereo_ok(line) && !sleep_counts(line)
+}
+
 /// The line is a sleep timer that counts down. Its value goes down each minute, so an old value
 /// would set a longer time: it is not saved and not sent.
 pub fn sleep_counts(line: &str) -> bool {
     line.starts_with("SLP") && line != "SLPOFF"
 }
 
-/// Remove a sleep timer that counts down from the saved `lines`, see [`sleep_counts`].
-pub fn leave_out_counting_sleep(lines: &mut Vec<String>) {
-    lines.retain(|line| !sleep_counts(line));
+/// Keep only the saved `lines` that pass [`sendable`], so the file, [`write()`] and [`Answered`]
+/// use the same lines.
+pub fn keep_sendable(lines: &mut Vec<String>) {
+    lines.retain(|line| sendable(line));
 }
 
 /// The line is not an All Zone Stereo line, or it is exactly `MNZST OFF`. All Zone Stereo can
@@ -836,8 +867,8 @@ const ON_OFF_AND_VALUE: &[&str] = &["BTTX ?", "CVTTR ?"];
 
 /// The kind of answer of `line`: the query as an index in [`QUERIES`], and a part that tells apart
 /// the lines of one query. For a query in [`MULTI_LINE`] the part is the channel, the text before
-/// the space, for example `CVFL`. For a query in [`ON_OFF_AND_VALUE`] the on or off line has the
-/// part `ON/OFF`. For all other lines the part is empty.
+/// the space, for example `CVFL`. For a query in [`ON_OFF_AND_VALUE`] the on or off line, and the
+/// `ON/OFF` toggle command, have the part `ON/OFF`. For all other lines the part is empty.
 fn answer_kind(line: &str) -> Option<(usize, &str)> {
     position(line).map(|i| {
         let query = QUERIES[i];
@@ -846,7 +877,7 @@ fn answer_kind(line: &str) -> Option<(usize, &str)> {
         } else if ON_OFF_AND_VALUE.contains(&query)
             && line
                 .strip_prefix(query.trim_end_matches('?').trim_end())
-                .is_some_and(|rest| matches!(rest.trim_end(), " ON" | " OFF"))
+                .is_some_and(|rest| matches!(rest.trim_end(), " ON" | " OFF" | " ON/OFF"))
         {
             "ON/OFF"
         } else {
@@ -1236,9 +1267,14 @@ mod tests {
         assert!(is_saved("SSTTR ON"));
         assert!(sleep_counts("SLP045"));
         assert!(!sleep_counts("SLPOFF"));
-        let mut lines = vec!["SLP045".to_owned(), "PSBAS 50".to_owned()];
-        leave_out_counting_sleep(&mut lines);
-        assert_eq!(vec!["PSBAS 50"], lines);
+        let mut lines = vec![
+            "SLP045".to_owned(),
+            "PSBAS 50".to_owned(),
+            "MNZST ON".to_owned(),
+            "MNZST OFF".to_owned(),
+        ];
+        keep_sendable(&mut lines);
+        assert_eq!(vec!["PSBAS 50", "MNZST OFF"], lines);
         assert_eq!(
             (vec!["PSBAS 50".to_owned()], vec!["SLP045".to_owned()]),
             load("SLP045\nPSBAS 50\n"),
@@ -1273,6 +1309,43 @@ mod tests {
         assert_eq!(Some("SI?"), query("SISAT/CBL"));
         assert!(position("SIMPLAY").unwrap() < position("MSSTEREO").unwrap());
         assert_eq!(None, query("PWON"));
+    }
+
+    #[test]
+    fn can_set_back_needs_a_saved_line_of_the_same_kind() {
+        let saved = [
+            "MSSTEREO".to_owned(),
+            "PSAUROST 4".to_owned(),
+            "BTTX OFF".to_owned(),
+            "CVFL 50".to_owned(),
+        ];
+        let answered = Answered::new(&saved);
+        assert!(answered.can_set_back("MSDIRECT"));
+        assert!(answered.can_set_back("PSAUROST UP"));
+        assert!(!answered.can_set_back("PSAUROPR SMA"));
+        assert!(!answered.can_set_back("PSAUROMODE DRCT"));
+        // The on or off line and the value line of a two-line answer are kinds of their own.
+        assert!(answered.can_set_back("BTTX ON"));
+        assert!(answered.can_set_back("BTTX ON/OFF"));
+        assert!(!answered.can_set_back("BTTX SP"));
+        let value_only = ["BTTX SP".to_owned()];
+        assert!(!Answered::new(&value_only).can_set_back("BTTX ON/OFF"));
+        // `write()` never sends All Zone Stereo on, so it cannot set back an All Zone Stereo off.
+        let zone_stereo_on = ["MNZST ON".to_owned()];
+        assert!(!Answered::new(&zone_stereo_on).can_set_back("MNZST OFF"));
+        // A sleep timer that counts down and an end line are never sent either.
+        let sleep = ["SLP030".to_owned(), "SSTTR END".to_owned()];
+        assert!(!Answered::new(&sleep).can_set_back("SLP060"));
+        assert!(!Answered::new(&sleep).can_set_back("SSTTR ON"));
+        let zone_stereo_off = ["MNZST OFF".to_owned()];
+        assert!(Answered::new(&zone_stereo_off).can_set_back("MNZST ON"));
+        // Each channel of `CV?` is a kind of its own.
+        assert!(answered.can_set_back("CVFL UP"));
+        assert!(!answered.can_set_back("CVFR UP"));
+        // No query reads it, and the source has its own rule.
+        assert!(answered.can_set_back("PWON"));
+        assert!(Answered::new(&[]).can_set_back("SICD"));
+        assert!(!Answered::new(&[]).can_set_back("MSDIRECT"));
     }
 
     #[test]

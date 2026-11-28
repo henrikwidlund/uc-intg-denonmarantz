@@ -1862,15 +1862,26 @@ fn oracle_gate<'a>(
     Ok(oracle)
 }
 
+/// Time between the two reads of the web pages in [`source_gate`]. While `NET` plays, the receiver
+/// can give an input levels page that cannot be read.
+const SOURCE_PAGES_RETRY: Duration = Duration::from_secs(1);
+
 /// The gates before a source is selected: [`oracle_gate`], then the source names and the input
-/// levels are read from the web interface, and the levels must pass [`levels_ok`]. Returns the
-/// second connection. Error: why no source may be selected.
+/// levels are read from the web interface, and the levels must pass [`levels_ok`]. A failed read
+/// is done once more after [`SOURCE_PAGES_RETRY`]. Returns the second connection. Error: why no
+/// source may be selected.
 async fn source_gate<'a>(
     opt: &crate::Options,
     oracle: Option<&'a Oracle>,
 ) -> Result<&'a Oracle, String> {
     let oracle = oracle_gate(opt, oracle)?;
-    oracle.read_source_names().await.map_err(|e| e.msg)?;
+    if oracle.read_source_names().await.is_err() {
+        sleep(SOURCE_PAGES_RETRY).await;
+        oracle
+            .read_source_names()
+            .await
+            .map_err(|e| format!("{}, also in a second read", e.msg))?;
+    }
     levels_ok(&oracle.state().device().source_levels)?;
     Ok(oracle)
 }
@@ -2803,13 +2814,18 @@ fn receiver_off(ctx: &Ctx) -> bool {
 /// without the second connection the receiver is not off. A power off after a skip goes only to a
 /// receiver that was off.
 fn was_off(ctx: &Ctx) -> bool {
-    !is_on(&ctx.client.text(&ctx.mp(), "state"))
-        && ctx.oracle.as_ref().is_some_and(|oracle| {
-            matches!(
-                oracle.state().zone(Zone::Main).power,
-                Some(Power::Off | Power::Standby)
-            )
-        })
+    !is_on(&ctx.client.text(&ctx.mp(), "state")) && main_zone_off(ctx)
+}
+
+/// The second connection says that the main zone is off or in standby. An unknown power and no
+/// second connection give `false`.
+fn main_zone_off(ctx: &Ctx) -> bool {
+    ctx.oracle.as_ref().is_some_and(|oracle| {
+        matches!(
+            oracle.state().zone(Zone::Main).power,
+            Some(Power::Off | Power::Standby)
+        )
+    })
 }
 
 /// Switch the receiver on with [`power_on`], then lower the volume with [`lower_volume`]. The
@@ -4635,9 +4651,10 @@ pub async fn broken_config(ctx: &mut Ctx) -> Check {
 /// Set the power and the mute state back to the start. A receiver that was off is switched off.
 /// A receiver that was on is switched on if it is off. With the second connection, the volume is
 /// lowered to the start volume (not above [`MAX_VOLUME`]) first, then the mute state is set back;
-/// an unmute goes through [`unmute_safely`] with the start volume. Does nothing without a device
-/// key (set by `entities`), and does not switch on without the start values (read by `states`) or
-/// without the second connection (see [`power_on`]).
+/// an unmute goes through [`unmute_safely`] with the start volume. [`volume_answer`] runs first,
+/// unless the second connection says that the main zone is off or in standby. Does nothing without
+/// a device key (set by `entities`), and does not switch on without the start values (read by
+/// `states`) or without the second connection (see [`power_on`]).
 pub async fn restore_power(ctx: &mut Ctx) -> Check {
     if ctx.key.is_empty() {
         return Ok("no device key, nothing to do".into());
@@ -4652,10 +4669,13 @@ pub async fn restore_power(ctx: &mut Ctx) -> Check {
     };
     let mut notes: Vec<String> = Vec::new();
     ctx.client.listen_ms(300).await?;
-    if let Some(note) = volume_answer(ctx).await {
-        notes.push(note);
-    }
     let mut errors = Ok(());
+    // While the main zone is off or in standby, the volume query gets no answer, and the retries
+    // take `VOLUME_RETRY` or more. An unknown power, for example right after a network restart,
+    // still gets the retries: the receiver can answer late.
+    if !main_zone_off(ctx) {
+        notes.extend(volume_answer(ctx).await);
+    }
     if !is_on(&ctx.client.text(&mp, "state")) || receiver_off(ctx) {
         let on = on_again(ctx, volume).await;
         if on.as_ref().is_err_and(|e| e.skip) {
@@ -5299,7 +5319,8 @@ async fn sweep_one(ctx: &mut Ctx, kind: &str, option: &Value) -> Result<Outcome,
 /// and down do not come back to the start frequency, and the sweep does not set the frequency
 /// back. The tuner band, frequency and mode have no query that the set back uses, so they cannot
 /// be set back either. `RESET` counts only as a whole part between `_`, so the speaker and
-/// Auro-Matic 3D presets are sent: [`restore::QUERIES`] sets them back.
+/// Auro-Matic 3D presets are sent: [`restore::QUERIES`] sets them back. [`send_commands`] also
+/// leaves out the commands that [`restore::Answered::can_set_back`] refuses.
 fn skipped(name: &str) -> bool {
     name.split('_').any(|part| part == "RESET")
         || [
@@ -5344,6 +5365,7 @@ pub async fn settings_restore(ctx: &mut Ctx) -> Check {
             "the sleep timer counts down ({line}): it cannot be set back"
         )));
     }
+    restore::keep_sendable(&mut saved);
     // The check does not change the source. A marked line is never sent, so a file left by a stop
     // never selects a source.
     restore::mark_source(&mut saved);
@@ -5517,7 +5539,7 @@ pub async fn simple_commands(ctx: &mut Ctx) -> Check {
     restore::ensure_nothing_left()?;
     let mut saved = restore::read(oracle.avr(), restore::QUERIES).await?;
     restore::ensure_source(&saved)?;
-    restore::leave_out_counting_sleep(&mut saved);
+    restore::keep_sendable(&mut saved);
     let start_code = restore::saved_source(&saved).map(str::to_owned);
     let start_label = ctx.client.text(&ctx.mp(), "source");
     let (plan, sources) = match read_sources(ctx).await {
@@ -5532,7 +5554,7 @@ pub async fn simple_commands(ctx: &mut Ctx) -> Check {
         restore::mark_source(&mut saved);
     }
     restore::save(&saved).await?;
-    let (result, volume) = send_simple_commands(ctx, &plan).await;
+    let (result, volume) = send_simple_commands(ctx, &plan, &restore::Answered::new(&saved)).await;
     // The plan checked the start source. As in `source_set_back`, the source now must pass the
     // rule too, with its code from `select_code`.
     let now_ok = oracle
@@ -5699,17 +5721,28 @@ struct CommandVolume {
     stop: bool,
 }
 
-/// Send the simple commands of the plan `plan` with [`send_commands`]. Returns the result and the
-/// volume state.
-async fn send_simple_commands(ctx: &mut Ctx, plan: &SourcePlan) -> (Check, CommandVolume) {
+/// Send the simple commands of the plan `plan` with [`send_commands`]. `answered` holds the kinds
+/// of answer of the saved settings. Returns the result and the volume state.
+async fn send_simple_commands(
+    ctx: &mut Ctx,
+    plan: &SourcePlan,
+    answered: &restore::Answered<'_>,
+) -> (Check, CommandVolume) {
     let mut volume = CommandVolume::default();
-    let result = send_commands(ctx, plan, &mut volume).await;
+    let result = send_commands(ctx, plan, answered, &mut volume).await;
     (result, volume)
 }
 
-/// The commands of [`send_simple_commands`]. `volume` gets the start volume and the stop flag. The
-/// compares after the source commands and the last compare run with [`watched_compare`].
-async fn send_commands(ctx: &mut Ctx, plan: &SourcePlan, volume: &mut CommandVolume) -> Check {
+/// The commands of [`send_simple_commands`]. A command whose value the set back cannot set back
+/// is left out, see [`restore::Answered::can_set_back`]. `volume` gets the start volume and
+/// the stop flag. The compares after the source commands and the last compare run with
+/// [`watched_compare`].
+async fn send_commands(
+    ctx: &mut Ctx,
+    plan: &SourcePlan,
+    answered: &restore::Answered<'_>,
+    volume: &mut CommandVolume,
+) -> Check {
     let remote = ctx.remote();
     let list = entity_list(ctx).await?;
     let offered = strings(
@@ -5730,12 +5763,19 @@ async fn send_commands(ctx: &mut Ctx, plan: &SourcePlan, volume: &mut CommandVol
         .filter_map(|(name, _, text)| Some((name, text.strip_prefix("SI")?)))
         .collect();
     let mut source_count = 0;
+    let mut not_saved = 0;
     let mut names: Vec<&str> = table
         .lines()
         .filter_map(command_fields)
-        .filter(|(_, brand, _)| *brand != "marantz")
+        .filter(|(name, brand, _)| {
+            *brand != "marantz" && offered.iter().any(|o| o == name) && !skipped(name)
+        })
+        .filter(|(_, _, text)| {
+            let ok = answered.can_set_back(text);
+            not_saved += usize::from(!ok);
+            ok
+        })
         .map(|(name, _, _)| name)
-        .filter(|n| offered.iter().any(|o| o == n) && !skipped(n))
         .filter(|n| {
             let codes: Vec<&str> = source_codes
                 .iter()
@@ -5753,14 +5793,25 @@ async fn send_commands(ctx: &mut Ctx, plan: &SourcePlan, volume: &mut CommandVol
     // `skipped` leaves out all tuner commands of the command table: the tuner rule matters only
     // for a `TUNER_` command that it does not leave out.
     let tuner_offered = offered.iter().any(|o| o.starts_with("TUNER_"));
-    let source_note = if plan.start_ok && (plan.tuner_ok || !tuner_offered) {
+    let mut source_note = if plan.start_ok && (plan.tuner_ok || !tuner_offered) {
         format!(", {source_count} source commands")
     } else if plan.start_ok {
         format!(", {source_count} source commands, no tuner command")
     } else {
         format!(", no source or tuner command: {}", plan.why)
     };
-    ensure!(names.len() > 250, "only {} commands to send", names.len());
+    if not_saved > 0 {
+        let _ = write!(
+            source_note,
+            ", {not_saved} commands left out: their value was not saved, so it cannot be set back"
+        );
+    }
+    // The commands left out count: their number depends on the receiver mode, not on the driver.
+    ensure!(
+        names.len() + not_saved > 250,
+        "only {} commands offered",
+        names.len() + not_saved
+    );
     let mut problems = Vec::new();
     let mut refused: Vec<String> = Vec::new();
     // No command may leave the volume above the volume of the receiver at the start, or above
@@ -7385,6 +7436,18 @@ mod tests {
             now_ok(&rule, Some("NET"), "HEOS Music"),
             Err("the source NET may not be changed".to_owned())
         );
+    }
+
+    #[test]
+    fn every_auro_preset_command_has_a_restore_query() {
+        let mut presets = 0;
+        for (name, _, text) in COMMANDS.lines().filter_map(command_fields) {
+            if name.starts_with("AUROMATIC_3D_PRESET") {
+                presets += 1;
+                assert!(!restore::Answered::new(&[]).can_set_back(text), "{name}");
+            }
+        }
+        assert!(presets > 0, "the command table has no Auro-Matic 3D preset");
     }
 
     #[test]

@@ -329,49 +329,52 @@ driver offers on the remote entity, but not the commands only for Marantz receiv
 (also Dynamic Volume), commands with `RESET` as a whole part of the name, the tuner preset, band, frequency and mode
 commands (they cannot be set back), Quick Select, Smart Select, zone favorites, memory commands, the network restart,
 the triggers, the remote lock and the LFE level of the 7.1 input. The speaker and Auro-Matic 3D presets are sent and set
-back. It starts the driver without mDNS, so it needs no root rights. The checks switch the receiver on and off and
+back. A command is left out when the saved settings have no value for it, so it cannot be set back: for example the
+Auro-Matic 3D preset when the receiver does not answer its query outside the Auro modes, or a sleep timer that counts
+down. It starts the driver without mDNS, so it needs no root rights. The checks switch the receiver on and off and
 change source, sound mode and some settings, and restore them, also when a check fails, unless you choose at a question
 to leave the source as it is. The `mute` check runs only if the mute state is known, the receiver is not muted, its
 volume is at or below -40 dB and the driver shows the same volume as the receiver. An unmute comes only after the volume
 is at or below the volume before the change and at or below -40 dB (the volume of the receiver, or of the driver without
 the second connection). At the end, `restore_power` sets the power and the mute state back to the start and, with the
-second connection, lowers the volume to the start volume (not above -40 dB) if it is higher. If the receiver does not
-answer the volume query, it starts new queries for up to 30 s, and each query waits up to 10 s for its answer. While the
-simple commands are sent, the sound can stop for some seconds, for example when HDMI audio goes to the TV. The settings
-that they change and the source are saved in `remote-sim-restore.txt` in the repository folder first. A source that may
-not be selected is saved only as a line that is never sent. If the file has such a line and also a source line that
-would be sent, nothing is set back and the file stays. If the source is not read, the check is skipped. If a run stops
-before they are set back, the next run sets them back at its start. If the file has no source line, nothing is set back
-and the file stays: the settings could go to another source. The same holds while the main zone is not on. A sleep timer
-that counts down is not saved: an old value would set a longer time. `settings_restore` is skipped while the sleep timer
-counts down. Lines of the file that do not set a saved setting are never sent, and neither is an All Zone Stereo line
-other than `MNZST OFF` (All Zone Stereo on can switch on other zones) or a second answer to a query that has only one
-answer line (the channel levels have one line for each channel, and the Bluetooth output and the tactile transducer
-level answer with an on or off line and a value line, each kept once): the note on the terminal names them. A left-out
-line that sets a value counts as the answer to its query, so a later line of the same kind is left out too. The volume
-is read before this set back, and after it a volume above that volume or above -40 dB is lowered to it (it is never
-raised), and the note says so. If a value changes while the settings are read (two different answers to one query, for
-example `PSBAS 50` and `PSBAS 52`), the read is refused: the check is skipped, or the set back fails, and the text names
-the lines. At the end of `simple_commands` and `settings_restore`, the set back is watched (see the volume watch below):
-a rise is set back and the check fails. A volume above -40 dB after the set back is lowered to -40 dB and the check
-fails. A volume that is not known fails the check too. In both cases `simple_commands` asks you to set the source back
-if it changed. `settings_restore` is skipped if no volume is known or the volume is above -40 dB. If a volume read or a
-lowering failed while the simple commands were sent or set back, the set back selects no source: if the source changed,
-it asks you to set it back. The compares after the source commands and the compare at the end are watched (see the
-volume watch below): a rise is set back and the check fails; if a volume read or a lowering fails there, no more
-commands are sent. A sound mode that the receiver does not take is only a note and does not keep the file: the input
-signal can limit the sound modes. It sets the source back only if the main zone is on, exactly one source was saved, and
-both the saved source and the current source may be selected (see `--avoid-sources`). Some settings are kept for each
-source, so if the source cannot be set back and is not the saved source already, nothing is set back and the file stays.
-This is also true at the end of a check, and when the source must be set back while the main zone is off. If the saved
-source was the source at the start of this set back, the source rule was not checked: if the source changes before or
-while the settings are sent (each read of the receiver checks it), nothing more is sent and the file stays. If the
-receiver does not take the saved source or the saved speaker preset, nothing more is set back and the file stays: the
-other settings could change the settings of another source or preset. This is also true if the receiver loses the saved
-source during the set back. If the source changed and the set back of `simple_commands` stopped early, it asks you to
-set the source back. `settings_restore` then sets only the sleep timer back and removes the file: it changes no other
-setting. The note says why the set back stopped. While the file is still there, the checks that change these settings
-are skipped. A source change stops HEOS and AirPlay, and they do not start again. The checks never set the volume above
+second connection, lowers the volume to the start volume (not above -40 dB) if it is higher. It does not wait for a
+volume answer while the main zone is known to be off or in standby. If the receiver does not answer the volume query, it
+starts new queries for up to 30 s, and each query waits up to 10 s for its answer. While the simple commands are sent,
+the sound can stop for some seconds, for example when HDMI audio goes to the TV. The settings that they change and the
+source are saved in `remote-sim-restore.txt` in the repository folder first. A source that may not be selected is saved
+only as a line that is never sent. If the file has such a line and also a source line that would be sent, nothing is set
+back and the file stays. If the source is not read, the check is skipped. If a run stops before they are set back, the
+next run sets them back at its start. If the file has no source line, nothing is set back and the file stays: the
+settings could go to another source. The same holds while the main zone is not on. A sleep timer that counts down is not
+saved: an old value would set a longer time. `settings_restore` is skipped while the sleep timer counts down. Lines of
+the file that do not set a saved setting are never sent, and neither is an All Zone Stereo line other than `MNZST OFF`
+(All Zone Stereo on can switch on other zones) or a second answer to a query that has only one answer line (the channel
+levels have one line for each channel, and the Bluetooth output and the tactile transducer level answer with an on or
+off line and a value line, each kept once): the note on the terminal names them. A left-out line that sets a value
+counts as the answer to its query, so a later line of the same kind is left out too. The volume is read before this set
+back, and after it a volume above that volume or above -40 dB is lowered to it (it is never raised), and the note says
+so. If a value changes while the settings are read (two different answers to one query, for example `PSBAS 50` and
+`PSBAS 52`), the read is refused: the check is skipped, or the set back fails, and the text names the lines. At the end
+of `simple_commands` and `settings_restore`, the set back is watched (see the volume watch below): a rise is set back
+and the check fails. A volume above -40 dB after the set back is lowered to -40 dB and the check fails. A volume that is
+not known fails the check too. In both cases `simple_commands` asks you to set the source back if it changed.
+`settings_restore` is skipped if no volume is known or the volume is above -40 dB. If a volume read or a lowering failed
+while the simple commands were sent or set back, the set back selects no source: if the source changed, it asks you to
+set it back. The compares after the source commands and the compare at the end are watched (see the volume watch below):
+a rise is set back and the check fails; if a volume read or a lowering fails there, no more commands are sent. A sound
+mode that the receiver does not take is only a note and does not keep the file: the input signal can limit the sound
+modes. It sets the source back only if the main zone is on, exactly one source was saved, and both the saved source and
+the current source may be selected (see `--avoid-sources`). Some settings are kept for each source, so if the source
+cannot be set back and is not the saved source already, nothing is set back and the file stays. This is also true at the
+end of a check, and when the source must be set back while the main zone is off. If the saved source was the source at
+the start of this set back, the source rule was not checked: if the source changes before or while the settings are sent
+(each read of the receiver checks it), nothing more is sent and the file stays. If the receiver does not take the saved
+source or the saved speaker preset, nothing more is set back and the file stays: the other settings could change the
+settings of another source or preset. This is also true if the receiver loses the saved source during the set back. If
+the source changed and the set back of `simple_commands` stopped early, it asks you to set the source back.
+`settings_restore` then sets only the sleep timer back and removes the file: it changes no other setting. The note says
+why the set back stopped. While the file is still there, the checks that change these settings are skipped. A source
+change stops HEOS and AirPlay, and they do not start again. The checks never set the volume above
 -40 dB. A power on can start with a higher volume of the receiver: if it is above -40 dB, it is lowered to -40 dB at
 once. When `signal` or the Bluetooth part of `media_info` finds a volume above -40 dB, it lowers it and fails. `heos`
 and next and previous of `media_keys` do the same once HEOS plays after you started it; when HEOS already plays at the
@@ -480,8 +483,8 @@ More checks:
     The menu is always closed at the end. It is skipped if the menu is open at the start.
   - Info and option: with the same needs, it sends info, option and back while the setup menu is closed.
   - Channel: only on the analog tuner on a preset, at or below -40 dB: channel up, then down, and the preset and
-    frequency must come back. It is skipped if the preset and the frequency do not change after channel up: the tuner
-    may have only one preset.
+    frequency must come back. It is skipped if the preset and the frequency do not change after channel up, also after
+    a tuner query: the tuner may have only one preset.
   - Next and previous: only while HEOS plays a queue item on `NET` with at least 30 s left, shuffle off and a next item,
     at or below -40 dB: next, then previous, and the item must come back. Previous is not sent, and the part is skipped,
     if the next item has less than 30 s left: the HEOS queue then stays on the next item. If the position of the next
@@ -536,7 +539,7 @@ More checks:
     `--host-name`, or if the name does not resolve to the receiver address on this computer.
   - Search: without a host name, the driver must find the receiver by its MAC address or serial number within 20 s.
     While the driver still connects, the dimmer is set to the option it already has: the command must wait for the
-    connect and work.
+    connect and work. The part is skipped if the connect ended before the dimmer command was sent.
 - `configure_options` (after `http_mode`) changes "Show all sources", sets it back and checks the source list without a
   restart of the driver.
 - `log` fails on a panic or an ERROR line in the driver log (except the line of the broken file check). It shows the
@@ -593,6 +596,7 @@ Options:
   again after the change. `signal` and the Bluetooth part of `media_info` then ask you to set it back, and `heos` is
   skipped. A tuner command of the simple command check also needs a tuner source on the receiver, and every tuner source
   to be one that may be selected. The simple command check sends the source and tuner commands after the other commands.
+  If the source names page or the input levels cannot be read, they are read once more after 1 s.
 - The names in `tools/remote-sim/avoid-sources.txt` are always added to `--avoid-sources`, separated by commas or new
   lines. Git ignores this file, so it can hold the real names of your sources. Write one short name per entry, for
   example `Oppo`, and no comments: the whole entry must be part of a name or code of the source.

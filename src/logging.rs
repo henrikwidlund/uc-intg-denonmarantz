@@ -66,7 +66,7 @@ pub fn set_debug(on: bool) {
 }
 
 /// Returns `true` if `RUST_LOG` sets the log filter.
-pub fn env_filter() -> bool {
+pub fn rust_log_sets_filter() -> bool {
     FILTER.get().is_some_and(Option::is_none)
 }
 
