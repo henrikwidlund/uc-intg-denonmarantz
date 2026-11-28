@@ -5019,7 +5019,7 @@ pub async fn select_sweep(ctx: &mut Ctx) -> Check {
         .cloned()
         .unwrap_or(Value::Null);
     // The saved Dynamic EQ answer lines. `None` until they are read.
-    let mut dynamic_eq: Option<Vec<String>> = None;
+    let mut dynamic_eq: Option<restore::Saved<'static>> = None;
     // The options before the sweep, to set back a select that a rise stopped in the middle.
     let originals: Vec<(&str, Value)> = SWEEP_KINDS
         .iter()
@@ -5040,13 +5040,16 @@ pub async fn select_sweep(ctx: &mut Ctx) -> Check {
             }
             // The reference level needs Dynamic EQ. It is set back at the end.
             if let Some(oracle) = &ctx.oracle {
-                dynamic_eq = Some(restore::read(oracle.avr(), &["PSDYNEQ ?"]).await?);
+                dynamic_eq = Some(
+                    restore::read(oracle.avr(), &restore::HEAD_QUERIES.only(&["PSDYNEQ ?"]))
+                        .await?,
+                );
             }
             let mut summary = Vec::new();
             // Dynamic EQ is switched on only if its value was saved: else it cannot be set back.
             if dynamic_eq
                 .as_ref()
-                .is_some_and(|lines| lines.iter().any(|l| l.starts_with("PSDYNEQ")))
+                .is_some_and(|saved| saved.lines().iter().any(|l| l.starts_with("PSDYNEQ")))
             {
                 let remote = ctx.remote();
                 ctx.client
@@ -5099,7 +5102,7 @@ pub async fn select_sweep(ctx: &mut Ctx) -> Check {
                 if ended {
                     selects_back(ctx, &originals, &mut problems).await;
                 }
-                sweep_back(ctx, &dirac_original, dynamic_eq.as_deref(), sweep).await
+                sweep_back(ctx, &dirac_original, dynamic_eq.as_ref(), sweep).await
             },
         )
         .await,
@@ -5193,7 +5196,7 @@ fn dirac_back_needed(dirac: &Value, shown: Option<&Value>, sweep: Sweep) -> bool
 async fn sweep_back(
     ctx: &mut Ctx,
     dirac: &Value,
-    dynamic_eq: Option<&[String]>,
+    dynamic_eq: Option<&restore::Saved<'_>>,
     sweep: Sweep,
 ) -> Result<(), Fail> {
     let mut problems = Vec::new();
@@ -5215,17 +5218,14 @@ async fn sweep_back(
         }
     }
     if let (Some(oracle), Some(saved)) = (&ctx.oracle, dynamic_eq) {
-        match restore::write(
-            oracle.avr(),
-            &["PSDYNEQ ?"],
-            saved,
-            restore::SourceSend::Never,
-        )
-        .await
-        .map(restore::Missed::into_lines)
+        match restore::write(oracle.avr(), saved, restore::SourceSend::Never)
+            .await
+            .map(|missed| (missed.late_note(), missed.into_lines()))
         {
-            Ok(missed) if missed.is_empty() => {}
-            Ok(missed) => problems.push(format!("Dynamic EQ not set back: {missed:?}")),
+            Ok((_, missed)) if missed.is_empty() => {}
+            Ok((late, missed)) => {
+                problems.push(format!("Dynamic EQ not set back: {missed:?}{late}"));
+            }
             Err(e) => problems.push(format!("Dynamic EQ not set back: {e}")),
         }
     }
@@ -5313,14 +5313,15 @@ async fn sweep_one(ctx: &mut Ctx, kind: &str, option: &Value) -> Result<Outcome,
 }
 
 /// Names that the sweep does not send: they recall settings with a volume, store settings or
-/// reset them. Triggers can switch other equipment, and the remote lock has no query, so it
-/// cannot be set back. The receiver answers the LFE level of the 7.1 input only while that input
-/// is used, so it cannot be set back either. A tuner preset goes to a stored frequency: preset up
-/// and down do not come back to the start frequency, and the sweep does not set the frequency
-/// back. The tuner band, frequency and mode have no query that the set back uses, so they cannot
-/// be set back either. `RESET` counts only as a whole part between `_`, so the speaker and
-/// Auro-Matic 3D presets are sent: [`restore::QUERIES`] sets them back. [`send_commands`] also
-/// leaves out the commands that [`restore::Answered::can_set_back`] refuses.
+/// reset them. Triggers can switch other equipment. A remote lock that is not set back keeps the
+/// remote control of the receiver locked. All Zone Stereo on can switch on the other zones, and
+/// the power of the zones is not saved. The receiver answers the LFE level of the 7.1 input
+/// only while that input is used, so it cannot be set back. A tuner preset goes to a stored
+/// frequency: preset up and down do not come back to the start frequency, and the sweep does not
+/// set the frequency back. The tuner band, frequency and mode have no query that the set back
+/// uses, so they cannot be set back either. `RESET` counts only as a whole part between `_`, so
+/// the speaker and Auro-Matic 3D presets are sent: the queries of [`restore::HEAD`] set them
+/// back. [`send_commands`] also leaves out the commands that [`set_back_rule`] leaves out.
 fn skipped(name: &str) -> bool {
     name.split('_').any(|part| part == "RESET")
         || [
@@ -5336,6 +5337,7 @@ fn skipped(name: &str) -> bool {
             "NETWORK_RESTART",
             "TRIGGER",
             "REMOTE_CONTROL_LOCK",
+            "ALL_ZONE_STEREO_ON",
             "LFE_7_1_IN",
         ]
         .iter()
@@ -5358,23 +5360,25 @@ pub async fn settings_restore(ctx: &mut Ctx) -> Check {
     let receiver = receiver_volume(ctx).await?;
     let start = start_volume(receiver, driver_volume(ctx).await?).map_err(Fail::skip)?;
     let avr = oracle.avr();
-    let mut saved = restore::read(avr, restore::QUERIES).await?;
-    restore::ensure_source(&saved)?;
-    if let Some(line) = saved.iter().find(|l| restore::sleep_counts(l)) {
+    let queries = &restore::HEAD_QUERIES;
+    let mut saved = restore::read(avr, &queries.whole()).await?;
+    restore::ensure_source(saved.lines())?;
+    if let Some(line) = saved.lines().iter().find(|l| restore::sleep_counts(l)) {
         return Err(Fail::skip(format!(
             "the sleep timer counts down ({line}): it cannot be set back"
         )));
     }
-    restore::keep_sendable(&mut saved);
+    saved.keep_sendable();
     // The check does not change the source. A marked line is never sent, so a file left by a stop
     // never selects a source.
-    restore::mark_source(&mut saved);
+    saved.mark_source();
     let sleep = saved
+        .lines()
         .iter()
         .find(|l| l.starts_with("SLP"))
         .cloned()
-        .ok_or_else(|| Fail::skip(format!("no sleep timer value. Read: {saved:?}")))?;
-    restore::save(&saved).await?;
+        .ok_or_else(|| Fail::skip(format!("no sleep timer value. Read: {:?}", saved.lines())))?;
+    restore::save(saved.lines()).await?;
     let other = ["SLP120", "SLP090"]
         .into_iter()
         .find(|l| *l != sleep)
@@ -5382,11 +5386,12 @@ pub async fn settings_restore(ctx: &mut Ctx) -> Check {
     let changed = async {
         avr.telnet_send(Zone::Main, Command::Raw(other)).await?;
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let changed = restore::read(avr, &["SLP?"]).await?;
+        let changed = restore::read(avr, &queries.only(&["SLP?"])).await?;
         // The timer counts down: a value near the set one is also a change.
         ensure!(
-            changed.iter().any(|l| l != &sleep && l != "SLPOFF"),
-            "the sleep timer did not change to {other}: {changed:?}"
+            changed.lines().iter().any(|l| l != &sleep && l != "SLPOFF"),
+            "the sleep timer did not change to {other}: {:?}",
+            changed.lines()
         );
         Ok(())
     }
@@ -5400,9 +5405,7 @@ pub async fn settings_restore(ctx: &mut Ctx) -> Check {
                 ctx,
                 start,
                 "while the settings were set back",
-                async |_: &mut Ctx| {
-                    restore::write(avr, restore::QUERIES, &saved, restore::SourceSend::Never).await
-                },
+                async |_: &mut Ctx| restore::write(avr, &saved, restore::SourceSend::Never).await,
             )
             .await;
             end_watch(waited)
@@ -5451,13 +5454,13 @@ pub async fn settings_restore(ctx: &mut Ctx) -> Check {
                 )),
             });
         }
-        let sound = missed.take_sound_mode();
+        let (sound, late) = missed.take_notes();
         let missed = missed.into_lines();
         let body = if missed.is_empty() {
             Ok(())
         } else {
             Err(Fail::new(format!(
-                "not set back: {missed:?}{}. They stay in {}",
+                "not set back: {missed:?}{}{late}. They stay in {}",
                 if sound.is_empty() {
                     String::new()
                 } else {
@@ -5476,11 +5479,14 @@ pub async fn settings_restore(ctx: &mut Ctx) -> Check {
         let sound_note = if sound.is_empty() {
             String::new()
         } else {
-            format!(", sound mode not taken: {sound:?}{}", restore::SOUND_NOTE)
+            format!(
+                ", sound mode not taken: {sound:?}{}{late}",
+                restore::SOUND_NOTE
+            )
         };
         Ok(format!(
             "{} settings read, {sleep} -> {other} -> {sleep}, all set back{sound_note}",
-            saved.len()
+            saved.lines().len()
         ))
     }
     .await;
@@ -5504,31 +5510,31 @@ fn add_cap(check: Check, cap: &str) -> Check {
 
 /// Set the sleep timer back to the saved line `sleep`.
 async fn sleep_back(avr: &denon_marantz::Avr, sleep: &str) -> Result<(), Fail> {
-    let missed = restore::write(
-        avr,
-        &["SLP?"],
-        &[sleep.to_owned()],
-        restore::SourceSend::Never,
-    )
-    .await?
-    .into_lines();
-    ensure!(missed.is_empty(), "sleep timer: {missed:?}");
+    let saved = restore::Saved::new(&restore::HEAD_QUERIES, vec![sleep.to_owned()]);
+    let missed = restore::write(avr, &saved, restore::SourceSend::Never).await?;
+    let late = missed.late_note();
+    let missed = missed.into_lines();
+    ensure!(missed.is_empty(), "sleep timer: {missed:?}{late}");
     Ok(())
 }
 
 /// Send every simple command of the remote entity, and check the entities against the receiver. The
 /// settings that the commands change and the source are saved first and set back at the end, also
-/// when the check fails. The source is set back only if it may be selected and the source now may
-/// be changed. The set back is watched with [`watched_any`] and the start volume of
-/// [`send_simple_commands`] (the limit if it is not known), also right after it: a rise is lowered
-/// and fails. A volume above the limit or not known after it (see [`restore::cap_volume`]) fails
-/// too. If a rise was not lowered or a volume read failed in the commands, or no start volume is
-/// known, the set back selects no source. After such a rise in the commands or in the set back, the
-/// owner is asked with [`owner_source_back`] if the source changed. The owner is also asked if the
-/// source changed and the set back stopped early or failed, for example when the receiver lost the
-/// source in the set back, or when the volume after the set back was above the limit or not known
-/// (see [`CAP_NOT_SAFE`]).
+/// when the check fails. The queries of the settings are [`restore::HEAD`] and the library queries
+/// of the commands, see [`restore::Queries::for_commands`]. A command whose value cannot be set
+/// back is not sent, see [`set_back_rule`]. [`SET_BACK_WARNING`] is printed first. The source is
+/// set back only if it may be selected and the source now may be changed. The set back is watched
+/// with [`watched_any`] and the start volume of [`send_simple_commands`] (the limit if it is not
+/// known), also right after it: a rise is lowered and fails. A volume above the limit or not
+/// known after it (see [`restore::cap_volume`]) fails too. If a rise was not lowered or a volume
+/// read failed in the commands, or no start volume is known, the set back selects no source.
+/// After such a rise in the commands or in the set back, the owner is asked with
+/// [`owner_source_back`] if the source changed. The owner is also asked if the source changed and
+/// the set back stopped early or failed, for example when the receiver lost the source in the set
+/// back, or when the volume after the set back was above the limit or not known (see
+/// [`CAP_NOT_SAFE`]).
 pub async fn simple_commands(ctx: &mut Ctx) -> Check {
+    println!("{SET_BACK_WARNING}");
     ensure_on(ctx).await?;
     // A copy that shares the connection: `watched_any` needs `ctx` while the set back uses it.
     let Some(oracle) = ctx.oracle.clone() else {
@@ -5537,10 +5543,15 @@ pub async fn simple_commands(ctx: &mut Ctx) -> Check {
         ));
     };
     restore::ensure_nothing_left()?;
-    let mut saved = restore::read(oracle.avr(), restore::QUERIES).await?;
-    restore::ensure_source(&saved)?;
-    restore::keep_sendable(&mut saved);
-    let start_code = restore::saved_source(&saved).map(str::to_owned);
+    let commands = CommandTable::read(ctx).await?;
+    let queries = restore::Queries::for_commands(
+        oracle.avr().info(),
+        commands.candidates().map(|(_, text)| text),
+    );
+    let mut saved = restore::read(oracle.avr(), &queries.whole()).await?;
+    restore::ensure_source(saved.lines())?;
+    saved.keep_sendable();
+    let start_code = restore::saved_source(saved.lines()).map(str::to_owned);
     let start_label = ctx.client.text(&ctx.mp(), "source");
     let (plan, sources) = match read_sources(ctx).await {
         Ok(sources) => (
@@ -5551,10 +5562,11 @@ pub async fn simple_commands(ctx: &mut Ctx) -> Check {
     };
     // The file never holds a source that may not be selected: the next run would select it.
     if !plan.start_ok {
-        restore::mark_source(&mut saved);
+        saved.mark_source();
     }
-    restore::save(&saved).await?;
-    let (result, volume) = send_simple_commands(ctx, &plan, &restore::Answered::new(&saved)).await;
+    restore::save(saved.lines()).await?;
+    let answered = restore::Answered::new(&saved);
+    let (result, volume) = send_simple_commands(ctx, &plan, &answered, &commands).await;
     // The plan checked the start source. As in `source_set_back`, the source now must pass the
     // rule too, with its code from `select_code`.
     let now_ok = oracle
@@ -5579,7 +5591,7 @@ pub async fn simple_commands(ctx: &mut Ctx) -> Check {
         ctx,
         start,
         "while the settings were set back",
-        async |_: &mut Ctx| restore::write(oracle.avr(), restore::QUERIES, &saved, source).await,
+        async |_: &mut Ctx| restore::write(oracle.avr(), &saved, source).await,
     )
     .await;
     let (missed, rise) = end_watch(waited);
@@ -5588,7 +5600,7 @@ pub async fn simple_commands(ctx: &mut Ctx) -> Check {
     // A set back that stopped early can leave another source.
     let stopped = match &missed {
         Ok(restore::Missed::NotSent(_, why)) => Some((*why).to_owned()),
-        Ok(restore::Missed::Lines(_)) => None,
+        Ok(restore::Missed::Lines { .. }) => None,
         Err(e) => Some(e.msg.clone()),
     };
     // A cap that lowered or could not check the volume sends the source set back to the owner too.
@@ -5647,10 +5659,14 @@ async fn simple_source_back(
 /// The result of [`simple_commands`] from the result `result` of the commands and the lines
 /// `missed` that the set back of the `saved` lines did not set back. Removes [`restore::FILE`] if
 /// nothing is missed.
-async fn set_back_result(result: Check, mut missed: restore::Missed, saved: &[String]) -> Check {
-    let sound = missed.take_sound_mode();
+async fn set_back_result(
+    result: Check,
+    mut missed: restore::Missed,
+    saved: &restore::Saved<'_>,
+) -> Check {
+    let (sound, answer_note) = missed.take_notes();
     let not_sent = match &missed {
-        restore::Missed::Lines(_) => None,
+        restore::Missed::Lines { .. } => None,
         restore::Missed::NotSent(_, why) => Some(*why),
     };
     let sent = not_sent.is_none();
@@ -5682,10 +5698,11 @@ async fn set_back_result(result: Check, mut missed: restore::Missed, saved: &[St
     if let Some(why) = not_sent {
         let _ = write!(late_note, ". The set back stopped: {why}");
     }
+    late_note.push_str(&answer_note);
     match (result, missed.is_empty()) {
         (Ok(note), true) => Ok(format!(
             "{note}, {} settings set back{late_note}",
-            restore::sent_count(saved).saturating_sub(late.len() + sound.len())
+            saved.sent_count().saturating_sub(late.len() + sound.len())
         )),
         (Ok(note), false) => Err(Fail::new(format!(
             "{note}. Settings not set back: {missed:?}{late_note}"
@@ -5701,12 +5718,153 @@ async fn set_back_result(result: Check, mut missed: restore::Missed, saved: &[St
     }
 }
 
+/// The numbers of the commands that [`send_commands`] leaves out, see [`SetBackRule`].
+#[derive(Debug, Clone, Copy)]
+struct LeftOut {
+    no_query: usize,
+    not_saved: usize,
+}
+
+impl LeftOut {
+    /// Add the numbers to `note`. After the commands that were not saved, it names the queries
+    /// `late` of the read that had no answer (see [`restore::no_answer`]).
+    fn add_note(self, note: &mut String, late: &[&str]) {
+        let Self {
+            no_query,
+            not_saved,
+        } = self;
+        if no_query > 0 {
+            let _ = write!(
+                note,
+                ", {no_query} commands left out: no query reads their value, so it cannot be set back"
+            );
+        }
+        if not_saved > 0 {
+            let _ = write!(
+                note,
+                ", {not_saved} commands left out: their value was not saved, so it cannot be set back"
+            );
+            if !late.is_empty() {
+                let _ = write!(note, " ({})", restore::no_answer(late));
+            }
+        }
+    }
+
+    /// Fails if `sent` and the commands left out are 250 or fewer. The commands left out count:
+    /// their number depends on the receiver model and mode, not on the driver.
+    fn check_count(self, sent: usize) -> Result<(), Fail> {
+        let Self {
+            no_query,
+            not_saved,
+        } = self;
+        let counted = sent + no_query + not_saved;
+        ensure!(
+            counted > 250,
+            "only {counted} commands offered ({no_query} with no query, {not_saved} not saved)"
+        );
+        Ok(())
+    }
+}
+
 /// Name, brand and text of a line of the command table.
 fn command_fields(line: &str) -> Option<(&str, &str, &str)> {
     let mut parts = line.split('\t');
     let name = parts.next()?;
     let brand = parts.nth(1)?;
     Some((name, brand, parts.next().unwrap_or_default()))
+}
+
+/// Printed when [`simple_commands`] starts.
+const SET_BACK_WARNING: &str = "
+  WARNING: simple_commands changes many receiver settings and then sets them back.
+  The set back is not perfect. The check does not send commands for settings that it cannot
+  read, but the set back can still miss a value or set a wrong one. Make a backup of the
+  receiver settings before you run it, for example with the save of the configuration in the
+  web page or the app of the receiver.
+";
+
+/// The command table and the simple commands that the remote entity offers.
+struct CommandTable {
+    offered: Vec<String>,
+    table: String,
+}
+
+impl CommandTable {
+    /// Read the simple commands of the remote entity and the command table of `--commands`.
+    async fn read(ctx: &mut Ctx) -> Result<Self, Fail> {
+        let remote = ctx.remote();
+        let list = entity_list(ctx).await?;
+        let offered = strings(
+            &list
+                .iter()
+                .find(|e| e["entity_id"] == remote.as_str())
+                .map_or(Value::Null, |e| e["options"]["simple_commands"].clone()),
+        );
+        let table = tokio::fs::read_to_string(&ctx.opt.commands)
+            .await
+            .map_err(|e| Fail::new(format!("{}: {e}", ctx.opt.commands.display())))?;
+        Ok(Self { offered, table })
+    }
+
+    /// Name and text of each command of the table that [`send_commands`] may send: it is not only
+    /// for Marantz, the remote entity offers it and [`skipped`] does not leave it out.
+    fn candidates(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.table
+            .lines()
+            .filter_map(command_fields)
+            .filter(|(name, brand, _)| {
+                *brand != "marantz" && self.offered.iter().any(|o| o == name) && !skipped(name)
+            })
+            .map(|(name, _, text)| (name, text))
+    }
+}
+
+/// Commands that change no setting, so they need no set back, by name and text. Both must match:
+/// another command file can give a name another text.
+const STATELESS: &[(&str, &str)] = &[
+    // Show a page of the on-screen menu.
+    ("INFO_MENU", "MNINF"),
+    ("CHANNEL_LEVEL_ADJUST_MENU", "MNCHL"),
+    // Show or hide the source menu on the screen.
+    ("SOURCE_MENU_ON", "MNSRC ON"),
+    ("SOURCE_MENU_OFF", "MNSRC OFF"),
+    // Show the status on the screen or the display.
+    ("STATUS", "RCSHP0230030"),
+    // Move to the next or the previous item or page of network audio.
+    ("NETWORK_NEXT", "NS9D"),
+    ("NETWORK_PREVIOUS", "NS9E"),
+    ("NETWORK_PAGE_NEXT", "NS9X"),
+    ("NETWORK_PAGE_PREVIOUS", "NS9Y"),
+];
+
+/// The command `name` with the text `text` is in [`STATELESS`].
+fn is_stateless(name: &str, text: &str) -> bool {
+    STATELESS.contains(&(name, text))
+}
+
+/// What [`send_commands`] does with a command, see [`set_back_rule`].
+#[derive(Debug, PartialEq, Eq)]
+enum SetBackRule {
+    /// The command is sent.
+    Send,
+    /// Left out: no query of the set back reads its value.
+    NoQuery,
+    /// Left out: a query reads its value, but the saved settings have no value of its kind. For
+    /// example, the receiver did not answer the query.
+    NotSaved,
+}
+
+/// The rule for the command `name` with the text `text`. A command of [`is_stateless`] is sent.
+/// Other commands are sent only if the set back can set back their value, see
+/// [`restore::Answered::can_set_back`].
+fn set_back_rule(answered: &restore::Answered<'_>, name: &str, text: &str) -> SetBackRule {
+    if is_stateless(name, text) || answered.can_set_back(text) {
+        SetBackRule::Send
+    } else if answered.has_query(text) {
+        SetBackRule::NotSaved
+    } else {
+        SetBackRule::NoQuery
+    }
 }
 
 /// The volume state of [`send_simple_commands`].
@@ -5721,61 +5879,57 @@ struct CommandVolume {
     stop: bool,
 }
 
-/// Send the simple commands of the plan `plan` with [`send_commands`]. `answered` holds the kinds
-/// of answer of the saved settings. Returns the result and the volume state.
+/// Send the simple commands of `commands` and the plan `plan` with [`send_commands`]. `answered`
+/// holds the kinds of answer of the saved settings. Returns the result and the volume state.
 async fn send_simple_commands(
     ctx: &mut Ctx,
     plan: &SourcePlan,
     answered: &restore::Answered<'_>,
+    commands: &CommandTable,
 ) -> (Check, CommandVolume) {
     let mut volume = CommandVolume::default();
-    let result = send_commands(ctx, plan, answered, &mut volume).await;
+    let result = send_commands(ctx, plan, answered, commands, &mut volume).await;
     (result, volume)
 }
 
-/// The commands of [`send_simple_commands`]. A command whose value the set back cannot set back
-/// is left out, see [`restore::Answered::can_set_back`]. `volume` gets the start volume and
-/// the stop flag. The compares after the source commands and the last compare run with
+/// The commands of [`send_simple_commands`], from [`CommandTable::candidates`]. A command whose
+/// value the set back cannot set back is left out, see [`set_back_rule`]. `volume` gets the start
+/// volume and the stop flag. The compares after the source commands and the last compare run with
 /// [`watched_compare`].
 async fn send_commands(
     ctx: &mut Ctx,
     plan: &SourcePlan,
     answered: &restore::Answered<'_>,
+    commands: &CommandTable,
     volume: &mut CommandVolume,
 ) -> Check {
     let remote = ctx.remote();
-    let list = entity_list(ctx).await?;
-    let offered = strings(
-        &list
-            .iter()
-            .find(|e| e["entity_id"] == remote.as_str())
-            .map_or(Value::Null, |e| e["options"]["simple_commands"].clone()),
-    );
-    let table = tokio::fs::read_to_string(&ctx.opt.commands)
-        .await
-        .map_err(|e| Fail::new(format!("{}: {e}", ctx.opt.commands.display())))?;
+    let offered = &commands.offered;
     // The sources of the source (`SI`) commands. The table built into the driver counts too, in
     // case `--commands` is another file.
     let source_codes: Vec<(&str, &str)> = COMMANDS
         .lines()
-        .chain(table.lines())
+        .chain(commands.table.lines())
         .filter_map(command_fields)
         .filter_map(|(name, _, text)| Some((name, text.strip_prefix("SI")?)))
         .collect();
     let mut source_count = 0;
+    let mut no_query = 0;
     let mut not_saved = 0;
-    let mut names: Vec<&str> = table
-        .lines()
-        .filter_map(command_fields)
-        .filter(|(name, brand, _)| {
-            *brand != "marantz" && offered.iter().any(|o| o == name) && !skipped(name)
+    let mut names: Vec<&str> = commands
+        .candidates()
+        .filter(|(name, text)| match set_back_rule(answered, name, text) {
+            SetBackRule::Send => true,
+            SetBackRule::NoQuery => {
+                no_query += 1;
+                false
+            }
+            SetBackRule::NotSaved => {
+                not_saved += 1;
+                false
+            }
         })
-        .filter(|(_, _, text)| {
-            let ok = answered.can_set_back(text);
-            not_saved += usize::from(!ok);
-            ok
-        })
-        .map(|(name, _, _)| name)
+        .map(|(name, _)| name)
         .filter(|n| {
             let codes: Vec<&str> = source_codes
                 .iter()
@@ -5800,18 +5954,12 @@ async fn send_commands(
     } else {
         format!(", no source or tuner command: {}", plan.why)
     };
-    if not_saved > 0 {
-        let _ = write!(
-            source_note,
-            ", {not_saved} commands left out: their value was not saved, so it cannot be set back"
-        );
-    }
-    // The commands left out count: their number depends on the receiver mode, not on the driver.
-    ensure!(
-        names.len() + not_saved > 250,
-        "only {} commands offered",
-        names.len() + not_saved
-    );
+    let left_out = LeftOut {
+        no_query,
+        not_saved,
+    };
+    left_out.add_note(&mut source_note, answered.late());
+    left_out.check_count(names.len())?;
     let mut problems = Vec::new();
     let mut refused: Vec<String> = Vec::new();
     // No command may leave the volume above the volume of the receiver at the start, or above
@@ -7090,6 +7238,7 @@ fn heos_position(ctx: &Ctx, mp: &str) -> Result<i64, Fail> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use denon_marantz::{Brand, DeviceFeatures, Info};
 
     #[test]
     fn owner_result_says_the_error_once() {
@@ -7440,14 +7589,294 @@ mod tests {
 
     #[test]
     fn every_auro_preset_command_has_a_restore_query() {
+        let queries = &restore::HEAD_QUERIES;
+        let empty = restore::Saved::new(queries, Vec::new());
+        let nothing_saved = restore::Answered::new(&empty);
+        let saved = restore::Saved::new(queries, vec!["PSAUROPR SMA".to_owned()]);
+        let preset_saved = restore::Answered::new(&saved);
         let mut presets = 0;
         for (name, _, text) in COMMANDS.lines().filter_map(command_fields) {
             if name.starts_with("AUROMATIC_3D_PRESET") {
                 presets += 1;
-                assert!(!restore::Answered::new(&[]).can_set_back(text), "{name}");
+                assert!(nothing_saved.has_query(text), "{name}");
+                assert_eq!(
+                    set_back_rule(&nothing_saved, name, text),
+                    SetBackRule::NotSaved,
+                    "{name}"
+                );
+                assert_eq!(
+                    set_back_rule(&preset_saved, name, text),
+                    SetBackRule::Send,
+                    "{name}"
+                );
             }
         }
         assert!(presets > 0, "the command table has no Auro-Matic 3D preset");
+    }
+
+    /// The commands of the built-in table that [`send_commands`] may send when the remote entity
+    /// offers all of them.
+    fn all_candidates() -> impl Iterator<Item = (&'static str, &'static str)> {
+        static ALL: std::sync::LazyLock<CommandTable> = std::sync::LazyLock::new(|| CommandTable {
+            offered: COMMANDS
+                .lines()
+                .filter_map(command_fields)
+                .map(|(name, _, _)| name.to_owned())
+                .collect(),
+            table: COMMANDS.to_owned(),
+        });
+        ALL.candidates()
+    }
+
+    #[test]
+    fn candidates_are_offered_not_only_for_marantz_and_not_skipped() {
+        let table = CommandTable {
+            offered: ["DIMMER_OFF", "MARANTZ_ONLY", "QUICK_SELECT_1"]
+                .map(str::to_owned)
+                .to_vec(),
+            table: "DIMMER_OFF\tx\tall\tDIM OFF\n\
+                    DIMMER_DARK\tx\tall\tDIM DAR\n\
+                    MARANTZ_ONLY\tx\tmarantz\tPSX ON\n\
+                    QUICK_SELECT_1\tx\tall\tMSQUICK1\n"
+                .to_owned(),
+        };
+        assert_eq!(
+            vec![("DIMMER_OFF", "DIM OFF")],
+            table.candidates().collect::<Vec<_>>()
+        );
+    }
+
+    /// Info of a Denon receiver, see [`restore::test_info`].
+    fn info(version: &str, features: Option<DeviceFeatures>) -> Info {
+        restore::test_info(Brand::Denon, version, features)
+    }
+
+    #[test]
+    fn the_queries_follow_the_commands_that_the_receiver_offers() {
+        let texts = || all_candidates().map(|(_, text)| text);
+        // A current receiver such as the AVC-A10H. The device information has no feature list,
+        // so all features count as present.
+        let current = restore::Queries::for_commands(&info("0301", None), texts());
+        let head = restore::HEAD.len();
+        // The input mode and the digital codec go right after the source.
+        assert_eq!(current.all()[..3], ["SI?", "SD?", "DC?"]);
+        assert_eq!(current.all()[3..head + 2], restore::HEAD[1..]);
+        assert_eq!(
+            current.all()[head + 2..],
+            [
+                "DIM ?",
+                "STBY?",
+                "PSNEURAL ?",
+                "PSDEH ?",
+                "PSDIM ?",
+                "PSCEW ?",
+                "PSCNTAMT ?",
+                "PSSWR ?",
+                "PSSWL ?",
+                "PSLFE ?",
+                "PSBSC ?",
+                "PV?",
+            ]
+        );
+        // An early query that no command has is not asked.
+        let dimmer_only = restore::Queries::for_commands(&info("0301", None), ["DIM OFF"]);
+        assert_eq!(dimmer_only.all()[..2], ["SI?", "MS?"]);
+        assert_eq!(dimmer_only.all()[head..], ["DIM ?"]);
+        // A zone command adds nothing: the read keeps only the lines of the main zone.
+        let zone = restore::Queries::for_commands(&info("0301", None), ["Z2PSBAS 50", "Z2ON"]);
+        assert_eq!(zone.all(), restore::HEAD);
+        // A Denon receiver of 2013 has the queries of the older models.
+        let older = restore::Queries::for_commands(&info("0210", None), texts());
+        for query in ["PSMODE: ?", "PSSB: ?", "MNPRV?", "PSSWL ?"] {
+            assert!(older.all().contains(&query), "{query}");
+            assert_eq!(
+                current.all().contains(&query),
+                query == "PSSWL ?",
+                "{query}"
+            );
+        }
+        // A query of a feature that the device information does not list is left out.
+        let none_listed =
+            restore::Queries::for_commands(&info("0301", Some(DeviceFeatures::default())), texts());
+        assert!(!none_listed.all().contains(&"PSNEURAL ?"));
+        assert!(!none_listed.all().contains(&"DIM ?"));
+        // The auto standby needs no feature.
+        assert!(none_listed.all().contains(&"STBY?"));
+    }
+
+    #[test]
+    fn the_left_out_commands_are_named_and_counted() {
+        let mut note = String::new();
+        LeftOut {
+            no_query: 0,
+            not_saved: 0,
+        }
+        .add_note(&mut note, &["MS?"]);
+        assert!(note.is_empty());
+        let left_out = LeftOut {
+            no_query: 2,
+            not_saved: 3,
+        };
+        left_out.add_note(&mut note, &[]);
+        assert_eq!(
+            note,
+            ", 2 commands left out: no query reads their value, so it cannot be set back\
+             , 3 commands left out: their value was not saved, so it cannot be set back"
+        );
+        let mut note = String::new();
+        LeftOut {
+            no_query: 0,
+            not_saved: 1,
+        }
+        .add_note(&mut note, &["PSDYNEQ ?"]);
+        assert_eq!(
+            note,
+            ", 1 commands left out: their value was not saved, so it cannot be set back \
+             (no answer within 15 s to [\"PSDYNEQ ?\"])"
+        );
+        assert!(left_out.check_count(246).is_ok());
+        assert_eq!(
+            left_out.check_count(245).unwrap_err().msg,
+            "only 250 commands offered (2 with no query, 3 not saved)"
+        );
+    }
+
+    #[test]
+    fn a_marantz_receiver_has_no_query_of_the_denon_only_values() {
+        let marantz = restore::test_info(Brand::Marantz, "0210", None);
+        let queries =
+            restore::Queries::for_commands(&marantz, all_candidates().map(|(_, text)| text));
+        let saved = restore::Saved::new(&queries, vec!["SITV".to_owned()]);
+        let answered = restore::Answered::new(&saved);
+        for (name, text) in [
+            ("SURROUND_BACK_MODE_ON", "PSSB:ON"),
+            ("AUTO_FLAG_DETECT_ON", "PSAFD ON"),
+            ("DIALOG_LEVEL_ADJUST_ON", "PSDIL ON"),
+        ] {
+            assert_eq!(
+                set_back_rule(&answered, name, text),
+                SetBackRule::NoQuery,
+                "{name}"
+            );
+        }
+        // The Pro Logic mode has a query for both brands.
+        assert!(queries.all().contains(&"PSMODE: ?"));
+    }
+
+    #[test]
+    fn only_commands_whose_value_can_be_set_back_are_sent() {
+        let queries = restore::Queries::for_commands(
+            &info("0301", None),
+            all_candidates().map(|(_, text)| text),
+        );
+        let saved = restore::Saved::new(
+            &queries,
+            vec![
+                "SITV".to_owned(),
+                "DIM OFF".to_owned(),
+                "PSSWL 49".to_owned(),
+            ],
+        );
+        let answered = restore::Answered::new(&saved);
+        let rule = |name, text| set_back_rule(&answered, name, text);
+        assert_eq!(rule("DIMMER_DIM", "DIM DIM"), SetBackRule::Send);
+        assert_eq!(rule("SUBWOOFER1_LEVEL_UP", "PSSWL UP"), SetBackRule::Send);
+        assert_eq!(
+            rule("SUBWOOFER2_LEVEL_UP", "PSSWL2 UP"),
+            SetBackRule::NotSaved,
+            "each subwoofer is a kind of its own"
+        );
+        assert_eq!(rule("AUTO_STANDBY_OFF", "STBYOFF"), SetBackRule::NotSaved);
+        assert_eq!(rule("INPUT_CD", "SICD"), SetBackRule::Send, "source rule");
+        assert_eq!(
+            rule("PANEL_LOCK_PANEL", "SYPANEL LOCK ON"),
+            SetBackRule::NoQuery
+        );
+        assert_eq!(rule("NETWORK_REPEAT_ONE", "NS9H"), SetBackRule::NoQuery);
+        assert_eq!(
+            rule("HDMI_CEC_ON", "RCKSK0410826 / RCRC51608408"),
+            SetBackRule::NoQuery
+        );
+        for (name, text) in all_candidates().filter(|&(name, text)| is_stateless(name, text)) {
+            assert_eq!(rule(name, text), SetBackRule::Send, "{name}");
+            assert!(!answered.has_query(text), "{name} changes a value: {text}");
+        }
+        assert_eq!(
+            all_candidates()
+                .filter(|&(name, text)| is_stateless(name, text))
+                .count(),
+            STATELESS.len(),
+            "each stateless command is in the table"
+        );
+        assert_eq!(
+            rule("INFO_MENU", "PSDIRAC 1"),
+            SetBackRule::NotSaved,
+            "a stateless name with another text is checked as any command"
+        );
+        assert_eq!(rule("STATUS", "SYPANEL LOCK ON"), SetBackRule::NoQuery);
+        // The commands left out with no query: those that no library query reads, and on a
+        // current receiver those of the older models.
+        let no_query: Vec<&str> = all_candidates()
+            .filter(|(name, text)| !is_stateless(name, text) && !answered.has_query(text))
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(
+            no_query,
+            [
+                "PANEL_LOCK_PANEL",
+                "PANEL_LOCK_OFF",
+                "HDMI_CEC_ON",
+                "HDMI_CEC_OFF",
+                "PAGE_UP",
+                "PAGE_DOWN",
+                "INPUT_MODE_SELECT",
+                "DOLBY_ATMOS_TOGGLE",
+                "PRO_LOGIC_MODE_CINEMA",
+                "PRO_LOGIC_MODE_MUSIC",
+                "PRO_LOGIC_MODE_GAME",
+                "PRO_LOGIC_MODE_PRO_LOGIC",
+                "PRO_LOGIC_MODE_HEIGHT",
+                "SURROUND_BACK_MODE_OFF",
+                "SURROUND_BACK_MODE_ON",
+                "SURROUND_BACK_MODE_MATRIX_ON",
+                "SURROUND_BACK_MODE_PL2X_CINEMA",
+                "SURROUND_BACK_MODE_PL2X_MUSIC",
+                "SURROUND_BACK_MODE_ES_MATRIX",
+                "DYNAMIC_COMPRESSION_OFF",
+                "DYNAMIC_COMPRESSION_LOW",
+                "DYNAMIC_COMPRESSION_MID",
+                "DYNAMIC_COMPRESSION_HIGH",
+                "AUTO_FLAG_DETECT_ON",
+                "AUTO_FLAG_DETECT_OFF",
+                "AUTO_FLAG_DETECT_TOGGLE",
+                "DIALOG_LEVEL_ADJUST_ON",
+                "DIALOG_LEVEL_ADJUST_OFF",
+                "DIALOG_LEVEL_ADJUST_TOGGLE",
+                "DIALOG_LEVEL_UP",
+                "DIALOG_LEVEL_DOWN",
+                "AUDYSSEY_DSX_OFF",
+                "AUDYSSEY_DSX_HEIGHT",
+                "AUDYSSEY_DSX_WIDE",
+                "AUDYSSEY_DSX_HEIGHT_WIDE",
+                "STAGE_WIDTH_UP",
+                "STAGE_WIDTH_DOWN",
+                "STAGE_HEIGHT_UP",
+                "STAGE_HEIGHT_DOWN",
+                "HEIGHT_GAIN_LOW",
+                "HEIGHT_GAIN_MEDIUM",
+                "HEIGHT_GAIN_HIGH",
+                "INSTA_PREVUE_ON",
+                "INSTA_PREVUE_OFF",
+                "INSTA_PREVUE_TOGGLE",
+                "NETWORK_REPEAT_ONE",
+                "NETWORK_REPEAT_ALL",
+                "NETWORK_REPEAT_OFF",
+                "NETWORK_REPEAT_TOGGLE",
+                "NETWORK_RANDOM_ON",
+                "NETWORK_RANDOM_OFF",
+                "NETWORK_RANDOM_TOGGLE",
+            ]
+        );
     }
 
     #[test]
@@ -7466,6 +7895,11 @@ mod tests {
         assert!(skipped("TUNER_MODE_AUTO"), "the mode is not set back");
         assert!(skipped("TUNER_MODE_MANUAL"));
         assert!(!skipped("INPUT_TUNER"));
+        assert!(
+            skipped("ALL_ZONE_STEREO_ON"),
+            "it can switch on the other zones"
+        );
+        assert!(!skipped("ALL_ZONE_STEREO_OFF"));
         assert!(!skipped("SPEAKER_PRESET_1"));
         assert!(!skipped("SPEAKER_PRESET_TOGGLE"));
         assert!(!skipped("AUROMATIC_3D_PRESET_SMALL"));
@@ -7577,10 +8011,10 @@ mod tests {
             if name.contains("PRESET") && !skipped(name) {
                 let code = text.split(' ').next().unwrap_or_default();
                 assert!(
-                    restore::QUERIES
+                    restore::HEAD
                         .iter()
-                        .any(|q| q.trim_end_matches('?').trim_end() == code),
-                    "{name} ({text}) has no query in restore::QUERIES"
+                        .any(|q| denon_marantz::proto::telnet::answer_prefix(q) == code),
+                    "{name} ({text}) has no query in restore::HEAD"
                 );
             }
         }

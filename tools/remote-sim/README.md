@@ -4,6 +4,12 @@
 real receiver. `tools/manual_test.sh` runs the tests that need a real Remote (see the
 [main README](../../README.md#device-tests)). Run `tools/remote-sim` first.
 
+> [!WARNING]
+> The tool changes many receiver settings and sets them back, but the set back is not perfect. It does not send
+> commands for settings that it cannot read, but a set back can still miss a value or set a wrong one. Make a
+> backup of the receiver settings before you run it, for example with the save of the configuration in the web
+> page or the app of the receiver. `simple_commands` prints this warning when it starts.
+
 Contents:
 
 - [Run](#run)
@@ -52,11 +58,22 @@ cargo run --release --manifest-path tools/remote-sim/Cargo.toml -- <receiver add
   - commands with `RESET` as a whole part of the name;
   - the tuner preset, band, frequency and mode commands (they cannot be set back);
   - Quick Select, Smart Select, zone favorites and memory commands;
-  - the network restart, the triggers, the remote lock and the LFE level of the 7.1 input.
+  - the network restart, the triggers, the remote lock and the LFE level of the 7.1 input;
+  - All Zone Stereo on (it can switch on the other zones, and the zone power is not saved).
 - The speaker and Auro-Matic 3D presets are sent and set back.
-- A command is left out when the saved settings have no value for it, so it cannot be set back: for example the
-  Auro-Matic 3D preset when the receiver does not answer its query outside the Auro modes, or a sleep timer that
-  counts down.
+- Before the commands, it reads the settings with a fixed list of queries and the library query of each command
+  that the receiver may have (from its protocol version and its device information). The settings are set back
+  in this order: the source, the input mode and the digital codec (they limit the sound modes), the fixed list,
+  then the other queries. A speaker preset that differs is sent alone right after the source, before the input
+  mode and the digital codec.
+- A command is sent only if its value can be set back. It is left out, and counted in the result, when:
+  - no query reads its value, for example the panel lock, the HDMI CEC and the repeat and random modes of
+    network audio, and on current receivers the commands of older models;
+  - the saved settings have no value for it: for example the receiver does not answer the query, such as the
+    Auro-Matic 3D preset outside the Auro modes, or the sleep timer counts down.
+- Some commands change no setting and are always sent: the info, channel level and source menus, the
+  status and the next and previous item or page of network audio. Page up and down are not in this list: with the
+  tuner as source they can change the tuner preset, so they are left out as commands that no query reads.
 - While the simple commands are sent, the sound can stop for some seconds, for example when HDMI audio goes to
   the TV.
 - The simple command check sends the source commands after the other commands. It sends no tuner command: the
@@ -118,7 +135,15 @@ What happens:
 The settings that the simple commands change and the source are saved in `remote-sim-restore.txt` in the
 repository folder first.
 
-- If a run stops before they are set back, the next run sets them back at its start.
+- If a run stops before they are set back, the next run sets them back at its start. After it connects, it
+  builds its queries from the fixed list and the library query of each line of the file that the receiver may
+  have. It never adds the volume, the mute, the quick select, Smart Select or a query of another zone. It then
+  reads the queries of the lines of the file and the source query. When it sends a Dirac line again, it also
+  reads MultEQ and Dynamic EQ. A line of a setting whose query the receiver does not offer now is not sent.
+  When all other lines were set back, the file then keeps only such lines and the source as a line that is
+  never sent, so a later run sends them only while that source is selected. The note names these lines apart
+  from the lines that are never sent. If the receiver will not offer these settings again, remove the file by
+  hand.
 - While the file is still there, the checks that change these settings are skipped.
 
 Reading and saving the settings:
@@ -135,9 +160,13 @@ Lines that are never sent (the note on the terminal names them):
 
 - lines of the file that do not set a saved setting;
 - an All Zone Stereo line other than `MNZST OFF` (All Zone Stereo on can switch on other zones);
-- a second answer to a query that has only one answer line. The channel levels have one line for each channel,
-  and the Bluetooth output and the tactile transducer level answer with an on or off line and a value line,
-  each kept once.
+- a second answer to a query that has only one answer line. The channel levels have one line for each channel
+  and the subwoofer levels one line for each subwoofer. The Bluetooth output, the tactile channel level, the
+  dialog level and the subwoofer level answer with an on or off line and a value line. Each of these lines is
+  kept once.
+
+A line of a setting whose query the receiver does not offer now is not in this list: it stays in the file for a
+later run (see above), and the note names it apart.
 
 A left-out line that sets a value counts as the answer to its query, so a later line of the same kind is left out
 too.
@@ -168,6 +197,11 @@ When the set back stops:
 
 A sound mode that the receiver does not take is only a note and does not keep the file: the input signal can limit
 the sound modes.
+
+A read waits up to 15 s for the answers. The queries that still have no answer then are printed on the terminal,
+and the note of the settings that were not set back names them: the receiver may have taken such a setting but
+not reported it. For the read before the simple commands, the note of the commands left out because their value
+was not saved names them.
 
 Volume during the set back:
 
