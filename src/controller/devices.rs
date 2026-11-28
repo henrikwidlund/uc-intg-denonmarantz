@@ -3,7 +3,7 @@
 
 //! Receivers of the controller: entity states, subscriptions and commands.
 
-use crate::config_store::{DeviceConfig, Ids};
+use crate::config_store::DeviceConfig;
 use crate::controller::{Controller, R2RequestMsg, SendWsMessage};
 use crate::device::{
     Command, Connect, DenonActor, DeviceEvent, DeviceStatus, Disconnect, Stop, UpdateConfig,
@@ -13,6 +13,7 @@ use crate::errors::ServiceError;
 use crate::util::{DeserializeMsgData, return_fut_err};
 use actix::{Actor, Addr, AsyncContext, Context, Handler, ResponseFuture};
 use bytestring::ByteString;
+use denon_marantz::ReceiverIds;
 use log::{debug, info, warn};
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -142,8 +143,8 @@ impl Controller {
         );
     }
 
-    /// The configured receiver with `ids`. See [`same_ids`](crate::config_store::same_ids).
-    pub(super) fn find_device(&self, ids: Ids<'_>) -> Option<&DeviceConfig> {
+    /// The configured receiver with `ids`. See [`ReceiverIds::same`].
+    pub(super) fn find_device(&self, ids: ReceiverIds<'_>) -> Option<&DeviceConfig> {
         self.devices
             .values()
             .map(|d| &d.cfg)

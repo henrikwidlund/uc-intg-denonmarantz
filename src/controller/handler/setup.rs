@@ -5,8 +5,8 @@
 //! Driver setup flow: discovery, options and reconfiguration.
 
 use crate::config_store::{
-    DEFAULT_SIGNAL_SECS, DeviceConfig, DriverSettings, Feature, Ids, MIN_SIGNAL_SECS, SaveWait,
-    backup_json, is_ip, parse_backup, same_ids,
+    DEFAULT_SIGNAL_SECS, DeviceConfig, DriverSettings, Feature, MIN_SIGNAL_SECS, SaveWait,
+    backup_json, is_ip, parse_backup,
 };
 use crate::controller::devices::{ConnectTrigger, sorted_configs};
 use crate::controller::handler::AbortDriverSetup;
@@ -15,7 +15,7 @@ use crate::device::discovery;
 use crate::errors::ServiceError;
 use crate::logging;
 use actix::{ActorFutureExt, AsyncContext, Context, Handler, Message, WrapFuture};
-use denon_marantz::{Avr, Error as AvrError, TunerInfo};
+use denon_marantz::{Avr, Error as AvrError, ReceiverIds, TunerInfo};
 use log::{debug, info, warn};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -81,10 +81,10 @@ pub struct Found {
 
 impl Found {
     /// The serial number and the MAC address.
-    fn ids(&self) -> Ids<'_> {
-        Ids {
-            serial: self.serial.as_deref(),
-            mac: self.mac.as_deref(),
+    fn ids(&self) -> ReceiverIds<'_> {
+        ReceiverIds {
+            serial_number: self.serial.as_deref(),
+            mac_address: self.mac.as_deref(),
         }
     }
 
@@ -379,7 +379,7 @@ impl Entered {
     /// first IP address that did not answer as another receiver: its identify failed, or it had
     /// no result within `limit`. If all IP addresses answer as other receivers, or the name cannot
     /// be resolved in that time, the name. `limit` includes the resolve.
-    async fn resolve(host: String, ids: ReceiverIds, limit: Duration) -> Self {
+    async fn resolve(host: String, ids: StoredIds, limit: Duration) -> Self {
         let deadline = Instant::now() + limit;
         let mut ips = Vec::new();
         // The first IP address that failed, and the number of IP addresses with a result.
@@ -423,12 +423,12 @@ impl Entered {
 }
 
 /// The serial number and the MAC address of a configured receiver, to find it at an address.
-struct ReceiverIds {
+struct StoredIds {
     serial: Option<String>,
     mac: Option<String>,
 }
 
-impl ReceiverIds {
+impl StoredIds {
     fn of(cfg: &DeviceConfig) -> Self {
         Self {
             serial: cfg.serial().map(str::to_owned),
@@ -437,16 +437,16 @@ impl ReceiverIds {
     }
 
     /// The serial number and the MAC address.
-    fn ids(&self) -> Ids<'_> {
-        Ids {
-            serial: self.serial.as_deref(),
-            mac: self.mac.as_deref(),
+    fn ids(&self) -> ReceiverIds<'_> {
+        ReceiverIds {
+            serial_number: self.serial.as_deref(),
+            mac_address: self.mac.as_deref(),
         }
     }
 
-    /// Whether the receiver of `info` is this one. See [`same_ids`].
+    /// Whether the receiver of `info` is this one. See [`ReceiverIds::same`].
     fn same(&self, info: &denon_marantz::Info) -> Option<bool> {
-        same_ids(self.ids(), info.into())
+        self.ids().same(info.ids())
     }
 }
 
@@ -771,7 +771,7 @@ impl Controller {
                 let address = address.filter(|a| a != device.cfg.shown_address());
                 match address {
                     Some(host) if !is_ip(&host) => {
-                        let ids = ReceiverIds::of(&device.cfg);
+                        let ids = StoredIds::of(&device.cfg);
                         let resolve = Entered::resolve(host, ids, ENTERED_TIMEOUT);
                         ctx.spawn(resolve.into_actor(self).map(move |entered, act, ctx| {
                             if act.is_setup_flow(flow, &ws_id) {
@@ -2030,8 +2030,8 @@ mod tests {
         use crate::config_store::DeviceConfig;
         use crate::config_store::backup_json;
         use crate::controller::handler::setup::{
-            DeviceChange, Entered, Found, Options, ReceiverIds, SetDriverUserDataMsg,
-            SetupDriverMsg, SetupState, TEST_RESOLVE, identify_entered,
+            DeviceChange, Entered, Found, Options, SetDriverUserDataMsg, SetupDriverMsg,
+            SetupState, StoredIds, TEST_RESOLVE, identify_entered,
         };
         use crate::controller::test_util::{
             DeviceAddr, FlushStore, Subscribed, SubscribesAll, TestRemote, config_file, connect,
@@ -3696,8 +3696,8 @@ mod tests {
         }
 
         /// The ids of a receiver that is not the one of `Fake`.
-        fn ids_of_another_receiver() -> ReceiverIds {
-            ReceiverIds {
+        fn ids_of_another_receiver() -> StoredIds {
+            StoredIds {
                 serial: None,
                 mac: Some("0123456789AC".into()),
             }
@@ -3852,7 +3852,7 @@ mod tests {
 
             // Three addresses: a limit for each address would take at least 1.5 s.
             resolve_to(&[FIRST_IP, SECOND_IP, "192.0.2.3"]);
-            let ids = ReceiverIds {
+            let ids = StoredIds {
                 serial: None,
                 mac: None,
             };

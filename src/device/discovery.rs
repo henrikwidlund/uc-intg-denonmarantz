@@ -102,7 +102,7 @@ pub fn find<'a>(
 /// Whether a discovered receiver is the receiver of a configuration, by its MAC address or serial
 /// number. `false` if neither can be compared.
 fn is_receiver(cfg: &DeviceConfig, r: &DiscoveredReceiver) -> bool {
-    cfg.same_receiver(r.into()) == Some(true)
+    cfg.same_receiver(r.ids()) == Some(true)
 }
 
 /// What an earlier connection found out about a receiver. The type saves the type lookup. The brand
@@ -670,10 +670,10 @@ pub struct Identified {
 
 impl Identified {
     /// The serial number and the MAC address.
-    pub fn ids(&self) -> config_store::Ids<'_> {
-        config_store::Ids {
-            serial: self.serial.as_deref(),
-            mac: self.mac.as_deref(),
+    pub fn ids(&self) -> denon_marantz::ReceiverIds<'_> {
+        denon_marantz::ReceiverIds {
+            serial_number: self.serial.as_deref(),
+            mac_address: self.mac.as_deref(),
         }
     }
 

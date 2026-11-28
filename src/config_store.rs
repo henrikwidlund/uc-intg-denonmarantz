@@ -9,7 +9,9 @@
 //! The data is serialized on the caller thread. One background thread writes the files in order,
 //! so the actor thread does not wait for the disk.
 
-use denon_marantz::{Brand, HttpReads, MissingSources, Query, SpecFeature, SpecGeneration};
+use denon_marantz::{
+    Brand, HttpReads, MacAddress, MissingSources, Query, ReceiverIds, SpecFeature, SpecGeneration,
+};
 use log::{error, info};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -71,7 +73,7 @@ pub struct DeviceConfig {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "none_if_empty"
+        deserialize_with = "none_if_blank"
     )]
     pub serial: Option<String>,
     /// MAC address of the receiver as 12 uppercase hexadecimal digits, if known.
@@ -333,16 +335,16 @@ impl DeviceConfig {
 
     /// The serial number and the MAC address, with the id as one of them. See [`Self::serial`]
     /// and [`Self::mac`].
-    pub fn ids(&self) -> Ids<'_> {
-        Ids {
-            serial: self.serial(),
-            mac: self.mac(),
+    pub fn ids(&self) -> ReceiverIds<'_> {
+        ReceiverIds {
+            serial_number: self.serial(),
+            mac_address: self.mac(),
         }
     }
 
-    /// Whether the receiver with `other` is this one. See [`same_ids`].
-    pub fn same_receiver(&self, other: Ids<'_>) -> Option<bool> {
-        same_ids(self.ids(), other)
+    /// Whether the receiver with `other` is this one. See [`ReceiverIds::same`].
+    pub fn same_receiver(&self, other: ReceiverIds<'_>) -> Option<bool> {
+        self.ids().same(other)
     }
 
     /// The address for the user: the host name if there is one, else `address`.
@@ -366,13 +368,16 @@ impl DeviceConfig {
 
     /// Store the serial number and the MAC address if they are not stored yet. Returns true if one
     /// was added.
-    pub fn add_ids(&mut self, ids: Ids<'_>) -> bool {
+    pub fn add_ids(&mut self, ids: ReceiverIds<'_>) -> bool {
         let before = (self.serial.is_some(), self.mac.is_some());
         if self.serial.is_none() {
-            self.serial = ids.serial.filter(|s| !s.is_empty()).map(str::to_owned);
+            self.serial = ids
+                .serial_number
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
         }
         if self.mac.is_none() {
-            self.mac = ids.mac.and_then(mac_text);
+            self.mac = ids.mac_address.and_then(mac_text);
         }
         before != (self.serial.is_some(), self.mac.is_some())
     }
@@ -521,9 +526,9 @@ impl DeviceConfig {
         }
         let kind = found.kind();
         let new_kind = kind != self.kind();
-        let new_ids = self.add_ids(Ids {
-            serial: found.serial.as_deref(),
-            mac: found.mac.as_deref(),
+        let new_ids = self.add_ids(ReceiverIds {
+            serial_number: found.serial.as_deref(),
+            mac_address: found.mac.as_deref(),
         });
         let new_info = found.info.is_some() && self.info != found.info;
         let new_missing = self.missing != found.missing;
@@ -612,28 +617,10 @@ pub fn is_ip(text: &str) -> bool {
             .is_some_and(|(ip, zone)| !zone.is_empty() && ip.parse::<Ipv6Addr>().is_ok())
 }
 
-/// The 12 hexadecimal digits of a MAC address in uppercase. `:` and `-` between them are removed.
-/// `None` if the text is not a MAC address.
-pub fn parse_mac(text: &str) -> Option<[u8; 12]> {
-    let mut digits = [0; 12];
-    let mut count = 0;
-    for b in text.bytes() {
-        match b {
-            b':' | b'-' => {}
-            _ if b.is_ascii_hexdigit() && count < digits.len() => {
-                digits[count] = b.to_ascii_uppercase();
-                count += 1;
-            }
-            _ => return None,
-        }
-    }
-    (count == digits.len()).then_some(digits)
-}
-
-/// A MAC address in the form of the configuration: 12 uppercase hexadecimal digits.
+/// A MAC address in the form of the configuration: 12 uppercase hexadecimal digits. `None` if the
+/// text is not a MAC address.
 pub fn mac_text(text: &str) -> Option<String> {
-    let digits = parse_mac(text)?;
-    std::str::from_utf8(&digits).ok().map(str::to_owned)
+    MacAddress::parse(text).map(|m| m.to_string())
 }
 
 /// An unknown id kind reads as the serial number, as in files that do not have it.
@@ -641,8 +628,9 @@ fn serial_if_unknown<'de, D: Deserializer<'de>>(d: D) -> Result<IdKind, D::Error
     Ok(none_if_unknown(d)?.unwrap_or_default())
 }
 
-fn none_if_empty<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    Ok(Option::<String>::deserialize(d)?.filter(|s| !s.is_empty()))
+/// A serial number of only white space reads as `None`: [`ReceiverIds::same`] ignores it.
+fn none_if_blank<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.filter(|s| !s.trim().is_empty()))
 }
 
 /// A value that is not a MAC address reads as `None`.
@@ -684,43 +672,6 @@ pub const fn missing_union(a: MissingSources, b: MissingSources) -> MissingSourc
 /// The characters of `text` in lower case.
 fn lowercase(text: &str) -> impl Iterator<Item = char> + '_ {
     text.chars().flat_map(char::to_lowercase)
-}
-
-/// The serial number and the MAC address of a receiver.
-#[derive(Debug, Clone, Copy)]
-pub struct Ids<'a> {
-    pub serial: Option<&'a str>,
-    pub mac: Option<&'a str>,
-}
-
-impl<'a> From<&'a denon_marantz::Info> for Ids<'a> {
-    fn from(info: &'a denon_marantz::Info) -> Self {
-        Self {
-            serial: info.serial_number.as_deref(),
-            mac: info.mac_address.as_deref(),
-        }
-    }
-}
-
-impl<'a> From<&'a denon_marantz::DiscoveredReceiver> for Ids<'a> {
-    fn from(r: &'a denon_marantz::DiscoveredReceiver) -> Self {
-        Self {
-            serial: r.serial_number.as_deref(),
-            mac: r.mac_address.as_deref(),
-        }
-    }
-}
-
-/// Whether two receivers are the same. The MAC addresses are compared if both are valid, else the
-/// serial numbers. `None` if neither can be compared.
-pub fn same_ids(a: Ids<'_>, b: Ids<'_>) -> Option<bool> {
-    if let (Some(a), Some(b)) = (a.mac.and_then(parse_mac), b.mac.and_then(parse_mac)) {
-        return Some(a == b);
-    }
-    if let (Some(a), Some(b)) = (a.serial, b.serial) {
-        return Some(a == b);
-    }
-    None
 }
 
 /// Version of the backup format.
@@ -1189,24 +1140,34 @@ mod tests {
     }
 
     #[test]
-    fn mac_addresses_are_read_with_or_without_separators() {
-        let digits = Some(*b"0123456789AB");
-        assert_eq!(digits, parse_mac("0123456789ab"));
-        assert_eq!(digits, parse_mac("01:23:45:67:89:AB"));
-        assert_eq!(digits, parse_mac("01-23-45-67-89-ab"));
-        for bad in [
-            "",
-            "0123456789A",
-            "0123456789ABC",
-            "0123456789AG",
-            "01 23 45 67 89 AB",
-        ] {
-            assert_eq!(None, parse_mac(bad), "{bad}");
-        }
+    fn mac_addresses_are_stored_as_12_uppercase_digits() {
         assert_eq!(
             Some("0123456789AB".to_owned()),
             mac_text("01:23:45:67:89:ab")
         );
+        assert_eq!(None, mac_text("0123456789A"));
+    }
+
+    #[test]
+    fn blank_and_padded_serial_numbers_are_handled() {
+        let mut d = device();
+        d.id = "0123456789AB".into();
+        d.id_kind = IdKind::Mac;
+        d.serial = Some(" S1 ".into());
+        let serial = |s| ReceiverIds {
+            serial_number: Some(s),
+            mac_address: None,
+        };
+        assert_eq!(Some(true), d.same_receiver(serial("S1")));
+        let blank: DeviceConfig = serde_json::from_str(
+            r#"{"id":"0123456789AB","id_kind":"mac","name":"N","address":"h","serial":" "}"#,
+        )
+        .expect("json");
+        assert_eq!(None, blank.serial);
+        let mut new = device();
+        new.id_kind = IdKind::Mac;
+        assert!(!new.add_ids(serial(" ")));
+        assert_eq!(None, new.serial);
     }
 
     #[test]
@@ -1215,62 +1176,62 @@ mod tests {
         // The id is the serial number, no MAC address is stored.
         assert_eq!(
             Some(true),
-            d.same_receiver(Ids {
-                serial: Some("SERIAL-1"),
-                mac: None
+            d.same_receiver(ReceiverIds {
+                serial_number: Some("SERIAL-1"),
+                mac_address: None,
             })
         );
         assert_eq!(
             Some(false),
-            d.same_receiver(Ids {
-                serial: Some("OTHER"),
-                mac: Some("0123456789AB")
+            d.same_receiver(ReceiverIds {
+                serial_number: Some("OTHER"),
+                mac_address: Some("0123456789AB"),
             })
         );
         assert_eq!(
             None,
-            d.same_receiver(Ids {
-                serial: None,
-                mac: Some("0123456789AB")
+            d.same_receiver(ReceiverIds {
+                serial_number: None,
+                mac_address: Some("0123456789AB"),
             })
         );
 
-        assert!(d.add_ids(Ids {
-            serial: Some("SERIAL-1"),
-            mac: Some("0123456789ab")
+        assert!(d.add_ids(ReceiverIds {
+            serial_number: Some("SERIAL-1"),
+            mac_address: Some("0123456789ab"),
         }));
-        assert!(!d.add_ids(Ids {
-            serial: Some("OTHER"),
-            mac: Some("AABBCCDDEEFF")
+        assert!(!d.add_ids(ReceiverIds {
+            serial_number: Some("OTHER"),
+            mac_address: Some("AABBCCDDEEFF"),
         }));
         assert_eq!(Some("0123456789AB"), d.mac());
         // Both MAC addresses are known: the serial number is not compared.
         assert_eq!(
             Some(true),
-            d.same_receiver(Ids {
-                serial: None,
-                mac: Some("0123456789ab")
+            d.same_receiver(ReceiverIds {
+                serial_number: None,
+                mac_address: Some("0123456789ab"),
             })
         );
         assert_eq!(
             Some(false),
-            d.same_receiver(Ids {
-                serial: Some("SERIAL-1"),
-                mac: Some("AABBCCDDEEFF")
+            d.same_receiver(ReceiverIds {
+                serial_number: Some("SERIAL-1"),
+                mac_address: Some("AABBCCDDEEFF"),
             })
         );
         assert_eq!(
             Some(true),
-            d.same_receiver(Ids {
-                serial: Some("SERIAL-1"),
-                mac: None
+            d.same_receiver(ReceiverIds {
+                serial_number: Some("SERIAL-1"),
+                mac_address: None,
             })
         );
         assert_eq!(
             None,
-            d.same_receiver(Ids {
-                serial: None,
-                mac: None
+            d.same_receiver(ReceiverIds {
+                serial_number: None,
+                mac_address: None,
             })
         );
     }
@@ -1763,27 +1724,6 @@ mod tests {
             ],
             order
         );
-    }
-
-    #[test]
-    fn the_same_receiver_is_found_by_the_ids() {
-        const fn ids<'a>(serial: Option<&'a str>, mac: Option<&'a str>) -> Ids<'a> {
-            Ids { serial, mac }
-        }
-        let mac = Some("01:23:45:67:89:AB");
-        assert_eq!(
-            Some(true),
-            same_ids(ids(Some("A"), mac), ids(Some("B"), Some("0123456789ab")))
-        );
-        assert_eq!(
-            Some(false),
-            same_ids(ids(Some("A"), mac), ids(Some("A"), Some("0123456789AC")))
-        );
-        assert_eq!(
-            Some(true),
-            same_ids(ids(Some("A"), mac), ids(Some("A"), None))
-        );
-        assert_eq!(None, same_ids(ids(None, mac), ids(Some("A"), None)));
     }
 
     #[test]

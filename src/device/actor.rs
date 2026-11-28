@@ -1038,7 +1038,7 @@ impl DenonActor {
                 self.cfg.name
             );
         }
-        let new_ids = self.cfg.add_ids(info.into());
+        let new_ids = self.cfg.add_ids(info.ids());
         // Values with a type that is not proven are not stored: the next connect would keep them.
         let new_info = info.type_proof.is_proven() && self.cfg.info.as_ref() != Some(info);
         if new_info {
@@ -1730,7 +1730,7 @@ pub(super) fn read_differently(old: &Info, new: &Info) -> bool {
 /// An error if the receiver is not the one of the configuration. A receiver that gives neither id
 /// is used.
 fn other_receiver(cfg: &DeviceConfig, info: &Info) -> Option<AvrError> {
-    let same = cfg.same_receiver(info.into());
+    let same = cfg.same_receiver(info.ids());
     (same == Some(false)).then(|| {
         AvrError::InvalidRequest(format!(
             "another receiver answers at {}: serial {:?}, MAC {:?}",
