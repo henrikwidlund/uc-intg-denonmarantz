@@ -427,12 +427,6 @@ async fn action_run(
                 send(avr, Command::Play).await?;
             }
         }
-        // Without HEOS, only Denon receivers offer stop.
-        Action::Stop if !cfg.is_denon => {
-            return Err(ServiceError::Blocked(
-                "stop works on Marantz receivers only while HEOS plays".into(),
-            ));
-        }
         Action::Stop => send(avr, Command::Stop).await?,
         Action::Next => zone.press(RemoteKey::NextTrack).await?,
         Action::Previous => zone.press(RemoteKey::PreviousTrack).await?,

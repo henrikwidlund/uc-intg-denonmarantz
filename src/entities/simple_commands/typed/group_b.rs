@@ -7,7 +7,7 @@ use super::Run;
 use denon_marantz::proto::telnet::Command;
 use denon_marantz::proto::{
     Channel, EffectSpeakerSelection, HdmiAudioDecode, Illumination, ImaxAudio, ImaxSubwooferOutput,
-    Mdax, MultiEq, RemoteKey, Zone,
+    InputMode, Mdax, MultiEq, PliizHeightGain, RemoteKey, Zone,
 };
 
 pub const TABLE: &[(&str, Run)] = &[
@@ -304,4 +304,47 @@ pub const TABLE: &[(&str, Run)] = &[
     call!("MULTIEQ_FLAT", |avr, cx| avr
         .audyssey()
         .set_multi_eq(MultiEq::Flat)),
+    call!("FRONT_HEIGHT_ON", |avr, cx| avr
+        .sound()
+        .set_front_height(true)),
+    call!("FRONT_HEIGHT_OFF", |avr, cx| avr
+        .sound()
+        .set_front_height(false)),
+    call!("FRONT_HEIGHT_TOGGLE", |avr, cx| avr
+        .sound()
+        .set_front_height(
+            cx.state.device().sound_settings.front_height != Some(true)
+        )),
+    call!("HEIGHT_GAIN_LOW", |avr, cx| avr
+        .sound()
+        .set_height_gain(PliizHeightGain::Low)),
+    call!("HEIGHT_GAIN_MEDIUM", |avr, cx| avr
+        .sound()
+        .set_height_gain(PliizHeightGain::Medium)),
+    call!("HEIGHT_GAIN_HIGH", |avr, cx| avr
+        .sound()
+        .set_height_gain(PliizHeightGain::High)),
+    call!("INPUT_MODE_AUTO", |avr, cx| avr
+        .sound()
+        .set_input_mode(InputMode::Auto)),
+    call!("INPUT_MODE_HDMI", |avr, cx| avr
+        .sound()
+        .set_input_mode(InputMode::Hdmi)),
+    call!("INPUT_MODE_DIGITAL", |avr, cx| avr
+        .sound()
+        .set_input_mode(InputMode::Digital)),
+    call!("INPUT_MODE_ANALOG", |avr, cx| avr
+        .sound()
+        .set_input_mode(InputMode::Analog)),
+    call!("INPUT_MODE_7_1_IN", |avr, cx| avr
+        .sound()
+        .set_input_mode(InputMode::SevenOneIn)),
+    call!("INSTA_PREVUE_ON", |avr, cx| avr
+        .send(Zone::Main, Command::InstaPrevue(true))),
+    call!("INSTA_PREVUE_OFF", |avr, cx| avr
+        .send(Zone::Main, Command::InstaPrevue(false))),
+    call!("INSTA_PREVUE_TOGGLE", |avr, cx| avr.send(
+        Zone::Main,
+        Command::InstaPrevue(cx.state.device().insta_prevue != Some(true))
+    )),
 ];

@@ -4,9 +4,11 @@
 //! Typed calls of simple commands.
 
 use super::Run;
+use denon_marantz::proto::telnet::Command;
 use denon_marantz::proto::{
-    Channel, HdmiOutput, ImaxMode, MultiEq, PanelLock, PictureMode, ReferenceLevelOffset,
-    RemoteKey, RoomSize, Sleep, SpeakerPreset, Zone,
+    Channel, HdmiOutput, ImaxMode, MultiEq, NetworkAudioCommand, PanelLock, PictureMode,
+    ProLogicMode, ReferenceLevelOffset, RemoteKey, RepeatMode, RoomSize, Sleep, SpeakerPreset,
+    Zone,
 };
 
 pub const TABLE: &[(&str, Run)] = &[
@@ -297,4 +299,73 @@ pub const TABLE: &[(&str, Run)] = &[
     call!("SUBWOOFER4_LEVEL_UP", |avr, cx| avr
         .sound()
         .subwoofer_level_up(4)),
+    call!("NETWORK_NEXT", |avr, cx| avr.send(
+        Zone::Main,
+        Command::NetworkAudio(NetworkAudioCommand::Next)
+    )),
+    call!("NETWORK_PREVIOUS", |avr, cx| avr.send(
+        Zone::Main,
+        Command::NetworkAudio(NetworkAudioCommand::Previous)
+    )),
+    call!("NETWORK_PAGE_NEXT", |avr, cx| avr.send(
+        Zone::Main,
+        Command::NetworkAudio(NetworkAudioCommand::PageNext)
+    )),
+    call!("NETWORK_PAGE_PREVIOUS", |avr, cx| avr.send(
+        Zone::Main,
+        Command::NetworkAudio(NetworkAudioCommand::PagePrevious)
+    )),
+    call!("NETWORK_RANDOM_ON", |avr, cx| avr.send(
+        Zone::Main,
+        Command::NetworkAudio(NetworkAudioCommand::Random(true))
+    )),
+    call!("NETWORK_RANDOM_OFF", |avr, cx| avr.send(
+        Zone::Main,
+        Command::NetworkAudio(NetworkAudioCommand::Random(false))
+    )),
+    call!("NETWORK_RANDOM_TOGGLE", |avr, cx| avr.send(
+        Zone::Main,
+        Command::NetworkAudio(NetworkAudioCommand::RandomToggle)
+    )),
+    call!("NETWORK_REPEAT_ONE", |avr, cx| avr.send(
+        Zone::Main,
+        Command::NetworkAudio(NetworkAudioCommand::Repeat(RepeatMode::One))
+    )),
+    call!("NETWORK_REPEAT_ALL", |avr, cx| avr.send(
+        Zone::Main,
+        Command::NetworkAudio(NetworkAudioCommand::Repeat(RepeatMode::All))
+    )),
+    call!("NETWORK_REPEAT_OFF", |avr, cx| avr.send(
+        Zone::Main,
+        Command::NetworkAudio(NetworkAudioCommand::Repeat(RepeatMode::Off))
+    )),
+    call!("NETWORK_REPEAT_TOGGLE", |avr, cx| avr.send(
+        Zone::Main,
+        Command::NetworkAudio(NetworkAudioCommand::RepeatToggle)
+    )),
+    call!("PRO_LOGIC_MODE_CINEMA", |avr, cx| avr
+        .sound()
+        .set_pro_logic_mode(ProLogicMode::Cinema)),
+    call!("PRO_LOGIC_MODE_MUSIC", |avr, cx| avr
+        .sound()
+        .set_pro_logic_mode(ProLogicMode::Music)),
+    call!("PRO_LOGIC_MODE_GAME", |avr, cx| avr
+        .sound()
+        .set_pro_logic_mode(ProLogicMode::Game)),
+    call!("PRO_LOGIC_MODE_PRO_LOGIC", |avr, cx| avr
+        .sound()
+        .set_pro_logic_mode(ProLogicMode::ProLogic)),
+    call!("PRO_LOGIC_MODE_HEIGHT", |avr, cx| avr
+        .sound()
+        .set_pro_logic_mode(ProLogicMode::Height)),
+    call!("SOURCE_MENU_ON", |avr, cx| avr
+        .send(Zone::Main, Command::SourceMenu(true))),
+    call!("SOURCE_MENU_OFF", |avr, cx| avr
+        .send(Zone::Main, Command::SourceMenu(false))),
+    call!("STAGE_HEIGHT_DOWN", |avr, cx| avr
+        .sound()
+        .stage_height_down()),
+    call!("STAGE_HEIGHT_UP", |avr, cx| avr.sound().stage_height_up()),
+    call!("STAGE_WIDTH_DOWN", |avr, cx| avr.sound().stage_width_down()),
+    call!("STAGE_WIDTH_UP", |avr, cx| avr.sound().stage_width_up()),
 ];

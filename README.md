@@ -49,7 +49,7 @@ Bluetooth or with zone 2. Please report problems as
 ## Features
 
 - **Media player**: power, volume and mute, input source, sound mode, navigation, menu, options, info, channel
-  up and down, play and pause, next and previous. Title, artist, album and cover for network audio (also USB
+  up and down, play and pause, stop, next and previous. Title, artist, album and cover for network audio (also USB
   and iPod) and HD radio.
   - Receivers with `CommApiVers` 0301 or higher have HEOS. On receivers with HEOS, network audio shows what
     HEOS plays, with position, length, repeat and shuffle, and play, pause, stop, next, previous, repeat and
@@ -62,7 +62,6 @@ Bluetooth or with zone 2. Please report problems as
   [Older receivers](#older-receivers)), up to 15 UI pages, button mapping, repeat and button sequences.
   - Text of up to 28 characters is sent to the receiver as it is.
   - `volume`, `select_source` and `select_sound_mode` are not simple commands: they need a parameter.
-  - `stop` is a simple command only on Denon receivers and on receivers that may have HEOS.
 - **Selects**: sound mode, input source, reference level, dynamic volume, dimmer, eco mode. With telnet also
   monitor output, speaker preset, picture mode, digital codec and, if the receiver has Dirac, the Dirac filter
   (only the slots that have a filter).
@@ -149,8 +148,8 @@ Run the setup again to add, remove or configure a receiver, make a backup, or re
 
 Install the new version the same way: _Install custom_ with the new file.
 
-After an update, add the remote entity again to get new UI pages and simple commands. The Remote keeps the
-list that it got when the entity was added.
+After an update, add the media player and remote entities again to get new features, UI pages and simple
+commands. The Remote keeps the lists that it got when the entity was added.
 
 ## Setup options
 

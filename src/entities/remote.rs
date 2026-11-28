@@ -53,11 +53,9 @@ pub fn definition(mut entity: AvailableIntgEntity, cfg: &DeviceConfig) -> Availa
         .map(|f| f.as_ref().to_string())
         .collect(),
     );
-    let stop = media_player::has_stop(cfg);
     let simple: Vec<&str> = media_player::BASE_COMMANDS
         .iter()
         .copied()
-        .filter(|&cmd| stop || cmd != "stop")
         .chain(simple_commands::supported(cfg))
         .collect();
     let mut options = Map::new();
@@ -364,7 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn stop_is_a_simple_command_only_if_the_receiver_can_stop() {
+    fn stop_is_a_simple_command_on_every_receiver() {
         use crate::config_store::{CommApiVersion, ReceiverGeneration};
         let has_stop = |is_denon: bool, version: &str, generation: Option<ReceiverGeneration>| {
             let mut cfg = crate::entities::tests::cfg(true, true);
@@ -379,10 +377,10 @@ mod tests {
         };
         assert!(has_stop(true, "0300", None));
         assert!(has_stop(false, "0301", None));
-        assert!(!has_stop(false, "0300", None));
-        // No version: the receiver may have HEOS, unless it is of the oldest generation.
+        assert!(has_stop(false, "0300", None));
+        assert!(has_stop(false, "0210", None));
         assert!(has_stop(false, "", None));
-        assert!(!has_stop(false, "", Some(ReceiverGeneration::Avr)));
+        assert!(has_stop(false, "", Some(ReceiverGeneration::Avr)));
     }
 
     #[test]

@@ -5,7 +5,7 @@
 
 use crate::config_store::{BeforeRead, DeviceConfig, Feature};
 use crate::entities::{SelectKind, SensorKind, View, availability, is_off, select};
-use denon_marantz::proto::{InOut, Sleep};
+use denon_marantz::proto::{InOut, Sleep, TunerBand};
 use denon_marantz::{Query, Volume, Zone};
 use serde_json::{Map, Value, json};
 use uc_api::SensorDeviceClass;
@@ -340,11 +340,9 @@ fn value(v: &View<'_>, kind: SensorKind) -> (Value, Option<&'static str>) {
 pub fn tuner_text(device: &denon_marantz::DeviceState) -> Option<String> {
     device.tuner.frequency.map(|f| {
         let h = f.hundredths();
-        // Values above 050000 are AM in kHz, the others FM in MHz.
-        if h > 50_000 {
-            format!("{} kHz", h / 100)
-        } else {
-            format!("{}.{:02} MHz", h / 100, h % 100)
+        match f.band() {
+            TunerBand::Am => format!("{} kHz", h / 100),
+            _ => format!("{}.{:02} MHz", h / 100, h % 100),
         }
     })
 }

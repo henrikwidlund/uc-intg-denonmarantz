@@ -252,12 +252,16 @@ fn media_is_cleared_when_the_source_changes() {
 #[test]
 fn the_tuner_shows_the_frequency_and_the_band() {
     let cfg = cfg();
-    let state = state(&["PWON", "SITUNER", "TFAN008750"]);
-    let player = attrs(&view(&state, &cfg), EntityKind::MediaPlayer);
+    let fm = state(&["PWON", "SITUNER", "TFAN008750"]);
+    let player = attrs(&view(&fm, &cfg), EntityKind::MediaPlayer);
     assert_eq!(json!("87.50 MHz"), player["media_title"]);
     assert_eq!(json!("FM"), player["media_artist"]);
     // The station of HD radio is the album, when there is no album.
     assert_eq!(json!(""), player["media_album"]);
+
+    let am = state(&["PWON", "SITUNER", "TFAN105000"]);
+    let player = attrs(&view(&am, &cfg), EntityKind::MediaPlayer);
+    assert_eq!(json!("1050 kHz"), player["media_title"]);
 }
 
 #[test]
@@ -393,9 +397,9 @@ fn the_media_player_has_the_python_features() {
     c.support_sound_mode = false;
     c.is_denon = false;
     let marantz = features(&c);
-    assert!(!has(&marantz, "select_sound_mode") && !has(&marantz, "stop"));
-    assert_eq!(21, marantz.len());
-    // HEOS stops on both brands and gives the position.
+    assert!(!has(&marantz, "select_sound_mode") && has(&marantz, "stop"));
+    assert_eq!(22, marantz.len());
+    // HEOS gives the position, length, repeat and shuffle.
     c.comm_api_version = CommApiVersion::parse("0301");
     let heos = features(&c);
     assert!(has(&heos, "stop") && has(&heos, "media_position") && has(&heos, "media_duration"));

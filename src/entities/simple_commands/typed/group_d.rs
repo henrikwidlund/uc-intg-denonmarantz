@@ -5,7 +5,8 @@
 
 use super::Run;
 use denon_marantz::proto::{
-    Channel, SurroundLevelCompensation, Trigger, TunerBand, TunerMode, VideoProcessingMode, Zone,
+    Channel, SurroundBackMode, SurroundLevelCompensation, Trigger, TunerBand, TunerMode,
+    VideoProcessingMode, Zone,
 };
 
 pub const TABLE: &[(&str, Run)] = &[
@@ -304,4 +305,22 @@ pub const TABLE: &[(&str, Run)] = &[
     call!("ZONE_FAVORITE_MEMORY_3", |avr, cx| avr
         .device()
         .store_favorite(3)),
+    call!("SURROUND_BACK_MODE_OFF", |avr, cx| avr
+        .sound()
+        .set_surround_back_mode(SurroundBackMode::Off)),
+    call!("SURROUND_BACK_MODE_ON", |avr, cx| avr
+        .sound()
+        .set_surround_back_mode(SurroundBackMode::On)),
+    call!("SURROUND_BACK_MODE_MATRIX_ON", |avr, cx| avr
+        .sound()
+        .set_surround_back_mode(SurroundBackMode::MatrixOn)),
+    call!("SURROUND_BACK_MODE_PL2X_CINEMA", |avr, cx| avr
+        .sound()
+        .set_surround_back_mode(SurroundBackMode::Pl2xCinema)),
+    call!("SURROUND_BACK_MODE_PL2X_MUSIC", |avr, cx| avr
+        .sound()
+        .set_surround_back_mode(SurroundBackMode::Pl2xMusic)),
+    call!("SURROUND_BACK_MODE_ES_MATRIX", |avr, cx| avr
+        .sound()
+        .set_surround_back_mode(SurroundBackMode::EsMatrix)),
 ];

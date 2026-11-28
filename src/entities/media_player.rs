@@ -35,6 +35,7 @@ const FEATURES: &[F] = &[
     F::Mute,
     F::Unmute,
     F::PlayPause,
+    F::Stop,
     F::Next,
     F::Previous,
     F::MediaTitle,
@@ -50,8 +51,7 @@ const FEATURES: &[F] = &[
 ];
 
 /// Simple commands of the remote entity for every receiver, in the names of the Python
-/// integration. `stop` is offered only if [`has_stop`]. Commands that need a parameter are left
-/// out: a simple command has none.
+/// integration. Commands that need a parameter are left out: a simple command has none.
 pub const BASE_COMMANDS: &[&str] = &[
     "play_pause",
     "stop",
@@ -73,12 +73,6 @@ pub const BASE_COMMANDS: &[&str] = &[
     "info",
 ];
 
-/// The receiver offers stop: Denon receivers, and receivers that may have HEOS. Marantz receivers
-/// stop only while HEOS plays.
-pub fn has_stop(cfg: &DeviceConfig) -> bool {
-    cfg.is_denon || cfg.may_have_heos()
-}
-
 pub fn definition(mut entity: AvailableIntgEntity, cfg: &DeviceConfig) -> AvailableIntgEntity {
     entity.device_class = Some(MediaPlayerDeviceClass::Receiver.as_ref().into());
     let mut features: Vec<String> = FEATURES.iter().map(|f| f.as_ref().to_string()).collect();
@@ -88,9 +82,6 @@ pub fn definition(mut entity: AvailableIntgEntity, cfg: &DeviceConfig) -> Availa
     // Channel up and down select the tuner presets.
     if cfg.offers(Feature::Tuner) {
         features.push(F::ChannelSwitcher.as_ref().to_string());
-    }
-    if has_stop(cfg) {
-        features.push(F::Stop.as_ref().to_string());
     }
     // The Remote keeps the features of an entity: a receiver that may have HEOS gets them before
     // HEOS answers.

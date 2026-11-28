@@ -6,9 +6,9 @@
 use super::Run;
 use denon_marantz::Command;
 use denon_marantz::proto::{
-    AudioRestorer, Auro3dMode, AuroMatic3dPreset, AutoStandby, BluetoothOutputMode, Channel,
-    DacFilter, DialogEnhancerLevel, DigitalCodec, DimmerMode, DiracFilter, Drc, DynamicVolume,
-    EcoMode, EffectSpeakerSelection, Zone,
+    AudioRestorer, AudysseyDsx, Auro3dMode, AuroMatic3dPreset, AutoStandby, BluetoothOutputMode,
+    Channel, DacFilter, DialogEnhancerLevel, DigitalCodec, DimmerMode, DiracFilter, Drc,
+    DynamicCompression, DynamicVolume, EcoMode, EffectSpeakerSelection, RemoteKey, Zone,
 };
 
 pub const TABLE: &[(&str, Run)] = &[
@@ -298,4 +298,60 @@ pub const TABLE: &[(&str, Run)] = &[
     call!("EFFECT_SPEAKER_SELECTION_SURROUND_BACK", |avr, cx| avr
         .sound()
         .set_effect_speakers(EffectSpeakerSelection::SurroundBack)),
+    call!("AUDYSSEY_DSX_OFF", |avr, cx| avr
+        .sound()
+        .set_audyssey_dsx(AudysseyDsx::Off)),
+    call!("AUDYSSEY_DSX_HEIGHT", |avr, cx| avr
+        .sound()
+        .set_audyssey_dsx(AudysseyDsx::Height)),
+    call!("AUDYSSEY_DSX_WIDE", |avr, cx| avr
+        .sound()
+        .set_audyssey_dsx(AudysseyDsx::Wide)),
+    call!("AUDYSSEY_DSX_HEIGHT_WIDE", |avr, cx| avr
+        .sound()
+        .set_audyssey_dsx(AudysseyDsx::HeightAndWide)),
+    call!("AUTO_FLAG_DETECT_ON", |avr, cx| avr
+        .sound()
+        .set_auto_flag_detect(true)),
+    call!("AUTO_FLAG_DETECT_OFF", |avr, cx| avr
+        .sound()
+        .set_auto_flag_detect(false)),
+    call!("AUTO_FLAG_DETECT_TOGGLE", |avr, cx| avr
+        .sound()
+        .set_auto_flag_detect(
+            cx.state.device().sound_settings.auto_flag_detect != Some(true)
+        )),
+    call!("DIALOG_LEVEL_ADJUST_ON", |avr, cx| avr
+        .sound()
+        .set_dialog_level_adjust(true)),
+    call!("DIALOG_LEVEL_ADJUST_OFF", |avr, cx| avr
+        .sound()
+        .set_dialog_level_adjust(false)),
+    call!("DIALOG_LEVEL_ADJUST_TOGGLE", |avr, cx| avr
+        .sound()
+        .set_dialog_level_adjust(
+            cx.state.device().sound_settings.dialog_level_adjust != Some(true)
+        )),
+    call!("DIALOG_LEVEL_DOWN", |avr, cx| avr
+        .sound()
+        .dialog_level_down()),
+    call!("DIALOG_LEVEL_UP", |avr, cx| avr.sound().dialog_level_up()),
+    call!("DOLBY_ATMOS_TOGGLE", |avr, cx| avr
+        .zone(Zone::Main)?
+        .press(RemoteKey::DolbyAtmosToggle)),
+    call!("DYNAMIC_COMPRESSION_OFF", |avr, cx| avr
+        .sound()
+        .set_dynamic_compression(DynamicCompression::Off)),
+    call!("DYNAMIC_COMPRESSION_LOW", |avr, cx| avr
+        .sound()
+        .set_dynamic_compression(DynamicCompression::Low)),
+    call!("DYNAMIC_COMPRESSION_MID", |avr, cx| avr
+        .sound()
+        .set_dynamic_compression(DynamicCompression::Mid)),
+    call!("DYNAMIC_COMPRESSION_HIGH", |avr, cx| avr
+        .sound()
+        .set_dynamic_compression(DynamicCompression::High)),
+    call!("EFFECT_SPEAKER_SELECTION_OFF", |avr, cx| avr
+        .sound()
+        .set_effect_speakers(EffectSpeakerSelection::Off)),
 ];

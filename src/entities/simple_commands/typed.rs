@@ -227,16 +227,22 @@ mod tests {
         let avr = fake.avr().await;
         let mut tested = 0;
         let mut wrong = Vec::new();
+        let mut untested = Vec::new();
         for entry in typed_entries().filter(|e| e.for_denon() && e.name.ends_with("_TOGGLE")) {
-            let Some((head, values)) = entry.text_for_test().rsplit_once(' ') else {
+            let text = entry.text_for_test();
+            // The values follow the last space or colon, for example `PSAFD ON/OFF` or
+            // `PSFH:ON/OFF`.
+            let Some(split) = text.rfind([' ', ':']) else {
                 continue;
             };
+            let (head, values) = text.split_at(split + 1);
             if !values.contains('/') {
                 continue;
             }
+            let before = tested;
             for value in values.split('/') {
                 let mut state = avr.snapshot();
-                let line = format!("{head} {value}");
+                let line = format!("{head}{value}");
                 let Some(message) = Message::parse(&line) else {
                     continue;
                 };
@@ -266,12 +272,19 @@ mod tests {
                 }
                 tested += 1;
             }
+            if tested - before != values.split('/').count() {
+                untested.push(entry.name);
+            }
         }
         assert!(
             wrong.is_empty(),
             "{} differences:\n{}",
             wrong.len(),
             wrong.join("\n")
+        );
+        assert!(
+            untested.is_empty(),
+            "not tested for every value: {untested:?}"
         );
         assert!(tested >= 20, "only {tested} toggle states tested");
     }
@@ -347,7 +360,8 @@ mod tests {
         assert!(!dirac.is_empty() && !no_dynamic_eq.is_empty());
     }
 
-    /// Lists the commands that are sent as raw text. Run it with `--nocapture`.
+    /// Lists the commands that are sent as raw text. Run it with `--nocapture`. Only commands
+    /// without a typed library call may be sent as raw text.
     #[test]
     fn the_commands_without_a_typed_call() {
         let raw: Vec<&str> = ENTRIES
@@ -361,5 +375,6 @@ mod tests {
             ENTRIES.len()
         );
         println!("{}", raw.join("\n"));
+        assert_eq!(raw, ["INPUT_MODE_SELECT"]);
     }
 }

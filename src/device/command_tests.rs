@@ -74,26 +74,26 @@ async fn sent(kind: EntityKind, cmd_id: &str, params: Option<&Map<String, Value>
 }
 
 #[tokio::test]
-async fn stop_without_heos_is_refused_on_marantz() {
-    let fake = Fake::start(true).await;
+async fn stop_without_heos_is_sent_on_marantz() {
+    let fake = Fake::start_marantz().await;
     let avr = fake.avr().await;
     let marantz = DeviceConfig {
         is_denon: false,
         ..cfg()
     };
-    let result = run(
-        &avr,
-        None,
-        &marantz,
-        &Expected::default(),
-        &Command::new(EntityKind::MediaPlayer, "stop".into(), None),
-    )
-    .await;
-    assert!(
-        matches!(result, Err(ServiceError::Blocked(_))),
-        "{result:?}"
+    let stop = |kind| Command::new(kind, "stop".into(), None);
+    let simple = json!({ "command": "stop" });
+    let send_cmd = Command::new(
+        EntityKind::Remote,
+        "send_cmd".into(),
+        simple.as_object().cloned(),
     );
-    assert_eq!(Vec::<String>::new(), fake.commands());
+    for msg in [stop(EntityKind::MediaPlayer), send_cmd] {
+        let known = fake.commands().len();
+        let result = run(&avr, None, &marantz, &Expected::default(), &msg).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(vec!["NS9C".to_owned()], fake.commands()[known..]);
+    }
 }
 
 #[tokio::test]
