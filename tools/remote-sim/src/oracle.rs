@@ -5,22 +5,101 @@
 //! them with the values that the driver shows.
 
 use crate::Fail;
-use denon_marantz::proto::source::{display_to_select_code, telnet_to_display_source};
-use denon_marantz::proto::telnet::EventZone;
-use denon_marantz::proto::{DiracFilter, DiracSlot, Sleep};
+use denon_marantz::proto::telnet::answer_prefix;
+use denon_marantz::proto::{DiracFilter, DiracSlot, Sleep, SourceInfo};
 use denon_marantz::{
-    Ask, Avr, Feature, Query, QueryGroup, SettingStatus, StartOptions, State, TelnetEvent, Zone,
+    Ask, AskWait, Avr, Brand, Feature, Query, QueryGroup, Setting, SettingStatus, Source,
+    StartOptions, State, Zone,
 };
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::broadcast::error::RecvError;
+use tokio::time::Instant;
 
-/// The longest wait for the answer to the volume query. The receiver answers late while other
-/// queries of the connection wait before them.
+/// The longest wait for the answer to the volume query, see [`ask_wait`]. The receiver answers
+/// late while other queries of the connection wait before them.
 const VOLUME_ANSWER: Duration = Duration::from_secs(10);
 
-/// How long more volume lines are collected after the first one.
-const VOLUME_LAST_LINES: Duration = Duration::from_millis(300);
+/// The result of [`ask_wait`].
+#[derive(Debug)]
+pub struct Asked {
+    /// The queries that were not answered, each once.
+    pub unanswered: Vec<Cow<'static, str>>,
+    /// The limit was reached: the unanswered queries are late. False if the receiver answered
+    /// some queries and the others counted as not answered after the quiet time of the library.
+    pub late: bool,
+}
+
+/// What [`ask_wait`] does after a call of [`Avr::telnet_ask_wait`].
+#[derive(Debug, PartialEq, Eq)]
+enum AskStep {
+    /// The receiver answered no query: ask the unanswered queries again.
+    Again,
+    /// Done. `late` tells if the unanswered queries are late, see [`Asked::late`].
+    Done { late: bool },
+}
+
+/// The [`AskStep`] after a call that waited for the queries `waited` (each once) and gave `wait`.
+/// `limit_reached` tells if the limit of the caller is reached. A receiver that answers no query
+/// in the quiet time is busy, so the queries are asked again until the limit. A query that counts
+/// as not answered while other queries got answers is not late: a receiver does not answer some
+/// queries in some modes.
+fn ask_step(waited: &[Cow<'_, str>], wait: &AskWait, limit_reached: bool) -> AskStep {
+    let none_answered = !waited.is_empty() && waited.iter().all(|q| wait.unanswered.contains(q));
+    if wait.timed_out {
+        AskStep::Done { late: true }
+    } else if !none_answered {
+        AskStep::Done { late: false }
+    } else if limit_reached {
+        AskStep::Done { late: true }
+    } else {
+        AskStep::Again
+    }
+}
+
+/// The query texts of `asks` for `brand` that [`Avr::telnet_ask_wait`] waits for, each once.
+fn waited_texts<'a>(brand: Brand, asks: &[Ask<'a>]) -> Vec<Cow<'a, str>> {
+    let mut texts: Vec<Cow<'a, str>> = Vec::with_capacity(asks.len());
+    for ask in asks {
+        let text = match *ask {
+            Ask::Query(query) => query.text(brand).map(Cow::Borrowed),
+            Ask::Raw(text) => Some(Cow::Borrowed(text)),
+            _ => None,
+        };
+        if let Some(text) = text
+            && !answer_prefix(&text).is_empty()
+            && !texts.contains(&text)
+        {
+            texts.push(text);
+        }
+    }
+    texts
+}
+
+/// Asks `asks` with [`Avr::telnet_ask_wait`] and waits at most `limit` in all. While the receiver
+/// answers none of the queries, the unanswered queries are asked again with the time that is
+/// left, see [`ask_step`]. To read the answer lines, subscribe to [`Avr::telnet_events`] before
+/// this call.
+pub async fn ask_wait(avr: &Avr, asks: &[Ask<'_>], limit: Duration) -> Result<Asked, Fail> {
+    let start = Instant::now();
+    let waited = waited_texts(avr.info().brand, asks);
+    let mut wait = avr.telnet_ask_wait(asks, limit).await?;
+    loop {
+        let left = limit.saturating_sub(start.elapsed());
+        match ask_step(&waited, &wait, left.is_zero()) {
+            AskStep::Done { late } => {
+                return Ok(Asked {
+                    unanswered: wait.unanswered,
+                    late,
+                });
+            }
+            AskStep::Again => {
+                let again: Vec<Ask<'_>> = wait.unanswered.iter().map(|q| Ask::Raw(q)).collect();
+                wait = avr.telnet_ask_wait(&again, left).await?;
+            }
+        }
+    }
+}
 
 /// The second connection. A clone shares the connection.
 #[derive(Clone)]
@@ -28,15 +107,21 @@ pub struct Oracle {
     avr: Arc<Avr>,
 }
 
-/// The code of the receiver source `source` that the driver select uses: `source` if the receiver
-/// lists it (`listed`), else the select code of its display name, else `source`. The library keeps
-/// some network sources by their display name, for example `Internet Radio` for `IRADIO`.
-pub(crate) fn select_code(listed: bool, source: &str) -> &str {
-    if listed {
-        source
-    } else {
-        display_to_select_code(source).unwrap_or(source)
-    }
+/// The name that the driver shows for a listed source, without the text that it adds when two
+/// shown sources share a name: the name that the user gave, else the display name. The driver does
+/// not read the default names of the web interface.
+pub(crate) fn driver_name(info: &SourceInfo) -> &str {
+    info.name
+        .as_deref()
+        .unwrap_or_else(|| info.source.display_name())
+}
+
+/// The text that the driver adds in parentheses when two shown sources share a name, for example
+/// `SAT/CBL`: the telnet name, else the display name.
+pub(crate) fn label_suffix(source: &Source) -> &str {
+    source
+        .select_text()
+        .unwrap_or_else(|| source.display_name())
 }
 
 /// Expected value of an entity. `None` is shown as `--`.
@@ -63,25 +148,15 @@ impl Oracle {
     }
 
     /// Ask again for the values that a speaker preset change changes: the receiver does not send
-    /// them. The same values and wait as the driver (the `RELOAD_PRESET` entry of
-    /// `RELOAD_QUERIES`, and `RELOAD_DELAY`, in `src/device/actor.rs`): the receiver needs time to
-    /// take the preset.
+    /// them. The same values (`Setting::quiet_changes`) and wait as the driver (`RELOAD_DELAY` in
+    /// `src/device/actor.rs`): the receiver needs time to take the preset.
     pub async fn ask_after_preset(&self) -> Result<(), Fail> {
-        const QUERIES: [Query; 9] = [
-            Query::DiracSlots,
-            Query::DiracFilter,
-            Query::ToneControl,
-            Query::Bass,
-            Query::Treble,
-            Query::MultEq,
-            Query::DynamicEq,
-            Query::ReferenceLevel,
-            Query::DynamicVolume,
-        ];
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
         let info = self.avr.info();
-        let asks: Vec<Ask<'_>> = QUERIES
-            .into_iter()
+        let asks: Vec<Ask<'_>> = Setting::SpeakerPreset
+            .quiet_changes(Some(Zone::Main))
+            .iter()
+            .copied()
             .filter(|&q| info.offers(q))
             .map(Ask::from)
             .collect();
@@ -95,24 +170,10 @@ impl Oracle {
     }
 
     /// Ask the receiver for the volume of the main zone and wait for the answer. The volume is on
-    /// the scale of the Remote (dB plus 80). A query clears the filter of repeated events in the
-    /// library, so the answer always comes as an event.
+    /// the scale of the Remote (dB plus 80).
     pub async fn fresh_volume(&self) -> Result<f64, Fail> {
-        let mut events = self.avr.telnet_events();
-        self.avr.telnet_ask(&[Ask::Query(Query::Volume)]).await?;
-        let mut end = tokio::time::Instant::now() + VOLUME_ANSWER;
-        let mut answered = false;
-        loop {
-            match tokio::time::timeout_at(end, events.recv()).await {
-                Ok(Ok(event)) if answers_volume(&event) && !answered => {
-                    answered = true;
-                    end = tokio::time::Instant::now() + VOLUME_LAST_LINES;
-                }
-                Ok(Ok(_) | Err(RecvError::Lagged(_))) => {}
-                Ok(Err(RecvError::Closed)) | Err(_) => break,
-            }
-        }
-        if !answered {
+        let asked = ask_wait(&self.avr, &[Ask::Query(Query::Volume)], VOLUME_ANSWER).await?;
+        if !asked.unanswered.is_empty() {
             return Err(Fail::new("the receiver did not answer the volume query"));
         }
         remote_volume(&self.state())
@@ -156,11 +217,6 @@ impl Oracle {
     pub async fn close(&self) {
         self.avr.telnet_disconnect().await;
     }
-}
-
-/// A volume line of the main zone. `MVMAX` is not an event.
-fn answers_volume(event: &TelnetEvent) -> bool {
-    event.zone == EventZone::Main && event.event.code() == "MV"
 }
 
 /// The volume of the main zone on the scale of the Remote: dB plus 80.
@@ -219,29 +275,25 @@ pub fn expected(state: &State) -> Vec<Expected> {
     };
     let zone = state.zone(Zone::Main);
     let device = state.device();
-    // The telnet name, else the code, as the driver shows it: the driver does not read the default
-    // names of the web interface. A source that is not in the list gets its display name.
-    let source_label = |code: &str| {
-        match device.sources.get(code) {
-            Some(s) => s.name.as_deref().unwrap_or(&s.code),
-            None => telnet_to_display_source(code),
-        }
-        .to_owned()
+    // The name as the driver shows it, see `driver_name`. A source that is not in the list gets
+    // its display name.
+    let source_label = |source: &Source| {
+        device
+            .sources
+            .get(source)
+            .map_or_else(|| source.display_name(), driver_name)
+            .to_owned()
     };
-    // The driver adds the code to the name when two shown sources share a name. Which sources the
-    // driver shows depends on its settings, so the source is not compared when any two sources
-    // share a name.
+    // The driver adds the telnet name, else the display name (see `label_suffix`), to the name when
+    // two shown sources share a name. Which sources the driver shows depends on its settings, so
+    // the source is not compared when any two sources share a name.
     let shared = {
         let sources = device.sources.as_slice();
-        let name = |i: usize| sources[i].name.as_deref().unwrap_or(&sources[i].code);
+        let name = |i: usize| driver_name(&sources[i]);
         (0..sources.len()).any(|i| (i + 1..sources.len()).any(|j| name(i) == name(j)))
     };
-    // The select maps a source that is not in the list to a select code, the sensor does not.
-    let select_source = zone
-        .source
-        .as_deref()
-        .map(|source| source_label(select_code(device.sources.get(source).is_some(), source)));
-    let sensor_source = zone.source.as_deref().map(source_label);
+    // The select and the sensor show the same name.
+    let source = zone.source.as_ref().map(source_label);
     let dimmer = label(device.dimmer, DimmerMode::label);
     let eco = label(device.eco_mode, EcoMode::label);
     let monitor = label(device.video_settings.hdmi_output, HdmiOutput::label);
@@ -339,8 +391,8 @@ pub fn expected(state: &State) -> Vec<Expected> {
     values.extend(signal_expected(state));
     if !shared {
         values.extend([
-            ("select.input_source", select_source),
-            ("sensor.input_source", sensor_source),
+            ("select.input_source", source.clone()),
+            ("sensor.input_source", source),
         ]);
     }
     values
@@ -381,6 +433,28 @@ mod tests {
     use super::*;
     use denon_marantz::proto::telnet::Message;
 
+    #[test]
+    fn waited_texts_are_the_answered_texts_once() {
+        let quick = |brand| Query::QuickSelect.text(brand).expect("query text");
+        assert_ne!(quick(Brand::Denon), quick(Brand::Marantz));
+        for brand in [Brand::Denon, Brand::Marantz] {
+            let asks = [
+                Ask::Query(Query::QuickSelect),
+                Ask::Raw("PSXYZ ?"),
+                Ask::Raw("?"),
+                Ask::Raw(quick(brand)),
+                Ask::Query(Query::QuickSelect),
+                Ask::Raw("PSXYZ ?"),
+            ];
+            assert_eq!(
+                vec![Cow::Borrowed(quick(brand)), Cow::Borrowed("PSXYZ ?")],
+                waited_texts(brand, &asks),
+                "{brand:?}"
+            );
+        }
+        assert!(waited_texts(Brand::Denon, &[]).is_empty());
+    }
+
     fn state(lines: &[&str]) -> State {
         let mut state = State::new(true);
         for line in lines {
@@ -398,21 +472,65 @@ mod tests {
             .and_then(|(_, value)| value)
     }
 
-    fn event(line: &str) -> TelnetEvent {
-        let message = Message::parse(line).unwrap_or_else(|| panic!("not a message: {line}"));
-        TelnetEvent {
-            zone: message.zone,
-            event: message.event,
-            parameter: message.parameter.into(),
-        }
-    }
-
     fn source(lines: &[&str]) -> Option<String> {
         let state = state(lines);
         expected(&state)
             .into_iter()
             .find(|(name, _)| *name == "select.input_source")
             .and_then(|(_, value)| value)
+    }
+
+    fn wait(unanswered: &[&'static str], timed_out: bool) -> AskWait {
+        let mut wait = AskWait::default();
+        wait.unanswered = unanswered.iter().map(|q| Cow::Borrowed(*q)).collect();
+        wait.timed_out = timed_out;
+        wait
+    }
+
+    const WAITED: [Cow<'static, str>; 2] = [Cow::Borrowed("MV?"), Cow::Borrowed("PSPAN ?")];
+
+    #[test]
+    fn a_silent_receiver_is_asked_again_until_the_limit() {
+        let silent = wait(&["MV?", "PSPAN ?"], false);
+        assert_eq!(ask_step(&WAITED, &silent, false), AskStep::Again);
+        assert_eq!(
+            ask_step(&WAITED, &silent, true),
+            AskStep::Done { late: true }
+        );
+    }
+
+    #[test]
+    fn queries_missed_while_others_were_answered_are_not_late() {
+        for limit_reached in [false, true] {
+            assert_eq!(
+                ask_step(&WAITED, &wait(&["PSPAN ?"], false), limit_reached),
+                AskStep::Done { late: false }
+            );
+            assert_eq!(
+                ask_step(&WAITED, &wait(&[], false), limit_reached),
+                AskStep::Done { late: false }
+            );
+        }
+    }
+
+    #[test]
+    fn unanswered_queries_at_the_library_limit_are_late() {
+        assert_eq!(
+            ask_step(&WAITED, &wait(&["PSPAN ?"], true), false),
+            AskStep::Done { late: true }
+        );
+        assert_eq!(
+            ask_step(&WAITED, &wait(&["MV?", "PSPAN ?"], true), false),
+            AskStep::Done { late: true }
+        );
+    }
+
+    #[test]
+    fn nothing_to_wait_for_is_done_at_once() {
+        assert_eq!(
+            ask_step(&[], &wait(&[], false), false),
+            AskStep::Done { late: false }
+        );
     }
 
     #[test]
@@ -427,7 +545,7 @@ mod tests {
             "no name"
         );
         assert_eq!(
-            Some(telnet_to_display_source("MPLAY")),
+            Some(Source::MediaPlayer.display_name()),
             source(&["SIMPLAY"]).as_deref(),
             "not in the list"
         );
@@ -442,15 +560,21 @@ mod tests {
     }
 
     #[test]
-    fn the_select_maps_a_source_that_is_not_in_the_list_and_the_sensor_does_not() {
+    fn the_select_and_the_sensor_show_the_listed_name() {
         let radio = ["SSFUNIRADIO My Radio", "SIIRADIO"];
         assert_eq!(
             Some("My Radio"),
             value(&radio, "select.input_source").as_deref()
         );
         assert_eq!(
-            Some("Internet Radio"),
+            Some("My Radio"),
             value(&radio, "sensor.input_source").as_deref()
+        );
+        // The second telnet name of internet radio is the same source.
+        let irp = ["SSFUNIRADIO My Radio", "SIIRP"];
+        assert_eq!(
+            Some("My Radio"),
+            value(&irp, "sensor.input_source").as_deref()
         );
         let listed = ["SSFUNBD Blu-ray", "SIBD"];
         assert_eq!(
@@ -470,7 +594,7 @@ mod tests {
         assert!(!has_source(&["SSFUNBD Movies", "SSFUNDVD Movies", "SIBD"]));
         assert!(
             !has_source(&["SSFUNBD TV", "SSSODTV USE", "SIBD"]),
-            "name and code"
+            "name and display name"
         );
         assert!(has_source(&["SSFUNBD Movies", "SSFUNDVD Disc", "SIBD"]));
         assert!(has_source(&["PWON"]));
@@ -496,23 +620,6 @@ mod tests {
         for entry in signal_expected(&state) {
             assert!(all.contains(&entry), "{entry:?}");
         }
-    }
-
-    #[test]
-    fn only_a_main_zone_volume_line_answers_the_volume_query() {
-        assert!(answers_volume(&event("MV45")));
-        assert!(answers_volume(&event("MV455")));
-        assert!(!answers_volume(&event("Z245")), "zone 2");
-        assert!(!answers_volume(&event("MUON")));
-        assert!(!answers_volume(&event("PWON")));
-        // The maximum volume line is no event, or not a volume answer.
-        assert!(Message::parse("MVMAX 98").is_none_or(|m| {
-            !answers_volume(&TelnetEvent {
-                zone: m.zone,
-                event: m.event,
-                parameter: m.parameter.into(),
-            })
-        }));
     }
 
     #[test]

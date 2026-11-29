@@ -47,7 +47,7 @@ cargo run --release --manifest-path tools/remote-sim/Cargo.toml -- <receiver add
 
 - It opens a second connection to the receiver and checks that every select and sensor shows what the receiver
   has, after each change. The source select and sensor are not compared when two sources of the receiver have
-  the same name (a source without a name counts with its code).
+  the same name (a source without a name counts with its display name).
 - Some checks ask you to do something. See [Questions on the terminal](#questions-on-the-terminal).
 - The checks switch the receiver on and off and change source, sound mode and some settings, and restore them,
   also when a check fails, unless you choose at a question to leave the source as it is.
@@ -139,7 +139,8 @@ repository folder first.
   builds its queries from the fixed list and the library query of each line of the file that the receiver may
   have. It never adds the volume, the mute, the quick select, Smart Select or a query of another zone. It then
   reads the queries of the lines of the file and the source query. When it sends a Dirac line again, it also
-  reads MultEQ and Dynamic EQ. A line of a setting whose query the receiver does not offer now is not sent.
+  reads the values that a Dirac filter changes: tone control, bass, treble, MultEQ, Dynamic EQ, reference level
+  and dynamic volume. A line of a setting whose query the receiver does not offer now is not sent.
   When all other lines were set back, the file then keeps only such lines and the source as a line that is
   never sent, so a later run sends them only while that source is selected. The note names these lines apart
   from the lines that are never sent. If the receiver will not offer these settings again, remove the file by
@@ -195,13 +196,23 @@ When the set back stops:
 - If the source changed and the set back of `simple_commands` stopped early, it asks you to set the source back.
   `settings_restore` then sets only the sleep timer back and removes the file: it changes no other setting.
 
+Some settings block others: the receiver ignores a change of the blocked setting while the blocking setting
+does not have a certain value. For example a Dirac filter blocks tone control, Dynamic EQ, reference level,
+dynamic volume, LFC and containment amount, Dynamic EQ off blocks the reference level, and tone control off
+blocks bass and treble. The set back uses the rules of the library. When it sends a blocked setting, it first
+sets the blocking setting to the value that allows the change, and sets it back to its saved value after the
+last blocked setting. Inner settings go back first: tone control and Dynamic EQ before the Dirac filter. After
+a Dirac line it waits 1 s when a setting that the filter blocks follows. A blocking setting that the receiver
+already has at the value that allows the change is not sent, unless a line of an outer blocking setting is sent
+too: that line can change it.
+
 A sound mode that the receiver does not take is only a note and does not keep the file: the input signal can limit
 the sound modes.
 
-A read waits up to 15 s for the answers. The queries that still have no answer then are printed on the terminal,
-and the note of the settings that were not set back names them: the receiver may have taken such a setting but
-not reported it. For the read before the simple commands, the note of the commands left out because their value
-was not saved names them.
+A read waits up to 15 s for the answers. While the receiver answers none of the queries, they are asked again.
+The queries that still have no answer then are printed on the terminal, and the note of the settings that were not
+set back names them: the receiver may have taken such a setting but not reported it. For the read before the
+simple commands, the note of the commands left out because their value was not saved names them.
 
 Volume during the set back:
 
@@ -439,10 +450,10 @@ connection to have it too.
   refuses them. `restore_power` and `log` always run at the end, also with `--only` and `--skip`. If `metadata`,
   `setup`, `entities` or `states` fails, only `restore_power` and `log` run after it.
 - `--kinds a,b` limits the select sweep to these selects, for example `dirac_filter`.
-- `--avoid-sources a,b`: the checks never select a source whose telnet code (for example `BD`) or name contains
+- `--avoid-sources a,b`: the checks never select a source whose telnet name (for example `BD`) or name contains
   one of these, without case.
-  - The names are the user name, the default name and the name that the device on the input reports, from the
-    second connection and the web interface.
+  - The names are the display name (for example `Internet Radio`), the user name, the default name and the name
+    that the device on the input reports, from the second connection and the web interface.
   - A source without a name from the receiver, a source that is not on the source names page, a source that the
     receiver does not report as in use, and a tuner source without a tuner are not selected either.
   - Without the second connection or the source names page of the web interface, no source is selected.
@@ -458,7 +469,8 @@ connection to have it too.
     back, and `heos` is skipped.
 - The names in `tools/remote-sim/avoid-sources.txt` are always added to `--avoid-sources`, separated by commas or
   new lines. Git ignores this file, so it can hold the real names of your sources. Write one short name per
-  entry, for example `Oppo`, and no comments: the whole entry must be part of a name or code of the source.
+  entry, for example `Oppo`, and no comments: the whole entry must be part of a name or the telnet name of the
+  source.
 - `--kinds` and `--avoid-sources` can be given more than once; the lists are joined. A missing value, a value
   without names and a value that starts with `-` are refused. Spaces around names are removed.
 - Only one receiver address is allowed.

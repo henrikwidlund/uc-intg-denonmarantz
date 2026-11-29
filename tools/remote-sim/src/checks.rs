@@ -3,13 +3,12 @@
 
 //! The checks of the steps in `crate::STEPS`.
 
-use crate::oracle::{self, Oracle};
+use crate::oracle::{self, Oracle, driver_name, label_suffix};
 use crate::restore;
 use crate::ws::{Client, close_echo, field_ids, field_value};
 use crate::{Check, Ctx, Fail};
-use denon_marantz::proto::source::{is_playing_source, telnet_to_display_source};
 use denon_marantz::proto::{DiracFilter, Power, SourceInfo, SourceLevels};
-use denon_marantz::{Command, Query, Zone};
+use denon_marantz::{Command, Query, Source, Zone};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -1761,13 +1760,13 @@ pub async fn source(ctx: &mut Ctx) -> Check {
 impl Note for (u128, &str) {}
 
 /// The media title that the driver shows for the source with the name `label` of the driver list:
-/// the name, for a source that does not report what plays. The rule of the driver checks the telnet
-/// code. `None` for a source that reports what plays, or for a name that fits no source or more
-/// than one.
+/// the name, for a source that does not report what plays. The driver decides this by the source,
+/// not by the name. `None` for a source that reports what plays, or for a name that fits no source
+/// or more than one.
 fn source_title<'a>(sources: &[SourceInfo], label: &'a str) -> Option<&'a str> {
     let mut found = sources.iter().filter(|s| label_fits(s, label));
     match (found.next(), found.next()) {
-        (Some(info), None) if !is_playing_source(&info.code) => Some(label),
+        (Some(info), None) if !info.source.reports_playing() => Some(label),
         _ => None,
     }
 }
@@ -1895,11 +1894,14 @@ fn levels_ok(levels: &SourceLevels) -> Result<(), String> {
     }
 }
 
-/// Why the saved source `code` of an earlier run may not be set back, or `None` if it may: it and
+/// Why the saved source `saved` of an earlier run may not be set back, or `None` if it may: it and
 /// the current source must both pass the source rule of this run, after [`source_gate`]. The
-/// current source is checked with its code from [`select_code`]. The receiver may have a tuner:
-/// the setup has not run yet.
-pub async fn source_set_back(oracle: &Oracle, opt: &crate::Options, code: &str) -> Option<String> {
+/// receiver may have a tuner: the setup has not run yet.
+pub async fn source_set_back(
+    oracle: &Oracle,
+    opt: &crate::Options,
+    saved: &Source,
+) -> Option<String> {
     let state = match source_gate(opt, Some(oracle)).await {
         Ok(oracle) => oracle.state(),
         Err(e) => return Some(e),
@@ -1910,23 +1912,22 @@ pub async fn source_set_back(oracle: &Oracle, opt: &crate::Options, code: &str) 
         sources,
         tuner: true,
     };
-    let current = state.zone(Zone::Main).source.as_deref();
-    if !rule.code_ok(code) {
-        Some(format!("the saved source {code} may not be selected"))
-    } else if !current.is_some_and(|c| rule.code_ok(select_code(sources, c))) {
+    let current = state.zone(Zone::Main).source.as_ref();
+    if !rule.source_ok(saved) {
+        Some(format!("the saved source {saved} may not be selected"))
+    } else if !current.is_some_and(|c| rule.source_ok(c)) {
         Some(format!(
             "the source {} may not be changed",
-            current.unwrap_or("(unknown)")
+            current.map_or("(unknown)", Source::display_name)
         ))
     } else {
         None
     }
 }
 
-/// The code of the receiver source `source` that the driver select uses, see
-/// [`oracle::select_code`].
-fn select_code<'a>(sources: &[SourceInfo], source: &'a str) -> &'a str {
-    oracle::select_code(sources.iter().any(|s| s.code == source), source)
+/// The entry of `source` in `sources`, see [`Source::is_same`].
+fn source_info<'a>(sources: &'a [SourceInfo], source: &Source) -> Option<&'a SourceInfo> {
+    sources.iter().find(|s| s.source.is_same(source))
 }
 
 /// The source rule of the run for these sources.
@@ -1948,20 +1949,21 @@ struct SourceRule<'a> {
 }
 
 impl SourceRule<'_> {
-    fn info(&self, code: &str) -> Option<&SourceInfo> {
-        self.sources.iter().find(|s| s.code == code)
+    fn info(&self, source: &Source) -> Option<&SourceInfo> {
+        source_info(self.sources, source)
     }
 
-    /// The source with this telnet code may be selected.
-    fn code_ok(&self, code: &str) -> bool {
-        self.info(code)
+    /// The source may be selected.
+    fn source_ok(&self, source: &Source) -> bool {
+        self.info(source)
             .is_some_and(|info| may_send_source(self.opt, info, self.tuner))
     }
 
     /// The source with this name in the driver list may be selected. The driver has only the
-    /// telnet names, so it shows the user name, else the code, and adds the code in parentheses
-    /// when two sources have the same name. The default name also counts here: it can only make a
-    /// name fit more than one source. A name that fits more than one source is not selected.
+    /// telnet names, so it shows the user name, else the display name, and adds the telnet name,
+    /// else the display name, in parentheses when two sources have the same name. The default name
+    /// also counts here: it can only make a name fit more than one source. A name that fits more
+    /// than one source is not selected.
     fn label_ok(&self, label: &str) -> bool {
         let mut found = self.sources.iter().filter(|s| label_fits(s, label));
         match (found.next(), found.next()) {
@@ -1971,22 +1973,24 @@ impl SourceRule<'_> {
     }
 }
 
-/// The driver can show the source with this name.
+/// The driver can show the source with this name. The telnet name counts too.
 fn label_fits(info: &SourceInfo, label: &str) -> bool {
     let names = [
         info.name.as_deref(),
         info.default_name.as_deref(),
-        Some(info.code.as_str()),
+        Some(info.source.display_name()),
+        info.source.select_text(),
     ];
-    let with_code = label
+    let suffix = label_suffix(&info.source);
+    let with_suffix = label
         .strip_suffix(')')
         .and_then(|rest| rest.rsplit_once(" ("))
-        .filter(|(_, code)| *code == info.code)
+        .filter(|(_, s)| *s == suffix)
         .map(|(name, _)| name);
     names
         .into_iter()
         .flatten()
-        .any(|name| name == label || with_code == Some(name))
+        .any(|name| name == label || with_suffix == Some(name))
 }
 
 /// Select the old source again with [`select_again`]. The source can play, so the receiver volume
@@ -2056,7 +2060,7 @@ async fn wait_source(ctx: &mut Ctx, old: &str, secs: u64) -> Result<(), Fail> {
         let receiver = receiver_source(ctx);
         let now = receiver
             .as_ref()
-            .map(|(code, info)| (code.as_str(), info.as_ref()));
+            .map(|(source, info)| (source, info.as_ref()));
         if same_source(now, old, old) {
             return Ok(());
         }
@@ -2141,25 +2145,25 @@ fn add_set_back(result: Check, back: Result<SetBack, Fail>) -> Check {
 /// The source of the main zone from the second connection, see [`state_source`]. The second
 /// connection has a change at once; in HTTP mode the driver shows it only after its next poll.
 /// `None` without that connection or if the source is not known.
-fn receiver_source(ctx: &Ctx) -> Option<(String, Option<SourceInfo>)> {
+fn receiver_source(ctx: &Ctx) -> Option<(Source, Option<SourceInfo>)> {
     state_source(&ctx.oracle.as_ref()?.state())
 }
 
-/// The source of the main zone in `state`: the source as the library keeps it and, if the receiver
-/// lists its code from [`select_code`], the info of that source. `None` if the source is not known.
-fn state_source(state: &denon_marantz::State) -> Option<(String, Option<SourceInfo>)> {
-    let source = state.zone(Zone::Main).source.as_deref()?;
-    let sources = state.device().sources.as_slice();
-    let code = select_code(sources, source);
-    let info = sources.iter().find(|s| s.code == code).cloned();
-    Some((source.to_owned(), info))
+/// The source of the main zone in `state` and, if the receiver lists it, the info of that source.
+/// `None` if the source is not known.
+fn state_source(state: &denon_marantz::State) -> Option<(Source, Option<SourceInfo>)> {
+    let source = state.zone(Zone::Main).source.clone()?;
+    let info = state.device().sources.get(&source).cloned();
+    Some((source, info))
 }
 
-/// The current source for a note: the name or the code from the second connection, else the
-/// source that the driver shows.
+/// The current source for a note: the name or the display name from the second connection, else
+/// the source that the driver shows.
 fn source_text(ctx: &Ctx) -> String {
     match receiver_source(ctx) {
-        Some((code, info)) => info.and_then(|i| i.name).unwrap_or(code),
+        Some((source, info)) => info
+            .and_then(|i| i.name)
+            .unwrap_or_else(|| source.display_name().to_owned()),
         None => ctx.client.text(&ctx.mp(), "source"),
     }
 }
@@ -2241,7 +2245,7 @@ async fn back_rule_read(
     let label = ctx.client.text(&ctx.mp(), "source");
     let now = receiver
         .as_ref()
-        .map(|(code, info)| (code.as_str(), info.as_ref()));
+        .map(|(source, info)| (source, info.as_ref()));
     if same_source(now, &label, old) {
         return Ok(Back::Same);
     }
@@ -2258,11 +2262,9 @@ async fn back_rule_read(
         Err(why) => return Ok(Back::Owner(why)),
     };
     let rule = source_rule(ctx, &sources);
-    let code = receiver
-        .as_ref()
-        .map(|(code, _)| select_code(&sources, code));
+    let now = receiver.as_ref().map(|(source, _)| source);
     Ok(
-        match start_source_ok(&rule, old, list).and_then(|()| now_ok(&rule, code, &label)) {
+        match start_source_ok(&rule, old, list).and_then(|()| now_ok(&rule, now, &label)) {
             Ok(()) => Back::Select,
             Err(why) => Back::Owner(why),
         },
@@ -2271,43 +2273,41 @@ async fn back_rule_read(
 
 /// The receiver has the start source `old`, a name from the driver list. `receiver` is the source
 /// and the info from [`receiver_source`], `label` the source that the driver shows; `label` counts
-/// only without `receiver`. The source info has the name that the driver shows: the user name,
-/// else the code, with the code in parentheses when two sources have the same name. The default
-/// name does not count: the driver does not show it. The info is the one of the code from
-/// [`select_code`], as the select mapping in `oracle::expected`. Without an info, the display name
-/// of the source. False if `old` is empty.
-fn same_source(receiver: Option<(&str, Option<&SourceInfo>)>, label: &str, old: &str) -> bool {
+/// only without `receiver`. The source info has the name that the driver shows (see
+/// [`driver_name`]), with the telnet name, else the display name, in parentheses when two sources
+/// have the same name (see [`label_suffix`]). The default name does not count: the driver does not
+/// show it. Without an info, the display name of the source. False if `old` is empty.
+fn same_source(receiver: Option<(&Source, Option<&SourceInfo>)>, label: &str, old: &str) -> bool {
     if old.is_empty() {
         return false;
     }
     match receiver {
         Some((_, Some(info))) => {
-            let code = info.code.as_str();
-            let name = info.name.as_deref().unwrap_or(code);
+            let name = driver_name(info);
             old == name
                 || old
                     .strip_suffix(')')
                     .and_then(|rest| rest.rsplit_once(" ("))
-                    == Some((name, code))
+                    == Some((name, label_suffix(&info.source)))
         }
-        Some((code, None)) => telnet_to_display_source(code) == old,
+        Some((source, None)) => source.display_name() == old,
         None => label == old,
     }
 }
 
-/// Why the current source may not be changed by the rule `rule`, or `Ok` if it may. `code` is its
-/// telnet code from the second connection, `label` the name that the driver shows. The code
+/// Why the current source may not be changed by the rule `rule`, or `Ok` if it may. `source` is
+/// the source from the second connection, `label` the name that the driver shows. The source
 /// decides if it is known: the driver can show an old source.
-fn now_ok(rule: &SourceRule<'_>, code: Option<&str>, label: &str) -> Result<(), String> {
-    let ok = match code {
-        Some(code) => rule.code_ok(code),
+fn now_ok(rule: &SourceRule<'_>, source: Option<&Source>, label: &str) -> Result<(), String> {
+    let ok = match source {
+        Some(source) => rule.source_ok(source),
         None => rule.label_ok(label),
     };
     if ok {
         return Ok(());
     }
-    let now = match code {
-        Some(code) => code,
+    let now = match source {
+        Some(source) => source.display_name(),
         None if label.is_empty() => "(unknown)",
         None => label,
     };
@@ -2337,7 +2337,7 @@ async fn source_back(
             let label = ctx.client.text(&ctx.mp(), "source");
             let now = receiver
                 .as_ref()
-                .map(|(code, info)| (code.as_str(), info.as_ref()));
+                .map(|(source, info)| (source, info.as_ref()));
             if read.is_ok() && same_source(now, &label, old) {
                 (Ok(Back::Same), None)
             } else {
@@ -5547,14 +5547,11 @@ pub async fn simple_commands(ctx: &mut Ctx) -> Check {
     let mut saved = restore::read(oracle.avr(), &queries.whole()).await?;
     restore::ensure_source(saved.lines())?;
     saved.keep_sendable();
-    let start_code = restore::saved_source(saved.lines()).map(str::to_owned);
+    let start_source = restore::saved_source(saved.lines()).and_then(Source::from_name);
     let start_label = ctx.client.text(&ctx.mp(), "source");
-    let (plan, sources) = match read_sources(ctx).await {
-        Ok(sources) => (
-            SourcePlan::new(&source_rule(ctx, &sources), start_code.as_deref()),
-            sources,
-        ),
-        Err(why) => (SourcePlan::none(why), Vec::new()),
+    let plan = match read_sources(ctx).await {
+        Ok(sources) => SourcePlan::new(&source_rule(ctx, &sources), start_source.as_ref()),
+        Err(why) => SourcePlan::none(why),
     };
     // The file never holds a source that may not be selected: the next run would select it.
     if !plan.start_ok {
@@ -5564,13 +5561,13 @@ pub async fn simple_commands(ctx: &mut Ctx) -> Check {
     let answered = restore::Answered::new(&saved);
     let (result, volume) = send_simple_commands(ctx, &plan, &answered, &commands).await;
     // The plan checked the start source. As in `source_set_back`, the source now must pass the
-    // rule too, with its code from `select_code`.
+    // rule too.
     let now_ok = oracle
         .state()
         .zone(Zone::Main)
         .source
-        .as_deref()
-        .is_some_and(|now| plan.allows(select_code(&sources, now)));
+        .as_ref()
+        .is_some_and(|now| plan.allows(now));
     // Without a start volume the set back is not watched against it: no source is selected.
     let allowed = !volume.stop && sound_allowed(ctx).is_ok();
     let source = if plan.start_ok && now_ok && allowed && volume.start.is_some() {
@@ -5609,7 +5606,7 @@ pub async fn simple_commands(ctx: &mut Ctx) -> Check {
     };
     let back = match why {
         Some(why) => {
-            Some(simple_source_back(ctx, &start_label, start_code.as_deref(), start, &why).await)
+            Some(simple_source_back(ctx, &start_label, start_source.as_ref(), start, &why).await)
         }
         None => None,
     };
@@ -5634,18 +5631,19 @@ pub async fn simple_commands(ctx: &mut Ctx) -> Check {
 /// Set the start source back through the owner in [`simple_commands`], for the reason `why`: a rise
 /// that was not lowered or a failed volume read (see [`VOLUME_NOT_SAFE`]), a volume above the limit
 /// or not known after the set back (see [`CAP_NOT_SAFE`]), or a set back that stopped early.
-/// `label` is the source that the driver showed at the start, `code` the saved start source.
-/// Nothing is asked if the source did not change, see [`saved_source_changed`]. Without `code` the
-/// owner is asked.
+/// `label` is the source that the driver showed at the start, `saved` the saved start source.
+/// Nothing is asked if the source did not change, see [`saved_source_changed`]. Without `saved`
+/// the owner is asked.
 async fn simple_source_back(
     ctx: &mut Ctx,
     label: &str,
-    code: Option<&str>,
+    saved: Option<&Source>,
     start: f64,
     why: &str,
 ) -> Result<SetBack, Fail> {
     let now_label = ctx.client.text(&ctx.mp(), "source");
-    if code.is_some_and(|code| !saved_source_changed(&now_label, label, main_source_is(ctx, code)))
+    if saved
+        .is_some_and(|saved| !saved_source_changed(&now_label, label, main_source_is(ctx, saved)))
     {
         return Ok(SetBack::note("the source did not change".to_owned()));
     }
@@ -6161,21 +6159,22 @@ async fn watched_compare(
 }
 
 /// A source may be selected: the receiver gives its name, the source names page gives its default
-/// name, the receiver reports it as in use, and neither its code nor any of its names contains a
-/// name of `--avoid-sources`, without case. Tuner sources only with a tuner. Without
-/// `--avoid-sources`, no source.
+/// name, the receiver reports it as in use, and neither its telnet name, its display name nor any
+/// of its other names contains a name of `--avoid-sources`, without case. Tuner sources only with
+/// a tuner. Without `--avoid-sources`, no source.
 ///
 /// A source without a default name is not on the names page, so the name of the device on its
 /// input is not known either. Without a name, the receiver may not have sent it yet.
 fn may_send_source(opt: &crate::Options, info: &SourceInfo, tuner: bool) -> bool {
-    if !tuner && TUNER_CODES.contains(&info.code.as_str()) {
+    if !tuner && TUNERS.contains(&info.source) {
         return false;
     }
     if info.in_use != Some(true) || info.name.is_none() || info.default_name.is_none() {
         return false;
     }
     [
-        Some(info.code.as_str()),
+        info.source.select_text(),
+        Some(info.source.display_name()),
         info.name.as_deref(),
         info.default_name.as_deref(),
         info.auto_name.as_deref(),
@@ -6190,8 +6189,8 @@ fn changes_source(name: &str, source_codes: &[(&str, &str)]) -> bool {
     name.starts_with("TUNER_") || source_codes.iter().any(|(n, _)| *n == name)
 }
 
-/// Telnet codes of the tuner sources.
-const TUNER_CODES: [&str; 2] = ["TUNER", "HDRADIO"];
+/// The tuner sources.
+const TUNERS: [Source; 2] = [Source::Tuner, Source::HdRadio];
 
 /// Which source and tuner commands the simple command check sends.
 struct SourcePlan {
@@ -6202,33 +6201,33 @@ struct SourcePlan {
     /// selected: a tuner command can select the tuner. [`skipped`] leaves out all tuner commands of
     /// the command table, so this matters only for a `TUNER_` command that it does not leave out.
     tuner_ok: bool,
-    /// Codes of the sources that may be selected.
-    allowed: Vec<String>,
+    /// The sources that may be selected.
+    allowed: Vec<Source>,
     /// Why no source command is sent, when `start_ok` is false.
     why: String,
 }
 
 impl SourcePlan {
-    /// The plan for the start source with telnet code `start`.
-    fn new(rule: &SourceRule<'_>, start: Option<&str>) -> Self {
-        let start_ok = start.is_some_and(|code| rule.code_ok(code));
-        let mut tuners = TUNER_CODES
-            .into_iter()
-            .filter(|code| rule.info(code).is_some())
+    /// The plan for the start source `start`.
+    fn new(rule: &SourceRule<'_>, start: Option<&Source>) -> Self {
+        let start_ok = start.is_some_and(|source| rule.source_ok(source));
+        let mut tuners = TUNERS
+            .iter()
+            .filter(|tuner| rule.info(tuner).is_some())
             .peekable();
-        let tuner_ok = start_ok && tuners.peek().is_some() && tuners.all(|c| rule.code_ok(c));
+        let tuner_ok = start_ok && tuners.peek().is_some() && tuners.all(|t| rule.source_ok(t));
         let allowed = rule
             .sources
             .iter()
             .filter(|s| may_send_source(rule.opt, s, rule.tuner))
-            .map(|s| s.code.clone())
+            .map(|s| s.source.clone())
             .collect();
         let why = if start_ok {
             String::new()
         } else {
             format!(
                 "the start source {} may not be selected",
-                start.unwrap_or("(unknown)")
+                start.map_or("(unknown)", Source::display_name)
             )
         };
         Self {
@@ -6249,16 +6248,19 @@ impl SourcePlan {
         }
     }
 
-    /// The source with this telnet code may be selected.
-    fn allows(&self, code: &str) -> bool {
-        self.allowed.iter().any(|a| a == code)
+    /// The source may be selected.
+    fn allows(&self, source: &Source) -> bool {
+        self.allowed.iter().any(|a| a.is_same(source))
     }
 
-    /// The simple command `name` may be sent. `codes` are the sources that it selects: empty if it
-    /// is not a source command.
+    /// The simple command `name` may be sent. `codes` are the telnet names of the sources that it
+    /// selects: empty if it is not a source command.
     fn command_ok(&self, name: &str, codes: &[&str]) -> bool {
         if !codes.is_empty() {
-            return self.start_ok && codes.iter().all(|c| self.allows(c));
+            return self.start_ok
+                && codes
+                    .iter()
+                    .all(|c| Source::from_name(c).is_some_and(|s| self.allows(&s)));
         }
         // Only for a `TUNER_` command that `skipped` does not leave out.
         self.tuner_ok || !name.starts_with("TUNER_")
@@ -6547,8 +6549,8 @@ struct HeosStart {
     source: String,
     /// The source list of the driver.
     list: Vec<String>,
-    /// The source from the second connection, as the library keeps it, see [`state_source`].
-    code: String,
+    /// The source from the second connection, see [`state_source`].
+    receiver_source: Source,
     /// The start volume from [`start_volume`]: the limit for the set back of the source, for a
     /// rise at the end (see [`heos_end`]) and for a rise while the owner prompt of the set back
     /// waits.
@@ -6639,29 +6641,27 @@ pub(crate) fn join_rises(first: Raised, second: Raised) -> Raised {
 /// `stop`, the owner is asked at once: the check selects no source.
 async fn heos_source_back(ctx: &mut Ctx, start: &HeosStart, stop: bool) -> Result<SetBack, Fail> {
     let label = ctx.client.text(&ctx.mp(), "source");
-    let code = main_source(ctx);
-    if !source_changed(&label, &start.source, code.as_deref(), &start.code) {
+    let now = main_source(ctx);
+    if !source_changed(&label, &start.source, now.as_ref(), &start.receiver_source) {
         return Ok(SetBack::note("the source did not change".to_owned()));
     }
     let owner = stop.then_some(VOLUME_NOT_SAFE);
     source_back(ctx, &start.source, &start.list, start.volume, owner).await
 }
 
-/// The main zone source from the second connection, as the library keeps it, see
-/// [`state_source`]. `None` without that connection or if it is not known. To compare it with a
-/// code, use [`main_source_is`].
-fn main_source(ctx: &Ctx) -> Option<String> {
+/// The main zone source from the second connection, see [`state_source`]. `None` without that
+/// connection or if it is not known. To compare it with a source, use [`main_source_is`].
+fn main_source(ctx: &Ctx) -> Option<Source> {
     ctx.oracle
         .as_ref()
         .and_then(|oracle| oracle.state().zone(Zone::Main).source.clone())
 }
 
 /// The driver shows the source `label` and not the start source `old`, or the second connection
-/// has the source `code` and not the start source `old_code`. Both are sources as the library
-/// keeps them (see [`state_source`]): a telnet code, or the display name of some network sources.
-/// The source of the second connection is compared only when it is known.
-fn source_changed(label: &str, old: &str, code: Option<&str>, old_code: &str) -> bool {
-    label != old || code.is_some_and(|c| c != old_code)
+/// has the source `now` and not the start source `old_source` (see [`Source::is_same`]). The
+/// source of the second connection is compared only when it is known.
+fn source_changed(label: &str, old: &str, now: Option<&Source>, old_source: &Source) -> bool {
+    label != old || now.is_some_and(|s| !s.is_same(old_source))
 }
 
 /// [`source_changed`] for a saved start source. `is_saved` says if the main source of the second
@@ -6670,13 +6670,12 @@ fn saved_source_changed(label: &str, old: &str, is_saved: Option<bool>) -> bool 
     label != old || is_saved == Some(false)
 }
 
-/// The main zone source of the second connection is the source `code`, a telnet code. The library
-/// also finds a source by its display name or by a name that the user gave it. `None` without that
-/// connection or if the source is not known.
-fn main_source_is(ctx: &Ctx, code: &str) -> Option<bool> {
+/// The main zone source of the second connection is `source`, see [`Source::is_same`]. `None`
+/// without that connection or if the source is not known.
+fn main_source_is(ctx: &Ctx, source: &Source) -> Option<bool> {
     let state = ctx.oracle.as_ref()?.state();
     state.zone(Zone::Main).source.as_ref()?;
-    Some(state.main_source_is(code))
+    Some(state.main_source_is(source))
 }
 
 /// The station of a HEOS item, `""` if it is blank or not known.
@@ -7071,8 +7070,8 @@ async fn wait_heos_play(
     }
 }
 
-/// The telnet code of the source that HEOS Music selects.
-const HEOS_SOURCE: &str = "NET";
+/// The source that HEOS Music selects.
+const HEOS_SOURCE: Source = Source::Net;
 
 /// The skip of [`start_heos`] and [`heos_start`]: HEOS does not play, for the reason `why`.
 fn heos_not_playing(why: impl std::fmt::Display) -> Fail {
@@ -7085,8 +7084,8 @@ const SOURCE_ANSWER_MS: u64 = 2000;
 /// The start values of [`start_heos`], read after [`ensure_on`]. `was_off` says if the receiver
 /// was off before it. The start volume comes from [`start_volume`]. Skips if the volume is above
 /// [`MAX_VOLUME`] or not known, if [`read_sources`] fails, if [`start_source_ok`] says that the
-/// start source cannot be set back, or if the second connection does not know the source code
-/// after [`ask_main_source`]: the switch to [`HEOS_SOURCE`] could then not be seen. Fails if the
+/// start source cannot be set back, or if the second connection does not know the source after
+/// [`ask_main_source`]: the switch to [`HEOS_SOURCE`] could then not be seen. Fails if the
 /// volume cannot be read or the query cannot be sent.
 async fn heos_start(
     ctx: &mut Ctx,
@@ -7103,8 +7102,8 @@ async fn heos_start(
     let source = ctx.client.text(&mp, "source");
     let list = strings(ctx.client.attr(&mp, "source_list").unwrap_or(&Value::Null));
     start_source_ok(&rule, &source, &list).map_err(heos_not_playing)?;
-    let code = match main_source(ctx) {
-        Some(code) => code,
+    let receiver_source = match main_source(ctx) {
+        Some(source) => source,
         None => ask_main_source(ctx).await?.ok_or_else(|| {
             heos_not_playing(
                 "the second connection does not know the source, so the switch to HEOS cannot be \
@@ -7116,7 +7115,7 @@ async fn heos_start(
         pid,
         source,
         list,
-        code,
+        receiver_source,
         volume,
         was_off,
         answered: false,
@@ -7127,7 +7126,7 @@ async fn heos_start(
 /// Ask the second connection once for the source of the main zone (a read-only query) and wait
 /// up to [`SOURCE_ANSWER_MS`] until [`main_source`] knows it. `None` without that connection or
 /// if the source is still not known.
-async fn ask_main_source(ctx: &mut Ctx) -> Result<Option<String>, Fail> {
+async fn ask_main_source(ctx: &mut Ctx) -> Result<Option<Source>, Fail> {
     let Some(oracle) = &ctx.oracle else {
         return Ok(None);
     };
@@ -7137,8 +7136,8 @@ async fn ask_main_source(ctx: &mut Ctx) -> Result<Option<String>, Fail> {
         .await?;
     let deadline = Instant::now() + Duration::from_millis(SOURCE_ANSWER_MS);
     loop {
-        if let Some(code) = main_source(ctx) {
-            return Ok(Some(code));
+        if let Some(source) = main_source(ctx) {
+            return Ok(Some(source));
         }
         if Instant::now() >= deadline {
             return Ok(None);
@@ -7407,15 +7406,20 @@ mod tests {
     }
 
     #[test]
-    fn source_change_uses_the_label_and_the_known_codes() {
-        assert!(!source_changed("TV", "TV", Some("TV"), "TV"));
-        assert!(source_changed("HEOS Music", "TV", Some("NET"), "TV"));
+    fn source_change_uses_the_label_and_the_known_sources() {
+        assert!(!source_changed("TV", "TV", Some(&src("TV")), &src("TV")));
+        assert!(source_changed(
+            "HEOS Music",
+            "TV",
+            Some(&src("NET")),
+            &src("TV")
+        ));
         assert!(
-            source_changed("TV", "TV", Some("NET"), "TV"),
+            source_changed("TV", "TV", Some(&src("NET")), &src("TV")),
             "the driver can show an old source"
         );
-        assert!(source_changed("HEOS Music", "TV", None, "TV"));
-        assert!(!source_changed("TV", "TV", None, "TV"));
+        assert!(source_changed("HEOS Music", "TV", None, &src("TV")));
+        assert!(!source_changed("TV", "TV", None, &src("TV")));
     }
 
     #[test]
@@ -7457,26 +7461,26 @@ mod tests {
         let mut renamed = source("BD", Some("OPPO"), None);
         renamed.default_name = Some("Blu-ray".to_owned());
         let unnamed = source("TV", None, None);
-        assert!(same_source(Some(("BD", Some(&bd))), "", "OPPO"));
-        assert!(same_source(Some(("BD", Some(&bd))), "", "OPPO (BD)"));
-        assert!(!same_source(Some(("BD", Some(&bd))), "", "OPPO (TV)"));
+        assert!(same_source(Some((&src("BD"), Some(&bd))), "", "OPPO"));
+        assert!(same_source(Some((&src("BD"), Some(&bd))), "", "OPPO (BD)"));
+        assert!(!same_source(Some((&src("BD"), Some(&bd))), "", "OPPO (TV)"));
         assert!(
-            same_source(Some(("BD", Some(&bd))), "Apple TV", "OPPO"),
+            same_source(Some((&src("BD"), Some(&bd))), "Apple TV", "OPPO"),
             "the receiver decides, the driver can be late"
         );
         assert!(
-            !same_source(Some(("BD", Some(&renamed))), "", "Blu-ray"),
+            !same_source(Some((&src("BD"), Some(&renamed))), "", "Blu-ray"),
             "the driver does not show the default name"
         );
-        assert!(same_source(Some(("TV", Some(&unnamed))), "", "TV"));
+        assert!(same_source(Some((&src("TV"), Some(&unnamed))), "", "TV"));
         assert!(
-            !same_source(Some(("BD", Some(&bd))), "", ""),
+            !same_source(Some((&src("BD"), Some(&bd))), "", ""),
             "no start source"
         );
         assert!(same_source(None, "OPPO", "OPPO"));
         assert!(!same_source(None, "", ""));
         assert!(!same_source(None, "Apple TV", "OPPO"));
-        assert!(!same_source(Some(("GAME", None)), "", "OPPO"));
+        assert!(!same_source(Some((&src("GAME"), None)), "", "OPPO"));
     }
 
     fn state(lines: &[&str]) -> denon_marantz::State {
@@ -7490,11 +7494,11 @@ mod tests {
     }
 
     #[test]
-    fn a_source_kept_by_its_display_name_gets_the_info_of_its_select_code() {
+    fn a_source_gets_the_info_of_its_list_entry() {
         let radio = state(&["SSFUNIRADIO My Radio", "SIIRADIO"]);
         let (source, info) = state_source(&radio).expect("source");
         let info = info.expect("info of IRADIO");
-        assert_eq!("IRADIO", info.code);
+        assert_eq!(Source::InternetRadio, info.source);
         assert!(same_source(Some((&source, Some(&info))), "", "My Radio"));
         assert!(same_source(
             Some((&source, Some(&info))),
@@ -7506,29 +7510,38 @@ mod tests {
             "",
             "Internet Radio"
         ));
+        // The second telnet name of internet radio has the same entry.
+        let irp = state(&["SSFUNIRADIO My Radio", "SIIRP"]);
+        let (source, info) = state_source(&irp).expect("source");
+        assert_eq!(Source::InternetRadioIrp, source);
+        assert_eq!(
+            Some(Source::InternetRadio),
+            info.map(|i| i.source),
+            "entry of IRP"
+        );
         // Not listed: the display name.
         let (source, info) = state_source(&state(&["SIIRADIO"])).expect("source");
         assert!(info.is_none());
         assert!(same_source(Some((&source, None)), "", "Internet Radio"));
         let (source, info) = state_source(&state(&["SSFUNBD Blu-ray", "SIBD"])).expect("source");
         assert_eq!(
-            ("BD", Some("BD")),
-            (source.as_str(), info.as_ref().map(|i| i.code.as_str()))
+            (Source::Bluray, Some(Source::Bluray)),
+            (source, info.map(|i| i.source))
         );
         assert!(state_source(&state(&["PWON"])).is_none());
     }
 
     #[test]
-    fn the_select_code_maps_only_a_source_that_is_not_listed() {
+    fn a_source_info_is_found_for_both_names_of_internet_radio() {
         let sources = [
             source("IRADIO", Some("My Radio"), None),
             source("BD", None, None),
         ];
-        assert_eq!("BD", select_code(&sources, "BD"));
-        assert_eq!("IRADIO", select_code(&sources, "Internet Radio"));
-        assert_eq!("IRADIO", select_code(&[], "Internet Radio"));
-        assert_eq!("NET", select_code(&[], "Online Music"));
-        assert_eq!("XYZ", select_code(&[], "XYZ"));
+        let found = |name: &str| source_info(&sources, &src(name)).map(|i| &i.source);
+        assert_eq!(Some(&Source::Bluray), found("BD"));
+        assert_eq!(Some(&Source::InternetRadio), found("IRP"));
+        assert_eq!(Some(&Source::InternetRadio), found("Internet Radio"));
+        assert_eq!(None, found("XYZ"));
     }
 
     #[test]
@@ -7592,18 +7605,19 @@ mod tests {
             now_ok(&rule, None, ""),
             Err("the source (unknown) may not be changed".to_owned())
         );
-        // The code decides: the driver can show an old source.
-        assert_eq!(now_ok(&rule, Some("MPLAY"), "OPPO"), Ok(()));
+        // The source of the second connection decides: the driver can show an old source.
+        assert_eq!(now_ok(&rule, Some(&src("MPLAY")), "OPPO"), Ok(()));
         assert_eq!(
-            now_ok(&rule, Some("BD"), "Apple TV"),
+            now_ok(&rule, Some(&src("BD")), "Apple TV"),
             Err("the source BD may not be changed".to_owned())
         );
-        // Two sources with the same name: only the code can tell them apart.
+        // Two sources with the same name: only the source of the second connection can tell them
+        // apart.
         assert!(now_ok(&rule, None, "Same").is_err());
-        assert_eq!(now_ok(&rule, Some("GAME"), "Same"), Ok(()));
-        // A code that the receiver does not list.
+        assert_eq!(now_ok(&rule, Some(&src("GAME")), "Same"), Ok(()));
+        // A source that the receiver does not list.
         assert_eq!(
-            now_ok(&rule, Some("NET"), "HEOS Music"),
+            now_ok(&rule, Some(&src("NET")), "HEOS Music"),
             Err("the source NET may not be changed".to_owned())
         );
     }
@@ -8167,12 +8181,17 @@ mod tests {
         names.iter().map(|n| (*n).to_owned()).collect()
     }
 
-    fn source(code: &str, name: Option<&str>, auto_name: Option<&str>) -> SourceInfo {
+    /// The source with the name `name`.
+    fn src(name: &str) -> Source {
+        Source::from_name(name).expect("source")
+    }
+
+    fn source(telnet_name: &str, name: Option<&str>, auto_name: Option<&str>) -> SourceInfo {
         SourceInfo {
-            code: code.to_owned(),
+            source: src(telnet_name),
             name: name.map(str::to_owned),
             in_use: Some(true),
-            default_name: Some(code.to_owned()),
+            default_name: Some(telnet_name.to_owned()),
             auto_name: auto_name.map(str::to_owned),
             hdmi_input: None,
             digital_input: None,
@@ -8269,7 +8288,13 @@ mod tests {
         assert!(!may_send_source(&opt, &default, false), "default name");
         assert!(
             !may_send_source(&options(&["bd"]), &auto, false),
-            "telnet code"
+            "telnet name"
+        );
+        let radio = source("IRADIO", Some("Radio"), None);
+        assert!(may_send_source(&opt, &radio, false));
+        assert!(
+            !may_send_source(&options(&["Internet Radio"]), &radio, false),
+            "display name"
         );
         let no_name = source("CD", None, None);
         assert!(!may_send_source(&opt, &no_name, false), "name not known");
@@ -8291,10 +8316,10 @@ mod tests {
             ..source("CD", Some("CD"), None)
         };
         assert!(!may_send_source(&opt, &unknown, false), "in use not known");
-        for code in TUNER_CODES {
-            let tuner = source(code, Some("Radio"), None);
-            assert!(!may_send_source(&opt, &tuner, false), "{code}");
-            assert!(may_send_source(&opt, &tuner, true), "{code}");
+        for name in ["TUNER", "HDRADIO"] {
+            let tuner = source(name, Some("Radio"), None);
+            assert!(!may_send_source(&opt, &tuner, false), "{name}");
+            assert!(may_send_source(&opt, &tuner, true), "{name}");
         }
     }
 
@@ -8738,10 +8763,10 @@ mod tests {
             other_source(&rule, "Apple TV", &two).is_err(),
             "only one source"
         );
-        // The code counts too: `BD` avoids the source shown as `OPPO`.
-        let by_code = options(&["bd", "tv audio"]);
+        // The telnet name counts too: `BD` avoids the source shown as `OPPO`.
+        let by_telnet_name = options(&["bd", "tv audio"]);
         let rule = SourceRule {
-            opt: &by_code,
+            opt: &by_telnet_name,
             ..rule
         };
         let shown = list(&["OPPO", "Apple TV", "TV Audio"]);
@@ -8808,32 +8833,35 @@ mod tests {
             sources: &sources,
             tuner: true,
         };
-        let plan = SourcePlan::new(&rule, Some("MPLAY"));
+        let plan = SourcePlan::new(&rule, Some(&src("MPLAY")));
         assert!(plan.command_ok("INPUT_TV", &["TV"]));
         assert!(!plan.command_ok("INPUT_BD", &["BD"]), "avoided");
         assert!(!plan.command_ok("INPUT_CD", &["CD"]), "not a source");
         assert!(
             !plan.command_ok("INPUT_X", &["TV", "BD"]),
-            "one code avoided"
+            "one source avoided"
         );
         assert!(plan.command_ok("TUNER_BAND_FM", &[]));
         assert!(plan.command_ok("SLEEP_OFF", &[]));
 
-        let avoided_start = SourcePlan::new(&rule, Some("BD"));
+        let avoided_start = SourcePlan::new(&rule, Some(&src("BD")));
         assert!(!avoided_start.start_ok);
         assert!(avoided_start.why.contains("BD"), "{}", avoided_start.why);
         assert!(!avoided_start.command_ok("INPUT_TV", &["TV"]));
         assert!(!avoided_start.command_ok("TUNER_BAND_FM", &[]));
         assert!(avoided_start.command_ok("SLEEP_OFF", &[]));
         assert!(!SourcePlan::new(&rule, None).start_ok, "unknown start");
-        assert!(!SourcePlan::new(&rule, Some("CD")).start_ok, "not known");
+        assert!(
+            !SourcePlan::new(&rule, Some(&src("CD"))).start_ok,
+            "not known"
+        );
 
         let radio = options(&["oppo", "radio"]);
         let rule = SourceRule {
             opt: &radio,
             ..rule
         };
-        let plan = SourcePlan::new(&rule, Some("MPLAY"));
+        let plan = SourcePlan::new(&rule, Some(&src("MPLAY")));
         assert!(plan.start_ok);
         assert!(!plan.command_ok("TUNER_BAND_FM", &[]), "tuner avoided");
         let no_tuner = &sources[..3];
@@ -8842,7 +8870,7 @@ mod tests {
             sources: no_tuner,
             tuner: false,
         };
-        let plan = SourcePlan::new(&rule, Some("MPLAY"));
+        let plan = SourcePlan::new(&rule, Some(&src("MPLAY")));
         assert!(!plan.command_ok("TUNER_BAND_FM", &[]), "no tuner source");
 
         let none = SourcePlan::none("no --avoid-sources".to_owned());

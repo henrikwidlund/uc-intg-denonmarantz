@@ -15,6 +15,7 @@ use super::{
     start_source_ok, start_volume, strings,
 };
 use crate::{Check, Ctx, Fail};
+use denon_marantz::Source;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
@@ -78,10 +79,10 @@ pub async fn media_info(ctx: &mut Ctx) -> Check {
 /// pass the rule, because the check selects it by its name.
 fn tuner_source(rule: &SourceRule<'_>, old: &str, list: &[String]) -> Result<String, String> {
     start_source_ok(rule, old, list)?;
-    let Some(info) = rule.info("TUNER") else {
+    let Some(info) = rule.info(&Source::Tuner) else {
         return Err("the receiver has no TUNER source".to_owned());
     };
-    if !rule.code_ok("TUNER") {
+    if !rule.source_ok(&Source::Tuner) {
         return Err("the TUNER source may not be selected: it is in --avoid-sources, no --avoid-sources is given, it is not in use or has no name, or the driver shows no tuner".to_owned());
     }
     list.iter()
@@ -444,7 +445,7 @@ fn not_answered(answer: Answer) -> &'static str {
 
 /// The second connection says that the main zone plays the `BT` source.
 fn receiver_on_bt(ctx: &Ctx) -> bool {
-    main_source_is(ctx, "BT") == Some(true)
+    main_source_is(ctx, &Source::Bluetooth) == Some(true)
 }
 
 /// Wait for the Bluetooth source, show the media info to the owner and ask if it is right. When
@@ -533,12 +534,12 @@ async fn wait_bluetooth(
     let deadline = Instant::now() + Duration::from_secs(MEDIA_SECS);
     loop {
         let label = ctx.client.text(&mp, "source");
-        let bt_code = receiver_on_bt(ctx);
-        if is_bluetooth(&label, bt_code && (label != old || start_bt)) {
+        let on_bt = receiver_on_bt(ctx);
+        if is_bluetooth(&label, on_bt && (label != old || start_bt)) {
             return Ok(Ok(()));
         }
         if Instant::now() >= deadline {
-            if bt_code {
+            if on_bt {
                 let msg = format!(
                     "the receiver is on BT, the driver shows {label:?} after {MEDIA_SECS} s"
                 );
@@ -559,10 +560,10 @@ async fn wait_bluetooth(
     }
 }
 
-/// The source is Bluetooth: the second connection says `BT` (`bt_code`), or the driver shows a
+/// The source is Bluetooth: the second connection says `BT` (`on_bt`), or the driver shows a
 /// Bluetooth name.
-fn is_bluetooth(label: &str, bt_code: bool) -> bool {
-    bt_code
+fn is_bluetooth(label: &str, on_bt: bool) -> bool {
+    on_bt
         || label.eq_ignore_ascii_case("BT")
         || label.ends_with(" (BT)")
         || label
@@ -597,12 +598,12 @@ mod tests {
     use crate::tests::options;
     use denon_marantz::proto::SourceInfo;
 
-    fn source(code: &str, name: &str) -> SourceInfo {
+    fn source(telnet_name: &str, name: &str) -> SourceInfo {
         SourceInfo {
-            code: code.to_owned(),
+            source: Source::from_name(telnet_name).expect("source"),
             name: Some(name.to_owned()),
             in_use: Some(true),
-            default_name: Some(code.to_owned()),
+            default_name: Some(telnet_name.to_owned()),
             auto_name: None,
             hdmi_input: None,
             digital_input: None,
@@ -726,7 +727,7 @@ mod tests {
     }
 
     #[test]
-    fn bluetooth_is_found_by_code_or_name() {
+    fn bluetooth_is_found_by_source_or_name() {
         assert!(is_bluetooth("Phone", true));
         assert!(is_bluetooth("Bluetooth", false));
         assert!(is_bluetooth("My bluetooth speaker", false));

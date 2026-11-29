@@ -36,8 +36,8 @@ const STABLE_CONNECTION: Duration = Duration::from_secs(60);
 const EMIT_DELAY: Duration = Duration::from_millis(50);
 /// The wait after the last answer with a name before the names are saved.
 const NAMES_SAVE_DELAY: Duration = Duration::from_secs(1);
-/// A new speaker preset or Dirac filter changes values that the receiver does not send again.
-/// They are read after the burst of events is over.
+/// Some changes make the receiver change values that it does not send, see
+/// [`Setting::quiet_changes`]. They are read after the burst of events is over.
 pub(super) const RELOAD_DELAY: Duration = Duration::from_millis(1500);
 /// Reads over HTTP that fail in a row, while telnet is down, before the receiver is searched
 /// again.
@@ -334,10 +334,10 @@ pub struct DenonActor {
     /// The options of the network favorite and tuner preset selects must be built at the next
     /// emit. Without it, these selects give only their current option: they have up to 56 options.
     dirty_labels: bool,
-    /// A read of the values that depend on the speaker preset and the filter is planned.
+    /// A read of the values in `reload_queries` is planned.
     reload_due: bool,
-    /// The reasons to read values again, as bits of `RELOAD_QUERIES`.
-    reload_parts: u8,
+    /// The values to read again, without duplicates.
+    reload_queries: Vec<Query>,
     /// Network audio was paused with the pause command. See `View::paused`.
     paused: bool,
     /// Time before a page or a telnet query that failed is tried again.
@@ -423,7 +423,7 @@ impl DenonActor {
             dirty_part: 0,
             dirty_labels: true,
             reload_due: false,
-            reload_parts: 0,
+            reload_queries: Vec::new(),
             paused: false,
             page_retry_delay: discovery::PAGE_RETRY_DELAY,
             poll_interval: HTTP_POLL_INTERVAL,
@@ -542,29 +542,35 @@ impl DenonActor {
         !self.cfg.use_telnet || !self.telnet_up
     }
 
-    /// Read single values again, after a change that makes the receiver change other values
-    /// without sending them: the Audyssey values after a Dirac filter or a preset, the Dirac
-    /// slots after a preset (they belong to the preset) and the digital codec after a new source.
-    fn schedule_reload(&mut self, ctx: &mut Context<Self>, parts: u8) {
-        self.reload_parts |= parts;
-        if self.reload_due || !self.telnet_up {
+    /// Read the values `queries` again, after a change that makes the receiver change them
+    /// without sending them, see [`Setting::quiet_changes`]. Nothing is read while telnet is down:
+    /// after a reconnect the values are read again.
+    fn schedule_reload(&mut self, ctx: &mut Context<Self>, queries: &[Query]) {
+        if !self.telnet_up {
+            return;
+        }
+        for &query in queries {
+            if !self.reload_queries.contains(&query) {
+                self.reload_queries.push(query);
+            }
+        }
+        if self.reload_due {
             return;
         }
         self.reload_due = true;
         ctx.run_later(RELOAD_DELAY, |act, _| {
             act.reload_due = false;
-            let parts = std::mem::take(&mut act.reload_parts);
             let Some(avr) = act.avr.clone().filter(|_| act.telnet_up) else {
+                act.reload_queries.clear();
                 return;
             };
+            let asks: Vec<Ask<'static>> = act
+                .reload_queries
+                .drain(..)
+                .filter(|&query| avr.info().offers(query))
+                .map(Ask::from)
+                .collect();
             actix::spawn(async move {
-                let asks: Vec<Ask<'_>> = RELOAD_QUERIES
-                    .iter()
-                    .filter(|(bit, _)| parts & bit != 0)
-                    .flat_map(|(_, queries)| queries.iter().copied())
-                    .filter(|&query| avr.info().offers(query))
-                    .map(Ask::from)
-                    .collect();
                 if let Err(e) = avr.telnet_ask(&asks).await {
                     debug!("values not read: {e}");
                 }
@@ -1906,65 +1912,6 @@ const fn ends_pause(setting: Setting, zone: Option<denon_marantz::Zone>, playing
     }
 }
 
-const RELOAD_PRESET: u8 = 1;
-const RELOAD_FILTER: u8 = 2;
-const RELOAD_DYNAMIC_EQ: u8 = 4;
-const RELOAD_MULTI_EQ: u8 = 8;
-const RELOAD_SOURCE: u8 = 16;
-/// The values that the Dirac filter blocks or changes: tone and Audyssey.
-const FILTER_VALUES: [Query; 7] = [
-    Query::ToneControl,
-    Query::Bass,
-    Query::Treble,
-    Query::MultEq,
-    Query::DynamicEq,
-    Query::ReferenceLevel,
-    Query::DynamicVolume,
-];
-/// The values that a reload reads for each reason. The Dirac slots belong to the speaker preset.
-const RELOAD_QUERIES: [(u8, &[Query]); 5] = [
-    (
-        RELOAD_PRESET,
-        &[
-            Query::DiracSlots,
-            Query::DiracFilter,
-            Query::ToneControl,
-            Query::Bass,
-            Query::Treble,
-            Query::MultEq,
-            Query::DynamicEq,
-            Query::ReferenceLevel,
-            Query::DynamicVolume,
-        ],
-    ),
-    (RELOAD_FILTER, &FILTER_VALUES),
-    // The reference level offset needs Dynamic EQ.
-    (RELOAD_DYNAMIC_EQ, &[Query::ReferenceLevel]),
-    (
-        RELOAD_MULTI_EQ,
-        &[
-            Query::DynamicEq,
-            Query::ReferenceLevel,
-            Query::DynamicVolume,
-        ],
-    ),
-    // The digital codec depends on the source.
-    (RELOAD_SOURCE, &[Query::DigitalCodec]),
-];
-
-/// A setting whose change makes the receiver change other values without sending them. Returns
-/// the reasons to read values again. Only a main-zone source changes the digital codec.
-const fn reload_after(setting: Setting, zone: Option<denon_marantz::Zone>) -> Option<u8> {
-    match setting {
-        Setting::SpeakerPreset => Some(RELOAD_PRESET),
-        Setting::DiracFilter => Some(RELOAD_FILTER),
-        Setting::DynamicEq => Some(RELOAD_DYNAMIC_EQ),
-        Setting::MultiEq => Some(RELOAD_MULTI_EQ),
-        Setting::Source if is_main(zone) => Some(RELOAD_SOURCE),
-        _ => None,
-    }
-}
-
 impl Handler<Changed> for DenonActor {
     type Result = ();
 
@@ -1973,8 +1920,9 @@ impl Handler<Changed> for DenonActor {
             return;
         }
         if let Some(change) = msg.1 {
-            if let Some(parts) = reload_after(change.setting, change.zone) {
-                self.schedule_reload(ctx, parts);
+            let quiet = change.setting.quiet_changes(change.zone);
+            if !quiet.is_empty() {
+                self.schedule_reload(ctx, quiet);
             }
             self.clear_pause(change);
             // The kept sound mode can be missing from a new list.
@@ -3092,47 +3040,49 @@ mod tests {
 
     #[test]
     fn a_new_preset_reads_the_dirac_slots_too() {
-        assert_eq!(
-            Some(RELOAD_PRESET),
-            reload_after(Setting::SpeakerPreset, None)
-        );
-        let (_, queries) = RELOAD_QUERIES[0];
+        let queries = Setting::SpeakerPreset.quiet_changes(None);
         assert!(queries.contains(&Query::DiracSlots));
         assert!(queries.contains(&Query::DiracFilter));
     }
 
     #[test]
-    fn a_filter_change_does_not_read_the_filter() {
+    fn a_filter_change_reads_tone_and_audyssey_but_not_the_filter() {
         assert_eq!(
-            Some(RELOAD_FILTER),
-            reload_after(Setting::DiracFilter, None)
+            Setting::DiracFilter.quiet_changes(None),
+            [
+                Query::ToneControl,
+                Query::Bass,
+                Query::Treble,
+                Query::MultEq,
+                Query::DynamicEq,
+                Query::ReferenceLevel,
+                Query::DynamicVolume,
+            ]
         );
-        assert!(!FILTER_VALUES.contains(&Query::DiracFilter));
     }
 
     #[test]
     fn an_audyssey_change_reads_the_values_that_depend_on_it() {
         assert_eq!(
-            Some(RELOAD_DYNAMIC_EQ),
-            reload_after(Setting::DynamicEq, None)
+            Setting::DynamicEq.quiet_changes(None),
+            [Query::ReferenceLevel]
         );
-        assert_eq!(Some(RELOAD_MULTI_EQ), reload_after(Setting::MultiEq, None));
+        assert_eq!(
+            Setting::MultiEq.quiet_changes(None),
+            [
+                Query::DynamicEq,
+                Query::ReferenceLevel,
+                Query::DynamicVolume,
+            ]
+        );
     }
 
     #[test]
     fn a_new_main_zone_source_reads_the_digital_codec() {
         let main = Some(denon_marantz::Zone::Main);
-        assert_eq!(Some(RELOAD_SOURCE), reload_after(Setting::Source, main));
+        assert_eq!(Setting::Source.quiet_changes(main), [Query::DigitalCodec]);
         for zone in [denon_marantz::Zone::Zone2, denon_marantz::Zone::Zone3] {
-            assert_eq!(None, reload_after(Setting::Source, Some(zone)));
-        }
-    }
-
-    #[test]
-    fn every_reason_has_queries() {
-        for (bit, queries) in RELOAD_QUERIES {
-            assert_eq!(1, bit.count_ones());
-            assert_ne!(0, queries.len());
+            assert_eq!(Setting::Source.quiet_changes(Some(zone)), []);
         }
     }
 
@@ -3163,7 +3113,7 @@ mod tests {
     #[test]
     fn other_settings_are_not_read_again() {
         for setting in [Setting::Volume, Setting::Dimmer, Setting::NowPlaying] {
-            assert_eq!(None, reload_after(setting, None), "{setting:?}");
+            assert_eq!(setting.quiet_changes(None), [], "{setting:?}");
         }
     }
 }

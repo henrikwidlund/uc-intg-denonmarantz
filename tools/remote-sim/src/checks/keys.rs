@@ -9,16 +9,15 @@ use super::{
     HEOS_SOURCE, HeosStart, add_back_note, ensure_on, heos_end, heos_now, heos_played_watched,
     heos_playing, heos_title, join_errors, main_source, main_source_is, start_heos, too_loud,
 };
-use crate::oracle::Oracle;
+use crate::oracle::{self, Oracle};
 use crate::{Check, Ctx, Fail};
 use denon_marantz::proto::TunerFrequency;
-use denon_marantz::{Ask, Command, Query, Zone};
+use denon_marantz::{Ask, Command, Query, Source, Zone};
 use denon_marantz_heos::{
     MediaType, NowPlaying, PlayState, PlayerId, PlayerState, QueueId, RepeatMode,
 };
 use serde_json::json;
 use std::time::{Duration, Instant};
-use tokio::sync::broadcast::error::RecvError;
 
 /// The keys that are sent while the setup menu is open, in this order. The menu opens at its top
 /// level, where each item opens a list and no item is a setting. Down and up only move between
@@ -36,8 +35,8 @@ const MENU_KEYS: [&str; 5] = [
 /// Time for the receiver to show the result of a key, in milliseconds.
 const KEY_GAP_MS: u64 = 500;
 
-/// Longest wait for the answer to the menu query. The receiver answers late while other queries
-/// of the connection wait before them, for example after a power on.
+/// Longest wait for the answer to the menu query, see [`oracle::ask_wait`]. The receiver answers
+/// late while other queries of the connection wait before them, for example after a power on.
 const MENU_ANSWER: Duration = Duration::from_secs(10);
 
 /// Next is sent only if the start track has at least this many seconds left, and previous only if
@@ -107,27 +106,11 @@ fn menu_oracle(ctx: &Ctx) -> Result<&Oracle, Fail> {
     }
 }
 
-/// A menu line of the receiver: `MNMEN ON` or `MNMEN OFF`.
-fn is_menu_line(code: &str, parameter: &str) -> bool {
-    code == "MN" && parameter.starts_with("MEN")
-}
-
 /// Ask the receiver on the second connection if the setup menu is open, and wait for the answer.
-/// A query clears the filter of repeated events in the library, so the answer always comes as an
-/// event.
 async fn menu_open(oracle: &Oracle) -> Result<bool, Fail> {
-    let avr = oracle.avr();
-    let mut events = avr.telnet_events();
-    avr.telnet_ask(&[Ask::Query(Query::Menu)]).await?;
-    let end = tokio::time::Instant::now() + MENU_ANSWER;
-    loop {
-        match tokio::time::timeout_at(end, events.recv()).await {
-            Ok(Ok(event)) if is_menu_line(event.event.code(), &event.parameter) => break,
-            Ok(Ok(_) | Err(RecvError::Lagged(_))) => {}
-            Ok(Err(RecvError::Closed)) | Err(_) => {
-                return Err(Fail::new("the receiver did not answer the menu query"));
-            }
-        }
+    let asked = oracle::ask_wait(oracle.avr(), &[Ask::Query(Query::Menu)], MENU_ANSWER).await?;
+    if !asked.unanswered.is_empty() {
+        return Err(Fail::new("the receiver did not answer the menu query"));
     }
     oracle
         .state()
@@ -288,8 +271,10 @@ async fn channel_part(ctx: &mut Ctx) -> Check {
         ));
     };
     let (preset, frequency) = tuner_now(oracle);
-    let is_tuner = main_source_is(ctx, "TUNER");
-    if let Some(why) = channel_skip(ctx.tuner, main_source(ctx).as_deref(), is_tuner, preset) {
+    let is_tuner = main_source_is(ctx, &Source::Tuner);
+    let source = main_source(ctx);
+    let source = source.as_ref().map(Source::display_name);
+    if let Some(why) = channel_skip(ctx.tuner, source, is_tuner, preset) {
         return Err(Fail::skip(why));
     }
     if let Some(why) = too_loud(ctx).await? {
@@ -729,13 +714,15 @@ async fn wait_heos_source(ctx: &mut Ctx, started: bool) -> Result<(), Fail> {
     let wait = if started { CHANGE_SECS } else { 0 };
     let deadline = Instant::now() + Duration::from_secs(wait);
     loop {
-        if main_source_is(ctx, HEOS_SOURCE) == Some(true) {
+        if main_source_is(ctx, &HEOS_SOURCE) == Some(true) {
             return Ok(());
         }
         if Instant::now() >= deadline {
             return Err(Fail::skip(format!(
                 "the source is {}, not {HEOS_SOURCE}",
-                main_source(ctx).as_deref().unwrap_or("not known")
+                main_source(ctx)
+                    .as_ref()
+                    .map_or("not known", Source::display_name)
             )));
         }
         ctx.client.listen_ms(200).await?;
@@ -909,14 +896,6 @@ mod tests {
         assert_eq!(MENU_KEYS.last(), Some(&"cursor_right"));
         assert!(!MENU_KEYS.contains(&"cursor_left"));
         assert_eq!(pos("back"), pos("cursor_enter") + 1);
-    }
-
-    #[test]
-    fn menu_line() {
-        assert!(is_menu_line("MN", "MEN ON"));
-        assert!(is_menu_line("MN", "MEN OFF"));
-        assert!(!is_menu_line("MN", "ZST ON"));
-        assert!(!is_menu_line("MV", "MEN ON"));
     }
 
     #[test]

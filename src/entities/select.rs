@@ -9,14 +9,13 @@ use crate::entities::{SelectKind, View, availability, is_off};
 use crate::errors::ServiceError;
 use denon_marantz::proto::NetworkAudioCommand;
 use denon_marantz::proto::SourceInfo;
-use denon_marantz::proto::source::{display_to_select_code, telnet_to_display_source};
 use denon_marantz::proto::{
     BluetoothOutputMode, DigitalCodec, DimmerMode, DiracFilter, DiracSlot, DynamicVolume, EcoMode,
     HdmiOutput, MultiEq, PictureMode, ReferenceLevelOffset, SoundModeGroup, SpeakerPreset,
     TunerBand,
 };
 use denon_marantz::{
-    Avr, Command, MAX_QUICK_SELECT, MAX_TUNER_PRESET, Query, SoundModeEntry, SpecFeature,
+    Avr, Command, MAX_QUICK_SELECT, MAX_TUNER_PRESET, Query, SoundModeEntry, Source, SpecFeature,
     SpecGeneration, State, Zone,
 };
 use serde_json::{Map, Value};
@@ -247,14 +246,7 @@ pub fn choices(v: &View<'_>, kind: SelectKind) -> Choices {
             }
         }
         SelectKind::InputSource => {
-            let current = zone.source.as_deref().map(|source| {
-                let code = if device.sources.get(source).is_some() {
-                    source
-                } else {
-                    display_to_select_code(source).unwrap_or(source)
-                };
-                source_label(v, code)
-            });
+            let current = zone.source.as_ref().map(|source| source_label(v, source));
             Choices {
                 options: source_options(v)
                     .map(|(_, label)| label.into_owned())
@@ -479,10 +471,11 @@ fn dirac_slot(slots: &[DiracSlot; 3], filter: DiracFilter) -> Option<&DiracSlot>
     slots.get(usize::from(filter.slot_number()?) - 1)
 }
 
-/// Sources to show: the telnet code and the shown name. A name that two shown sources share gets
-/// the code, for example `TV (SAT/CBL)`, so that each source can be selected.
-pub fn source_options<'a>(v: &'a View<'_>) -> impl Iterator<Item = (&'a str, Cow<'a, str>)> {
-    shown_sources(v).map(move |s| (s.code.as_str(), shown_source_label(v, s)))
+/// Sources to show: the source and the shown name. A name that two shown sources share gets the
+/// telnet name, else the display name, for example `TV (SAT/CBL)`, so that each source can be
+/// selected.
+pub fn source_options<'a>(v: &'a View<'_>) -> impl Iterator<Item = (&'a Source, Cow<'a, str>)> {
+    shown_sources(v).map(move |s| (&s.source, shown_source_label(v, s)))
 }
 
 fn shown_sources<'a>(v: &'a View<'_>) -> impl Iterator<Item = &'a SourceInfo> {
@@ -494,22 +487,26 @@ fn shown_sources<'a>(v: &'a View<'_>) -> impl Iterator<Item = &'a SourceInfo> {
         .filter(|s| v.cfg.show_all_inputs || s.in_use != Some(false))
 }
 
-/// The name of a source, with the code if a shown source with another code has the same name.
-/// The source itself can be hidden: it is the current one.
+/// The name of a source, with its telnet name, else the display name, if another shown source has
+/// the same name. The source itself can be hidden: it is the current one.
 fn shown_source_label<'a>(v: &View<'_>, s: &'a SourceInfo) -> Cow<'a, str> {
     let name = s.shown_name();
-    let shared = shown_sources(v).any(|o| o.code != s.code && o.shown_name() == name);
+    let shared = shown_sources(v).any(|o| o.source != s.source && o.shown_name() == name);
     if shared {
-        Cow::Owned(format!("{name} ({})", s.code))
+        let text = s
+            .source
+            .select_text()
+            .unwrap_or_else(|| s.source.display_name());
+        Cow::Owned(format!("{name} ({text})"))
     } else {
         Cow::Borrowed(name)
     }
 }
 
-/// Shown name of a source code.
-pub fn source_label(v: &View<'_>, code: &str) -> String {
-    v.state.device().sources.get(code).map_or_else(
-        || telnet_to_display_source(code).to_owned(),
+/// Shown name of a source.
+pub fn source_label(v: &View<'_>, source: &Source) -> String {
+    v.state.device().sources.get(source).map_or_else(
+        || source.display_name().to_owned(),
         |s| shown_source_label(v, s).into_owned(),
     )
 }
@@ -557,10 +554,10 @@ pub async fn select_option(
             }
         }
         SelectKind::InputSource => {
-            let (code, _) = source_options(v)
+            let (source, _) = source_options(v)
                 .find(|(_, label)| label == option)
                 .ok_or_else(invalid)?;
-            avr.zone(Zone::Main)?.select_source(code).await?;
+            avr.zone(Zone::Main)?.select_source(source).await?;
         }
         SelectKind::DiracFilter => {
             // The shown name, or the name of the Python integration (`Slot 2`).

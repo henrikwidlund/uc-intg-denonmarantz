@@ -480,7 +480,7 @@ fn the_sources_use_the_names_of_the_receiver() {
 }
 
 #[test]
-fn sources_with_the_same_name_get_their_code() {
+fn sources_with_the_same_name_get_their_telnet_name() {
     let cfg = cfg();
     let state = state(&[
         "PWON",
@@ -503,7 +503,7 @@ fn sources_with_the_same_name_get_their_code() {
 }
 
 #[test]
-fn a_hidden_current_source_with_a_shown_name_gets_its_code() {
+fn a_hidden_current_source_with_a_shown_name_gets_its_telnet_name() {
     let cfg = cfg();
     let state = state(&[
         "PWON",
@@ -519,6 +519,83 @@ fn a_hidden_current_source_with_a_shown_name_gets_its_code() {
     assert!(options.contains(&json!("TV")), "{options:?}");
     assert!(!options.contains(&json!("TV (SAT/CBL)")), "{options:?}");
     assert_eq!(json!("TV (SAT/CBL)"), input["current_option"]);
+}
+
+#[test]
+fn a_source_without_a_name_shows_its_display_name() {
+    let cfg = cfg();
+    // Listed, but the receiver gave no name.
+    let listed = state(&["PWON", "SSFUNGAME Console", "SSSODIRADIO USE", "SIIRADIO"]);
+    let v = view(&listed, &cfg);
+    let input = select(&v, SelectKind::InputSource);
+    let options = input["options"].as_array().expect("options");
+    assert!(options.contains(&json!("Internet Radio")), "{options:?}");
+    assert_eq!(json!("Internet Radio"), input["current_option"]);
+    assert_eq!(
+        json!("Internet Radio"),
+        sensor(&v, SensorKind::InputSource)["value"]
+    );
+    // Not listed.
+    let unlisted = state(&["PWON", "SSFUNGAME Console", "SIIRADIO"]);
+    let v = view(&unlisted, &cfg);
+    assert_eq!(
+        json!("Internet Radio"),
+        select(&v, SelectKind::InputSource)["current_option"]
+    );
+    assert_eq!(
+        json!("Internet Radio"),
+        sensor(&v, SensorKind::InputSource)["value"]
+    );
+}
+
+#[test]
+fn both_telnet_names_of_internet_radio_show_its_name() {
+    let cfg = cfg();
+    let state = state(&["PWON", "SSFUNIRADIO My Radio", "SIIRP"]);
+    let v = view(&state, &cfg);
+    let input = select(&v, SelectKind::InputSource);
+    let options = input["options"].as_array().expect("options");
+    assert!(options.contains(&json!("My Radio")), "{options:?}");
+    assert_eq!(json!("My Radio"), input["current_option"]);
+    assert_eq!(
+        json!("My Radio"),
+        sensor(&v, SensorKind::InputSource)["value"]
+    );
+}
+
+#[test]
+fn an_unknown_source_with_a_shared_name_gets_its_text() {
+    let cfg = cfg();
+    let state = state(&["PWON", "SIKITCHEN", "SSFUNGAME TV", "SSFUNKITCHEN TV"]);
+    let v = view(&state, &cfg);
+    let input = select(&v, SelectKind::InputSource);
+    let options = input["options"].as_array().expect("options");
+    assert!(options.contains(&json!("TV (GAME)")), "{options:?}");
+    assert!(options.contains(&json!("TV (KITCHEN)")), "{options:?}");
+    assert_eq!(json!("TV (KITCHEN)"), input["current_option"]);
+    assert_eq!(
+        json!("TV (KITCHEN)"),
+        sensor(&v, SensorKind::InputSource)["value"]
+    );
+}
+
+#[test]
+fn the_sampling_rate_is_empty_while_it_is_unknown() {
+    let cfg = cfg();
+    let rate = |lines: &[&str]| {
+        let state = state(lines);
+        sensor(&view(&state, &cfg), SensorKind::AudioSamplingRate)["value"].clone()
+    };
+    assert_eq!(json!("--"), rate(&["PWON"]));
+    assert_eq!(json!("44.1"), rate(&["PWON", "SSINFAISFSV 441"]));
+    assert_eq!(json!("48"), rate(&["PWON", "SSINFAISFSV 48K"]));
+    for unknown in ["SSINFAISFSV NON", "SSINFAISFSV 4X", "SSINFAISFSV 0"] {
+        assert_eq!(
+            json!("--"),
+            rate(&["PWON", "SSINFAISFSV 441", unknown]),
+            "{unknown}"
+        );
+    }
 }
 
 #[test]

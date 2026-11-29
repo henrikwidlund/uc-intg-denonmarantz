@@ -5,18 +5,20 @@
 //! [`mark_source`]), and sets them back. The saved lines are also written to a file. If a run stops
 //! before the settings are set back, the next run sets them back at its start.
 
-use crate::oracle::Oracle;
+use crate::oracle::{self, Oracle};
 use crate::{Fail, Options, checks};
-use denon_marantz::proto::telnet::{EventZone, answer_prefix, is_list_query, query_for_command};
-use denon_marantz::proto::{Brand, Power, Volume};
-use denon_marantz::{Ask, Avr, Command, Info, Query, Zone};
+use denon_marantz::proto::telnet::{
+    AnswerShape, EventZone, answer_prefix, answer_shape, answered_query, has_on_off_line,
+    is_list_end, query_for_command, query_for_text,
+};
+use denon_marantz::proto::{BLOCK_RULES, BlockRule, Power, Volume};
+use denon_marantz::{Ask, Avr, Brand, Command, Info, Query, Setting, Source, TelnetEvent, Zone};
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::Duration;
-use tokio::sync::broadcast::error::RecvError;
-use tokio::time::Instant;
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 
 /// The file with the saved settings, in the repository folder. It exists only while settings are
 /// changed.
@@ -27,8 +29,9 @@ pub static FILE: LazyLock<PathBuf> =
 /// settings are kept for each source. The sound mode goes next: it can change the sound settings.
 /// The speaker preset goes before the Dirac filter: each preset has its own filter. The Dirac
 /// filter goes before MultEQ, and the tone control before bass and treble. [`send_order`] changes
-/// this order for bass and treble, and [`write()`] sends a source and a speaker preset that differ
-/// first. A caller that does not set the source back marks the source line with [`mark_source`].
+/// this order for the settings of the library block rules, and [`write()`] sends a source and a
+/// speaker preset that differ first. A caller that does not set the source back marks the source
+/// line with [`mark_source`].
 /// [`Queries`] puts the queries of [`EARLY`] that the commands have and the receiver offers right
 /// after the source, and adds the queries of the other commands at the end.
 pub const HEAD: &[&str] = &[
@@ -176,19 +179,14 @@ impl Queries {
     }
 
     /// The place of the query that a line answers, or `None` if no query asks for it. The longest
-    /// query wins: `SSTTRLEV 50` answers `SSTTRLEV ?`, not `SSTTR ?`. `None` also when the
-    /// library query of the line has a longer answer start that is not in the list, like the
-    /// library, but for any brand: `PVCN 50` (contrast) does not answer `PV?`, and `MSQUICK1`
-    /// does not answer `MS?`. A picture mode such as `PVSTM` answers `PV?`.
+    /// query wins: `SSTTRLEV 50` answers `SSTTRLEV ?`, not `SSTTR ?`. `None` also when a library
+    /// query of any brand that is not in the list has a longer answer start (see
+    /// [`answered_query`]): `PVCN 50` (contrast) does not answer `PV?`, and `MSQUICK1` does not
+    /// answer `MS?`. A picture mode answers the picture mode query, also when it starts like a
+    /// picture adjustment: `PVSTM` answers `PV?`, not `PVST ?` (saturation).
     fn position(&self, line: &str) -> Option<usize> {
-        let (i, prefix) = self
-            .0
-            .iter()
-            .enumerate()
-            .map(|(i, q)| (i, answer_prefix(q)))
-            .filter(|(_, prefix)| line.starts_with(prefix))
-            .max_by_key(|(_, prefix)| prefix.len())?;
-        (library_prefix_len(line) <= prefix.len()).then_some(i)
+        let query = answered_query(line, &self.0, None)?;
+        self.0.iter().rposition(|q| *q == query)
     }
 
     /// The query that a line answers, see [`Queries::position`].
@@ -212,20 +210,25 @@ impl Queries {
     }
 
     /// The kind of answer of `line`: the query as a place in the list, and a part that tells apart
-    /// the lines of one query. For a query in [`MULTI_LINE`] the part is the text before the space,
-    /// for example the channel `CVFL` or the subwoofer `PSSWL2`. For a query in
-    /// [`ON_OFF_AND_VALUE`] the on or off line, and the `ON/OFF` toggle command, have the part
-    /// `ON/OFF`, also for a query in both lists. For all other lines the part is empty.
+    /// the lines of one query. For a query whose answer can have an on or off line (see
+    /// [`has_on_off_line`]), the on or off line and the `ON/OFF` toggle command have the part
+    /// `ON/OFF`. Else, for a query whose answer has one line for each channel or subwoofer (see
+    /// [`AnswerShape::PerChannel`] and [`AnswerShape::List`]), the part is the text before the
+    /// space, for example the channel `CVFL` or the subwoofer `PSSWL2`. For all other lines the
+    /// part is empty.
     fn answer_kind<'l>(&self, line: &'l str) -> Option<(usize, &'l str)> {
         self.position(line).map(|i| {
             let query = self.0[i];
-            let part = if ON_OFF_AND_VALUE.contains(&query)
+            let part = if has_on_off_line(query)
                 && line
                     .strip_prefix(answer_prefix(query))
                     .is_some_and(|rest| matches!(rest.trim_end(), " ON" | " OFF" | " ON/OFF"))
             {
                 "ON/OFF"
-            } else if MULTI_LINE.contains(&query) {
+            } else if matches!(
+                answer_shape(query),
+                AnswerShape::PerChannel | AnswerShape::List
+            ) {
                 line.split_once(' ').map_or(line, |(channel, _)| channel)
             } else {
                 ""
@@ -235,9 +238,13 @@ impl Queries {
     }
 }
 
-/// The line, an answer to `query`, sets a value (see [`Queries::is_saved`]).
+/// The line, an answer to `query`, sets a value (see [`Queries::is_saved`]). An end line is never
+/// a value, also for a query that the library does not list as a list query.
 fn sets_value(query: &str, line: &str) -> bool {
-    !is_end_line(query, line)
+    !is_list_end(query, line)
+        && !line
+            .strip_prefix(answer_prefix(query))
+            .is_some_and(|rest| rest.trim() == "END")
         && line
             .strip_prefix(SOURCE)
             .is_none_or(|code| source_code(code).is_some())
@@ -266,21 +273,6 @@ fn query_text(line: &str, info: &Info) -> Option<&'static str> {
     query
         .text(info.brand)
         .filter(|text| line.starts_with(answer_prefix(text)))
-}
-
-/// The length of the longest answer start of the library query of `line`, for any brand, that the
-/// line starts with. 0 if there is none.
-fn library_prefix_len(line: &str) -> usize {
-    query_for_command(line).map_or(0, |query| {
-        [Brand::Denon, Brand::Marantz]
-            .into_iter()
-            .filter_map(|brand| query.text(brand))
-            .map(answer_prefix)
-            .filter(|prefix| line.starts_with(prefix))
-            .map(str::len)
-            .max()
-            .unwrap_or(0)
-    })
 }
 
 /// The query may be in [`Queries`]: it asks for a value of the main zone or of the whole receiver,
@@ -340,23 +332,18 @@ impl<'q> Saved<'q> {
     }
 }
 
-/// The longest wait for the answers. The receiver answers late while other queries of the
-/// connection wait before them.
+/// The longest wait for the answers, see [`oracle::ask_wait`]. The receiver answers late while
+/// other queries of the connection wait before them.
 const ANSWER_LIMIT: Duration = Duration::from_secs(15);
-
-/// The read ends when no answer came for this long after the answers started. The receiver does
-/// not answer some queries in some sound modes, for example `PSPAN ?`.
-const ANSWER_GAP: Duration = Duration::from_secs(2);
-
-/// How long more lines are collected after each query has an answer. Some queries have more than
-/// one answer line.
-const LAST_LINES: Duration = Duration::from_millis(300);
 
 /// The answer lines of the receiver to the queries of `part`, in the order of its [`Queries`].
 /// Each answer is also the command that sets the value again. A query with no answer gives no
-/// line. The queries that still had no answer when the read reached [`ANSWER_LIMIT`] are printed
+/// line. [`oracle::ask_wait`] waits for the answers: a query that the receiver does not answer
+/// while it answers others, for example `PSPAN ?` in some sound modes, counts as not answered
+/// after a quiet time. While the receiver answers no query, the queries are asked again until
+/// [`ANSWER_LIMIT`]. The queries that still had no answer at that limit are late: they are printed
 /// and kept in the result. A skip if a value changed during the read, see [`changed_values`]: then
-/// it is not known which line is the value.
+/// it is not known which line is the value. Fails if the connection ends during the read.
 pub async fn read<'q>(avr: &Avr, part: &Part<'q>) -> Result<Saved<'q>, Fail> {
     let queries = part.queries;
     if part.asked.is_empty() {
@@ -364,29 +351,36 @@ pub async fn read<'q>(avr: &Avr, part: &Part<'q>) -> Result<Saved<'q>, Fail> {
     }
     let mut events = avr.telnet_events();
     let asks: Vec<Ask<'_>> = part.asked.iter().map(|q| Ask::Raw(q)).collect();
-    avr.telnet_ask(&asks).await?;
-    let mut wait = Wait::new(part.asked.to_vec(), Instant::now());
+    let mut wait = std::pin::pin!(oracle::ask_wait(avr, &asks, ANSWER_LIMIT));
     let mut lines: Vec<String> = Vec::new();
-    let late = loop {
-        let event = match tokio::time::timeout_at(wait.end, events.recv()).await {
-            Ok(Ok(event)) => event,
-            Ok(Err(RecvError::Lagged(_))) => continue,
-            Err(_) => break wait.timed_out(),
-            Ok(Err(RecvError::Closed)) => break Vec::new(),
-        };
-        if !for_main_zone(event.zone) {
-            continue;
+    let asked = loop {
+        tokio::select! {
+            biased;
+            event = events.recv() => match event {
+                Ok(event) => take_answer(part, &event, &mut lines),
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => break wait.as_mut().await?,
+            },
+            asked = wait.as_mut() => break asked?,
         }
-        let mut line = format!("{}{}", event.event.code(), event.parameter);
-        // Like the library for the source code: spaces at the end are not part of a value.
-        line.truncate(line.trim_end().len());
-        let Some(query) = queries.query_of(&line).filter(|query| part.contains(query)) else {
-            continue;
-        };
-        wait.answer(query, &line, Instant::now());
-        if sets_value(query, &line) && !lines.contains(&line) {
-            lines.push(line);
+    };
+    // The library sends the event of a line before the wait can end, so the events of all
+    // answers are here.
+    loop {
+        match events.try_recv() {
+            Ok(event) => take_answer(part, &event, &mut lines),
+            Err(TryRecvError::Lagged(_)) => {}
+            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
         }
+    }
+    let late: Vec<&'static str> = if asked.late {
+        part.asked
+            .iter()
+            .copied()
+            .filter(|q| asked.unanswered.iter().any(|o| o == q))
+            .collect()
+    } else {
+        Vec::new()
     };
     if !late.is_empty() {
         eprintln!("      {}", no_answer(&late));
@@ -410,59 +404,29 @@ pub async fn read<'q>(avr: &Avr, part: &Part<'q>) -> Result<Saved<'q>, Fail> {
     })
 }
 
-/// The queries that a [`read`] still waits for, and when the read ends.
-#[derive(Debug)]
-struct Wait {
-    waiting: Vec<&'static str>,
-    limit: Instant,
-    end: Instant,
-}
-
-impl Wait {
-    /// Waits for the queries `waiting`, from `start` up to [`ANSWER_LIMIT`].
-    fn new(waiting: Vec<&'static str>, start: Instant) -> Self {
-        let limit = start + ANSWER_LIMIT;
-        Self {
-            waiting,
-            limit,
-            end: limit,
-        }
+/// Adds the line of `event` to `lines` if it is a main zone answer to a query of `part` that sets
+/// a value, and `lines` does not have it yet.
+fn take_answer(part: &Part<'_>, event: &TelnetEvent, lines: &mut Vec<String>) {
+    if !for_main_zone(event.zone) {
+        return;
     }
-
-    /// The line `line`, an answer to `query`, came at `now`. The read ends [`ANSWER_GAP`] after
-    /// it, or [`LAST_LINES`] after it when each query has an answer, never after the limit. A
-    /// list, for example the channel levels, has its answer only with its end line, for example
-    /// `CVEND`.
-    fn answer(&mut self, query: &str, line: &str, now: Instant) {
-        self.end = self.limit.min(now + ANSWER_GAP);
-        if !is_list_query(query) || is_end_line(query, line) {
-            self.waiting.retain(|q| *q != query);
-            if self.waiting.is_empty() {
-                self.end = self.end.min(now + LAST_LINES);
-            }
-        }
-    }
-
-    /// The read ended at its end. Returns the queries with no answer if it ended at the limit,
-    /// else nothing: a receiver does not answer some queries in some modes.
-    fn timed_out(self) -> Vec<&'static str> {
-        if self.end == self.limit {
-            self.waiting
-        } else {
-            Vec::new()
-        }
+    let mut line = format!("{}{}", event.event.code(), event.parameter);
+    // Like the library for the source code: spaces at the end are not part of a value.
+    line.truncate(line.trim_end().len());
+    if let Some(query) = part
+        .queries
+        .query_of(&line)
+        .filter(|query| part.contains(query))
+        && sets_value(query, &line)
+        && !lines.contains(&line)
+    {
+        lines.push(line);
     }
 }
 
 /// The text that names the queries `late` that had no answer at [`ANSWER_LIMIT`].
 pub fn no_answer(late: &[&str]) -> String {
     format!("no answer within {} s to {late:?}", ANSWER_LIMIT.as_secs())
-}
-
-/// The line is the end line of the list of `query`, for example `CVEND` or `SSTTR END`.
-fn is_end_line(query: &str, line: &str) -> bool {
-    line.strip_prefix(answer_prefix(query))
-        .is_some_and(|rest| rest.trim() == "END")
 }
 
 /// Pairs of lines of one kind (see [`Queries::answer_kind`]) with different values: the value
@@ -543,9 +507,9 @@ impl<'a> Answered<'a> {
     /// list reads it, and the saved settings have a line of the same kind (see
     /// [`Queries::answer_kind`]). The saved settings can miss a value: a receiver does not answer
     /// a query that its model or its mode does not have, for example `PSAUROPR ?` outside the
-    /// Auro modes, a query in [`ON_OFF_AND_VALUE`] can come without its value line, and a sleep
-    /// timer that counts down is not saved. Source commands are always allowed: the caller has its
-    /// own source rule.
+    /// Auro modes, a query with an on or off line (see [`has_on_off_line`]) can come without its
+    /// value line, and a sleep timer that counts down is not saved. Source commands are always
+    /// allowed: the caller has its own source rule.
     pub fn can_set_back(&self, text: &str) -> bool {
         match self.queries.answer_kind(text) {
             None => false,
@@ -576,6 +540,7 @@ pub async fn write(avr: &Avr, saved: &Saved<'_>, source: SourceSend) -> Result<M
             .filter(|l| !l.starts_with(MARKED_SOURCE) && queries.sendable(l));
         return Ok(Missed::NotSent(unmarked.cloned().collect(), MIXED_SOURCES));
     }
+    let allow = allow_lines(avr.info().brand)?;
     let marked = lines.iter().any(|l| l.starts_with(MARKED_SOURCE));
     let start = single_code(lines, MARKED_SOURCE);
     let lines: Vec<String> = lines
@@ -613,7 +578,7 @@ pub async fn write(avr: &Avr, saved: &Saved<'_>, source: SourceSend) -> Result<M
                     return Ok(Missed::NotSent(lines.to_vec(), ZONE_NOT_ON));
                 }
             }
-            send(avr, std::slice::from_ref(line)).await?;
+            send(avr, &allow, std::slice::from_ref(line)).await?;
             tokio::time::sleep(SLOW_WAIT).await;
             now = read(avr, &ask).await?.lines;
             if not_start_source(marked, start, &now) {
@@ -631,7 +596,7 @@ pub async fn write(avr: &Avr, saved: &Saved<'_>, source: SourceSend) -> Result<M
             }
         }
     }
-    let changed = with_detour(queries, lines, differing(lines, &now));
+    let changed = with_detour(queries, lines, &allow, differing(lines, &now));
     if changed.is_empty() {
         return Ok(Missed::Lines {
             lines: changed,
@@ -643,7 +608,7 @@ pub async fn write(avr: &Avr, saved: &Saved<'_>, source: SourceSend) -> Result<M
     if changed.iter().any(|l| l.starts_with(SOURCE)) {
         return Ok(Missed::NotSent(lines.to_vec(), SOURCE_LOST));
     }
-    send(avr, &changed).await?;
+    send(avr, &allow, &changed).await?;
     // The lines can hold a line of [`changes_sound`], and the receiver is busy after many lines.
     tokio::time::sleep(SLOW_WAIT).await;
     let now = read(avr, &ask).await?;
@@ -659,16 +624,19 @@ pub async fn write(avr: &Avr, saved: &Saved<'_>, source: SourceSend) -> Result<M
     }
     // A busy receiver can answer too late, or ignore a line while it applies the source, the sound
     // mode or a speaker preset. Send the missed lines again and ask for them and the values they
-    // can change, see [`retry_queries`]. The Dirac and tone control lines are checked again too,
-    // because the retry changes them. A Dirac change can change MultEQ and Dynamic EQ, and a line
-    // of [`changes_sound`] can change all settings. A source line is sent only alone, after the
-    // power check above.
+    // can change, see [`retry_queries`]. The lines that [`with_detour`] adds are checked again too,
+    // because the retry changes them. A Dirac change can change the values of
+    // [`Setting::quiet_changes`], and a line of [`changes_sound`] can change all settings. A source
+    // line is sent only alone, after the power check above.
     if missed.iter().any(|l| l.starts_with(SOURCE)) {
         return Ok(Missed::NotSent(lines.to_vec(), SOURCE_LOST));
     }
-    let missed = with_detour(queries, lines, missed);
-    send(avr, &missed).await?;
-    let slow = missed.iter().any(|l| changes_sound(l));
+    let missed = with_detour(queries, lines, &allow, missed);
+    send(avr, &allow, &missed).await?;
+    // The receiver is slow to take the settings after a Dirac filter change.
+    let slow = missed
+        .iter()
+        .any(|l| changes_sound(l) || sets(Query::DiracFilter, l));
     tokio::time::sleep(if slow {
         SLOW_WAIT
     } else {
@@ -694,8 +662,11 @@ pub async fn write(avr: &Avr, saved: &Saved<'_>, source: SourceSend) -> Result<M
 
 /// Another source than the start source `start` of the marked lines is selected in the read `now`,
 /// or `now` or the marked lines do not hold exactly one source code. False without marked lines.
+/// Sources are compared with [`same_source_code`].
 fn not_start_source(marked: bool, start: Option<&str>, now: &[String]) -> bool {
-    marked && !start.is_some_and(|code| single_code(now, SOURCE) == Some(code))
+    marked
+        && !start
+            .is_some_and(|code| single_code(now, SOURCE).is_some_and(|n| same_source_code(code, n)))
 }
 
 /// The queries of the reads of [`write()`] before the retry: the query of each of `lines` (see
@@ -707,20 +678,22 @@ fn write_queries<'q>(queries: &'q Queries, lines: &[String], source: bool) -> Pa
 
 /// The queries of the last read of [`write()`], after the retry of the lines `missed`, from the
 /// queries of `ask`, the part that the earlier reads asked. The query of each missed line is asked
-/// (see [`Queries::query_of`]), and all of `ask` after a line of [`changes_sound`]. The Dirac
-/// dependent values are asked after a Dirac line, also when the earlier reads did not ask them.
-/// With `source`, the source is always asked: the read must show a lost source.
+/// (see [`Queries::query_of`]), and all of `ask` after a line of [`changes_sound`]. The values
+/// that a Dirac filter change sets again (see [`Setting::quiet_changes`]) are asked after a Dirac
+/// line, also when the earlier reads did not ask them. With `source`, the source is always asked:
+/// the read must show a lost source.
 fn retry_queries<'q>(ask: &Part<'q>, missed: &[String], source: bool) -> Part<'q> {
     let queries = ask.queries;
     let missed_queries: Vec<&str> = missed
         .iter()
         .filter_map(|line| queries.query_of(line))
         .collect();
-    let dirac = missed.iter().any(|line| line.starts_with(DIRAC));
+    let dirac = missed.iter().any(|line| sets(Query::DiracFilter, line));
+    let dirac_quiet = Setting::DiracFilter.quiet_changes(Some(Zone::Main));
     let all = missed.iter().any(|line| changes_sound(line));
     queries.select(|q| {
         missed_queries.contains(&q)
-            || dirac && DIRAC_DEPENDENT.contains(&q)
+            || dirac && query_for_text(q).is_some_and(|query| dirac_quiet.contains(&query))
             || all && ask.contains(q)
             || source && q == SOURCE_QUERY
     })
@@ -749,38 +722,148 @@ fn differing(lines: &[String], now: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Adds the saved Dirac and tone control lines when a bass or treble line is sent: [`send_order`]
-/// needs them.
-fn with_detour(queries: &Queries, lines: &[String], mut list: Vec<String>) -> Vec<String> {
-    if list.iter().any(|line| is_tone_level(line)) {
-        for prefix in [TONE, DIRAC] {
-            if let Some(line) = lines.iter().find(|line| line.starts_with(prefix))
-                && !list.contains(line)
-            {
-                list.push(line.clone());
-            }
+/// The number of rules in [`BLOCK_RULES`].
+const RULES: usize = BLOCK_RULES.len();
+
+/// Each rule of [`detour_rules`] with its allow line, see [`allow_lines`].
+type AllowLines = [(&'static BlockRule, String); RULES];
+
+/// The rules of [`BLOCK_RULES`] that [`send_order`] works around, the inner ones first: a rule
+/// comes before the rules that block its setting `by`. For example tone control off blocks bass
+/// and treble, and a Dirac filter blocks tone control, so the tone control rule comes before the
+/// Dirac rule. Rules of the same level keep the table order.
+fn detour_rules() -> [&'static BlockRule; RULES] {
+    let mut rules: [&BlockRule; RULES] = std::array::from_fn(|i| &BLOCK_RULES[i]);
+    rules.sort_by_key(|rule| std::cmp::Reverse(level(rule.by)));
+    rules
+}
+
+/// How many rule levels are above `query`, see [`level_within`].
+fn level(query: Query) -> usize {
+    level_within(query, RULES)
+}
+
+/// How many rule levels are above `query`: 0 if no rule blocks it, else one more than the highest
+/// level of the settings `by` of the rules that block it. `limit` stops a loop in the table.
+fn level_within(query: Query, limit: usize) -> usize {
+    let Some(limit) = limit.checked_sub(1) else {
+        return 0;
+    };
+    query
+        .block_rules()
+        .map(|rule| level_within(rule.by, limit) + 1)
+        .max()
+        .unwrap_or(0)
+}
+
+/// The rules with the setting `by` block `query`, see [`blocks_within`].
+fn blocks(by: Query, query: Query) -> bool {
+    blocks_within(by, query, RULES)
+}
+
+/// The rules with the setting `by` block `query`, directly or through the setting `by` of another
+/// rule that they block. `limit` stops a loop in the table.
+fn blocks_within(by: Query, query: Query, limit: usize) -> bool {
+    let Some(limit) = limit.checked_sub(1) else {
+        return false;
+    };
+    query
+        .block_rules()
+        .any(|rule| rule.by == by || blocks_within(by, rule.by, limit))
+}
+
+/// The line sets the value of `query`, see [`query_for_command`].
+fn sets(query: Query, line: &str) -> bool {
+    query_for_command(line) == Some(query)
+}
+
+/// The line sets a value that `rule` blocks, directly or through nested rules (see [`blocks`]).
+fn blocked_by(rule: &BlockRule, line: &str) -> bool {
+    query_for_command(line).is_some_and(|query| blocks(rule.by, query))
+}
+
+/// Each rule of [`detour_rules`], in the same order, with the line that sets the value of the rule
+/// that allows the blocked settings, for `brand`: for example `PSDYNEQ ON`, `PSTONE CTRL ON` and
+/// `PSDIRAC OFF`.
+fn allow_lines(brand: Brand) -> Result<AllowLines, Fail> {
+    let mut fail = None;
+    let lines = detour_rules().map(|rule| {
+        let mut line = String::new();
+        if let Err(e) = rule.allow.write_line(brand, Zone::Main, &mut line) {
+            fail.get_or_insert_with(|| {
+                Fail::new(format!("{:?} cannot be written: {e}", rule.allow))
+            });
         }
-        list.sort_by_cached_key(|line| queries.position(line));
+        line.truncate(line.trim_end_matches('\r').len());
+        (rule, line)
+    });
+    fail.map_or(Ok(lines), Err)
+}
+
+/// Adds the saved lines of the settings `by` of all rules of `allow` (see [`allow_lines`]) that
+/// block a line of `list`, directly or through nested rules (see [`blocked_by`]): [`send_order`]
+/// needs them. An added line that is the allow line of its rule is left out again: the receiver
+/// has it, and it already allows the blocked lines. It stays if `list` has a line of an outer rule
+/// that blocks it (see [`detoured`]): that line can change it.
+fn with_detour(
+    queries: &Queries,
+    lines: &[String],
+    allow: &AllowLines,
+    mut list: Vec<String>,
+) -> Vec<String> {
+    let mut added = false;
+    // For each rule: an allow line was added.
+    let mut added_allow = [false; RULES];
+    for ((rule, allow_line), added_allow) in allow.iter().zip(&mut added_allow) {
+        if list.iter().any(|line| blocked_by(rule, line))
+            && let Some(line) = lines.iter().find(|line| sets(rule.by, line))
+            && !list.contains(line)
+        {
+            *added_allow = line == allow_line;
+            list.push(line.clone());
+            added = true;
+        }
     }
+    if !added {
+        return list;
+    }
+    // Outer rules first: an inner line at its allow value stays only if an outer line stays.
+    for ((rule, allow_line), _) in allow.iter().zip(added_allow).rev().filter(|(_, a)| *a) {
+        if !detoured(rule, allow, &list)
+            && let Some(i) = list.iter().position(|line| line == allow_line)
+        {
+            list.swap_remove(i);
+        }
+    }
+    list.sort_by_cached_key(|line| queries.position(line));
     list
 }
 
+/// The setting `by` of `rule` must be sent again in `list`: `list` has a line of the setting `by`
+/// of an outer rule of `allow` that blocks it. That line changes the outer setting, and the
+/// receiver can then change the inner setting without sending it (see [`Setting::quiet_changes`]).
+fn detoured(rule: &BlockRule, allow: &AllowLines, list: &[String]) -> bool {
+    allow
+        .iter()
+        .any(|(outer, _)| blocks(outer.by, rule.by) && list.iter().any(|line| sets(outer.by, line)))
+}
+
 /// Send `lines` in the order of [`send_order`]. Waits [`SLOW_WAIT`] after a line of
-/// [`changes_sound`] when more lines follow, and 1 s after a Dirac line when tone control or a
-/// bass or treble line follows.
-async fn send(avr: &Avr, lines: &[String]) -> Result<(), Fail> {
-    let order = send_order(lines);
+/// [`changes_sound`] when more lines follow, and 1 s after a Dirac line when a line follows that
+/// the Dirac filter blocks, directly or through nested rules (see [`blocks`]).
+async fn send(avr: &Avr, allow: &AllowLines, lines: &[String]) -> Result<(), Fail> {
+    let order = send_order(lines, allow);
     for (i, line) in order.iter().enumerate() {
         avr.telnet_send(Zone::Main, Command::Raw(line)).await?;
         let rest = &order[i + 1..];
         if changes_sound(line) && !rest.is_empty() {
             tokio::time::sleep(SLOW_WAIT).await;
         }
-        // The receiver may ignore tone control while it changes the Dirac filter.
-        if line.starts_with(DIRAC)
-            && rest
-                .iter()
-                .any(|line| is_tone_level(line) || line.starts_with(TONE))
+        // The receiver may ignore the blocked settings while it changes the Dirac filter.
+        if sets(Query::DiracFilter, line)
+            && rest.iter().any(|line| {
+                query_for_command(line).is_some_and(|query| blocks(Query::DiracFilter, query))
+            })
         {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
@@ -788,27 +871,25 @@ async fn send(avr: &Avr, lines: &[String]) -> Result<(), Fail> {
     Ok(())
 }
 
-/// The lines in the order to send them. The receiver ignores bass and treble while tone control is
-/// off, and tone control while a Dirac filter is selected. So both are first set to a value that
-/// allows bass and treble, and set to their saved values after them.
-fn send_order(lines: &[String]) -> Vec<&str> {
+/// The lines in the order to send them. The receiver ignores the settings that a rule of
+/// [`detour_rules`] blocks while its setting `by` does not have the value that allows them. For
+/// each rule of `allow` (see [`allow_lines`]), inner rules first: when a line that the rule blocks
+/// (see [`blocked_by`]) comes after the line of `by`, and that line is not the allow line of the
+/// rule, the line of `by` is replaced by the allow line, and is sent after the last line that the
+/// rule blocks. So an inner setting goes back to its value before an outer one, while the outer
+/// allow value is still in place.
+fn send_order<'a>(lines: &'a [String], allow: &'a AllowLines) -> Vec<&'a str> {
     let mut order: Vec<&str> = lines.iter().map(String::as_str).collect();
-    let Some(last) = order.iter().rposition(|line| is_tone_level(line)) else {
-        return order;
-    };
-    let mut after = Vec::new();
-    for (prefix, allow) in [(DIRAC, DIRAC_OFF), (TONE, TONE_ON)] {
-        if let Some(i) = order.iter().position(|line| line.starts_with(prefix))
+    for (rule, allow) in allow {
+        if let Some(last) = order.iter().rposition(|line| blocked_by(rule, line))
+            && let Some(i) = order.iter().position(|line| sets(rule.by, line))
             && i < last
             && order[i] != allow
         {
-            after.push(order[i]);
-            order[i] = allow;
+            let saved = std::mem::replace(&mut order[i], allow);
+            order.insert(last + 1, saved);
         }
     }
-    // Tone control before Dirac: tone control cannot be changed while a filter is selected.
-    after.reverse();
-    order.splice(last + 1..last + 1, after);
     order
 }
 
@@ -816,17 +897,14 @@ fn send_order(lines: &[String]) -> Vec<&str> {
 /// sound mode and the speaker preset.
 const CHANGES_SOUND: &[&str] = &[SOURCE, INPUT_MODE, DIGITAL_CODEC, SOUND_MODE, PRESET];
 
-/// The wait after a line of [`changes_sound`].
+/// The wait after a line of [`changes_sound`]. [`write()`] also waits this long before its last
+/// read when the retry sends such a line or a Dirac line, else 1 s.
 const SLOW_WAIT: Duration = Duration::from_secs(2);
 
 /// The receiver needs time for the line, and may reset the sound settings while it applies it:
 /// after it, the sound settings must be read again.
 fn changes_sound(line: &str) -> bool {
     CHANGES_SOUND.iter().any(|prefix| line.starts_with(prefix))
-}
-
-fn is_tone_level(line: &str) -> bool {
-    line.starts_with("PSBAS") || line.starts_with("PSTRE")
 }
 
 /// If [`write()`] may send a source line that differs from the receiver.
@@ -915,12 +993,6 @@ const INPUT_MODE: &str = "SD";
 const DIGITAL_CODEC: &str = "DC";
 const SOUND_MODE: &str = "MS";
 const PRESET: &str = "SPPR";
-const DIRAC: &str = "PSDIRAC";
-/// Queries of the values that a Dirac change can change.
-const DIRAC_DEPENDENT: &[&str] = &["PSMULTEQ: ?", "PSDYNEQ ?"];
-const DIRAC_OFF: &str = "PSDIRAC OFF";
-const TONE: &str = "PSTONE CTRL";
-const TONE_ON: &str = "PSTONE CTRL ON";
 
 /// Start of a line that holds the start source but is never sent.
 const MARKED_SOURCE: &str = "#SI";
@@ -934,13 +1006,24 @@ pub fn mark_source(lines: &mut [String]) {
 }
 
 /// The receiver has `line`. A source line counts only if the receiver gave exactly one source: with
-/// two, the source changed during the read. A source line without a code sets nothing, so it
-/// counts as taken.
+/// two, the source changed during the read. Sources are compared with [`same_source_code`]. A
+/// source line without a code sets nothing, so it counts as taken.
 fn taken(now: &[String], line: &str) -> bool {
     match line.strip_prefix(SOURCE) {
-        Some(code) => source_code(code).is_none_or(|code| single_code(now, SOURCE) == Some(code)),
+        Some(code) => source_code(code).is_none_or(|code| {
+            single_code(now, SOURCE).is_some_and(|now| same_source_code(code, now))
+        }),
         None => now.iter().any(|l| l == line),
     }
+}
+
+/// The source codes `a` and `b` name the same input, see [`Source::is_same`]: for example `IRADIO`
+/// and `IRP`.
+fn same_source_code(a: &str, b: &str) -> bool {
+    a == b
+        || Source::from_name(a)
+            .zip(Source::from_name(b))
+            .is_some_and(|(a, b)| a.is_same(&b))
 }
 
 /// Skip a check that saves the settings when the start source is not known: without it, the
@@ -1275,16 +1358,6 @@ fn all_zone_stereo_ok(line: &str) -> bool {
     !line.starts_with("MNZST") || line == "MNZST OFF"
 }
 
-/// Queries whose answer has more than one line, one line for each channel or subwoofer, for
-/// example `PSSWL 49` and `PSSWL2 49`. Each of them is a kind of its own, see
-/// [`Queries::answer_kind`].
-const MULTI_LINE: &[&str] = &["CV?", "PSSWL ?"];
-
-/// Queries that the receiver answers with two lines: on or off, and a value. Each of them is a
-/// separate answer. `BTTX ?` gives the output mode as value, `CVTTR ?` the level and `PSDIL ?` the
-/// dialog level. Some receivers answer `PSSWL ?` with an on or off line too.
-const ON_OFF_AND_VALUE: &[&str] = &["BTTX ?", "CVTTR ?", "PSDIL ?", "PSSWL ?"];
-
 /// What [`write()`] may do with the source of the file `lines`, or why nothing is sent. The source
 /// lines must pass [`source_lines_refused`]. A marked source (see [`mark_source`]) is never set
 /// back. Some settings are kept for each source, so without the saved source no setting is sent.
@@ -1307,17 +1380,19 @@ async fn file_source(
     }
     if lines.iter().any(|l| l.starts_with(MARKED_SOURCE)) {
         return match single_code(lines, MARKED_SOURCE) {
-            Some(code) if state.main_source_is(code) => Ok(SourceSend::Never),
+            Some(code) if Source::from_name(code).is_some_and(|s| state.main_source_is(&s)) => {
+                Ok(SourceSend::Never)
+            }
             Some(code) => Err(format!(
                 "the start source {code} is not selected, and this file does not set it back"
             )),
             None => Err("no single saved source".to_owned()),
         };
     }
-    match saved_source(lines) {
-        Some(code) if state.main_source_is(code) => Ok(SourceSend::Never),
+    match saved_source(lines).and_then(Source::from_name) {
+        Some(saved) if state.main_source_is(&saved) => Ok(SourceSend::Never),
         None => Err("no single saved source".to_owned()),
-        Some(code) => match checks::source_set_back(oracle, opt, code).await {
+        Some(saved) => match checks::source_set_back(oracle, opt, &saved).await {
             Some(why) => Err(why),
             None => Ok(SourceSend::Allowed),
         },
@@ -1384,7 +1459,6 @@ pub fn test_info(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use denon_marantz::proto::telnet::query_for_text;
 
     fn owned(lines: &[&str]) -> Vec<String> {
         lines.iter().map(|l| (*l).to_owned()).collect()
@@ -1441,7 +1515,17 @@ mod tests {
         let missed = owned(&["PSRSTR OFF", "PSDIRAC OFF"]);
         let asked = |part: Part<'_>| part.asked.into_owned();
         let order = |texts: &[&str]| asked(q.only(texts));
-        let dirac = ["PSRSTR ?", "PSDIRAC ?", "PSMULTEQ: ?", "PSDYNEQ ?"];
+        let dirac = [
+            "PSRSTR ?",
+            "PSDIRAC ?",
+            "PSMULTEQ: ?",
+            "PSDYNEQ ?",
+            "PSREFLEV ?",
+            "PSDYNVOL ?",
+            "PSTONE CTRL ?",
+            "PSBAS ?",
+            "PSTRE ?",
+        ];
         assert_eq!(asked(retry_queries(&whole, &missed, false)), order(&dirac));
         assert_eq!(
             asked(retry_queries(&whole, &missed, true)),
@@ -1568,45 +1652,6 @@ mod tests {
         for line in ["PSRSTR OFF", "PSDIRAC OFF", "DIM OFF"] {
             assert!(!changes_sound(line), "{line}");
         }
-    }
-
-    #[test]
-    fn the_read_waits_for_each_query() {
-        let start = Instant::now();
-        let limit = start + ANSWER_LIMIT;
-        let mut wait = Wait::new(vec!["CV?", "MS?"], start);
-        assert_eq!(wait.end, limit);
-        wait.answer("CV?", "CVFL 50", start);
-        assert_eq!(
-            wait.waiting,
-            ["CV?", "MS?"],
-            "a list waits for its end line"
-        );
-        assert_eq!(wait.end, start + ANSWER_GAP);
-        wait.answer("CV?", "CVEND", start);
-        assert_eq!(wait.waiting, ["MS?"]);
-        let later = start + Duration::from_secs(1);
-        wait.answer("MS?", "MSSTEREO", later);
-        assert!(wait.waiting.is_empty());
-        assert_eq!(wait.end, later + LAST_LINES, "all queries have an answer");
-        assert!(wait.timed_out().is_empty());
-
-        let wait = Wait::new(vec!["MS?", "SI?"], start);
-        assert_eq!(wait.timed_out(), ["MS?", "SI?"], "late at the limit");
-
-        let mut wait = Wait::new(vec!["MS?", "SI?"], start);
-        let near = limit - Duration::from_secs(1);
-        wait.answer("SI?", "SITV", near);
-        assert_eq!(wait.end, limit, "never after the limit");
-        assert_eq!(wait.timed_out(), ["MS?"]);
-
-        let mut wait = Wait::new(vec!["CV?"], start);
-        wait.answer("CV?", "CVFL 50", start);
-        assert_eq!(wait.end, start + ANSWER_GAP);
-        assert!(
-            wait.timed_out().is_empty(),
-            "a list with no end line ends on the gap, not late"
-        );
     }
 
     #[test]
@@ -2107,26 +2152,50 @@ mod tests {
 
     #[test]
     fn list_queries_end_with_their_end_line() {
-        assert!(is_list_query("CV?"));
-        assert!(is_list_query("SSTTR ?"));
+        assert!(is_list_end("CV?", "CVEND"));
+        assert!(is_list_end("SSTTR ?", "SSTTR END"));
+        assert!(!is_list_end("SSTTR ?", "SSTTR ON"));
         for query in ["PV?", "MS?", "PSSWL ?", "SSTTRLEV ?", "SI?"] {
-            assert!(!is_list_query(query), "{query}");
+            let end = format!("{}END", answer_prefix(query));
+            assert!(!is_list_end(query, &end), "{query}");
         }
-        assert!(is_end_line("CV?", "CVEND"));
-        assert!(is_end_line("SSTTR ?", "SSTTR END"));
-        assert!(!is_end_line("SSTTR ?", "SSTTR ON"));
+    }
+
+    #[test]
+    fn the_answer_kinds_follow_the_library_answer_shapes() {
+        for query in ["BTTX ?", "CVTTR ?", "PSDIL ?", "PSSWL ?"] {
+            assert!(has_on_off_line(query), "{query}");
+        }
+        assert_eq!(answer_shape("CV?"), AnswerShape::List);
+        assert_eq!(answer_shape("PSSWL ?"), AnswerShape::PerChannel);
+        // `SSTTR ?` is a list with one value line and its end line.
+        assert_eq!(answer_shape("SSTTR ?"), AnswerShape::List);
+        // The other queries of the list have one value line.
+        for query in HEAD
+            .iter()
+            .filter(|q| !["BTTX ?", "CVTTR ?", "CV?", "SSTTR ?"].contains(q))
+        {
+            assert!(!has_on_off_line(query), "{query}");
+            assert_eq!(answer_shape(query), AnswerShape::Single, "{query}");
+        }
     }
 
     #[test]
     fn head_queries_are_the_library_queries() {
         // The library reads these values with the `SSTTR ?` list. The sim asks for them alone too.
         const SIM_ONLY: [&str; 2] = ["SSTTRLEV ?", "SSTTRLPF ?"];
-        let lists = [EARLY, MULTI_LINE, ON_OFF_AND_VALUE, DIRAC_DEPENDENT];
-        for query in lists.into_iter().flatten() {
+        for query in EARLY {
             assert!(
                 query_for_text(query).is_some(),
                 "{query} is not a library query"
             );
+        }
+        // The retry after a Dirac line can ask only the queries of the list.
+        for query in Setting::DiracFilter.quiet_changes(Some(Zone::Main)) {
+            for brand in [Brand::Denon, Brand::Marantz] {
+                let text = query.text(brand).expect("query text");
+                assert!(HEAD.contains(&text), "{text} is not in HEAD for {brand:?}");
+            }
         }
         for query in HEAD {
             match query_for_text(query) {
@@ -2138,6 +2207,208 @@ mod tests {
                 None => assert!(SIM_ONLY.contains(query), "{query} is not a library query"),
             }
         }
+    }
+
+    /// The allow lines of a Denon receiver, see [`allow_lines`].
+    fn denon_allow() -> AllowLines {
+        allow_lines(Brand::Denon).unwrap_or_else(|e| panic!("{}", e.msg))
+    }
+
+    /// A line that sets `query` to `value`, made from the Denon query text.
+    fn line_of(query: Query, value: &str) -> String {
+        let text = query.text(Brand::Denon).expect("query text");
+        format!("{} {value}", text.trim_end_matches('?').trim_end())
+    }
+
+    #[test]
+    fn the_detour_rules_are_the_library_rules_inner_first() {
+        let rules = detour_rules();
+        for rule in BLOCK_RULES {
+            assert!(rules.iter().any(|r| r.by == rule.by), "{:?}", rule.by);
+        }
+        // An earlier rule never blocks the setting of a later rule.
+        for (i, inner) in rules.iter().enumerate() {
+            for outer in &rules[i + 1..] {
+                assert!(!blocks(inner.by, outer.by), "{:?}", inner.by);
+            }
+        }
+        assert!(blocks(Query::DiracFilter, Query::ToneControl));
+        assert!(blocks(Query::DiracFilter, Query::Bass));
+        assert!(blocks(Query::DynamicEq, Query::ReferenceLevel));
+        assert!(!blocks(Query::ToneControl, Query::ReferenceLevel));
+        let tone = BLOCK_RULES
+            .iter()
+            .find(|rule| rule.by == Query::ToneControl)
+            .unwrap();
+        assert!(blocked_by(tone, "PSBAS 50"));
+        assert!(blocked_by(tone, "PSTRE 48"));
+        assert!(!blocked_by(tone, "Z2PSBAS 50"));
+        assert!(sets(Query::DiracFilter, "PSDIRAC 2"));
+        assert!(sets(Query::ToneControl, "PSTONE CTRL OFF"));
+        let denon = allow_lines(Brand::Denon).unwrap_or_else(|e| panic!("{}", e.msg));
+        let marantz = allow_lines(Brand::Marantz).unwrap_or_else(|e| panic!("{}", e.msg));
+        for (((rule, denon), (marantz_rule, marantz)), detour) in
+            denon.iter().zip(&marantz).zip(rules)
+        {
+            assert!(std::ptr::eq(*rule, detour), "{:?}", rule.by);
+            assert!(std::ptr::eq(*marantz_rule, detour), "{:?}", rule.by);
+            assert_eq!(denon, marantz);
+        }
+    }
+
+    #[test]
+    fn head_has_each_blocker_before_the_settings_it_blocks() {
+        let head = HEAD_QUERIES.all();
+        for brand in [Brand::Denon, Brand::Marantz] {
+            let place = |query: Query| {
+                query
+                    .text(brand)
+                    .and_then(|text| head.iter().position(|q| *q == text))
+            };
+            for rule in BLOCK_RULES {
+                let by = place(rule.by)
+                    .unwrap_or_else(|| panic!("{:?} is not in HEAD for {brand:?}", rule.by));
+                for &query in rule.blocks {
+                    if let Some(blocked) = place(query) {
+                        assert!(by < blocked, "{:?} after {query:?} for {brand:?}", rule.by);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_block_rule_is_worked_around() {
+        let all = allow_lines(Brand::Denon).unwrap_or_else(|e| panic!("{}", e.msg));
+        for (rule, allow) in &all {
+            assert!(sets(rule.by, allow), "{allow}");
+            let blocker = line_of(rule.by, "BLOCKS");
+            assert_ne!(&blocker, allow);
+            for &query in rule.blocks {
+                // A Dirac line waits before each line that the filter blocks.
+                if rule.by == Query::DiracFilter {
+                    assert!(blocks(Query::DiracFilter, query), "{query:?}");
+                }
+                let blocked = line_of(query, "50");
+                let lines = [blocker.clone(), blocked.clone(), "CVFL 50".to_owned()];
+                assert_eq!(
+                    vec![allow.as_str(), &blocked, &blocker, "CVFL 50"],
+                    send_order(&lines, &all),
+                    "{query:?}"
+                );
+                // A blocker at the allow value is sent once, in its place.
+                let lines = [allow.clone(), blocked.clone()];
+                assert_eq!(vec![allow.as_str(), &blocked], send_order(&lines, &all));
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_eq_is_on_while_the_reference_level_is_sent() {
+        let allow = allow_lines(Brand::Denon).unwrap_or_else(|e| panic!("{}", e.msg));
+        let lines = ["PSDYNEQ OFF", "PSREFLEV 5", "CVFL 50"].map(String::from);
+        assert_eq!(
+            vec!["PSDYNEQ ON", "PSREFLEV 5", "PSDYNEQ OFF", "CVFL 50"],
+            send_order(&lines, &allow)
+        );
+        // Dynamic EQ already on: no detour.
+        let lines = ["PSDYNEQ ON", "PSREFLEV 5"].map(String::from);
+        assert_eq!(vec!["PSDYNEQ ON", "PSREFLEV 5"], send_order(&lines, &allow));
+        // Without a reference level line the order stays.
+        let lines = ["PSDYNEQ OFF", "CVFL 50"].map(String::from);
+        assert_eq!(vec!["PSDYNEQ OFF", "CVFL 50"], send_order(&lines, &allow));
+    }
+
+    #[test]
+    fn the_dirac_filter_is_off_while_the_settings_it_blocks_are_sent() {
+        let allow = allow_lines(Brand::Denon).unwrap_or_else(|e| panic!("{}", e.msg));
+        for blocked in [
+            "PSDYNEQ ON",
+            "PSDYNEQ OFF",
+            "PSREFLEV 5",
+            "PSDYNVOL OFF",
+            "PSLFC ON",
+            "PSCNTAMT 05",
+        ] {
+            let lines = ["PSDIRAC 2", "PSMULTEQ:OFF", blocked].map(String::from);
+            assert_eq!(
+                vec!["PSDIRAC OFF", "PSMULTEQ:OFF", blocked, "PSDIRAC 2"],
+                send_order(&lines, &allow),
+                "{blocked}"
+            );
+            // The Dirac filter already off: no detour.
+            let lines = ["PSDIRAC OFF", blocked].map(String::from);
+            assert_eq!(vec!["PSDIRAC OFF", blocked], send_order(&lines, &allow));
+        }
+    }
+
+    #[test]
+    fn nested_blockers_are_restored_once_inner_first() {
+        let allow = allow_lines(Brand::Denon).unwrap_or_else(|e| panic!("{}", e.msg));
+        let lines = [
+            "PSDIRAC 2",
+            "PSDYNEQ OFF",
+            "PSREFLEV 5",
+            "PSTONE CTRL OFF",
+            "PSBAS 50",
+            "CVFL 50",
+        ]
+        .map(String::from);
+        let order = send_order(&lines, &allow);
+        assert_eq!(
+            vec![
+                "PSDIRAC OFF",
+                "PSDYNEQ ON",
+                "PSREFLEV 5",
+                "PSDYNEQ OFF",
+                "PSTONE CTRL ON",
+                "PSBAS 50",
+                "PSTONE CTRL OFF",
+                "PSDIRAC 2",
+                "CVFL 50"
+            ],
+            order
+        );
+        for saved in ["PSDIRAC 2", "PSDYNEQ OFF", "PSTONE CTRL OFF"] {
+            assert_eq!(1, order.iter().filter(|line| **line == saved).count());
+        }
+        // A blocked line needs the saved lines of all its blockers.
+        let now = [
+            "PSDIRAC 2",
+            "PSDYNEQ OFF",
+            "PSREFLEV 0",
+            "PSTONE CTRL OFF",
+            "PSBAS 50",
+            "CVFL 50",
+        ]
+        .map(String::from);
+        assert_eq!(
+            vec!["PSDIRAC 2", "PSDYNEQ OFF", "PSREFLEV 5"],
+            with_detour(
+                &HEAD_QUERIES,
+                &lines,
+                &denon_allow(),
+                differing(&lines, &now)
+            )
+        );
+        let now = [
+            "PSDIRAC 2",
+            "PSDYNEQ OFF",
+            "PSREFLEV 5",
+            "PSTONE CTRL OFF",
+            "PSBAS 49",
+            "CVFL 50",
+        ]
+        .map(String::from);
+        assert_eq!(
+            vec!["PSDIRAC 2", "PSTONE CTRL OFF", "PSBAS 50"],
+            with_detour(
+                &HEAD_QUERIES,
+                &lines,
+                &denon_allow(),
+                differing(&lines, &now)
+            )
+        );
     }
 
     #[test]
@@ -2160,7 +2431,12 @@ mod tests {
         .map(String::from);
         assert_eq!(
             vec!["CVFL 50"],
-            with_detour(&HEAD_QUERIES, &lines, differing(&lines, &now))
+            with_detour(
+                &HEAD_QUERIES,
+                &lines,
+                &denon_allow(),
+                differing(&lines, &now)
+            )
         );
         // A different bass needs the Dirac and tone control lines.
         let now = [
@@ -2173,13 +2449,23 @@ mod tests {
         .map(String::from);
         assert_eq!(
             vec!["PSDIRAC 2", "PSTONE CTRL OFF", "PSBAS 50"],
-            with_detour(&HEAD_QUERIES, &lines, differing(&lines, &now))
+            with_detour(
+                &HEAD_QUERIES,
+                &lines,
+                &denon_allow(),
+                differing(&lines, &now)
+            )
         );
         assert!(differing(&lines, &lines).is_empty());
     }
 
     #[test]
     fn tone_control_is_on_while_bass_and_treble_are_sent() {
+        let allow = allow_lines(Brand::Denon).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!(
+            allow.each_ref().map(|(_, line)| line.as_str()),
+            ["PSDYNEQ ON", "PSTONE CTRL ON", "PSDIRAC OFF"]
+        );
         let lines = ["PSTONE CTRL OFF", "PSBAS 50", "PSTRE 48", "CVFL 50"].map(String::from);
         assert_eq!(
             vec![
@@ -2189,7 +2475,7 @@ mod tests {
                 "PSTONE CTRL OFF",
                 "CVFL 50"
             ],
-            send_order(&lines)
+            send_order(&lines, &allow)
         );
         let lines = ["PSDIRAC 2", "PSMULTEQ:OFF", "PSTONE CTRL OFF", "PSBAS 50"].map(String::from);
         assert_eq!(
@@ -2201,19 +2487,111 @@ mod tests {
                 "PSTONE CTRL OFF",
                 "PSDIRAC 2"
             ],
-            send_order(&lines)
+            send_order(&lines, &allow)
         );
         // A saved value that allows bass and treble is sent once.
         let lines = ["PSDIRAC OFF", "PSTONE CTRL ON", "PSBAS 50"].map(String::from);
         assert_eq!(
             vec!["PSDIRAC OFF", "PSTONE CTRL ON", "PSBAS 50"],
-            send_order(&lines)
+            send_order(&lines, &allow)
         );
-        // Without bass or treble the order stays.
+        // Without a blocked line the order stays.
+        let lines = ["PSDIRAC 2", "PSMULTEQ:OFF", "CVFL 50"].map(String::from);
+        assert_eq!(
+            vec!["PSDIRAC 2", "PSMULTEQ:OFF", "CVFL 50"],
+            send_order(&lines, &allow)
+        );
+        // Tone control alone is blocked by the Dirac filter.
         let lines = ["PSDIRAC 2", "PSTONE CTRL OFF", "CVFL 50"].map(String::from);
         assert_eq!(
-            vec!["PSDIRAC 2", "PSTONE CTRL OFF", "CVFL 50"],
-            send_order(&lines)
+            vec!["PSDIRAC OFF", "PSTONE CTRL OFF", "PSDIRAC 2", "CVFL 50"],
+            send_order(&lines, &allow)
         );
+    }
+
+    #[test]
+    fn an_added_blocker_at_its_allow_value_is_not_sent_again() {
+        let allow = denon_allow();
+        let detour = |saved: &[&str], now: &[&str]| {
+            let (saved, now) = (owned(saved), owned(now));
+            with_detour(&HEAD_QUERIES, &saved, &allow, differing(&saved, &now))
+        };
+        assert_eq!(
+            vec!["PSREFLEV 5"],
+            detour(
+                &["PSDIRAC OFF", "PSDYNEQ ON", "PSREFLEV 5"],
+                &["PSDIRAC OFF", "PSDYNEQ ON", "PSREFLEV 0"]
+            )
+        );
+        // Dynamic EQ saved off blocks the reference level: detour around it.
+        let list = detour(
+            &["PSDIRAC OFF", "PSDYNEQ OFF", "PSREFLEV 5"],
+            &["PSDIRAC OFF", "PSDYNEQ OFF", "PSREFLEV 0"],
+        );
+        assert_eq!(vec!["PSDYNEQ OFF", "PSREFLEV 5"], list);
+        assert_eq!(
+            vec!["PSDYNEQ ON", "PSREFLEV 5", "PSDYNEQ OFF"],
+            send_order(&list, &allow)
+        );
+        assert_eq!(
+            vec!["PSBAS 50"],
+            detour(
+                &["PSDIRAC OFF", "PSTONE CTRL ON", "PSBAS 50"],
+                &["PSDIRAC OFF", "PSTONE CTRL ON", "PSBAS 49"]
+            )
+        );
+        // A blocker at its allow value that differs is sent. It can change Dynamic EQ, so Dynamic
+        // EQ is sent again too.
+        assert_eq!(
+            vec!["PSDIRAC OFF", "PSDYNEQ ON", "PSREFLEV 5"],
+            detour(
+                &["PSDIRAC OFF", "PSDYNEQ ON", "PSREFLEV 5"],
+                &["PSDIRAC 2", "PSDYNEQ ON", "PSREFLEV 0"]
+            )
+        );
+    }
+
+    #[test]
+    fn an_inner_blocker_at_its_allow_value_is_restored_after_an_outer_detour() {
+        let allow = denon_allow();
+        let saved = owned(&["PSDIRAC 2", "PSDYNEQ ON", "PSREFLEV 5", "CVFL 50"]);
+        let now = owned(&["PSDIRAC 2", "PSDYNEQ ON", "PSREFLEV 0", "CVFL 50"]);
+        let list = with_detour(&HEAD_QUERIES, &saved, &allow, differing(&saved, &now));
+        assert_eq!(vec!["PSDIRAC 2", "PSDYNEQ ON", "PSREFLEV 5"], list);
+        assert_eq!(
+            vec!["PSDIRAC OFF", "PSDYNEQ ON", "PSREFLEV 5", "PSDIRAC 2"],
+            send_order(&list, &allow)
+        );
+        let saved = owned(&["PSDIRAC 2", "PSTONE CTRL ON", "PSBAS 50"]);
+        let now = owned(&["PSDIRAC 2", "PSTONE CTRL ON", "PSBAS 49"]);
+        let list = with_detour(&HEAD_QUERIES, &saved, &allow, differing(&saved, &now));
+        assert_eq!(vec!["PSDIRAC 2", "PSTONE CTRL ON", "PSBAS 50"], list);
+    }
+
+    #[test]
+    fn internet_radio_codes_are_the_same_source() {
+        let now = owned(&["SIIRP"]);
+        assert!(taken(&now, "SIIRADIO"));
+        assert!(!not_start_source(true, Some("IRADIO"), &now));
+        let now = owned(&["SIIRADIO"]);
+        assert!(taken(&now, "SIIRP"));
+        assert!(!not_start_source(true, Some("IRP"), &now));
+        assert!(!taken(&now, "SIBD"));
+        assert!(not_start_source(true, Some("BD"), &now));
+        assert!(
+            differing(
+                &owned(&["SIIRADIO", "MSSTEREO"]),
+                &owned(&["SIIRP", "MSSTEREO"])
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn an_end_line_is_never_a_value() {
+        assert!(!is_list_end("PSDYNEQ ?", "PSDYNEQ END"));
+        assert!(!sets_value("PSDYNEQ ?", "PSDYNEQ END"));
+        assert!(!sets_value("CV?", "CVEND"));
+        assert!(sets_value("PSDYNEQ ?", "PSDYNEQ ON"));
     }
 }

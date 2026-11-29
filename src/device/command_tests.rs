@@ -6,9 +6,11 @@
 use super::Command;
 use super::commands::{Expected, run, run_steps};
 use crate::config_store::DeviceConfig;
-use crate::entities::{EntityKind, NumberKind, SelectKind, SwitchKind, remote};
+use crate::entities::{EntityKind, NumberKind, SelectKind, SwitchKind, View, remote, select};
 use crate::errors::ServiceError;
 use crate::test_support::Fake;
+use denon_marantz::State;
+use denon_marantz::proto::telnet::Message;
 use serde_json::{Map, Value, json};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -159,6 +161,44 @@ async fn the_extra_selects_send_their_commands() {
         let commands = sent(select(kind), "select_option", Some(&option(text))).await;
         assert_eq!(vec![expected.to_owned()], commands, "{kind:?} {text}");
     }
+}
+
+#[tokio::test]
+async fn a_source_with_a_shared_name_is_selected_by_its_label() {
+    let mut state = State::new(true);
+    for line in ["PWON", "SSFUNGAME TV", "SSFUNKITCHEN TV"] {
+        let message = Message::parse(line).unwrap_or_else(|| panic!("not a message: {line}"));
+        state.apply_message(&message);
+    }
+    let cfg = cfg();
+    let view = View {
+        state: &state,
+        cfg: &cfg,
+        connected: true,
+        artwork_url: None,
+        paused: false,
+        sound_mode: None,
+        sound_groups: true,
+        heos: None,
+        position: None,
+    };
+    let fake = Fake::start(true).await;
+    let avr = fake.avr().await;
+    for (label, expected) in [("TV (KITCHEN)", "SIKITCHEN"), ("TV (GAME)", "SIGAME")] {
+        let known = fake.commands().len();
+        let result = select::select_option(&avr, &view, SelectKind::InputSource, label).await;
+        assert!(result.is_ok(), "{label}: {result:?}");
+        assert_eq!(
+            vec![expected.to_owned()],
+            fake.commands()[known..],
+            "{label}"
+        );
+    }
+    let result = select::select_option(&avr, &view, SelectKind::InputSource, "TV").await;
+    assert!(
+        matches!(result, Err(ServiceError::BadRequest(_))),
+        "{result:?}"
+    );
 }
 
 #[tokio::test]

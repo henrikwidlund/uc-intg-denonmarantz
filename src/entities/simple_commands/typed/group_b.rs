@@ -7,7 +7,7 @@ use super::Run;
 use denon_marantz::proto::telnet::Command;
 use denon_marantz::proto::{
     Channel, EffectSpeakerSelection, HdmiAudioDecode, Illumination, ImaxAudio, ImaxSubwooferOutput,
-    InputMode, Mdax, MultiEq, PliizHeightGain, RemoteKey, Zone,
+    InputMode, Mdax, MultiEq, PliizHeightGain, RemoteKey, Source, Zone,
 };
 
 pub const TABLE: &[(&str, Run)] = &[
@@ -205,70 +205,70 @@ pub const TABLE: &[(&str, Run)] = &[
     call!("INFO_MENU", |avr, cx| avr.send(Zone::Main, Command::Info)),
     call!("INPUT_8K", |avr, cx| avr
         .zone(Zone::Main)?
-        .select_source("8K")),
+        .select_source(&Source::EightK)),
     call!("INPUT_AUX1", |avr, cx| avr
         .zone(Zone::Main)?
-        .select_source("AUX1")),
+        .select_source(&Source::Aux1)),
     call!("INPUT_AUX2", |avr, cx| avr
         .zone(Zone::Main)?
-        .select_source("AUX2")),
+        .select_source(&Source::Aux2)),
     call!("INPUT_AUX3", |avr, cx| avr
         .zone(Zone::Main)?
-        .select_source("AUX3")),
+        .select_source(&Source::Aux3)),
     call!("INPUT_AUX4", |avr, cx| avr
         .zone(Zone::Main)?
-        .select_source("AUX4")),
+        .select_source(&Source::Aux4)),
     call!("INPUT_AUX5", |avr, cx| avr
         .zone(Zone::Main)?
-        .select_source("AUX5")),
+        .select_source(&Source::Aux5)),
     call!("INPUT_AUX6", |avr, cx| avr
         .zone(Zone::Main)?
-        .select_source("AUX6")),
+        .select_source(&Source::Aux6)),
     call!("INPUT_AUX7", |avr, cx| avr
         .zone(Zone::Main)?
-        .select_source("AUX7")),
+        .select_source(&Source::Aux7)),
     call!("INPUT_BD", |avr, cx| avr
         .zone(Zone::Main)?
-        .select_source("BD")),
+        .select_source(&Source::Bluray)),
     call!("INPUT_BT", |avr, cx| avr
         .zone(Zone::Main)?
-        .select_source("BT")),
+        .select_source(&Source::Bluetooth)),
     call!("INPUT_CD", |avr, cx| avr
         .zone(Zone::Main)?
-        .select_source("CD")),
+        .select_source(&Source::Cd)),
     call!("INPUT_DVD", |avr, cx| avr
         .zone(Zone::Main)?
-        .select_source("DVD")),
+        .select_source(&Source::Dvd)),
     call!("INPUT_GAME", |avr, cx| avr
         .zone(Zone::Main)?
-        .select_source("GAME")),
+        .select_source(&Source::Game)),
     call!("INPUT_GAME1", |avr, cx| avr
         .zone(Zone::Main)?
-        .select_source("GAME1")),
+        .select_source(&Source::Game1)),
     call!("INPUT_GAME2", |avr, cx| avr
         .zone(Zone::Main)?
-        .select_source("GAME2")),
+        .select_source(&Source::Game2)),
     call!("INPUT_HD_RADIO", |avr, cx| avr
         .zone(Zone::Main)?
-        .select_source("HDRADIO")),
+        .select_source(&Source::HdRadio)),
     call!("INPUT_MPLAY", |avr, cx| avr
         .zone(Zone::Main)?
-        .select_source("MPLAY")),
+        .select_source(&Source::MediaPlayer)),
     call!("INPUT_NET", |avr, cx| avr
         .zone(Zone::Main)?
-        .select_source("NET")),
+        .select_source(&Source::Net)),
     call!("INPUT_PHONO", |avr, cx| avr
         .zone(Zone::Main)?
-        .select_source("PHONO")),
+        .select_source(&Source::Phono)),
     call!("INPUT_TUNER", |avr, cx| avr
         .zone(Zone::Main)?
-        .select_source("TUNER")),
+        .select_source(&Source::Tuner)),
     call!("INPUT_TV", |avr, cx| avr
         .zone(Zone::Main)?
-        .select_source("TV")),
+        .select_source(&Source::Tv)),
     call!("INPUT_SAT_CBL/CBL", |avr, cx| avr
         .zone(Zone::Main)?
-        .select_source("SAT/CBL")),
+        .select_source(&Source::SatCbl)),
     call!("LFE_7_1_IN_0DB", |avr, cx| avr
         .sound()
         .set_lfe_external_input(0)),

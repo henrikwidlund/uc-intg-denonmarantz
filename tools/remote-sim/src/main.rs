@@ -105,7 +105,7 @@ pub fn repo_root() -> &'static Path {
 
 /// Local file with sources that the checks never select, in the folder of this tool. Git ignores
 /// it, so it can hold real source names. Names are separated by commas or new lines. Each whole
-/// entry must be part of a name or code of the source, so the file has no comments.
+/// entry must be part of a name or the telnet name of the source, so the file has no comments.
 pub const AVOID_FILE: &str = "avoid-sources.txt";
 
 /// The names in [`AVOID_FILE`]. A missing file gives no names.
@@ -257,7 +257,7 @@ pub struct Options {
     pub commands: PathBuf,
     /// Selects for the sweep. Empty: all.
     pub kinds: Vec<String>,
-    /// Sources that the checks never select: a source whose telnet code or any name contains one
+    /// Sources that the checks never select: a source whose telnet name or any name contains one
     /// of these, without case. Also filled from [`AVOID_FILE`]. Empty: the checks select no source
     /// at all.
     pub avoid_sources: Vec<String>,
