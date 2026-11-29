@@ -130,16 +130,20 @@ struct HeosStatusChanged(u64, HeosPlayerStatus);
 struct HeosPosition {
     shown: media_player::Position,
     playing: bool,
-    at: Instant,
+    at: tokio::time::Instant,
 }
 
 impl HeosPosition {
-    /// The position now, if it counts on from `at`.
+    /// The position now, if it counts on from `at`. Not past the length, if the length is known.
     fn expected(&self) -> u64 {
-        if self.playing {
-            self.shown.position + self.at.elapsed().as_secs()
+        if !self.playing {
+            return self.shown.position;
+        }
+        let now = self.shown.position + self.at.elapsed().as_secs();
+        if self.shown.duration > 0 {
+            now.min(self.shown.duration)
         } else {
-            self.shown.position
+            now
         }
     }
 }
@@ -561,10 +565,6 @@ impl DenonActor {
                     .filter(|&query| avr.info().offers(query))
                     .map(Ask::from)
                     .collect();
-                // An empty ask clears the filter of repeated events in the library.
-                if asks.is_empty() {
-                    return;
-                }
                 if let Err(e) = avr.telnet_ask(&asks).await {
                     debug!("values not read: {e}");
                 }
@@ -854,19 +854,16 @@ impl DenonActor {
     fn update_position(&mut self) -> bool {
         let now = self.heos.as_ref().and_then(|link| {
             link.with_player(|player| {
-                let (progress, at) = (player.progress?, player.progress_at?);
-                let playing = player.play_state == Some(PlayState::Play);
-                let since = if playing { at.elapsed().as_millis() } else { 0 };
-                let position = u64::try_from(u128::from(progress.position_ms) + since)
-                    .unwrap_or(u64::MAX)
-                    / 1000;
+                let duration_ms = player.progress?.duration_ms;
+                let at = tokio::time::Instant::now();
+                let position_ms = player.position_ms_at(at)?;
                 Some(HeosPosition {
                     shown: media_player::Position {
-                        position,
-                        duration: progress.duration_ms / 1000,
+                        position: position_ms / 1000,
+                        duration: duration_ms / 1000,
                     },
-                    playing,
-                    at: Instant::now(),
+                    playing: player.play_state == Some(PlayState::Play),
+                    at,
                 })
             })
             .flatten()
@@ -1070,7 +1067,7 @@ impl DenonActor {
     /// controller saves them.
     fn note_missing(&mut self) {
         let Some(avr) = &self.avr else { return };
-        let missing = crate::config_store::missing_union(self.cfg.missing, avr.missing_sources());
+        let missing = self.cfg.missing | avr.missing_sources();
         if missing == self.cfg.missing {
             return;
         }
@@ -2929,7 +2926,7 @@ mod tests {
                 duration: 200,
             },
             playing,
-            at: Instant::now()
+            at: tokio::time::Instant::now()
                 .checked_sub(Duration::from_secs(ago))
                 .expect("time"),
         };
@@ -2963,6 +2960,19 @@ mod tests {
         assert!(position_moved(None, Some(&other)));
         assert!(position_moved(Some(&other), None));
         assert!(!position_moved(None, None));
+        // The track ended: the position stays at the length.
+        assert!(!position_moved(
+            Some(&at(190, true, 30)),
+            Some(&at(200, true, 0))
+        ));
+        // A live station has no length: the position counts on.
+        let live = |position, ago| {
+            let mut p = at(position, true, ago);
+            p.shown.duration = 0;
+            p
+        };
+        assert!(!position_moved(Some(&live(190, 30)), Some(&live(220, 0))));
+        assert!(position_moved(Some(&live(190, 30)), Some(&live(200, 0))));
     }
 
     fn test_cfg() -> DeviceConfig {

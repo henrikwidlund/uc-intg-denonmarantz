@@ -4,11 +4,13 @@
 //! Find receivers on the network and connect to them.
 
 use crate::config_store::{self, DeviceConfig, Feature};
+use denon_marantz::proto::telnet::is_preset_store;
 use denon_marantz::proto::{NetworkAudioCommand, PlayingKind, Power};
 use denon_marantz::{
     Ask, Avr, AvrBuilder, Brand, Command, DiscoveredReceiver, Error, HttpConfig, Info, InfoCheck,
-    MissingSources, PageStatus, Query, ReceiverType, SpecFeature, StartOptions, StartReport,
-    Started, State, TelnetConfig, TelnetSync, TunerInfo, UpdateMethod, Zone,
+    MissingId, MissingSources, PageStatus, Query, ReceiverIds, ReceiverType, SpecFeature,
+    StartOptions, StartReport, Started, State, TelnetConfig, TelnetSync, TunerInfo, UpdateMethod,
+    Zone,
 };
 use log::debug;
 use std::borrow::Cow;
@@ -122,11 +124,10 @@ impl Known {
         Self {
             // `Avr` is looked up each time: an error answer at the setup also gives `Avr`, and a
             // probe for `Avr` would keep that wrong type.
-            receiver_type: cfg.receiver_type.and_then(|t| match t {
-                config_store::ReceiverGeneration::Avr => None,
-                config_store::ReceiverGeneration::AvrX => Some(ReceiverType::AvrX),
-                config_store::ReceiverGeneration::AvrX2016 => Some(ReceiverType::AvrX2016),
-            }),
+            receiver_type: cfg
+                .receiver_type
+                .map(config_store::ReceiverGeneration::library_type)
+                .filter(|t| *t != ReceiverType::Avr),
             brand: if cfg.is_denon {
                 Brand::Denon
             } else {
@@ -548,10 +549,6 @@ pub async fn read_extra_values(avr: &Avr) {
         .filter(|&query| query.text(info.brand).is_some() && info.offers(query))
         .map(Ask::from)
         .collect();
-    // An empty ask clears the filter of repeated events in the library.
-    if asks.is_empty() {
-        return;
-    }
     if let Err(e) = avr.telnet_ask(&asks).await {
         debug!("extra values not read: {e}");
     }
@@ -670,8 +667,8 @@ pub struct Identified {
 
 impl Identified {
     /// The serial number and the MAC address.
-    pub fn ids(&self) -> denon_marantz::ReceiverIds<'_> {
-        denon_marantz::ReceiverIds {
+    pub fn ids(&self) -> ReceiverIds<'_> {
+        ReceiverIds {
             serial_number: self.serial.as_deref(),
             mac_address: self.mac.as_deref(),
         }
@@ -682,7 +679,8 @@ impl Identified {
     /// serial number.
     pub fn new(avr: &Avr) -> Result<Self, &'static str> {
         let info = avr.info();
-        if !info.type_proof.is_proven() {
+        let ids = info.stable_ids();
+        if matches!(ids, Err(MissingId::TypeNotProven)) {
             return Err("the answers do not prove the receiver type");
         }
         // The library reads no description without a manufacturer. The name, model and brand
@@ -690,28 +688,31 @@ impl Identified {
         if info.manufacturer.is_none() {
             return Err("the receiver did not send its description");
         }
-        let serial = info.serial_number.clone();
         let mac = mac_address(info);
-        let (id, id_kind) = match (&mac, &serial) {
-            (Some(mac), _) => (mac.clone(), config_store::IdKind::Mac),
-            (None, Some(serial)) if info.receiver_type == ReceiverType::Avr => {
-                (serial.clone(), config_store::IdKind::Serial)
+        let (id, id_kind) = match ids {
+            Ok(ReceiverIds {
+                mac_address: Some(_),
+                ..
+            }) => (
+                mac.clone().ok_or("the receiver gave no MAC address")?,
+                config_store::IdKind::Mac,
+            ),
+            Ok(ReceiverIds {
+                serial_number: Some(serial),
+                ..
+            }) => (serial.to_owned(), config_store::IdKind::Serial),
+            Err(MissingId::MacAddress) => return Err("the receiver gave no MAC address"),
+            Ok(_) | Err(MissingId::SerialNumber) => {
+                return Err("the receiver gave no serial number");
             }
-            (None, _) if info.receiver_type != ReceiverType::Avr => {
-                return Err("the receiver gave no MAC address");
-            }
-            _ => return Err("the receiver gave no serial number"),
+            Err(_) => return Err("the receiver gave no id"),
         };
         Ok(Self {
             id,
             id_kind,
-            serial,
+            serial: info.serial_number.clone(),
             mac,
-            name: if info.friendly_name.is_empty() {
-                info.model_name.clone().unwrap_or_default()
-            } else {
-                info.friendly_name.clone()
-            },
+            name: info.display_name().to_owned(),
             model: info.model_name.clone().unwrap_or_default(),
             is_denon: info.brand != Brand::Marantz,
             is_dirac_supported: info.dirac_live,
@@ -856,15 +857,17 @@ impl Names {
         }
     }
 
-    /// The names that a raw command saves (`TPANMEM01`, `NSC01`).
+    /// The names that a raw command saves (`TPANMEM01`, `TPHDMEM01`, `NSC01`).
     pub fn saved_by(reads: ExtraReads, text: &str) -> Option<Self> {
         let text = text.trim_start();
-        if reads.tuner_presets && text.starts_with("TPANMEM") {
-            Some(Self::TunerPresets)
-        } else if reads.favorites && text.starts_with("NSC") {
-            Some(Self::NetworkFavorites)
+        if !is_preset_store(text) {
+            return None;
+        }
+        // The tuner commands start with `TP`, the network audio command with `NS`.
+        if text.starts_with("TP") {
+            reads.tuner_presets.then_some(Self::TunerPresets)
         } else {
-            None
+            reads.favorites.then_some(Self::NetworkFavorites)
         }
     }
 
@@ -965,12 +968,7 @@ pub fn receiver_kind(info: &Info) -> config_store::ReceiverKind {
 /// The receiver generation for the configuration. `None` for a generation that this version does
 /// not know.
 const fn receiver_type(info: &Info) -> Option<config_store::ReceiverGeneration> {
-    match info.receiver_type {
-        ReceiverType::Avr => Some(config_store::ReceiverGeneration::Avr),
-        ReceiverType::AvrX => Some(config_store::ReceiverGeneration::AvrX),
-        ReceiverType::AvrX2016 => Some(config_store::ReceiverGeneration::AvrX2016),
-        _ => None,
-    }
+    config_store::ReceiverGeneration::from_library(info.receiver_type)
 }
 
 /// How the receiver is read over HTTP, for the configuration. `None` for a method that this
@@ -1295,5 +1293,40 @@ mod tuner_tests {
             sleep(Duration::from_secs(5)).await;
         });
         assert_eq!(Some(true), probe_tuner("127.0.0.1", port).await);
+    }
+}
+
+#[cfg(test)]
+mod saved_by_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_preset_save_of_a_feature_that_the_receiver_has_reads_names() {
+        let both = ExtraReads {
+            favorites: true,
+            tuner_presets: true,
+        };
+        let none = ExtraReads {
+            favorites: false,
+            tuner_presets: false,
+        };
+        assert_eq!(
+            Names::saved_by(both, "TPANMEM01"),
+            Some(Names::TunerPresets)
+        );
+        assert_eq!(
+            Names::saved_by(both, "TPHDMEM56"),
+            Some(Names::TunerPresets)
+        );
+        assert_eq!(
+            Names::saved_by(both, " NSC00"),
+            Some(Names::NetworkFavorites)
+        );
+        assert_eq!(Names::saved_by(none, "TPHDMEM01"), None);
+        assert_eq!(Names::saved_by(none, "NSC00"), None);
+        // Play and tune commands save nothing.
+        assert_eq!(Names::saved_by(both, "NSB00"), None);
+        assert_eq!(Names::saved_by(both, "TPAN01"), None);
+        assert_eq!(Names::saved_by(both, "TFAN010110"), None);
     }
 }

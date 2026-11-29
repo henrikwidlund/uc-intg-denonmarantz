@@ -7,7 +7,6 @@
 
 use crate::oracle::Oracle;
 use crate::{Fail, Options, checks};
-use denon_marantz::proto::source::telnet_to_display_source;
 use denon_marantz::proto::telnet::{EventZone, answer_prefix, is_list_query, query_for_command};
 use denon_marantz::proto::{Brand, Power, Volume};
 use denon_marantz::{Ask, Avr, Command, Info, Query, Zone};
@@ -1133,8 +1132,8 @@ pub async fn after_early_stop(opt: &Options) -> Option<String> {
     Some(note)
 }
 
-// `lower_to` sends the limit with `Volume::from_db_rounded`: a limit with a whole or a half dB
-// value is sent exactly. A volume that the receiver reports is in half dB steps.
+// `lower_to` sends the limit with `Volume::from_db_above_min_rounded`: a limit with a whole or a
+// half dB value is sent exactly. A volume that the receiver reports is in half dB steps.
 const _: () = assert!((checks::MAX_VOLUME * 2.0) as i64 as f64 == checks::MAX_VOLUME * 2.0);
 
 /// Lower the volume of the main zone to [`checks::MAX_VOLUME`] if the receiver has a higher one,
@@ -1154,7 +1153,7 @@ async fn lower_to(oracle: &Oracle, limit: f64) -> String {
         Err(e) => return format!(". The volume is not known: {}", e.msg),
     };
     // The scale of the Remote is dB plus 80.
-    let Some(target) = Volume::from_db_rounded((limit - 80.0) as f32) else {
+    let Some(target) = Volume::from_db_above_min_rounded(limit as f32) else {
         return format!(". The volume {volume} is above the limit {limit}, not lowered");
     };
     if let Err(e) = oracle
@@ -1286,12 +1285,6 @@ const MULTI_LINE: &[&str] = &["CV?", "PSSWL ?"];
 /// dialog level. Some receivers answer `PSSWL ?` with an on or off line too.
 const ON_OFF_AND_VALUE: &[&str] = &["BTTX ?", "CVTTR ?", "PSDIL ?", "PSSWL ?"];
 
-/// The receiver source `now` is the saved source `code`. The library keeps some network sources
-/// by their display name, for example `Internet Radio` for `IRADIO`.
-pub fn is_source_now(now: Option<&str>, code: &str) -> bool {
-    now.is_some_and(|now| now == code || now == telnet_to_display_source(code))
-}
-
 /// What [`write()`] may do with the source of the file `lines`, or why nothing is sent. The source
 /// lines must pass [`source_lines_refused`]. A marked source (see [`mark_source`]) is never set
 /// back. Some settings are kept for each source, so without the saved source no setting is sent.
@@ -1314,7 +1307,7 @@ async fn file_source(
     }
     if lines.iter().any(|l| l.starts_with(MARKED_SOURCE)) {
         return match single_code(lines, MARKED_SOURCE) {
-            Some(code) if is_source_now(zone.source.as_deref(), code) => Ok(SourceSend::Never),
+            Some(code) if state.main_source_is(code) => Ok(SourceSend::Never),
             Some(code) => Err(format!(
                 "the start source {code} is not selected, and this file does not set it back"
             )),
@@ -1322,7 +1315,7 @@ async fn file_source(
         };
     }
     match saved_source(lines) {
-        Some(code) if is_source_now(zone.source.as_deref(), code) => Ok(SourceSend::Never),
+        Some(code) if state.main_source_is(code) => Ok(SourceSend::Never),
         None => Err("no single saved source".to_owned()),
         Some(code) => match checks::source_set_back(oracle, opt, code).await {
             Some(why) => Err(why),
@@ -1826,15 +1819,6 @@ mod tests {
         assert_eq!(1, saved(&["#SIBD", "PSBAS 50"]).sent_count());
         assert_eq!(2, saved(&["SITV", "SI", "SI  ", "MSSTEREO"]).sent_count());
         assert_eq!(0, saved(&[]).sent_count());
-    }
-
-    #[test]
-    fn a_source_kept_by_its_display_name_is_the_saved_source() {
-        assert!(is_source_now(Some("TV"), "TV"));
-        assert!(is_source_now(Some("Internet Radio"), "IRADIO"));
-        assert!(!is_source_now(Some("Internet Radio"), "TV"));
-        assert!(!is_source_now(Some("TV"), "IRADIO"));
-        assert!(!is_source_now(None, "TV"));
     }
 
     #[test]

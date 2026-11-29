@@ -420,6 +420,13 @@ async fn names_are_asked_only_while_they_are_used_and_then_stored() {
         rig.telnet.count("OPTPN ?") > presets
     })
     .await;
+    let presets = rig.telnet.count("OPTPN ?");
+    let save = Command::new(EntityKind::MediaPlayer, "TPHDMEM04".into(), None);
+    rig.actor.send(save).await.expect("send").expect("save");
+    until("the presets after an HD Radio save", 5, || {
+        rig.telnet.count("OPTPN ?") > presets
+    })
+    .await;
 
     // A new name is sent. Other changes do not build the options of the select again.
     rig.telnet.send("NSH01Jazz");

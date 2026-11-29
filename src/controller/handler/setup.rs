@@ -1737,7 +1737,7 @@ async fn detect_opt(host: &str, ask_tuner: bool) -> Option<Detected> {
 /// The same rule as `DeviceConfig::has_signal_check` for the stored version: a receiver without
 /// `CommApiVers` has none, and a version that cannot be read is not known.
 fn signal_check(info: &denon_marantz::Info) -> bool {
-    discovery::receiver_kind(info).comm_api_version.is_none() || info.has_heos()
+    discovery::receiver_kind(info).comm_api_version.is_none() || info.has_signal_check()
 }
 
 /// The default of the tuner option: from `Deviceinfo.xml`, else from the telnet check while the

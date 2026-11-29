@@ -122,20 +122,16 @@ fn dirac_filter(name: &str) -> Option<DiracFilter> {
 /// The second connection says that the slot of the filter has no filter. The receiver ignores
 /// such a slot.
 fn empty_slot(ctx: &Ctx, filter: DiracFilter) -> bool {
-    let slot = match filter {
-        DiracFilter::Slot1 => 0,
-        DiracFilter::Slot2 => 1,
-        DiracFilter::Slot3 => 2,
-        _ => return false,
+    let Some(number) = filter.slot_number() else {
+        return false;
     };
     ctx.oracle.as_ref().is_some_and(|oracle| {
         oracle
             .state()
             .device()
             .dirac_slots
-            .get(slot)
-            .and_then(|s| s.imported)
-            == Some(false)
+            .get(usize::from(number - 1))
+            .is_some_and(|s| !s.has_filter())
     })
 }
 
@@ -198,8 +194,8 @@ const WEB_PAGE_VALUES: [&str; 10] = [
 /// The value `name` (for example `sensor.hdr_input`) is compared when the second connection has no
 /// value for it. A value of the web pages is not: a web page that failed gives no value. HDR has
 /// no value with SDR, so it is compared without a value only if `telnet_signal` is true: the
-/// receiver gives the signal on telnet (`Info::has_heos`). Without the signal on telnet, HDR comes
-/// only from a web page.
+/// receiver gives the signal on telnet (`Info::has_signal_check`). Without the signal on telnet,
+/// HDR comes only from a web page.
 fn compared_without_value(name: &str, telnet_signal: bool) -> bool {
     if name.starts_with("sensor.hdr_") {
         telnet_signal
@@ -214,7 +210,7 @@ fn mismatches(ctx: &Ctx, offered: &BTreeSet<String>) -> Vec<String> {
     let Some(oracle) = &ctx.oracle else {
         return Vec::new();
     };
-    let telnet_signal = oracle.avr().info().has_heos();
+    let telnet_signal = oracle.avr().info().has_signal_check();
     let state = oracle.state();
     let on = matches!(state.zone(Zone::Main).power, Some(Power::On));
     if !on || !is_on(&ctx.client.text(&ctx.mp(), "state")) {
@@ -5649,8 +5645,8 @@ async fn simple_source_back(
     why: &str,
 ) -> Result<SetBack, Fail> {
     let now_label = ctx.client.text(&ctx.mp(), "source");
-    let now = main_source(ctx);
-    if code.is_some_and(|code| !saved_source_changed(&now_label, label, now.as_deref(), code)) {
+    if code.is_some_and(|code| !saved_source_changed(&now_label, label, main_source_is(ctx, code)))
+    {
         return Ok(SetBack::note("the source did not change".to_owned()));
     }
     owner_source_back(ctx, label, why, start).await
@@ -6652,7 +6648,8 @@ async fn heos_source_back(ctx: &mut Ctx, start: &HeosStart, stop: bool) -> Resul
 }
 
 /// The main zone source from the second connection, as the library keeps it, see
-/// [`state_source`]. `None` without that connection or if it is not known.
+/// [`state_source`]. `None` without that connection or if it is not known. To compare it with a
+/// code, use [`main_source_is`].
 fn main_source(ctx: &Ctx) -> Option<String> {
     ctx.oracle
         .as_ref()
@@ -6667,11 +6664,19 @@ fn source_changed(label: &str, old: &str, code: Option<&str>, old_code: &str) ->
     label != old || code.is_some_and(|c| c != old_code)
 }
 
-/// [`source_changed`] for a saved start source `saved`, a telnet code. The source `code` of the
-/// second connection is compared with [`restore::is_source_now`]: the library keeps some network
-/// sources by their display name, for example `Internet Radio` for `IRADIO`.
-fn saved_source_changed(label: &str, old: &str, code: Option<&str>, saved: &str) -> bool {
-    label != old || code.is_some_and(|c| !restore::is_source_now(Some(c), saved))
+/// [`source_changed`] for a saved start source. `is_saved` says if the main source of the second
+/// connection is the saved source, see [`main_source_is`]. It is compared only when it is known.
+fn saved_source_changed(label: &str, old: &str, is_saved: Option<bool>) -> bool {
+    label != old || is_saved == Some(false)
+}
+
+/// The main zone source of the second connection is the source `code`, a telnet code. The library
+/// also finds a source by its display name or by a name that the user gave it. `None` without that
+/// connection or if the source is not known.
+fn main_source_is(ctx: &Ctx, code: &str) -> Option<bool> {
+    let state = ctx.oracle.as_ref()?.state();
+    state.zone(Zone::Main).source.as_ref()?;
+    Some(state.main_source_is(code))
 }
 
 /// The station of a HEOS item, `""` if it is blank or not known.
@@ -7210,17 +7215,15 @@ fn add_back_note(result: Check, back: Result<impl AsRef<str>, Fail>) -> Check {
     }
 }
 
-/// The position of the second HEOS connection now, in seconds: the last reported one plus the
-/// time since then.
+/// The position of the second HEOS connection now, in seconds, see
+/// [`PlayerState::position_ms_at`](denon_marantz_heos::PlayerState::position_ms_at).
 fn heos_now(player: &denon_marantz_heos::PlayerState) -> Option<i64> {
-    let (progress, at) = (player.progress?, player.progress_at?);
-    Some(
-        i64::try_from(progress.position_ms / 1000).unwrap_or(i64::MAX)
-            + i64::try_from(at.elapsed().as_secs()).unwrap_or(0),
-    )
+    let ms = player.position_ms_at(tokio::time::Instant::now())?;
+    Some(i64::try_from(ms / 1000).unwrap_or(i64::MAX))
 }
 
-/// The position that the Remote shows now: the sent position plus the time since it was sent.
+/// The position that the Remote shows now: the sent position plus the time since it was sent, not
+/// past the length if the length is known.
 fn heos_position(ctx: &Ctx, mp: &str) -> Result<i64, Fail> {
     let sent = ctx
         .client
@@ -7232,13 +7235,34 @@ fn heos_position(ctx: &Ctx, mp: &str) -> Result<i64, Fail> {
         .parse::<jiff::Timestamp>()
         .map_err(|e| Fail::new(format!("media_position_updated_at {at:?}: {e}")))?;
     let since = jiff::Timestamp::now().duration_since(at).as_secs();
-    Ok(sent + since)
+    let duration = ctx
+        .client
+        .attr(mp, "media_duration")
+        .and_then(Value::as_i64);
+    Ok(not_past_length(sent + since, duration))
+}
+
+/// The position, not past the length if the length is known, the same as the library.
+fn not_past_length(position: i64, duration: Option<i64>) -> i64 {
+    match duration {
+        Some(duration) if duration > 0 => position.min(duration),
+        _ => position,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use denon_marantz::{Brand, DeviceFeatures, Info};
+
+    #[test]
+    fn the_remote_position_stops_at_the_length() {
+        assert_eq!(not_past_length(210, Some(200)), 200);
+        assert_eq!(not_past_length(150, Some(200)), 150);
+        // A live station has no length.
+        assert_eq!(not_past_length(210, Some(0)), 210);
+        assert_eq!(not_past_length(210, None), 210);
+    }
 
     #[test]
     fn owner_result_says_the_error_once() {
@@ -7395,14 +7419,11 @@ mod tests {
     }
 
     #[test]
-    fn saved_source_change_maps_the_display_name() {
-        let radio = "Internet Radio";
-        assert!(!saved_source_changed(radio, radio, Some(radio), "IRADIO"));
-        assert!(!saved_source_changed("TV", "TV", Some("TV"), "TV"));
-        assert!(saved_source_changed(radio, radio, Some("TV"), "IRADIO"));
-        assert!(saved_source_changed("TV", "TV", Some("NET"), "TV"));
-        assert!(saved_source_changed("HEOS Music", "TV", Some("TV"), "TV"));
-        assert!(!saved_source_changed("TV", "TV", None, "TV"));
+    fn a_saved_source_is_compared_only_when_it_is_known() {
+        assert!(!saved_source_changed("TV", "TV", Some(true)));
+        assert!(saved_source_changed("TV", "TV", Some(false)));
+        assert!(saved_source_changed("HEOS Music", "TV", Some(true)));
+        assert!(!saved_source_changed("TV", "TV", None));
     }
 
     #[test]

@@ -536,25 +536,38 @@ fn the_dirac_filter_shows_the_names_of_the_slots() {
         dirac["options"]
     );
     assert_eq!(json!("Music"), dirac["current_option"]);
-    // Only slots with a filter are options. A slot without a filter is empty (NSA).
+    // Only slots with a filter are options. A slot without a filter reports `IMP OFF`.
     let empty = state(&[
         "PWON",
         "OPDLSSL1IMP ON",
         "OPDLSSL1TYP BC",
         "OPDLSSL2NAME Dirac ART",
         "OPDLSSL2TYP ART",
+        "OPDLSSL3IMP OFF",
         "OPDLSSL3TYP NSA",
     ]);
     let dirac = select(&view(&empty, &cfg), SelectKind::DiracFilter);
     assert_eq!(json!(["Slot 1", "Dirac ART", "Off"]), dirac["options"]);
     let none = state(&[
         "PWON",
+        "OPDLSSL1IMP OFF",
+        "OPDLSSL2IMP OFF",
+        "OPDLSSL3IMP OFF",
+    ]);
+    let dirac = select(&view(&none, &cfg), SelectKind::DiracFilter);
+    assert_eq!(json!(["Off"]), dirac["options"]);
+    // The type of the slot does not hide it.
+    let nsa = state(&[
+        "PWON",
         "OPDLSSL1TYP NSA",
         "OPDLSSL2TYP NSA",
         "OPDLSSL3TYP NSA",
     ]);
-    let dirac = select(&view(&none, &cfg), SelectKind::DiracFilter);
-    assert_eq!(json!(["Off"]), dirac["options"]);
+    let dirac = select(&view(&nsa, &cfg), SelectKind::DiracFilter);
+    assert_eq!(
+        json!(["Slot 1", "Slot 2", "Slot 3", "Off"]),
+        dirac["options"]
+    );
     // The same name in two slots gets the slot number.
     let same = state(&["PWON", "OPDLSSL1NAME Cinema", "OPDLSSL2NAME Cinema"]);
     let dirac = select(&view(&same, &cfg), SelectKind::DiracFilter);

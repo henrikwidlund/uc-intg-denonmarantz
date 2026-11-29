@@ -432,7 +432,7 @@ async fn action_run(
         Action::Previous => zone.press(RemoteKey::PreviousTrack).await?,
         Action::Volume(volume) => {
             let scale = avr.info().ranges.zone(Zone::Main).volume;
-            zone.set_volume_db(media_player::volume_db(volume, scale))
+            zone.set_volume(media_player::receiver_volume(volume, scale))
                 .await?;
         }
         // The receiver steps from its own volume, so the state is not needed.

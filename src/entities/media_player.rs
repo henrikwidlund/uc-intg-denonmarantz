@@ -10,7 +10,7 @@ use crate::errors::ServiceError;
 use denon_marantz::heos::{MediaType, NowPlaying, PlayState, PlayerState, RepeatMode};
 use denon_marantz::proto::PlayingKind;
 use denon_marantz::proto::Power;
-use denon_marantz::{State, ValueRange, Zone};
+use denon_marantz::{State, ValueRange, Volume, Zone};
 use serde_json::{Map, Value, json};
 use std::str::FromStr;
 use uc_api::intg::AvailableIntgEntity;
@@ -21,8 +21,6 @@ use uc_api::{
 
 /// Highest volume that the Remote can set: the volume in dB plus 80.
 const MAX_VOLUME: f32 = 98.0;
-/// Lowest volume of the receiver in dB.
-const MIN_DB: f32 = -80.0;
 /// Longest text for the receiver.
 const MAX_RAW_LEN: usize = 28;
 
@@ -335,13 +333,13 @@ pub enum Action {
     Raw(String),
 }
 
-/// Volume in dB for a volume of the Remote. `scale` is the volume range that the receiver lists:
-/// its highest value is the top of the scale. The library refuses a volume above it.
-pub fn volume_db(volume: u8, scale: Option<ValueRange>) -> f32 {
+/// Receiver volume for a volume of the Remote. `scale` is the volume range that the receiver
+/// lists: its highest value is the top of the scale. The library refuses a volume above it.
+pub fn receiver_volume(volume: u8, scale: Option<ValueRange>) -> Volume {
     let max = scale.map_or(MAX_VOLUME, |range| {
         (f32::from(range.max_tenths) / 10.0).clamp(0.0, MAX_VOLUME)
     });
-    (f32::from(volume).min(max) + MIN_DB).max(MIN_DB)
+    Volume::from_db_above_min_rounded(f32::from(volume).min(max)).unwrap_or(Volume::MIN)
 }
 
 /// Map a media player command to an action.
@@ -445,10 +443,10 @@ mod tests {
 
     #[test]
     fn volume_maps_to_db() {
-        assert!((volume_db(0, None) - -80.0).abs() < f32::EPSILON);
-        assert!((volume_db(40, None) - -40.0).abs() < f32::EPSILON);
-        assert!((volume_db(98, None) - 18.0).abs() < f32::EPSILON);
-        assert!((volume_db(100, None) - 18.0).abs() < f32::EPSILON);
+        assert!((receiver_volume(0, None).db() - -80.0).abs() < f32::EPSILON);
+        assert!((receiver_volume(40, None).db() - -40.0).abs() < f32::EPSILON);
+        assert!((receiver_volume(98, None).db() - 18.0).abs() < f32::EPSILON);
+        assert!((receiver_volume(100, None).db() - 18.0).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -460,10 +458,10 @@ mod tests {
                 step_tenths: Some(5),
             })
         };
-        assert!((volume_db(100, scale(980)) - 18.0).abs() < f32::EPSILON);
-        assert!((volume_db(70, scale(600)) - -20.0).abs() < f32::EPSILON);
-        assert!((volume_db(50, scale(600)) - -30.0).abs() < f32::EPSILON);
-        assert!((volume_db(100, scale(-10)) - -80.0).abs() < f32::EPSILON);
+        assert!((receiver_volume(100, scale(980)).db() - 18.0).abs() < f32::EPSILON);
+        assert!((receiver_volume(70, scale(600)).db() - -20.0).abs() < f32::EPSILON);
+        assert!((receiver_volume(50, scale(600)).db() - -30.0).abs() < f32::EPSILON);
+        assert!((receiver_volume(100, scale(-10)).db() - -80.0).abs() < f32::EPSILON);
     }
 
     #[test]

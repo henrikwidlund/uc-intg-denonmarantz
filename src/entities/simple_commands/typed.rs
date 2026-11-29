@@ -360,21 +360,14 @@ mod tests {
         assert!(!dirac.is_empty() && !no_dynamic_eq.is_empty());
     }
 
-    /// Lists the commands that are sent as raw text. Run it with `--nocapture`. Only commands
-    /// without a typed library call may be sent as raw text.
+    /// No simple command is sent as raw text: each has a typed library call.
     #[test]
-    fn the_commands_without_a_typed_call() {
+    fn every_command_has_a_typed_call() {
         let raw: Vec<&str> = ENTRIES
             .iter()
             .filter(|e| lookup(e.name).is_none())
             .map(|e| e.name)
             .collect();
-        println!(
-            "{} of {} commands are sent as raw text:",
-            raw.len(),
-            ENTRIES.len()
-        );
-        println!("{}", raw.join("\n"));
-        assert_eq!(raw, ["INPUT_MODE_SELECT"]);
+        assert!(raw.is_empty(), "sent as raw text: {raw:?}");
     }
 }

@@ -113,9 +113,9 @@ fn describe(signal: &SignalState) -> String {
 /// sensors. `None` if the driver does not check: in telnet mode it then shows only what the
 /// receiver reports, in HTTP mode it does not read these values again.
 /// `poll` is `signal_poll_secs` of `config.json`, see `DeviceConfig::signal_secs` of the driver.
-/// `checks` is true if the library checks the signal on telnet (`Info::has_heos`). In HTTP mode
-/// the time is rounded up to a multiple of [`HTTP_POLL_SECS`], and 0 does not read the page with
-/// these values.
+/// `checks` is true if the library checks the signal on telnet (`Info::has_signal_check`). In HTTP
+/// mode the time is rounded up to a multiple of [`HTTP_POLL_SECS`], and 0 does not read the page
+/// with these values.
 fn check_secs(poll: &Value, telnet: bool, checks: bool) -> Option<u64> {
     let secs = match poll.as_u64() {
         None => u64::from(DEFAULT_SIGNAL_SECS),
@@ -472,7 +472,7 @@ pub async fn signal(ctx: &mut Ctx) -> Check {
     let Some(oracle) = &ctx.oracle else {
         return Err(Fail::skip("no second connection"));
     };
-    let has_check = oracle.avr().info().has_heos();
+    let has_check = oracle.avr().info().has_signal_check();
     if !terminal() {
         return Err(Fail::skip(
             "not asked: no terminal, the owner must change the source",

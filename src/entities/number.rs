@@ -6,7 +6,7 @@
 use crate::config_store::{BeforeRead, DeviceConfig};
 use crate::entities::{NumberKind, View, availability};
 use crate::errors::ServiceError;
-use denon_marantz::{Avr, Query, State, Zone};
+use denon_marantz::{Avr, Query, State, ToneLevel, Zone};
 #[cfg(test)]
 use serde_json::json;
 use serde_json::{Map, Value};
@@ -15,8 +15,8 @@ use uc_api::NumberCommand;
 use uc_api::intg::AvailableIntgEntity;
 
 /// Range of the main zone in dB.
-const MIN: i8 = -6;
-const MAX: i8 = 6;
+const MIN: i8 = ToneLevel::MAIN_MIN.db();
+const MAX: i8 = ToneLevel::MAIN_MAX.db();
 
 pub fn definition(mut entity: AvailableIntgEntity, _kind: NumberKind) -> AvailableIntgEntity {
     let mut options = Map::new();

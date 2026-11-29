@@ -324,10 +324,11 @@ Commands with a number are sent as raw text with the remote entity:
 | `TFAN` + 6 digits | Tune the tuner (FM: `TFAN010110` = 101.10 MHz, AM: `TFAN105000` = 1050 kHz) |
 | `TPANMEM01` to `TPANMEM56` | Save the tuned station as tuner preset 1 to 56 |
 | `TFHD` + 6 digits | Tune the HD Radio tuner, in the same way (North America models) |
+| `TPHDMEM01` to `TPHDMEM56` | Save the tuned HD Radio station as tuner preset 1 to 56 (North America models) |
 
-`NSC` replaces the favorite. After `NSC` and `TPANMEM` the driver reads the names again. The 6 digits of `TFAN` and
-`TFHD` are hundredths of MHz for FM and hundredths of kHz for AM. Receivers with lettered tuner presets use `TPANMEMA1`
-to `TPANMEMG8`.
+`NSC` replaces the favorite. After `NSC`, `TPANMEM` and `TPHDMEM` the driver reads the names again. The 6 digits of
+`TFAN` and `TFHD` are hundredths of MHz for FM and hundredths of kHz for AM. Receivers with lettered tuner presets use
+`TPANMEMA1` to `TPANMEMG8` (`TPHDMEMA1` to `TPHDMEMG8` for HD Radio).
 
 ### HTTP connection mode
 

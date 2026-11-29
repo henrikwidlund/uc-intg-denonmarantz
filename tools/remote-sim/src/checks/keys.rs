@@ -7,12 +7,11 @@ use super::parts::{EMPTY, Part, combine};
 use super::prompt::{Watched, add_failure, stop_fail, watched};
 use super::{
     HEOS_SOURCE, HeosStart, add_back_note, ensure_on, heos_end, heos_now, heos_played_watched,
-    heos_playing, heos_title, join_errors, main_source, start_heos, too_loud,
+    heos_playing, heos_title, join_errors, main_source, main_source_is, start_heos, too_loud,
 };
 use crate::oracle::Oracle;
 use crate::{Check, Ctx, Fail};
 use denon_marantz::proto::TunerFrequency;
-use denon_marantz::proto::source::is_tuner_source;
 use denon_marantz::{Ask, Command, Query, Zone};
 use denon_marantz_heos::{
     MediaType, NowPlaying, PlayState, PlayerId, PlayerState, QueueId, RepeatMode,
@@ -250,18 +249,28 @@ fn tuner_now(oracle: &Oracle) -> Tuner {
 }
 
 /// Why channel up and down are not sent, or `None` if they may be: the driver must show the tuner
-/// entities (`tuner`), the source must be the analog tuner (`code`) and the tuner must be on a
-/// preset (`preset`). Else channel down does not come back to the start frequency. The check
-/// compares only the presets of the analog tuner.
-fn channel_skip(tuner: bool, code: Option<&str>, preset: Option<u8>) -> Option<String> {
+/// entities (`tuner`), the source must be the analog tuner (`is_tuner`, see [`main_source_is`];
+/// `source` is only for the text) and the tuner must be on a preset (`preset`). Else channel down
+/// does not come back to the start frequency. The check compares only the presets of the analog
+/// tuner.
+fn channel_skip(
+    tuner: bool,
+    source: Option<&str>,
+    is_tuner: Option<bool>,
+    preset: Option<u8>,
+) -> Option<String> {
     if !tuner {
         return Some("the driver shows no tuner entities".to_owned());
     }
-    let Some(code) = code else {
-        return Some("the source is not known".to_owned());
-    };
-    if !is_tuner_source(code) {
-        return Some(format!("the source {code} is not the analog tuner"));
+    match is_tuner {
+        None => return Some("the source is not known".to_owned()),
+        Some(false) => {
+            return Some(format!(
+                "the source {} is not the analog tuner",
+                source.unwrap_or("(unknown)")
+            ));
+        }
+        Some(true) => {}
     }
     preset
         .is_none()
@@ -279,7 +288,8 @@ async fn channel_part(ctx: &mut Ctx) -> Check {
         ));
     };
     let (preset, frequency) = tuner_now(oracle);
-    if let Some(why) = channel_skip(ctx.tuner, main_source(ctx).as_deref(), preset) {
+    let is_tuner = main_source_is(ctx, "TUNER");
+    if let Some(why) = channel_skip(ctx.tuner, main_source(ctx).as_deref(), is_tuner, preset) {
         return Err(Fail::skip(why));
     }
     if let Some(why) = too_loud(ctx).await? {
@@ -719,14 +729,13 @@ async fn wait_heos_source(ctx: &mut Ctx, started: bool) -> Result<(), Fail> {
     let wait = if started { CHANGE_SECS } else { 0 };
     let deadline = Instant::now() + Duration::from_secs(wait);
     loop {
-        let source = main_source(ctx);
-        if source.as_deref() == Some(HEOS_SOURCE) {
+        if main_source_is(ctx, HEOS_SOURCE) == Some(true) {
             return Ok(());
         }
         if Instant::now() >= deadline {
             return Err(Fail::skip(format!(
                 "the source is {}, not {HEOS_SOURCE}",
-                source.as_deref().unwrap_or("not known")
+                main_source(ctx).as_deref().unwrap_or("not known")
             )));
         }
         ctx.client.listen_ms(200).await?;
@@ -912,13 +921,11 @@ mod tests {
 
     #[test]
     fn channel_rules() {
-        assert!(channel_skip(false, Some("TUNER"), Some(1)).is_some());
-        assert!(channel_skip(true, None, Some(1)).is_some());
-        assert!(channel_skip(true, Some("NET"), Some(1)).is_some());
-        assert!(channel_skip(true, Some("TUNER"), None).is_some());
-        assert_eq!(channel_skip(true, Some("TUNER"), Some(3)), None);
-        // The check compares only the presets of the analog tuner.
-        assert!(channel_skip(true, Some("HDRADIO"), Some(3)).is_some());
+        assert!(channel_skip(false, Some("TUNER"), Some(true), Some(1)).is_some());
+        assert!(channel_skip(true, None, None, Some(1)).is_some());
+        assert!(channel_skip(true, Some("NET"), Some(false), Some(1)).is_some());
+        assert!(channel_skip(true, Some("TUNER"), Some(true), None).is_some());
+        assert_eq!(channel_skip(true, Some("TUNER"), Some(true), Some(3)), None);
     }
 
     #[test]

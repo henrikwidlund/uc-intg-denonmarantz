@@ -10,7 +10,8 @@
 //! so the actor thread does not wait for the disk.
 
 use denon_marantz::{
-    Brand, HttpReads, MacAddress, MissingSources, Query, ReceiverIds, SpecFeature, SpecGeneration,
+    Brand, HttpReads, MacAddress, MissingSources, Query, ReceiverIds, ReceiverType, SpecFeature,
+    SpecGeneration,
 };
 use log::{error, info};
 use serde::de::DeserializeOwned;
@@ -231,6 +232,28 @@ pub enum ReceiverGeneration {
     AvrX2016,
 }
 
+impl ReceiverGeneration {
+    /// The receiver type of the library.
+    pub const fn library_type(self) -> ReceiverType {
+        match self {
+            Self::Avr => ReceiverType::Avr,
+            Self::AvrX => ReceiverType::AvrX,
+            Self::AvrX2016 => ReceiverType::AvrX2016,
+        }
+    }
+
+    /// The generation of a library receiver type. `None` for a type that this version does not
+    /// know.
+    pub const fn from_library(receiver_type: ReceiverType) -> Option<Self> {
+        match receiver_type {
+            ReceiverType::Avr => Some(Self::Avr),
+            ReceiverType::AvrX => Some(Self::AvrX),
+            ReceiverType::AvrX2016 => Some(Self::AvrX2016),
+            _ => None,
+        }
+    }
+}
+
 /// How the receiver is read over HTTP, as the library reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -436,14 +459,15 @@ impl DeviceConfig {
     /// The receiver has a HEOS player, or it is not known yet. The oldest receivers came before
     /// HEOS.
     pub fn may_have_heos(&self) -> bool {
-        self.heos()
-            .unwrap_or(!matches!(self.receiver_type, Some(ReceiverGeneration::Avr)))
+        self.heos().unwrap_or_else(|| {
+            self.receiver_type
+                .is_none_or(|t| t.library_type().may_have_heos())
+        })
     }
 
     /// The receiver has HEOS, from `CommApiVers`. `None` before the version is read.
     fn heos(&self) -> Option<bool> {
-        self.comm_api_version
-            .map(|_| matches!(self.generation(), SpecGeneration::Current))
+        self.comm_api_version.map(|_| self.generation().has_heos())
     }
 
     /// The specs that the receiver follows (see `Info::spec_generation`). Before the receiver is
@@ -657,16 +681,6 @@ const fn default_timeout() -> u32 {
 #[allow(clippy::trivially_copy_pass_by_ref)] // The signature that serde needs.
 fn is_default(v: &MissingSources) -> bool {
     *v == MissingSources::default()
-}
-
-/// The sources that are missing in `a` or in `b`.
-pub const fn missing_union(a: MissingSources, b: MissingSources) -> MissingSources {
-    MissingSources {
-        appcommand0300: a.appcommand0300 || b.appcommand0300,
-        tone_control: a.tone_control || b.tone_control,
-        video_page: a.video_page || b.video_page,
-        channels_page: a.channels_page || b.channels_page,
-    }
 }
 
 /// The characters of `text` in lower case.
@@ -1098,6 +1112,20 @@ mod tests {
 
     /// A file written by the Python integration.
     const PYTHON_CONFIG: &str = r#"[{"id": "SERIAL0000001", "name": "Denon AVC-A10H", "address": "192.0.2.6", "support_sound_mode": true, "show_all_inputs": false, "use_telnet": true, "update_audyssey": false, "zone2": false, "zone3": false, "volume_step": 1.0, "timeout": 2000, "is_denon": true, "is_dirac_supported": true}]"#;
+
+    #[test]
+    fn receiver_generation_maps_to_the_library_type_and_back() {
+        for generation in [
+            ReceiverGeneration::Avr,
+            ReceiverGeneration::AvrX,
+            ReceiverGeneration::AvrX2016,
+        ] {
+            assert_eq!(
+                ReceiverGeneration::from_library(generation.library_type()),
+                Some(generation)
+            );
+        }
+    }
 
     #[test]
     fn python_config_loads_and_keeps_its_fields() {
@@ -1542,10 +1570,10 @@ mod tests {
             tone_control: true,
             ..MissingSources::default()
         };
-        let both = missing_union(video, tone);
+        let both = video | tone;
         assert!(both.video_page && both.tone_control);
         assert!(!both.appcommand0300 && !both.channels_page);
-        assert_eq!(video, missing_union(video, MissingSources::default()));
+        assert_eq!(video, video | MissingSources::default());
     }
 
     #[test]

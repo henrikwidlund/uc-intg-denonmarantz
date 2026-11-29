@@ -339,6 +339,9 @@ pub const TABLE: &[(&str, Run)] = &[
     call!("INPUT_MODE_7_1_IN", |avr, cx| avr
         .sound()
         .set_input_mode(InputMode::SevenOneIn)),
+    call!("INPUT_MODE_SELECT", |avr, cx| avr
+        .zone(Zone::Main)?
+        .press(RemoteKey::InputModeSelect)),
     call!("INSTA_PREVUE_ON", |avr, cx| avr
         .send(Zone::Main, Command::InstaPrevue(true))),
     call!("INSTA_PREVUE_OFF", |avr, cx| avr

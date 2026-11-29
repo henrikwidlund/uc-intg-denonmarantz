@@ -213,7 +213,7 @@ pub fn attributes(v: &View<'_>, kind: SensorKind, out: &mut Map<String, Value>) 
 
 /// Volume of the Remote: the dB value plus 80, from 0 to 98.
 pub fn absolute_volume(volume: Volume) -> f64 {
-    (f64::from(volume.db()) + 80.0).clamp(0.0, 98.0)
+    f64::from(volume.db_above_min())
 }
 
 fn text<T: ToString>(v: Option<T>) -> Value {
@@ -318,10 +318,7 @@ fn value(v: &View<'_>, kind: SensorKind) -> (Value, Option<&'static str>) {
         SensorKind::StageHeight => decibels(sound.stage_height),
         SensorKind::HeightGain => text(sound.height_gain.map(|x| x.label())),
         SensorKind::InstaPrevue => on_off(device.insta_prevue),
-        // The level is 80 at 0 dB.
-        SensorKind::BluetoothLevel => {
-            decibels(device.bluetooth_level.map(|level| level.cast_signed() - 80))
-        }
+        SensorKind::BluetoothLevel => decibels(device.bluetooth_level_db()),
         SensorKind::SoundModeCategory => text(zone.sound_mode_category.map(|x| x.label())),
     };
     let unit = match kind {

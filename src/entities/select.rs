@@ -16,7 +16,8 @@ use denon_marantz::proto::{
     TunerBand,
 };
 use denon_marantz::{
-    Avr, Command, MAX_QUICK_SELECT, Query, SoundModeEntry, SpecFeature, SpecGeneration, State, Zone,
+    Avr, Command, MAX_QUICK_SELECT, MAX_TUNER_PRESET, Query, SoundModeEntry, SpecFeature,
+    SpecGeneration, State, Zone,
 };
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -96,8 +97,6 @@ const MULTI_EQ_MODES: &[MultiEq] = &[
     MultiEq::Reference,
 ];
 const TUNER_BANDS: &[TunerBand] = &[TunerBand::Am, TunerBand::Fm];
-/// Tuner presets of a receiver.
-const TUNER_PRESETS: u8 = 56;
 /// Quick selects of a receiver: the first five exist on all models.
 const QUICK_SELECTS: usize = 5;
 
@@ -275,8 +274,7 @@ pub fn choices(v: &View<'_>, kind: SelectKind) -> Choices {
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| {
-                    DIRAC_FILTERS[*i] == DiracFilter::Off
-                        || slot_has_filter(slots.get(*i))
+                    dirac_slot(slots, DIRAC_FILTERS[*i]).is_none_or(DiracSlot::has_filter)
                         || position == Some(*i)
                 })
                 .map(|(_, label)| label.clone())
@@ -422,7 +420,7 @@ fn network_favorite_labels(v: &View<'_>) -> impl Iterator<Item = (u8, String)> {
 /// name, as stored. While no presets are known, `Preset n` for all 56.
 fn tuner_preset_labels(v: &View<'_>) -> impl Iterator<Item = (u8, String)> {
     let any = v.cfg.tuner_preset_names.iter().any(|p| !p.is_empty());
-    (1..=TUNER_PRESETS).filter_map(move |n| preset_label(v, n, any).map(|label| (n, label)))
+    (1..=MAX_TUNER_PRESET).filter_map(move |n| preset_label(v, n, any).map(|label| (n, label)))
 }
 
 /// The label of one tuner preset. `None` if the select does not offer it.
@@ -439,7 +437,7 @@ fn preset_label(v: &View<'_>, n: u8, any: bool) -> Option<String> {
         .filter(|p| !p.is_empty());
     match text {
         Some(text) => Some(format!("{n} {text}")),
-        None if !any && (1..=TUNER_PRESETS).contains(&n) => Some(format!("Preset {n}")),
+        None if !any && (1..=MAX_TUNER_PRESET).contains(&n) => Some(format!("Preset {n}")),
         None => None,
     }
 }
@@ -452,17 +450,6 @@ fn enum_choices<T: Copy>(all: &[T], current: Option<T>, label: fn(T) -> &'static
     }
 }
 
-/// A slot has a filter that can be selected. A slot with unknown data counts as usable.
-fn slot_has_filter(slot: Option<&DiracSlot>) -> bool {
-    slot.is_none_or(|s| {
-        s.imported != Some(false)
-            && !s
-                .kind
-                .as_deref()
-                .is_some_and(|k| k.eq_ignore_ascii_case("NSA"))
-    })
-}
-
 /// The options of the Dirac filter, in the order of `DIRAC_FILTERS`. A slot shows the name that the
 /// filter was saved with, else `Slot 1` to `Slot 3` as the Python integration. A label that two
 /// options share gets the slot label in parentheses, for example `Cinema (Slot 2)`.
@@ -470,10 +457,8 @@ fn dirac_labels(v: &View<'_>) -> Vec<String> {
     let slots = &v.state.device().dirac_slots;
     let mut labels: Vec<String> = DIRAC_FILTERS
         .iter()
-        .enumerate()
-        .map(|(i, filter)| {
-            slots
-                .get(i)
+        .map(|&filter| {
+            dirac_slot(slots, filter)
                 .and_then(|slot| slot.name.as_deref())
                 .map(str::trim)
                 .filter(|name| !name.is_empty())
@@ -487,6 +472,11 @@ fn dirac_labels(v: &View<'_>) -> Vec<String> {
         }
     }
     labels
+}
+
+/// The slot of a Dirac filter. `None` for `Off`.
+fn dirac_slot(slots: &[DiracSlot; 3], filter: DiracFilter) -> Option<&DiracSlot> {
+    slots.get(usize::from(filter.slot_number()?) - 1)
 }
 
 /// Sources to show: the telnet code and the shown name. A name that two shown sources share gets
@@ -504,19 +494,11 @@ fn shown_sources<'a>(v: &'a View<'_>) -> impl Iterator<Item = &'a SourceInfo> {
         .filter(|s| v.cfg.show_all_inputs || s.in_use != Some(false))
 }
 
-/// The name of a source: the user name, else the default name, else the code.
-fn source_name(s: &SourceInfo) -> &str {
-    s.name
-        .as_deref()
-        .or(s.default_name.as_deref())
-        .unwrap_or(&s.code)
-}
-
 /// The name of a source, with the code if a shown source with another code has the same name.
 /// The source itself can be hidden: it is the current one.
 fn shown_source_label<'a>(v: &View<'_>, s: &'a SourceInfo) -> Cow<'a, str> {
-    let name = source_name(s);
-    let shared = shown_sources(v).any(|o| o.code != s.code && source_name(o) == name);
+    let name = s.shown_name();
+    let shared = shown_sources(v).any(|o| o.code != s.code && o.shown_name() == name);
     if shared {
         Cow::Owned(format!("{name} ({})", s.code))
     } else {

@@ -85,10 +85,7 @@ impl Oracle {
             .filter(|&q| info.offers(q))
             .map(Ask::from)
             .collect();
-        // An empty ask clears the filter of repeated events in the library.
-        if !asks.is_empty() {
-            self.avr.telnet_ask(&asks).await?;
-        }
+        self.avr.telnet_ask(&asks).await?;
         Ok(())
     }
 
@@ -171,7 +168,7 @@ fn remote_volume(state: &State) -> Option<f64> {
     state
         .zone(Zone::Main)
         .volume
-        .map(|v| f64::from(v.db()) + 80.0)
+        .map(|v| f64::from(v.db_above_min()))
 }
 
 fn on_off(value: Option<bool>) -> Option<String> {
@@ -191,8 +188,9 @@ const DIRAC_FILTERS: [DiracFilter; 4] = [
 /// parentheses, for example `Cinema (Slot 2)`.
 fn dirac_label(slots: &[DiracSlot; 3], filter: Option<DiracFilter>) -> Option<String> {
     let name = |i: usize| {
-        slots
-            .get(i)
+        DIRAC_FILTERS[i]
+            .slot_number()
+            .and_then(|n| slots.get(usize::from(n - 1)))
             .and_then(|slot| slot.name.as_deref())
             .map(str::trim)
             .filter(|name| !name.is_empty())
@@ -251,6 +249,7 @@ pub fn expected(state: &State) -> Vec<Expected> {
     let codec = label(device.digital_codec, DigitalCodec::label);
     let dirac = dirac_label(&device.dirac_slots, device.dirac_filter);
     let db = zone.volume.map(|v| f64::from(v.db()));
+    let absolute = remote_volume(state);
     let mut values = vec![
         ("select.dimmer", dimmer.clone()),
         ("select.eco_mode", eco.clone()),
@@ -313,7 +312,7 @@ pub fn expected(state: &State) -> Vec<Expected> {
         ("number.treble", zone.treble.map(|l| l.db().to_string())),
         (
             "sensor.volume_absolute",
-            db.map(|d| format!("{:.1}", (d + 80.0).clamp(0.0, 98.0))),
+            absolute.map(|d| format!("{d:.1}")),
         ),
         (
             "sensor.sleep_timer",
@@ -328,12 +327,9 @@ pub fn expected(state: &State) -> Vec<Expected> {
                 .all_zone_stereo
                 .map(|on| if on { "ON" } else { "OFF" }.to_owned()),
         ),
-        // The level is 80 at 0 dB.
         (
             "sensor.bluetooth_level",
-            device
-                .bluetooth_level
-                .map(|level| (i16::from(level) - 80).to_string()),
+            device.bluetooth_level_db().map(|db| db.to_string()),
         ),
         (
             "sensor.sound_mode_category",

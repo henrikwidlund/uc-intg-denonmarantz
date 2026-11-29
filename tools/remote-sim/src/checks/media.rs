@@ -10,12 +10,11 @@ use super::prompt::{
 };
 use super::{
     SourceRule, VOLUME_NOT_SAFE, add_back_note, add_set_back, cap_volume, driver_volume, ensure_on,
-    join_errors, join_rises, label_fits, owner_back, owner_result, owner_source_back, read_sources,
-    receiver_volume, restore_source, source_back, source_rule, start_source_ok, start_volume,
-    strings,
+    join_errors, join_rises, label_fits, main_source_is, owner_back, owner_result,
+    owner_source_back, read_sources, receiver_volume, restore_source, source_back, source_rule,
+    start_source_ok, start_volume, strings,
 };
 use crate::{Check, Ctx, Fail};
-use denon_marantz::Zone;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
@@ -445,9 +444,7 @@ fn not_answered(answer: Answer) -> &'static str {
 
 /// The second connection says that the main zone plays the `BT` source.
 fn receiver_on_bt(ctx: &Ctx) -> bool {
-    ctx.oracle
-        .as_ref()
-        .is_some_and(|oracle| oracle.state().zone(Zone::Main).source.as_deref() == Some("BT"))
+    main_source_is(ctx, "BT") == Some(true)
 }
 
 /// Wait for the Bluetooth source, show the media info to the owner and ask if it is right. When
