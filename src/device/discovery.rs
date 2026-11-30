@@ -4,11 +4,11 @@
 //! Find receivers on the network and connect to them.
 
 use crate::config_store::{self, DeviceConfig, Feature};
-use denon_marantz::proto::telnet::is_preset_store;
+use denon_marantz::proto::telnet::{PresetStore, preset_store};
 use denon_marantz::proto::{NetworkAudioCommand, PlayingKind, Power};
 use denon_marantz::{
     Ask, Avr, AvrBuilder, Brand, Command, DiscoveredReceiver, Error, HttpConfig, Info, InfoCheck,
-    MissingId, MissingSources, PageStatus, Query, ReceiverIds, ReceiverType, SpecFeature,
+    MissingId, MissingSources, PageStatus, Query, ReceiverIds, ReceiverType, SpecFeature, StableId,
     StartOptions, StartReport, Started, State, TelnetConfig, TelnetSync, TunerInfo, UpdateMethod,
     Zone,
 };
@@ -679,8 +679,8 @@ impl Identified {
     /// serial number.
     pub fn new(avr: &Avr) -> Result<Self, &'static str> {
         let info = avr.info();
-        let ids = info.stable_ids();
-        if matches!(ids, Err(MissingId::TypeNotProven)) {
+        let id = info.stable_id();
+        if matches!(id, Err(MissingId::TypeNotProven)) {
             return Err("the answers do not prove the receiver type");
         }
         // The library reads no description without a manufacturer. The name, model and brand
@@ -688,30 +688,18 @@ impl Identified {
         if info.manufacturer.is_none() {
             return Err("the receiver did not send its description");
         }
-        let mac = mac_address(info);
-        let (id, id_kind) = match ids {
-            Ok(ReceiverIds {
-                mac_address: Some(_),
-                ..
-            }) => (
-                mac.clone().ok_or("the receiver gave no MAC address")?,
-                config_store::IdKind::Mac,
-            ),
-            Ok(ReceiverIds {
-                serial_number: Some(serial),
-                ..
-            }) => (serial.to_owned(), config_store::IdKind::Serial),
+        let (id, id_kind) = match id {
+            Ok(StableId::Mac(mac)) => (mac.to_string(), config_store::IdKind::Mac),
+            Ok(StableId::Serial(serial)) => (serial.into_owned(), config_store::IdKind::Serial),
             Err(MissingId::MacAddress) => return Err("the receiver gave no MAC address"),
-            Ok(_) | Err(MissingId::SerialNumber) => {
-                return Err("the receiver gave no serial number");
-            }
+            Err(MissingId::SerialNumber) => return Err("the receiver gave no serial number"),
             Err(_) => return Err("the receiver gave no id"),
         };
         Ok(Self {
             id,
             id_kind,
             serial: info.serial_number.clone(),
-            mac,
+            mac: mac_address(info),
             name: info.display_name().to_owned(),
             model: info.model_name.clone().unwrap_or_default(),
             is_denon: info.brand != Brand::Marantz,
@@ -728,103 +716,6 @@ impl Identified {
 /// valid one.
 pub fn mac_address(info: &Info) -> Option<String> {
     info.mac_address.as_deref().and_then(config_store::mac_text)
-}
-
-/// The telnet port of the receivers.
-pub const TELNET_PORT: u16 = 23;
-
-/// Time to wait for the answer to one query of the tuner check.
-const TUNER_ANSWER_WAIT: Duration = Duration::from_millis(1500);
-
-/// Ask the receiver for its tuner band, then its frequency. An answer means a tuner. `None` if
-/// it is not known: telnet cannot be opened, or the receiver is not on.
-///
-/// `Deviceinfo.xml` cannot tell: a receiver without a tuner can list an analog input named
-/// `TUNER`, and the tuner depends on the sales region. A receiver without a tuner does not answer
-/// (seen on an AVC-A10H). No capture shows that a receiver with a tuner answers while another
-/// source plays, so the result is only a default for the setup.
-pub async fn probe_tuner(host: &str, port: u16) -> Option<bool> {
-    use tokio::io::AsyncWriteExt;
-    let mut stream = timeout(
-        Duration::from_secs(1),
-        tokio::net::TcpStream::connect((host, port)),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    let mut lines = Lines::default();
-    // A receiver in standby may not answer the tuner queries.
-    stream.write_all(b"PW?\r").await.ok()?;
-    let on = lines
-        .wait(&mut stream, |line| match line {
-            b"PWON" => Some(true),
-            b"PWSTANDBY" => Some(false),
-            _ => None,
-        })
-        .await?;
-    if !on {
-        return None;
-    }
-    for query in [&b"TMAN?\r"[..], b"TFAN?\r"] {
-        stream.write_all(query).await.ok()?;
-        let tuner =
-            |line: &[u8]| (line.starts_with(b"TM") || line.starts_with(b"TF")).then_some(());
-        if lines.wait(&mut stream, tuner).await.is_some() {
-            return Some(true);
-        }
-    }
-    Some(false)
-}
-
-/// Reads telnet lines. A line can be split over two reads.
-struct Lines {
-    buffer: [u8; 1024],
-    line: Vec<u8>,
-}
-
-impl Default for Lines {
-    fn default() -> Self {
-        Self {
-            buffer: [0; 1024],
-            line: Vec::with_capacity(64),
-        }
-    }
-}
-
-impl Lines {
-    /// The first line for which `pick` gives a value, within `TUNER_ANSWER_WAIT`. `None` if no
-    /// line fits, or if the connection ends.
-    async fn wait<T>(
-        &mut self,
-        stream: &mut tokio::net::TcpStream,
-        mut pick: impl FnMut(&[u8]) -> Option<T>,
-    ) -> Option<T> {
-        use tokio::io::AsyncReadExt;
-        let end = Instant::now() + TUNER_ANSWER_WAIT;
-        while let Some(left) = end.checked_duration_since(Instant::now()) {
-            let Ok(Ok(count)) = timeout(left, stream.read(&mut self.buffer)).await else {
-                return None;
-            };
-            if count == 0 {
-                return None;
-            }
-            for &byte in &self.buffer[..count] {
-                if byte != b'\r' {
-                    // A long line is not an answer of the check: only its start is kept.
-                    if self.line.len() < 64 {
-                        self.line.push(byte);
-                    }
-                    continue;
-                }
-                let found = pick(&self.line);
-                self.line.clear();
-                if found.is_some() {
-                    return found;
-                }
-            }
-        }
-        None
-    }
 }
 
 /// The names that the selects show.
@@ -859,15 +750,10 @@ impl Names {
 
     /// The names that a raw command saves (`TPANMEM01`, `TPHDMEM01`, `NSC01`).
     pub fn saved_by(reads: ExtraReads, text: &str) -> Option<Self> {
-        let text = text.trim_start();
-        if !is_preset_store(text) {
-            return None;
-        }
-        // The tuner commands start with `TP`, the network audio command with `NS`.
-        if text.starts_with("TP") {
-            reads.tuner_presets.then_some(Self::TunerPresets)
-        } else {
-            reads.favorites.then_some(Self::NetworkFavorites)
+        match preset_store(text.trim_start())? {
+            PresetStore::Tuner => reads.tuner_presets.then_some(Self::TunerPresets),
+            PresetStore::NetworkAudio => reads.favorites.then_some(Self::NetworkFavorites),
+            _ => None,
         }
     }
 
@@ -957,11 +843,16 @@ pub fn receiver_kind(info: &Info) -> config_store::ReceiverKind {
             Some(config_store::CommApiVersion::MISSING),
             config_store::CommApiVersion::parse,
         ),
-        has_tuner: match info.tuner {
-            TunerInfo::Present(_) => Some(true),
-            TunerInfo::Absent => Some(false),
-            _ => None,
-        },
+        has_tuner: has_tuner(info.tuner),
+    }
+}
+
+/// Whether the receiver has a tuner, from what it reports. `None` if it is not known.
+pub const fn has_tuner(tuner: TunerInfo) -> Option<bool> {
+    match tuner {
+        TunerInfo::Present(_) => Some(true),
+        TunerInfo::Absent => Some(false),
+        _ => None,
     }
 }
 
@@ -1229,74 +1120,6 @@ mod telnet_config_tests {
 }
 
 #[cfg(test)]
-mod tuner_tests {
-    use super::*;
-    use crate::test_support::FakeTelnet;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    #[tokio::test]
-    async fn an_answer_to_the_tuner_query_means_a_tuner() {
-        let telnet = FakeTelnet::start(|line| match line {
-            "PW?" => vec!["PWON".to_owned()],
-            "TFAN?" => vec!["TFAN010110".to_owned()],
-            _ => Vec::new(),
-        })
-        .await;
-        assert_eq!(Some(true), probe_tuner("127.0.0.1", telnet.port).await);
-    }
-
-    #[tokio::test]
-    async fn no_answer_means_no_tuner() {
-        let telnet = FakeTelnet::start(|line| match line {
-            "PW?" => vec!["PWON".to_owned()],
-            _ => Vec::new(),
-        })
-        .await;
-        assert_eq!(Some(false), probe_tuner("127.0.0.1", telnet.port).await);
-    }
-
-    #[tokio::test]
-    async fn it_is_not_known_in_standby_or_with_a_closed_port() {
-        let telnet = FakeTelnet::start(|line| match line {
-            "PW?" => vec!["PWSTANDBY".to_owned()],
-            "TMAN?" => vec!["TMANFM".to_owned()],
-            _ => Vec::new(),
-        })
-        .await;
-        assert_eq!(None, probe_tuner("127.0.0.1", telnet.port).await);
-        assert_eq!(0, telnet.count("TMAN?"));
-        let closed = std::net::TcpListener::bind("127.0.0.1:0")
-            .expect("bind")
-            .local_addr()
-            .expect("address")
-            .port();
-        assert_eq!(None, probe_tuner("127.0.0.1", closed).await);
-    }
-
-    #[tokio::test]
-    async fn an_answer_in_two_parts_is_found() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let port = listener.local_addr().expect("address").port();
-        tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept");
-            let mut buffer = [0_u8; 64];
-            let _ = stream.read(&mut buffer).await;
-            stream.write_all(b"PWO").await.expect("write");
-            sleep(Duration::from_millis(50)).await;
-            stream.write_all(b"N\r").await.expect("write");
-            let _ = stream.read(&mut buffer).await;
-            stream.write_all(b"MVMAX 98\rT").await.expect("write");
-            sleep(Duration::from_millis(50)).await;
-            stream.write_all(b"MANFM\r").await.expect("write");
-            sleep(Duration::from_secs(5)).await;
-        });
-        assert_eq!(Some(true), probe_tuner("127.0.0.1", port).await);
-    }
-}
-
-#[cfg(test)]
 mod saved_by_tests {
     use super::*;
 
@@ -1328,5 +1151,18 @@ mod saved_by_tests {
         assert_eq!(Names::saved_by(both, "NSB00"), None);
         assert_eq!(Names::saved_by(both, "TPAN01"), None);
         assert_eq!(Names::saved_by(both, "TFAN010110"), None);
+    }
+}
+
+#[cfg(test)]
+mod has_tuner_tests {
+    use super::*;
+
+    #[test]
+    fn has_tuner_follows_the_tuner_info() {
+        let bands = denon_marantz::TunerBands::default();
+        assert_eq!(Some(true), has_tuner(TunerInfo::Present(bands)));
+        assert_eq!(Some(false), has_tuner(TunerInfo::Absent));
+        assert_eq!(None, has_tuner(TunerInfo::Unknown));
     }
 }

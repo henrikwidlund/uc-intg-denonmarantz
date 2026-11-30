@@ -8,7 +8,6 @@ use crate::entities::{SelectKind, SensorKind, View, availability, is_off, select
 use denon_marantz::proto::{InOut, SamplingRate, Sleep, TunerBand};
 use denon_marantz::{Query, Volume, Zone};
 use serde_json::{Map, Value, json};
-use std::fmt;
 use uc_api::SensorDeviceClass;
 use uc_api::intg::AvailableIntgEntity;
 
@@ -280,7 +279,7 @@ fn value(v: &View<'_>, kind: SensorKind) -> (Value, Option<&'static str>) {
             .audio_delay
             .map_or_else(|| EMPTY.into(), |ms| json!(ms)),
         SensorKind::AudioSignal => text(signal.audio_signal.as_deref()),
-        SensorKind::AudioSamplingRate => text(signal.sampling_rate.map(Khz)),
+        SensorKind::AudioSamplingRate => text(signal.sampling_rate.map(SamplingRate::khz_text)),
         SensorKind::MonitorOutput => text(device.video_settings.hdmi_output.map(|x| x.label())),
         SensorKind::VideoHdmiSignalIn => text(pick(&signal.video, true, Clone::clone)),
         SensorKind::VideoHdmiSignalOut => text(pick(&signal.video, false, Clone::clone)),
@@ -349,40 +348,25 @@ fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
-/// A sampling rate in kHz without the unit, for example `44.1` or `48`.
-struct Khz(SamplingRate);
-
-impl fmt::Display for Khz {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let hz = self.0.hz();
-        let whole = hz / 1000;
-        let mut fraction = hz % 1000;
-        if fraction == 0 {
-            return write!(f, "{whole}");
-        }
-        let mut width = 3;
-        while fraction.is_multiple_of(10) {
-            fraction /= 10;
-            width -= 1;
-        }
-        write!(f, "{whole}.{fraction:0width$}")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn sampling_rate_is_khz_without_unit() {
-        for (hz, text) in [
+        for (hz, khz) in [
             (44_100, "44.1"),
             (48_000, "48"),
             (176_400, "176.4"),
             (22_050, "22.05"),
         ] {
-            assert_eq!(Khz(SamplingRate::from_hz(hz)).to_string(), text);
+            let rate = Some(SamplingRate::from_hz(hz));
+            assert_eq!(text(rate.map(SamplingRate::khz_text)), json!(khz));
         }
+        assert_eq!(
+            text(None::<SamplingRate>.map(SamplingRate::khz_text)),
+            json!(EMPTY)
+        );
     }
 
     #[test]

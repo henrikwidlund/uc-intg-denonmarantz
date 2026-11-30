@@ -7,10 +7,12 @@
 
 use crate::device::discovery::{NETWORK_RETRY_INTERVAL, NETWORK_RETRY_TIMEOUT};
 use crate::errors::ServiceError;
-use denon_marantz::heos::{Change, Heos, PlayMode, PlayState, PlayerId, PlayerState, RepeatMode};
+#[cfg(test)]
+use denon_marantz::heos::Heos;
+use denon_marantz::heos::{Change, Error, PlayState, PlayerId, PlayerState, RepeatMode};
 use denon_marantz::{Avr, HeosFailure, HeosPlayer, HeosPlayerStatus};
 use log::{debug, warn};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
 
@@ -29,92 +31,69 @@ const HEOS_WAITS: [Duration; 5] = [Duration::from_millis(100); 5];
 
 /// The HEOS player of a receiver. It does not keep the connection open: the `Avr` owns it.
 #[derive(Debug, Clone)]
-pub struct Link {
-    heos: Weak<Heos>,
-    pid: PlayerId,
-}
+pub struct Link(HeosPlayer);
 
 impl Link {
     /// `None` if the connection is closed.
     pub fn new(player: &HeosPlayer) -> Option<Self> {
-        Some(Self::of(&player.client()?, player.pid()))
+        player.client().map(|_| Self(player.clone()))
     }
 
+    #[cfg(test)]
     fn of(heos: &Arc<Heos>, pid: PlayerId) -> Self {
-        Self {
-            heos: Arc::downgrade(heos),
-            pid,
-        }
+        Self(HeosPlayer::of(heos, pid))
     }
 
     /// Run `read` with the state of the player, without a copy. `None` while the player is not
     /// known or the connection is closed. The state is locked while `read` runs: keep it short.
     pub fn with_player<T>(&self, read: impl FnOnce(&PlayerState) -> T) -> Option<T> {
-        self.heos.upgrade()?.with_player(self.pid, read)
+        self.0.with_state(read)
     }
 
     pub const fn pid(&self) -> PlayerId {
-        self.pid
+        self.0.pid()
     }
 
-    fn heos(&self) -> Result<Arc<Heos>, ServiceError> {
-        self.heos
-            .upgrade()
-            .ok_or_else(|| denon_marantz::heos::Error::NotConnected.into())
+    /// HEOS plays in the main zone on this player ([`denon_marantz::heos_in_use`]). False while the
+    /// connection is closed. The player is locked before the state, as in the library.
+    pub fn in_use(&self, avr: &Avr) -> bool {
+        self.with_player(|player| denon_marantz::heos_in_use(&avr.state().borrow(), player))
+            .unwrap_or(false)
     }
 
-    /// Play, or pause what plays. An item that cannot pause is stopped.
+    /// Play, or pause what plays. An item that cannot pause is stopped while it plays.
     pub async fn play_pause(&self) -> Result<(), ServiceError> {
-        let next = self
-            .with_player(|p| match p.play_state {
-                Some(PlayState::Play) if p.controls().pause => PlayState::Pause,
-                Some(PlayState::Play) => PlayState::Stop,
-                _ => PlayState::Play,
-            })
-            .unwrap_or(PlayState::Play);
-        self.set_play_state(next).await
+        match self.0.play_pause().await {
+            Ok(_) => Ok(()),
+            Err(Error::NotPossible { .. })
+                if self.with_player(|p| p.play_state == Some(PlayState::Play)) == Some(true) =>
+            {
+                self.set_play_state(PlayState::Stop).await
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub async fn set_play_state(&self, state: PlayState) -> Result<(), ServiceError> {
-        Ok(self.heos()?.set_play_state(self.pid, state).await?)
+        Ok(self.0.set_play_state(state).await?)
     }
 
-    /// Set the repeat mode, the shuffle mode, or both. The part that is `None` stays as it is.
-    pub async fn set_play_mode(
-        &self,
-        repeat: Option<RepeatMode>,
-        shuffle: Option<bool>,
-    ) -> Result<(), ServiceError> {
-        let now = self
-            .with_player(PlayerState::play_mode)
-            .flatten()
-            .unwrap_or(PlayMode {
-                repeat: RepeatMode::Off,
-                shuffle: false,
-            });
-        let mode = PlayMode {
-            repeat: repeat.unwrap_or(now.repeat),
-            shuffle: shuffle.unwrap_or(now.shuffle),
-        };
-        Ok(self.heos()?.set_play_mode(self.pid, mode).await?)
+    /// Set the repeat mode. Shuffle stays as it is.
+    pub async fn set_repeat(&self, repeat: RepeatMode) -> Result<(), ServiceError> {
+        Ok(self.0.set_repeat(repeat).await?)
+    }
+
+    /// Set the shuffle mode. Repeat stays as it is.
+    pub async fn set_shuffle(&self, shuffle: bool) -> Result<(), ServiceError> {
+        Ok(self.0.set_shuffle(shuffle).await?)
     }
 
     pub async fn next(&self) -> Result<(), ServiceError> {
-        if !self.with_player(|p| p.controls().next).unwrap_or(true) {
-            return Err(ServiceError::Blocked(
-                "next is not possible for this item".into(),
-            ));
-        }
-        Ok(self.heos()?.play_next(self.pid).await?)
+        Ok(self.0.play_next().await?)
     }
 
     pub async fn previous(&self) -> Result<(), ServiceError> {
-        if !self.with_player(|p| p.controls().previous).unwrap_or(true) {
-            return Err(ServiceError::Blocked(
-                "previous is not possible for this item".into(),
-            ));
-        }
-        Ok(self.heos()?.play_previous(self.pid).await?)
+        Ok(self.0.play_previous().await?)
     }
 }
 

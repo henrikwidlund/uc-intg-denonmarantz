@@ -9,6 +9,7 @@
 //! The data is serialized on the caller thread. One background thread writes the files in order,
 //! so the actor thread does not wait for the disk.
 
+use denon_marantz::proto::PresetForm;
 use denon_marantz::{
     Brand, HttpReads, MacAddress, MissingSources, Query, ReceiverIds, ReceiverType, SpecFeature,
     SpecGeneration,
@@ -448,7 +449,17 @@ impl DeviceConfig {
     /// Telnet checks the signal itself (`CommApiVers` 0301 or higher), or the version is not
     /// known yet.
     pub fn has_signal_check(&self) -> bool {
-        self.heos().unwrap_or(true)
+        self.comm_api_version.is_none() || self.generation().has_signal_check()
+    }
+
+    /// The saved form of the tuner presets, see `tuner_presets_lettered`.
+    pub fn tuner_preset_form(&self) -> Option<PresetForm> {
+        self.tuner_presets_lettered.map(PresetForm::from)
+    }
+
+    /// Save the form of the tuner presets, see `tuner_presets_lettered`.
+    pub fn set_tuner_preset_form(&mut self, form: Option<PresetForm>) {
+        self.tuner_presets_lettered = form.map(PresetForm::is_lettered);
     }
 
     /// The receiver has a HEOS player.

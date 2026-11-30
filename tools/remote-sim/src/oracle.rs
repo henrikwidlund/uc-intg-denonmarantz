@@ -6,7 +6,7 @@
 
 use crate::Fail;
 use denon_marantz::proto::telnet::answer_prefix;
-use denon_marantz::proto::{DiracFilter, DiracSlot, Sleep, SourceInfo};
+use denon_marantz::proto::{DeviceState, DiracFilter, Sleep, SourceInfo};
 use denon_marantz::{
     Ask, AskWait, Avr, Brand, Feature, Query, QueryGroup, Setting, SettingStatus, Source,
     StartOptions, State, Zone,
@@ -242,11 +242,10 @@ const DIRAC_FILTERS: [DiracFilter; 4] = [
 /// The Dirac filter as the driver shows it: the name that the filter was saved with, else
 /// `Slot 1` to `Slot 3` or `Off`. A label that two options share gets the slot label in
 /// parentheses, for example `Cinema (Slot 2)`.
-fn dirac_label(slots: &[DiracSlot; 3], filter: Option<DiracFilter>) -> Option<String> {
+fn dirac_label(device: &DeviceState, filter: Option<DiracFilter>) -> Option<String> {
     let name = |i: usize| {
-        DIRAC_FILTERS[i]
-            .slot_number()
-            .and_then(|n| slots.get(usize::from(n - 1)))
+        device
+            .dirac_slot(DIRAC_FILTERS[i])
             .and_then(|slot| slot.name.as_deref())
             .map(str::trim)
             .filter(|name| !name.is_empty())
@@ -299,7 +298,7 @@ pub fn expected(state: &State) -> Vec<Expected> {
     let monitor = label(device.video_settings.hdmi_output, HdmiOutput::label);
     let picture = label(device.picture_settings.mode, PictureMode::label);
     let codec = label(device.digital_codec, DigitalCodec::label);
-    let dirac = dirac_label(&device.dirac_slots, device.dirac_filter);
+    let dirac = dirac_label(device, device.dirac_filter);
     let db = zone.volume.map(|v| f64::from(v.db()));
     let absolute = remote_volume(state);
     let mut values = vec![

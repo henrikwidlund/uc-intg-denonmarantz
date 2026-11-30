@@ -2030,6 +2030,18 @@ async fn repeat_and_shuffle_go_to_heos_until_their_deadline() {
     let modes = |l: &String| l.starts_with("player/set_play_mode");
     assert_eq!(2, heos.received().iter().filter(|l| modes(l)).count());
 
+    // HEOS is not in use while the main zone is off, also when it plays network audio.
+    rig.telnet.send("ZMOFF");
+    until("off", 5, || media_state(&rig.events) == Some("OFF".into())).await;
+    let off = send("repeat", serde_json::json!({"repeat": "OFF"}));
+    rig.actor.send(off).await.expect("send").expect("ignored");
+    assert_eq!(2, heos.count("player/set_play_mode"));
+    rig.telnet.send("ZMON");
+    until("on", 5, || {
+        media_state(&rig.events) == Some("PLAYING".into())
+    })
+    .await;
+
     // Without HEOS in use, the command does nothing and the answer is OK.
     rig.telnet.send("SIDVD");
     until("DVD", 5, || attr("media_title") == Some("DVD".into())).await;

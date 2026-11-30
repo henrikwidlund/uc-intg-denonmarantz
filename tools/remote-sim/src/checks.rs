@@ -121,15 +121,11 @@ fn dirac_filter(name: &str) -> Option<DiracFilter> {
 /// The second connection says that the slot of the filter has no filter. The receiver ignores
 /// such a slot.
 fn empty_slot(ctx: &Ctx, filter: DiracFilter) -> bool {
-    let Some(number) = filter.slot_number() else {
-        return false;
-    };
     ctx.oracle.as_ref().is_some_and(|oracle| {
         oracle
             .state()
             .device()
-            .dirac_slots
-            .get(usize::from(number - 1))
+            .dirac_slot(filter)
             .is_some_and(|s| !s.has_filter())
     })
 }

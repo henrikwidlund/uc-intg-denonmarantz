@@ -90,9 +90,8 @@ Bluetooth or with zone 2. Please report problems as
 - A receiver without an AM/FM tuner gets no tuner band and tuner preset selects, no tuner frequency sensor, no
   tuner commands and buttons, and no channel up and down. The setup option "Receiver has an AM/FM tuner"
   decides this.
-  - Its default comes from `Deviceinfo.xml`, else, if the receiver is on, from asking it for its tuner band and
-    frequency over telnet (no answer means no tuner). If neither works, the setup asks: turn the receiver on
-    before the setup to let the driver find it out.
+  - Its default comes from `Deviceinfo.xml`, else from telnet while the receiver plays the tuner source. If
+    neither works, the setup asks: select the tuner source before the setup to let the driver find it out.
   - Many newer models have a tuner only in North America, and some have an analog input named `TUNER` without
     a tuner, so `Deviceinfo.xml` often cannot tell.
   - A receiver taken over from the Python integration has the tuner parts until it is configured again.

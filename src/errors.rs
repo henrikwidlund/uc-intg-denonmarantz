@@ -106,7 +106,7 @@ impl From<denon_marantz::Error> for ServiceError {
             // A query needs telnet. Telnet can be down for a short time: this is not a missing
             // feature.
             Self::ServiceUnavailable("This needs a telnet connection".into())
-        } else if e.is_blocked() {
+        } else if e.is_blocked() || e.is_state_unknown() || e.is_not_possible() {
             Self::Blocked(e.to_string())
         } else if e.is_unsupported() {
             Self::NotSupported(e.to_string())
@@ -125,6 +125,8 @@ impl From<denon_marantz::heos::Error> for ServiceError {
             Error::InvalidCommand(_) | Error::InvalidConfig(_) => Self::BadRequest(e.to_string()),
             // For example an item that cannot pause. The device gives the reason.
             Error::Failed { .. } => Self::Blocked(e.to_string()),
+            // Nothing was sent: the item does not allow it, or the state is not read yet.
+            _ if e.is_not_possible() || e.is_state_unknown() => Self::Blocked(e.to_string()),
             // Also `NotConnected`: the connection can end after the command was written. Only a
             // command that was surely not sent gets `ServiceError::NotConnected`.
             _ => Self::ServiceUnavailable(e.to_string()),
@@ -142,6 +144,24 @@ mod tests {
     fn a_query_over_http_is_not_a_missing_feature() {
         let e = ServiceError::from(Error::QueryNeedsTelnet);
         assert!(matches!(e, ServiceError::ServiceUnavailable(_)), "{e:?}");
+    }
+
+    #[test]
+    fn a_value_that_is_not_known_or_not_possible_is_blocked() {
+        use denon_marantz::heos::Error as HeosError;
+        let errors = [
+            ServiceError::from(Error::PresetFormUnknown),
+            ServiceError::from(Error::ToggleStateUnknown(denon_marantz::Toggle::GraphicEq)),
+            ServiceError::from(HeosError::NotPossible {
+                command: "player/play_next",
+            }),
+            ServiceError::from(HeosError::StateUnknown {
+                command: "player/set_play_mode",
+            }),
+        ];
+        for e in errors {
+            assert!(matches!(e, ServiceError::Blocked(_)), "{e:?}");
+        }
     }
 
     #[test]

@@ -2,40 +2,32 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Simple commands that use the typed calls of the library. The typed calls check the state of the
-//! receiver, the ranges and the routing (telnet or HTTP). A name that is not here is sent as raw
-//! text from the table.
+//! receiver, the ranges and the routing (telnet or HTTP). A toggle uses the library toggle, see
+//! `Entry::toggle`. Any other name that is not here is sent as raw text from the table.
 
-use denon_marantz::{Avr, Error, State};
+use denon_marantz::{Avr, Error};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::LazyLock;
 
-/// What a command can use besides the receiver.
-// The fields are read by the commands of the tables that need them.
-#[allow(dead_code)]
-pub struct Cx<'a> {
-    pub is_denon: bool,
-    /// The state of the receiver now. Toggles use it.
-    pub state: &'a State,
-}
-
 pub type CallFuture<'a> = Pin<Box<dyn Future<Output = Result<(), Error>> + 'a>>;
 
 /// A command: it calls the library.
-pub type Run = for<'a> fn(&'a Avr, &'a Cx<'a>) -> CallFuture<'a>;
+pub type Run = for<'a> fn(&'a Avr) -> CallFuture<'a>;
 
 /// One entry of a table: the name of the command and its call.
 ///
-/// `call!("NAME", |avr, cx| avr.device().set_dimmer(DimmerMode::Bright))`
+/// `call!("NAME", |avr| avr.device().set_dimmer(DimmerMode::Bright))`
 macro_rules! call {
-    ($name:literal, |$avr:ident, $cx:ident| $body:expr) => {
+    // A body in braces, as rustfmt writes a long one. The parentheses keep the temporary values
+    // of the body until the await ends.
+    ($name:literal, |$avr:ident| { $($body:tt)* }) => {
+        call!($name, |$avr| ($($body)*))
+    };
+    ($name:literal, |$avr:ident| $body:expr) => {
         ($name, {
-            #[allow(unused_variables)]
-            fn run<'a>(
-                $avr: &'a denon_marantz::Avr,
-                $cx: &'a $crate::entities::simple_commands::Cx<'a>,
-            ) -> $crate::entities::simple_commands::CallFuture<'a> {
+            fn run($avr: &denon_marantz::Avr) -> $crate::entities::simple_commands::CallFuture<'_> {
                 Box::pin(async move { $body.await })
             }
             run as $crate::entities::simple_commands::Run
@@ -158,11 +150,6 @@ mod tests {
             Fake::start_marantz().await
         };
         let avr = fake.avr().await;
-        let state = avr.snapshot();
-        let cx = Cx {
-            is_denon: denon,
-            state: &state,
-        };
         let mut wrong = Vec::new();
         let entries = typed_entries().filter(|e| {
             if denon {
@@ -177,7 +164,7 @@ mod tests {
             }
             let known = fake.commands().len();
             let run = lookup(entry.name).expect("typed");
-            if let Err(e) = run(&avr, &cx).await {
+            if let Err(e) = run(&avr).await {
                 wrong.push(format!("{}: error {e}", entry.name));
                 continue;
             }
@@ -187,7 +174,7 @@ mod tests {
                 .iter()
                 .chain(LIBRARY_TEXT)
                 .find(|(name, _)| *name == entry.name)
-                .map_or_else(|| entry.text(denon, &state), |(_, text)| (*text).to_owned());
+                .map_or_else(|| entry.text(denon), |(_, text)| text);
             if sent.join(" + ") != expected {
                 wrong.push(format!("{}: sent {sent:?}, table {expected:?}", entry.name));
             }
@@ -215,78 +202,6 @@ mod tests {
             wrong.len(),
             wrong.join("\n")
         );
-    }
-
-    /// A toggle sends the other value when the receiver has one. The state is set with the lines
-    /// of the receiver: the text of the toggle has both values, for example `PSGEQ ON/OFF`.
-    #[tokio::test]
-    async fn a_toggle_sends_the_opposite_of_the_current_value() {
-        use crate::entities::simple_commands::toggle_current;
-        use denon_marantz::proto::telnet::Message;
-        let fake = Fake::start(true).await;
-        let avr = fake.avr().await;
-        let mut tested = 0;
-        let mut wrong = Vec::new();
-        let mut untested = Vec::new();
-        for entry in typed_entries().filter(|e| e.for_denon() && e.name.ends_with("_TOGGLE")) {
-            let text = entry.text_for_test();
-            // The values follow the last space or colon, for example `PSAFD ON/OFF` or
-            // `PSFH:ON/OFF`.
-            let Some(split) = text.rfind([' ', ':']) else {
-                continue;
-            };
-            let (head, values) = text.split_at(split + 1);
-            if !values.contains('/') {
-                continue;
-            }
-            let before = tested;
-            for value in values.split('/') {
-                let mut state = avr.snapshot();
-                let line = format!("{head}{value}");
-                let Some(message) = Message::parse(&line) else {
-                    continue;
-                };
-                state.apply_message(&message);
-                if toggle_current(entry.name, &state).is_none() {
-                    continue;
-                }
-                let cx = Cx {
-                    is_denon: true,
-                    state: &state,
-                };
-                let known = fake.commands().len();
-                let run = lookup(entry.name).expect("typed");
-                if let Err(e) = run(&avr, &cx).await {
-                    wrong.push(format!("{} after {line}: error {e}", entry.name));
-                    continue;
-                }
-                let sent: Vec<String> =
-                    fake.commands()[known..].iter().map(|p| decode(p)).collect();
-                let expected = entry.text(true, &state);
-                // Some commands send the tone control on first.
-                if sent.last().map(String::as_str) != Some(expected.as_str()) {
-                    wrong.push(format!(
-                        "{} after {line}: sent {sent:?}, table {expected:?}",
-                        entry.name
-                    ));
-                }
-                tested += 1;
-            }
-            if tested - before != values.split('/').count() {
-                untested.push(entry.name);
-            }
-        }
-        assert!(
-            wrong.is_empty(),
-            "{} differences:\n{}",
-            wrong.len(),
-            wrong.join("\n")
-        );
-        assert!(
-            untested.is_empty(),
-            "not tested for every value: {untested:?}"
-        );
-        assert!(tested >= 20, "only {tested} toggle states tested");
     }
 
     /// Runs every typed command on a receiver in a state and lists the ones that the library
@@ -322,17 +237,12 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        let state = avr.snapshot();
-        let cx = Cx {
-            is_denon: true,
-            state: &state,
-        };
         let mut refused = Vec::new();
         for entry in typed_entries().filter(|e| e.for_denon()) {
             if NOT_ON_FAKE.contains(&entry.name) {
                 continue;
             }
-            if let Err(e) = lookup(entry.name).expect("typed")(&avr, &cx).await
+            if let Err(e) = lookup(entry.name).expect("typed")(&avr).await
                 && e.is_blocked()
             {
                 refused.push(entry.name);
@@ -360,12 +270,12 @@ mod tests {
         assert!(!dirac.is_empty() && !no_dynamic_eq.is_empty());
     }
 
-    /// No simple command is sent as raw text: each has a typed library call.
+    /// No simple command is sent as raw text: each has a typed library call or a library toggle.
     #[test]
-    fn every_command_has_a_typed_call() {
+    fn every_command_has_a_typed_call_or_a_toggle() {
         let raw: Vec<&str> = ENTRIES
             .iter()
-            .filter(|e| lookup(e.name).is_none())
+            .filter(|e| lookup(e.name).is_none() && e.toggle().is_none())
             .map(|e| e.name)
             .collect();
         assert!(raw.is_empty(), "sent as raw text: {raw:?}");

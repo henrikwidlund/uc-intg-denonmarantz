@@ -6,16 +6,15 @@
 //!
 //! The table is `resources/commands.tsv`: name, protocol (`all` or `telnet`), brand (`all`,
 //! `denon` or `marantz`), the text for telnet and, if only some receivers have the command, the
-//! feature (see [`Feature::parse`]). A text with a `/` between two words toggles:
-//! the first word is sent when the second one is the current value. A text of two key codes
-//! (`Denon / Marantz`) has one code for each brand.
+//! feature (see [`Feature::parse`]). A text with a `/` between two words toggles between them,
+//! see [`Entry::toggle`]. A text of two key codes (`Denon / Marantz`) has one code for each brand.
 
 mod typed;
 
-pub use typed::{CallFuture, Cx, Run};
+pub use typed::{CallFuture, Run};
 
 use crate::config_store::{DeviceConfig, Feature};
-use denon_marantz::State;
+use denon_marantz::Toggle;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
@@ -38,6 +37,8 @@ pub struct Entry {
     quick_select: Option<u8>,
     /// The feature that only some receivers have.
     feature: Option<Feature>,
+    /// The library toggle that the command sends.
+    toggle: Option<Toggle>,
 }
 
 static ENTRIES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
@@ -60,6 +61,7 @@ static ENTRIES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
                 text,
                 quick_select: quick_select_slot(name),
                 feature: parts.next().and_then(Feature::parse),
+                toggle: toggle_of(name),
             })
         })
         .collect()
@@ -78,12 +80,6 @@ impl Entry {
     #[cfg(test)]
     pub(crate) fn for_denon(&self) -> bool {
         self.brand != Brand::Marantz
-    }
-
-    /// The text of the table, for the tests.
-    #[cfg(test)]
-    pub(crate) const fn text_for_test(&self) -> &'static str {
-        self.text
     }
 
     /// The command is for Marantz receivers, or for both brands.
@@ -105,11 +101,12 @@ impl Entry {
                 .quick_select
                 .is_none_or(|slot| cfg.has_quick_select(slot))
             && self.feature.is_none_or(|feature| cfg.offers(feature))
-            && cfg.offers_line(self.brand_text(cfg.is_denon))
+            && cfg.offers_line(self.text(cfg.is_denon))
     }
 
-    /// The text for the brand. A toggle keeps both values.
-    fn brand_text(&self, is_denon: bool) -> &'static str {
+    /// The text of the table for the brand. A command with a [`Entry::toggle`] has both values in
+    /// it, for example `PSGEQ ON/OFF`: send the toggle.
+    pub fn text(&self, is_denon: bool) -> &'static str {
         match self.text.split_once(" / ") {
             Some((denon, _)) if is_denon => denon,
             Some((_, marantz)) => marantz,
@@ -117,24 +114,10 @@ impl Entry {
         }
     }
 
-    /// The command sends one of two values, for example `PSGEQ ON/OFF`.
-    pub fn toggles(&self) -> bool {
-        self.name.ends_with("_TOGGLE") && self.text.contains('/') && !self.text.contains(" / ")
-    }
-
-    /// The text to send to the receiver now.
-    pub fn text(&self, is_denon: bool, state: &State) -> String {
-        if self.text.contains(" / ") {
-            return self.brand_text(is_denon).to_owned();
-        }
-        match toggle_current(self.name, state) {
-            Some(current) => toggled(self.text, Some(current)),
-            None if self.name.ends_with("_TOGGLE") => {
-                // The state is not known: the first value.
-                toggled(self.text, None)
-            }
-            None => self.text.to_owned(),
-        }
+    /// The library toggle of the command, for example [`Toggle::GraphicEq`] for `PSGEQ ON/OFF`. It
+    /// sends the other value than the one in the state.
+    pub const fn toggle(&self) -> Option<Toggle> {
+        self.toggle
     }
 }
 
@@ -164,67 +147,32 @@ pub fn get(name: &str) -> Option<&'static Entry> {
     INDEX.get(name).copied()
 }
 
-/// Text of a toggle: `PSGEQ ON/OFF` gives `PSGEQ OFF` if the current value is `ON`. Without a
-/// known value it gives the first one. The values come after the last space or `:`.
-fn toggled(text: &str, current: Option<&str>) -> String {
-    let Some(at) = text.rfind([' ', ':']) else {
-        return text.to_owned();
-    };
-    let (head, values) = text.split_at(at + 1);
-    let Some((first, second)) = values.split_once('/') else {
-        return text.to_owned();
-    };
-    let value = if current == Some(first) {
-        second
-    } else {
-        first
-    };
-    format!("{head}{value}")
-}
-
-/// The current value of what a toggle command changes, in the words of its text.
-fn toggle_current(name: &str, state: &State) -> Option<&'static str> {
-    let device = state.device();
-    let sound = &device.sound_settings;
-    let on_off = |v: Option<bool>| v.map(|on| if on { "ON" } else { "OFF" });
-    match name {
-        "SPEAKER_PRESET_TOGGLE" => device.speaker_preset.map(|p| p.code()).map(|c| match c {
-            "1" => "1",
-            _ => "2",
-        }),
-        "BT_TRANSMITTER_TOGGLE" => on_off(device.bluetooth_transmitter),
-        "BT_OUTPUT_MODE_TOGGLE" => device.bluetooth_output.map(|m| match m.code() {
-            "SP" => "SP",
-            _ => "BT",
-        }),
-        "TACTILE_TRANSDUCER_TOGGLE" => on_off(sound.tactile_transducer),
-        "TACTILE_CHANNEL_TOGGLE" => on_off(sound.tactile_channel),
-        "GRAPHIC_EQ_TOGGLE" => on_off(sound.graphic_eq),
-        "HEADPHONE_EQ_TOGGLE" => on_off(sound.headphone_eq),
-        "SOUND_MODE_NEURAL_X_TOGGLE" => on_off(sound.neural_x),
-        "SOUND_MODE_IMAX_TOGGLE" => sound.imax.map(|m| match m.code() {
-            "OFF" => "OFF",
-            _ => "AUTO",
-        }),
-        "IMAX_AUDIO_SETTINGS_TOGGLE" => sound.imax_audio.map(|m| match m.code() {
-            "MANUAL" => "MANUAL",
-            _ => "AUTO",
-        }),
-        "CINEMA_EQ_TOGGLE" => sound
-            .cinema_eq
-            .map(|on| if on { "EQ.ON" } else { "EQ.OFF" }),
-        "CENTER_SPREAD_TOGGLE" => on_off(sound.center_spread),
-        "LOUDNESS_MANAGEMENT_TOGGLE" => on_off(sound.loudness_management),
-        "SPEAKER_VIRTUALIZER_TOGGLE" => on_off(sound.speaker_virtualizer),
-        "DYNAMIC_EQ_TOGGLE" => on_off(device.dynamic_eq),
-        "AUDYSSEY_LFC_TOGGLE" => on_off(device.lfc),
-        "SUBWOOFER_TOGGLE" => on_off(sound.subwoofer),
-        "FRONT_HEIGHT_TOGGLE" => on_off(sound.front_height),
-        "AUTO_FLAG_DETECT_TOGGLE" => on_off(sound.auto_flag_detect),
-        "DIALOG_LEVEL_ADJUST_TOGGLE" => on_off(sound.dialog_level_adjust),
-        "INSTA_PREVUE_TOGGLE" => on_off(device.insta_prevue),
-        _ => None,
-    }
+/// The library toggle of a command name.
+fn toggle_of(name: &str) -> Option<Toggle> {
+    Some(match name {
+        "SPEAKER_PRESET_TOGGLE" => Toggle::SpeakerPreset,
+        "BT_TRANSMITTER_TOGGLE" => Toggle::BluetoothTransmitter,
+        "BT_OUTPUT_MODE_TOGGLE" => Toggle::BluetoothOutput,
+        "TACTILE_TRANSDUCER_TOGGLE" => Toggle::TactileTransducer,
+        "TACTILE_CHANNEL_TOGGLE" => Toggle::TactileChannel,
+        "GRAPHIC_EQ_TOGGLE" => Toggle::GraphicEq,
+        "HEADPHONE_EQ_TOGGLE" => Toggle::HeadphoneEq,
+        "SOUND_MODE_NEURAL_X_TOGGLE" => Toggle::NeuralX,
+        "SOUND_MODE_IMAX_TOGGLE" => Toggle::Imax,
+        "IMAX_AUDIO_SETTINGS_TOGGLE" => Toggle::ImaxAudio,
+        "CINEMA_EQ_TOGGLE" => Toggle::CinemaEq,
+        "CENTER_SPREAD_TOGGLE" => Toggle::CenterSpread,
+        "LOUDNESS_MANAGEMENT_TOGGLE" => Toggle::LoudnessManagement,
+        "SPEAKER_VIRTUALIZER_TOGGLE" => Toggle::SpeakerVirtualizer,
+        "DYNAMIC_EQ_TOGGLE" => Toggle::DynamicEq,
+        "AUDYSSEY_LFC_TOGGLE" => Toggle::Lfc,
+        "SUBWOOFER_TOGGLE" => Toggle::Subwoofer,
+        "FRONT_HEIGHT_TOGGLE" => Toggle::FrontHeight,
+        "AUTO_FLAG_DETECT_TOGGLE" => Toggle::AutoFlagDetect,
+        "DIALOG_LEVEL_ADJUST_TOGGLE" => Toggle::DialogLevelAdjust,
+        "INSTA_PREVUE_TOGGLE" => Toggle::InstaPrevue,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -319,7 +267,7 @@ mod tests {
                     get(n).is_some_and(|e| {
                         e.feature
                             .is_none_or(|f| matches!(f, Feature::Tuner | Feature::Dirac))
-                            && spec_feature_of_line(e.brand_text(c.is_denon)).is_none()
+                            && spec_feature_of_line(e.text(c.is_denon)).is_none()
                     })
                 })
                 .count()
@@ -465,22 +413,20 @@ mod tests {
 
     #[test]
     fn plain_and_key_code_texts() {
-        let state = State::new(true);
-        assert_eq!("VSMONI1", get("OUTPUT_1").expect("cmd").text(true, &state));
+        assert_eq!("VSMONI1", get("OUTPUT_1").expect("cmd").text(true));
         let cec = get("HDMI_CEC_ON").expect("cmd");
-        assert_eq!("RCKSK0410826", cec.text(true, &state));
-        assert_eq!("RCRC51608408", cec.text(false, &state));
+        assert_eq!("RCKSK0410826", cec.text(true));
+        assert_eq!("RCRC51608408", cec.text(false));
         // Denon and Marantz have their own text for the custom picture mode.
         let custom = get("PICTURE_MODE_CUSTOM").expect("cmd");
-        assert_eq!("PVCTM", custom.text(true, &state));
-        assert_eq!("PVCSTM", custom.text(false, &state));
+        assert_eq!("PVCTM", custom.text(true));
+        assert_eq!("PVCSTM", custom.text(false));
     }
 
     /// Texts that are checked against what the Python
     /// integration sends.
     #[test]
     fn corrected_texts() {
-        let state = State::new(true);
         for (name, text) in [
             ("VIDEO_PROCESSING_MODE_MOVIE", "VSVPMMOVI"),
             ("MULTIEQ_BYPASS_LR", "PSMULTEQ:BYP.LR"),
@@ -490,28 +436,69 @@ mod tests {
             ("TRIGGER3_OFF", "TR3 OFF"),
             ("BASS_DOWN", "PSBAS DOWN"),
         ] {
-            assert_eq!(text, get(name).expect("cmd").text(true, &state), "{name}");
+            assert_eq!(text, get(name).expect("cmd").text(true), "{name}");
         }
     }
 
+    /// Each toggle of the table has a library toggle. For both brands, it sends the other value of
+    /// the text, for example `PSGEQ OFF` after `PSGEQ ON`, and nothing while the value is not
+    /// known.
     #[test]
-    fn toggle_text() {
-        assert_eq!("PSGEQ OFF", toggled("PSGEQ ON/OFF", Some("ON")));
-        assert_eq!("PSGEQ ON", toggled("PSGEQ ON/OFF", Some("OFF")));
-        assert_eq!("PSGEQ ON", toggled("PSGEQ ON/OFF", None));
-        assert_eq!("SPPR 2", toggled("SPPR 1/2", Some("1")));
-        assert_eq!("SSTTR ON", toggled("SSTTR ON/OFF", Some("OFF")));
-        assert_eq!("PSFH:OFF", toggled("PSFH:ON/OFF", Some("ON")));
-        assert_eq!(
-            "PSCINEMA EQ.OFF",
-            toggled("PSCINEMA EQ.ON/EQ.OFF", Some("EQ.ON"))
-        );
-        let state = State::new(true);
-        assert_eq!(
-            "BTTX ON",
-            get("BT_TRANSMITTER_TOGGLE")
-                .expect("cmd")
-                .text(true, &state)
-        );
+    fn each_toggle_of_the_table_sends_the_other_value_of_its_text() {
+        use denon_marantz::proto::telnet::Message;
+        use denon_marantz::{Brand, State};
+        let mut tested = 0;
+        for e in ENTRIES.iter() {
+            let two_values =
+                e.name.ends_with("_TOGGLE") && e.text.contains('/') && !e.text.contains(" / ");
+            assert_eq!(two_values, e.toggle.is_some(), "{}", e.name);
+            let Some(toggle) = e.toggle else { continue };
+            assert!(e.typed().is_none(), "{}: a typed call and a toggle", e.name);
+            assert_eq!(None, toggle.command(&State::new(true)), "{}", e.name);
+            // The values follow the last space or colon, for example `PSFH:ON/OFF`.
+            let at = e.text.rfind([' ', ':']).expect("values") + 1;
+            let (head, values) = e.text.split_at(at);
+            let (first, second) = values.split_once('/').expect("two values");
+            for brand in [Brand::Denon, Brand::Marantz] {
+                for (now, other) in [(first, second), (second, first)] {
+                    let mut state = State::new(true);
+                    let line = format!("{head}{now}");
+                    state.apply_message(&Message::parse(&line).expect("line"));
+                    let mut sent = String::new();
+                    toggle
+                        .command(&state)
+                        .expect("known value")
+                        .write_line(brand, toggle.zone(), &mut sent)
+                        .expect("line");
+                    let expected = format!("{head}{other}");
+                    assert_eq!(
+                        expected,
+                        sent.trim_end(),
+                        "{brand:?} {} after {line}",
+                        e.name
+                    );
+                    tested += 1;
+                }
+            }
+        }
+        assert_eq!(84, tested);
+    }
+
+    #[test]
+    fn imax_on_counts_as_auto() {
+        use denon_marantz::State;
+        use denon_marantz::proto::telnet::Message;
+        let mut state = State::new(true);
+        state.apply_message(&Message::parse("PSIMAX ON").expect("line"));
+        let toggle = get("SOUND_MODE_IMAX_TOGGLE")
+            .and_then(Entry::toggle)
+            .expect("toggle");
+        let mut sent = String::new();
+        toggle
+            .command(&state)
+            .expect("known value")
+            .write_line(denon_marantz::Brand::Denon, toggle.zone(), &mut sent)
+            .expect("line");
+        assert_eq!("PSIMAX OFF", sent.trim_end());
     }
 }

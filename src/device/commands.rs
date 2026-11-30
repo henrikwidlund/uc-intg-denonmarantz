@@ -11,9 +11,8 @@ use crate::entities::{
 };
 use crate::errors::ServiceError;
 use denon_marantz::heos::PlayState;
-use denon_marantz::proto::telnet::Message;
 use denon_marantz::proto::{PlayingKind, Power};
-use denon_marantz::{Avr, Command, RemoteKey, State, Zone};
+use denon_marantz::{Avr, Command, Error, RemoteKey, State, Toggle, Zone};
 use serde_json::{Map, Value};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -23,7 +22,8 @@ use tokio::time::sleep;
 /// A mute value from a command is used for the next toggle until the receiver reports it.
 const EXPECTED_MAX_AGE: Duration = Duration::from_secs(3);
 
-/// Values set by the last commands.
+/// Values set by the last commands. Only mute uses it. The library toggles read the state of the
+/// receiver, and a run of steps keeps its own values (see [`run_steps`]).
 #[derive(Debug, Default)]
 pub struct Expected {
     mute: Mutex<Option<(Instant, bool)>>,
@@ -66,9 +66,7 @@ pub async fn run_steps(
     mut stop: watch::Receiver<()>,
 ) -> Result<Option<u64>, ServiceError> {
     let mut sent: u64 = 0;
-    // The last toggle line of each command sent in this run. The receiver can answer after the
-    // next step: the next toggle reads them, so that it does not send the same value again.
-    let mut toggled: Vec<(&str, String)> = Vec::new();
+    let mut values = RunValues::default();
     for action in &run.actions {
         for _ in 0..run.repeat {
             if sent > 0 && !run.delay.is_zero() {
@@ -83,27 +81,95 @@ pub async fn run_steps(
                 _ = stop.changed() => return Ok(Some(sent)),
                 guard = lock.lock() => guard,
             };
-            match action {
-                Action::Simple(entry) if entry.toggles() => {
-                    let mut state = avr.snapshot();
-                    for (_, line) in &toggled {
-                        if let Some(message) = Message::parse(line) {
-                            state.apply_message(&message);
-                        }
-                    }
-                    let line = entry.text(cfg.is_denon, &state);
-                    match toggled.iter_mut().find(|(name, _)| *name == entry.name) {
-                        Some((_, last)) => *last = line,
-                        None => toggled.push((entry.name, line)),
-                    }
-                    simple_run(avr, cfg, entry, &state).await?;
-                }
-                _ => action_run(avr, heos, cfg, expected, action.clone(), None).await?,
+            if let Some(toggle) = action_toggle(action) {
+                let state = values.state(avr);
+                let command = send_toggle(avr, state.as_ref(), toggle).await?;
+                values.note(toggle, command);
+            } else if let Some(command) = power_command(action) {
+                avr.send(Zone::Main, command).await?;
+                values.note(MAIN_POWER, command);
+            } else {
+                action_run(avr, heos, cfg, expected, action.clone(), None).await?;
             }
             sent += 1;
         }
     }
     Ok(None)
+}
+
+const MAIN_POWER: Toggle = Toggle::Power(Zone::Main);
+
+/// The values that a run of steps has sent, as the last command of each toggle. The receiver can
+/// answer after the next step: a toggle step reads the state with these commands applied, so that
+/// it does not send the same value again. Steps without a known command, for example the typed
+/// simple commands and raw text, are not kept: a later toggle step of the run reads the kept value
+/// also when such a step changed the same setting.
+#[derive(Default)]
+struct RunValues(Vec<(Toggle, Command<'static>)>);
+
+impl RunValues {
+    /// A copy of the state of the receiver with the sent values applied. `None` while no value is
+    /// kept: the state of the receiver is used without a copy.
+    fn state(&self, avr: &Avr) -> Option<State> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let mut state = avr.snapshot();
+        let brand = avr.info().brand;
+        for (toggle, command) in &self.0 {
+            state.apply_command(brand, toggle.zone(), command);
+        }
+        Some(state)
+    }
+
+    /// Keep `command` as the last value that the run sent for `toggle`.
+    fn note(&mut self, toggle: Toggle, command: Command<'static>) {
+        match self.0.iter_mut().find(|(t, _)| *t == toggle) {
+            Some((_, last)) => *last = command,
+            None => self.0.push((toggle, command)),
+        }
+    }
+}
+
+/// The library toggle of an action.
+const fn action_toggle(action: &Action) -> Option<Toggle> {
+    match action {
+        Action::Toggle => Some(MAIN_POWER),
+        Action::Menu => Some(Toggle::SetupMenu),
+        Action::Simple(entry) => entry.toggle(),
+        _ => None,
+    }
+}
+
+/// The power command of an action for the main zone. A run sends it and keeps it, see [`RunValues`].
+const fn power_command(action: &Action) -> Option<Command<'static>> {
+    match action {
+        Action::On => Some(Command::PowerOn),
+        Action::Off => Some(Command::PowerStandby),
+        _ => None,
+    }
+}
+
+/// Send the other value of `toggle`: of `state` if given, else of the state of the receiver. An
+/// unknown value is an error, and nothing is sent. Only the setup menu opens while its state is
+/// not known: the receiver gives it on telnet only.
+async fn send_toggle(
+    avr: &Avr,
+    state: Option<&State>,
+    toggle: Toggle,
+) -> Result<Command<'static>, ServiceError> {
+    let result = match state {
+        Some(state) => avr.toggle_from(state, toggle).await,
+        None => avr.toggle(toggle).await,
+    };
+    match result {
+        Err(Error::ToggleStateUnknown(Toggle::SetupMenu)) => {
+            let open = Command::SetupMenu(true);
+            avr.send(Toggle::SetupMenu.zone(), open).await?;
+            Ok(open)
+        }
+        result => Ok(result?),
+    }
 }
 
 /// The command does not read the state, so it can run before the start has read it. Next,
@@ -317,12 +383,6 @@ pub const fn is_heos_action(action: &Action) -> bool {
     )
 }
 
-/// The media player shows HEOS: the actions of [`is_heos_action`] go to HEOS.
-pub fn heos_in_use(heos: &heos::Link, state: &State) -> bool {
-    heos.with_player(|p| media_player::uses_heos(state, p))
-        .unwrap_or(false)
-}
-
 /// Run an action of [`is_heos_action`] on HEOS, for at most [`HEOS_COMMAND_LIMIT`] and not after
 /// `deadline`. Nothing is sent when `deadline` is over.
 pub async fn heos_run(
@@ -342,8 +402,8 @@ pub async fn heos_run(
             Action::Stop => heos.set_play_state(PlayState::Stop).await,
             Action::Next => heos.next().await,
             Action::Previous => heos.previous().await,
-            Action::Repeat(repeat) => heos.set_play_mode(Some(*repeat), None).await,
-            Action::Shuffle(shuffle) => heos.set_play_mode(None, Some(*shuffle)).await,
+            Action::Repeat(repeat) => heos.set_repeat(*repeat).await,
+            Action::Shuffle(shuffle) => heos.set_shuffle(*shuffle).await,
             _ => Err(ServiceError::NotSupported("not a HEOS action".into())),
         }
     };
@@ -352,8 +412,8 @@ pub async fn heos_run(
         .map_err(|_| ServiceError::Timeout)?
 }
 
-/// The actions of [`is_heos_action`] go to HEOS while the media player shows HEOS. `None` for the
-/// other actions, and when HEOS is not used.
+/// The actions of [`is_heos_action`] go to HEOS while HEOS plays in the main zone on `heos`
+/// ([`heos::Link::in_use`]). `None` for the other actions, and when HEOS is not used.
 async fn heos_transport(
     heos: Option<&heos::Link>,
     avr: &Avr,
@@ -363,7 +423,7 @@ async fn heos_transport(
     if !is_heos_action(action) {
         return None;
     }
-    let heos = heos.filter(|link| heos_in_use(link, &avr.state().borrow()))?;
+    let heos = heos.filter(|link| link.in_use(avr))?;
     Some(heos_run(heos, action, deadline).await)
 }
 
@@ -377,23 +437,19 @@ fn on_hd_radio(avr: &Avr) -> bool {
     read(avr, |s| s.main_playing_kind() == Some(PlayingKind::HdRadio))
 }
 
-/// Run a simple command with this state. The typed call of the library checks the state and the
-/// range. A command without one is sent as the text of the table.
+/// Run a simple command that does not toggle. The typed call of the library checks the state and
+/// the range. A command without one is sent as the text of the table.
 async fn simple_run(
     avr: &Avr,
     cfg: &DeviceConfig,
     entry: &simple_commands::Entry,
-    state: &State,
 ) -> Result<(), ServiceError> {
+    // The text of a toggle has both values: it must go through `send_toggle`.
+    debug_assert!(entry.toggle().is_none(), "{}", entry.name);
     if let Some(run) = entry.typed() {
-        let cx = simple_commands::Cx {
-            is_denon: cfg.is_denon,
-            state,
-        };
-        run(avr, &cx).await?;
+        run(avr).await?;
     } else {
-        let text = entry.text(cfg.is_denon, state);
-        send(avr, Command::Raw(&text)).await?;
+        send(avr, Command::Raw(entry.text(cfg.is_denon))).await?;
     }
     Ok(())
 }
@@ -410,16 +466,15 @@ async fn action_run(
     if let Some(result) = heos_transport(heos, avr, &action, deadline).await {
         return result;
     }
+    if let Some(toggle) = action_toggle(&action) {
+        send_toggle(avr, None, toggle).await?;
+        return Ok(());
+    }
     match action {
         Action::On => zone.power_on().await?,
         Action::Off => zone.power_standby().await?,
-        Action::Toggle => {
-            if read(avr, |s| s.zone(Zone::Main).power) == Some(Power::On) {
-                zone.power_standby().await?;
-            } else {
-                zone.power_on().await?;
-            }
-        }
+        // Sent as a toggle above.
+        Action::Toggle | Action::Menu => {}
         Action::PlayPause => {
             if read(avr, |s| s.device().now_playing.is_playing()) == Some(true) {
                 send(avr, Command::Pause).await?;
@@ -455,10 +510,6 @@ async fn action_run(
         Action::CursorRight => send(avr, Command::CursorRight).await?,
         Action::CursorEnter => send(avr, Command::CursorEnter).await?,
         Action::Back => send(avr, Command::Back).await?,
-        Action::Menu => {
-            let open = read(avr, |s| s.device().settings_menu).unwrap_or(false);
-            send(avr, Command::SetupMenu(!open)).await?;
-        }
         Action::ContextMenu => send(avr, Command::Options).await?,
         Action::Info => send(avr, Command::Info).await?,
         Action::ChannelUp if on_hd_radio(avr) => avr.tuner().hd_preset_up().await?,
@@ -473,7 +524,7 @@ async fn action_run(
             let view = command_view(&state, cfg);
             select::select_option(avr, &view, SelectKind::InputSource, &name).await?;
         }
-        Action::Simple(entry) => simple_run(avr, cfg, entry, &avr.snapshot()).await?,
+        Action::Simple(entry) => simple_run(avr, cfg, entry).await?,
         Action::Raw(text) => {
             send(avr, Command::Raw(&text)).await?;
             // The receiver does not send a new name by itself. The selects with names need telnet.

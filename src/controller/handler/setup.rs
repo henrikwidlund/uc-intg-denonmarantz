@@ -92,11 +92,7 @@ impl Found {
         Self {
             address: receiver.host.clone(),
             host: None,
-            name: receiver
-                .friendly_name
-                .clone()
-                .or_else(|| receiver.model_name.clone())
-                .unwrap_or_else(|| receiver.host.clone()),
+            name: receiver.display_name().to_owned(),
             model: receiver.model_name.clone().unwrap_or_default(),
             serial: receiver.serial_number.clone(),
             mac: receiver
@@ -255,7 +251,7 @@ impl Options {
             json!({
                 "id": "has_tuner",
                 "label": { "en": if self.tuner_unknown {
-                    "Receiver has an AM/FM tuner (not found out: turn the receiver on to find it out, or choose)"
+                    "Receiver has an AM/FM tuner (not found out: select the tuner source on the receiver to find it out, or choose)"
                 } else {
                     "Receiver has an AM/FM tuner"
                 } },
@@ -1740,14 +1736,18 @@ fn signal_check(info: &denon_marantz::Info) -> bool {
     discovery::receiver_kind(info).comm_api_version.is_none() || info.has_signal_check()
 }
 
+/// Time to open telnet for the tuner check, and to wait for each of its answers.
+const TUNER_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+
 /// The default of the tuner option: from `Deviceinfo.xml`, else from the telnet check while the
-/// receiver is on. `None` if it is not known: the user chooses.
+/// receiver plays the tuner. `None` if it is not known: the user chooses.
 async fn detect_tuner(avr: &Avr) -> Option<bool> {
-    match avr.info().tuner {
-        TunerInfo::Present(_) => Some(true),
-        TunerInfo::Absent => Some(false),
-        _ => discovery::probe_tuner(&avr.info().host, discovery::TELNET_PORT).await,
-    }
+    let info = avr.info();
+    let tuner = match info.tuner {
+        TunerInfo::Unknown => denon_marantz::probe_tuner(&info.host, TUNER_PROBE_TIMEOUT).await,
+        known => known,
+    };
+    discovery::has_tuner(tuner)
 }
 
 /// Read the id and the name of the receiver at an address.
@@ -1762,7 +1762,7 @@ async fn identify_host(host: &str) -> Result<discovery::Identified, IntegrationS
 }
 
 /// Address of a setup page. An empty text is no address. An IPv6 address is stored without
-/// brackets: the telnet check of the tuner and the HEOS player search do not accept them.
+/// brackets, as `Info::host` gives it: a connect compares the stored address with it.
 fn parse_address(value: Option<&str>) -> Result<Option<String>, String> {
     match value.map(str::trim) {
         None | Some("") => Ok(None),

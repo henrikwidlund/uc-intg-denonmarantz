@@ -75,6 +75,22 @@ async fn sent(kind: EntityKind, cmd_id: &str, params: Option<&Map<String, Value>
     commands
 }
 
+/// Run a remote sequence to the end on a receiver that is on. Returns the commands of the run.
+async fn sent_by_run(p: Value) -> Vec<String> {
+    let fake = Fake::start(true).await;
+    let avr = fake.avr().await;
+    let run = remote::command("send_cmd_sequence", Some(&params(&p))).expect("run");
+    let lock = tokio::sync::Mutex::new(());
+    let (_stop_tx, stop) = watch::channel(());
+    let (cfg, expected) = (cfg(), Expected::default());
+    let known = fake.commands().len();
+    let stopped = run_steps(&avr, None, &cfg, &expected, &run, &lock, stop)
+        .await
+        .expect("the run works");
+    assert_eq!(None, stopped);
+    fake.commands().split_off(known)
+}
+
 #[tokio::test]
 async fn stop_without_heos_is_sent_on_marantz() {
     let fake = Fake::start_marantz().await;
@@ -244,6 +260,57 @@ async fn nothing_is_sent_while_the_receiver_is_off() {
     }
 }
 
+/// A toggle with a value that the state does not know is refused, and nothing is sent.
+#[tokio::test]
+async fn a_toggle_with_an_unknown_value_sends_nothing() {
+    let simple = params(&json!({ "command": "GRAPHIC_EQ_TOGGLE" }));
+    let (result, commands) = send(true, EntityKind::Remote, "send_cmd", Some(&simple)).await;
+    assert!(
+        matches!(result, Err(ServiceError::Blocked(_))),
+        "{result:?}"
+    );
+    assert!(commands.is_empty(), "{commands:?}");
+}
+
+/// A toggle in a run reads the power that an earlier step of the run set, also before the
+/// receiver reports it.
+#[tokio::test]
+async fn a_toggle_after_a_power_step_of_the_run_flips_that_value() {
+    assert_eq!(
+        vec!["ZMOFF", "ZMON", "ZMOFF"],
+        sent_by_run(json!({ "sequence": ["toggle", "on", "toggle"] })).await
+    );
+}
+
+/// The receiver gives the state of the setup menu on telnet only. While it is not known, the
+/// menu opens.
+#[tokio::test]
+async fn the_menu_opens_while_its_state_is_not_known() {
+    let (result, commands) = send(true, EntityKind::MediaPlayer, "menu", None).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(vec!["MNMEN%20ON"], commands);
+}
+
+/// A menu that is repeated in a run opens and then closes, also while the receiver does not
+/// report the state.
+#[tokio::test]
+async fn a_repeated_menu_in_a_run_opens_and_closes() {
+    assert_eq!(
+        vec!["MNMEN%20ON", "MNMEN%20OFF"],
+        sent_by_run(json!({ "sequence": ["menu"], "repeat": 2 })).await
+    );
+}
+
+/// A toggle that is repeated in a run sends the other value each time, also before the receiver
+/// reports the value.
+#[tokio::test]
+async fn a_repeated_toggle_in_a_run_flips_each_time() {
+    assert_eq!(
+        vec!["ZMOFF", "ZMON", "ZMOFF"],
+        sent_by_run(json!({ "sequence": ["toggle"], "repeat": 3 })).await
+    );
+}
+
 #[tokio::test]
 async fn a_sensor_has_no_commands() {
     let (result, _) = send(
@@ -359,4 +426,31 @@ async fn a_stop_during_the_delay_ends_the_run_at_once() {
     assert_eq!(Some(1), result.expect("the run works"));
     assert_eq!(1, fake.commands().len());
     assert!(start.elapsed() < Duration::from_secs(4));
+}
+
+/// The saved form of the tuner presets is used while the receiver has not shown its form.
+#[tokio::test]
+async fn a_tuner_preset_uses_the_saved_form() {
+    let mut state = State::new(true);
+    let message = Message::parse("PWON").expect("message");
+    state.apply_message(&message);
+    let mut cfg = cfg();
+    cfg.tuner_presets_lettered = Some(true);
+    let view = View {
+        state: &state,
+        cfg: &cfg,
+        connected: true,
+        artwork_url: None,
+        paused: false,
+        sound_mode: None,
+        sound_groups: true,
+        heos: None,
+        position: None,
+    };
+    let fake = Fake::start(true).await;
+    let avr = fake.avr().await;
+    let known = fake.commands().len();
+    let result = select::select_option(&avr, &view, SelectKind::TunerPreset, "Preset 1").await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(vec!["TPANA1"], fake.commands()[known..]);
 }

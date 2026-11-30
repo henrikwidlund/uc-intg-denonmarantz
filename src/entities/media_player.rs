@@ -10,7 +10,7 @@ use crate::errors::ServiceError;
 use denon_marantz::heos::{MediaType, NowPlaying, PlayState, PlayerState, RepeatMode};
 use denon_marantz::proto::PlayingKind;
 use denon_marantz::proto::Power;
-use denon_marantz::{State, ValueRange, Volume, Zone};
+use denon_marantz::{ValueRange, Volume, Zone};
 use serde_json::{Map, Value, json};
 use std::str::FromStr;
 use uc_api::intg::AvailableIntgEntity;
@@ -20,7 +20,7 @@ use uc_api::{
 };
 
 /// Highest volume that the Remote can set: the volume in dB plus 80.
-const MAX_VOLUME: f32 = 98.0;
+const MAX_VOLUME: f32 = Volume::MAX.db_above_min();
 /// Longest text for the receiver.
 const MAX_RAW_LEN: usize = 28;
 
@@ -254,19 +254,12 @@ pub fn position_timestamp() -> String {
         .to_string()
 }
 
-/// The HEOS player, while the main zone plays network audio and HEOS plays, is paused or has an
-/// item. A stopped player without an item leaves the state to the receiver: for example Bluetooth
+/// The HEOS player, while HEOS plays in the main zone ([`denon_marantz::heos_in_use`]). A stopped
+/// player leaves the state to the receiver, also when it keeps its last item: for example Bluetooth
 /// can play without HEOS.
 fn heos_player<'a>(v: &View<'a>) -> Option<&'a PlayerState> {
-    v.heos.filter(|player| uses_heos(v.state, player))
-}
-
-/// The main zone plays network audio and HEOS plays, is paused or has an item. Then the media
-/// player shows HEOS, and play, pause, stop, next and previous go to HEOS.
-pub fn uses_heos(state: &State, player: &PlayerState) -> bool {
-    state.main_playing_kind() == Some(PlayingKind::NetAudio)
-        && (matches!(player.play_state, Some(PlayState::Play | PlayState::Pause))
-            || player.current_media().is_some_and(|m| !m.is_empty()))
+    v.heos
+        .filter(|player| denon_marantz::heos_in_use(v.state, player))
 }
 
 /// What plays on HEOS. `None` while the item has no text: `AirPlay` sends such an item first.

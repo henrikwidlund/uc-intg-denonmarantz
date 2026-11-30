@@ -16,7 +16,7 @@ use denon_marantz::proto::{
 };
 use denon_marantz::{
     Avr, Command, MAX_QUICK_SELECT, MAX_TUNER_PRESET, Query, SoundModeEntry, Source, SpecFeature,
-    SpecGeneration, State, Zone,
+    State, Zone,
 };
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -260,13 +260,14 @@ pub fn choices(v: &View<'_>, kind: SelectKind) -> Choices {
             let position = device
                 .dirac_filter
                 .and_then(|filter| DIRAC_FILTERS.iter().position(|f| *f == filter));
-            let slots = &device.dirac_slots;
             // Only slots with a filter can be selected. The active one is always shown.
             let options = labels
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| {
-                    dirac_slot(slots, DIRAC_FILTERS[*i]).is_none_or(DiracSlot::has_filter)
+                    device
+                        .dirac_slot(DIRAC_FILTERS[*i])
+                        .is_none_or(DiracSlot::has_filter)
                         || position == Some(*i)
                 })
                 .map(|(_, label)| label.clone())
@@ -446,11 +447,12 @@ fn enum_choices<T: Copy>(all: &[T], current: Option<T>, label: fn(T) -> &'static
 /// filter was saved with, else `Slot 1` to `Slot 3` as the Python integration. A label that two
 /// options share gets the slot label in parentheses, for example `Cinema (Slot 2)`.
 fn dirac_labels(v: &View<'_>) -> Vec<String> {
-    let slots = &v.state.device().dirac_slots;
+    let device = v.state.device();
     let mut labels: Vec<String> = DIRAC_FILTERS
         .iter()
         .map(|&filter| {
-            dirac_slot(slots, filter)
+            device
+                .dirac_slot(filter)
                 .and_then(|slot| slot.name.as_deref())
                 .map(str::trim)
                 .filter(|name| !name.is_empty())
@@ -464,11 +466,6 @@ fn dirac_labels(v: &View<'_>) -> Vec<String> {
         }
     }
     labels
-}
-
-/// The slot of a Dirac filter. `None` for `Off`.
-fn dirac_slot(slots: &[DiracSlot; 3], filter: DiracFilter) -> Option<&DiracSlot> {
-    slots.get(usize::from(filter.slot_number()?) - 1)
 }
 
 /// Sources to show: the source and the shown name. A name that two shown sources share gets the
@@ -636,20 +633,12 @@ pub async fn select_option(
             let (number, _) = tuner_preset_labels(v)
                 .find(|(_, label)| label == option)
                 .ok_or_else(invalid)?;
-            // Older receivers use `A1` to `G8`. Until the receiver has shown its form, nothing is
+            // Older receivers use `A1` to `G8`, receivers of the current specs `01` to `56`. The
+            // saved form is used until the receiver shows its form. Without a form nothing is
             // sent: a wrong form selects another preset.
-            // The current specs use `01` to `56` only.
-            let current = matches!(v.cfg.generation(), SpecGeneration::Current).then_some(false);
-            let lettered = v.state.device().tuner.presets_lettered;
-            match lettered.or(v.cfg.tuner_presets_lettered).or(current) {
-                Some(true) => avr.tuner().select_lettered_preset(number).await?,
-                Some(false) => avr.tuner().select_preset(number).await?,
-                None => {
-                    return Err(ServiceError::Blocked(
-                        "the receiver has not shown the form of its presets yet".into(),
-                    ));
-                }
-            }
+            avr.tuner()
+                .select_preset(number, v.cfg.tuner_preset_form())
+                .await?;
         }
         SelectKind::QuickSelect => {
             let number =

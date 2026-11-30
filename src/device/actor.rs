@@ -920,9 +920,7 @@ impl DenonActor {
             }
             _ => return None,
         };
-        if !commands::is_heos_action(&action)
-            || !commands::heos_in_use(&link, &avr.state().borrow())
-        {
+        if !commands::is_heos_action(&action) || !link.in_use(avr) {
             return None;
         }
         let deadline = msg.deadline;
@@ -951,11 +949,11 @@ impl DenonActor {
     /// it. A new connection does not know the form until the receiver reports a preset.
     fn save_preset_form(&mut self) {
         let Some(avr) = &self.avr else { return };
-        let lettered = avr.state().borrow().device().tuner.presets_lettered;
-        if lettered.is_none() || lettered == self.cfg.tuner_presets_lettered {
+        let form = avr.state().borrow().device().tuner.preset_form();
+        if form.is_none() || form == self.cfg.tuner_preset_form() {
             return;
         }
-        self.cfg.tuner_presets_lettered = lettered;
+        self.cfg.set_tuner_preset_form(form);
         self.send_config();
     }
 
