@@ -1077,6 +1077,8 @@ pub(crate) fn read_with_version(cfg: DeviceConfig, version: &str) -> DeviceConfi
         friendly_name: String::new(),
         comm_api_version: Some(version.to_owned()),
         mac_address: None,
+        absent: denon_marantz::QuerySet::default(),
+        firmware: None,
         dirac_live: false,
         tuner: TunerInfo::Unknown,
         quick_select_count: None,

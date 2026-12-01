@@ -39,6 +39,8 @@ pub struct Entry {
     feature: Option<Feature>,
     /// The library toggle that the command sends.
     toggle: Option<Toggle>,
+    /// The text of the other form of the command, see [`other_form`].
+    other_form: Option<&'static str>,
 }
 
 static ENTRIES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
@@ -62,6 +64,7 @@ static ENTRIES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
                 quick_select: quick_select_slot(name),
                 feature: parts.next().and_then(Feature::parse),
                 toggle: toggle_of(name),
+                other_form: other_form(name),
             })
         })
         .collect()
@@ -89,7 +92,8 @@ impl Entry {
     }
 
     /// The receiver has the command: it has the brand, the quick select slot and the feature, the
-    /// library offers the text, and telnet is on if the command needs it.
+    /// library offers the text or the text of the other form, and telnet is on if the command needs
+    /// it.
     fn is_supported(&self, cfg: &DeviceConfig) -> bool {
         (cfg.use_telnet || !self.telnet_only)
             && match self.brand {
@@ -101,7 +105,8 @@ impl Entry {
                 .quick_select
                 .is_none_or(|slot| cfg.has_quick_select(slot))
             && self.feature.is_none_or(|feature| cfg.offers(feature))
-            && cfg.offers_line(self.text(cfg.is_denon))
+            && (cfg.offers_line(self.text(cfg.is_denon))
+                || self.other_form.is_some_and(|text| cfg.offers_line(text)))
     }
 
     /// The text of the table for the brand. A command with a [`Entry::toggle`] has both values in
@@ -147,6 +152,18 @@ pub fn get(name: &str) -> Option<&'static Entry> {
     INDEX.get(name).copied()
 }
 
+/// The text of the other form of a command. The library sends it once the receiver has reported
+/// that form: some stereo receivers turn the subwoofer on and off with `CVSW`, not with `PSSWR`
+/// (see `SoundSettings::subwoofer_value`).
+fn other_form(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "SUBWOOFER_ON" => "CVSW ON",
+        "SUBWOOFER_OFF" => "CVSW OFF",
+        "SUBWOOFER_TOGGLE" => "CVSW ON/OFF",
+        _ => return None,
+    })
+}
+
 /// The library toggle of a command name.
 fn toggle_of(name: &str) -> Option<Toggle> {
     Some(match name {
@@ -167,6 +184,7 @@ fn toggle_of(name: &str) -> Option<Toggle> {
         "DYNAMIC_EQ_TOGGLE" => Toggle::DynamicEq,
         "AUDYSSEY_LFC_TOGGLE" => Toggle::Lfc,
         "SUBWOOFER_TOGGLE" => Toggle::Subwoofer,
+        "SUBWOOFER_LEVEL_ADJUST_TOGGLE" => Toggle::SubwooferLevelAdjust,
         "FRONT_HEIGHT_TOGGLE" => Toggle::FrontHeight,
         "AUTO_FLAG_DETECT_TOGGLE" => Toggle::AutoFlagDetect,
         "DIALOG_LEVEL_ADJUST_TOGGLE" => Toggle::DialogLevelAdjust,
@@ -231,6 +249,51 @@ mod tests {
     }
 
     #[test]
+    fn a_subwoofer_command_is_offered_if_the_receiver_may_accept_either_form() {
+        use denon_marantz::QuerySet;
+        use denon_marantz::proto::telnet::Query;
+        let without = |query| {
+            let mut c = crate::config_store::read_with_version(cfg(true, true), "0301");
+            if let Some(info) = &mut c.info {
+                info.absent = QuerySet::default().with(query);
+            }
+            supported(&c)
+        };
+        // Without `PSSWR` the library sends `CVSW` once the receiver has reported it.
+        let no_switch_query = without(Query::Subwoofer);
+        for name in ["SUBWOOFER_ON", "SUBWOOFER_OFF", "SUBWOOFER_TOGGLE"] {
+            assert!(no_switch_query.contains(&name), "{name}");
+        }
+        // The level adjust has one form only.
+        let no_level_query = without(Query::SubwooferLevel);
+        for name in [
+            "SUBWOOFER_LEVEL_ADJUST_ON",
+            "SUBWOOFER_LEVEL_ADJUST_OFF",
+            "SUBWOOFER_LEVEL_ADJUST_TOGGLE",
+            "SUBWOOFER1_LEVEL_UP",
+        ] {
+            assert!(!no_level_query.contains(&name), "{name}");
+            assert!(no_switch_query.contains(&name), "{name}");
+        }
+        let no_form = {
+            let mut c = crate::config_store::read_with_version(cfg(true, true), "0301");
+            if let Some(info) = &mut c.info {
+                info.absent = QuerySet::default()
+                    .with(Query::Subwoofer)
+                    .with(Query::ChannelVolume);
+            }
+            supported(&c)
+        };
+        for name in ["SUBWOOFER_ON", "SUBWOOFER_OFF", "SUBWOOFER_TOGGLE"] {
+            assert!(!no_form.contains(&name), "{name}");
+        }
+        assert_eq!(
+            Some("CVSW ON/OFF"),
+            get("SUBWOOFER_TOGGLE").and_then(|e| e.other_form)
+        );
+    }
+
+    #[test]
     fn a_command_of_a_missing_quick_select_slot_is_not_offered() {
         assert_eq!(Some(2), quick_select_slot("QUICK_SELECT_MEMORY_2"));
         assert_eq!(Some(6), quick_select_slot("SMART_SELECT_6"));
@@ -245,7 +308,7 @@ mod tests {
     #[test]
     fn the_counts_are_the_ones_of_the_python_integration_plus_older_receivers() {
         // Commands without a feature that the Python integration does not have.
-        const NOT_PYTHON: [&str; 7] = [
+        const NOT_PYTHON: [&str; 10] = [
             "BT_LEVEL_UP",
             "BT_LEVEL_DOWN",
             "TACTILE_CHANNEL_ON",
@@ -253,6 +316,9 @@ mod tests {
             "TACTILE_CHANNEL_TOGGLE",
             "TACTILE_CHANNEL_LEVEL_UP",
             "TACTILE_CHANNEL_LEVEL_DOWN",
+            "SUBWOOFER_LEVEL_ADJUST_ON",
+            "SUBWOOFER_LEVEL_ADJUST_OFF",
+            "SUBWOOFER_LEVEL_ADJUST_TOGGLE",
         ];
         // The Python integration offers the Dirac commands on all receivers.
         let dirac = |is_denon| DeviceConfig {
@@ -280,15 +346,15 @@ mod tests {
         );
         // Before the receiver is read, and without `CommApiVers`, the commands of older receivers
         // are offered too.
-        assert_eq!(430, supported(&cfg(true, true)).len());
+        assert_eq!(433, supported(&cfg(true, true)).len());
         let missing = |is_denon| DeviceConfig {
             comm_api_version: Some(crate::config_store::CommApiVersion::MISSING),
             ..cfg(true, is_denon)
         };
-        assert_eq!(430, supported(&missing(true)).len());
-        assert_eq!(442, supported(&missing(false)).len());
-        assert_eq!(ENTRIES.len(), 459);
-        assert!(supported(&cfg(false, true)).len() < 430);
+        assert_eq!(433, supported(&missing(true)).len());
+        assert_eq!(445, supported(&missing(false)).len());
+        assert_eq!(ENTRIES.len(), 462);
+        assert!(supported(&cfg(false, true)).len() < 433);
     }
 
     /// A toggle sends the opposite of the current value, so the driver must ask for that value
@@ -487,7 +553,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(84, tested);
+        assert_eq!(88, tested);
     }
 
     #[test]

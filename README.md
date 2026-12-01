@@ -58,8 +58,12 @@ Bluetooth or with zone 2. Please report problems as
   - Volume up and down use the step of the receiver (0.5 dB). The volume step of a Python integration
     configuration is not used. A volume above the top of the scale that the receiver lists is set to the top.
 - **Remote**: the simple commands of the Python integration (about 370), `BT_LEVEL_UP`/`DOWN`,
-  `TACTILE_CHANNEL_*` (the channel of the tactile transducer, `CVTTR`), commands of older receivers (see
-  [Older receivers](#older-receivers)), up to 15 UI pages, button mapping, repeat and button sequences.
+  `TACTILE_CHANNEL_*` (the channel of the tactile transducer, `CVTTR`), `SUBWOOFER_LEVEL_ADJUST_*` (`PSSWL ON`
+  and `OFF`), commands of older receivers (see [Older receivers](#older-receivers)), up to 15 UI pages, button
+  mapping, repeat and button sequences.
+  - `SUBWOOFER_ON`, `SUBWOOFER_OFF`, `SUBWOOFER_TOGGLE` and `MDAX_MEDIUM` send the form that the receiver
+    reports: `CVSW` on some stereo receivers, `PSMDAX MED` on some Marantz receivers. Before the receiver
+    reports it, they send `PSSWR` and `PSMDAX MID`, and `SUBWOOFER_TOGGLE` sends nothing.
   - Text of up to 28 characters is sent to the receiver as it is.
   - `volume`, `select_source` and `select_sound_mode` are not simple commands: they need a parameter.
 - **Selects**: sound mode, input source, reference level, dynamic volume, dimmer, eco mode. With telnet also

@@ -277,6 +277,12 @@ pub const TABLE: &[(&str, Run)] = &[
     call!("SUBWOOFER4_LEVEL_UP", |avr| avr
         .sound()
         .subwoofer_level_up(4)),
+    call!("SUBWOOFER_LEVEL_ADJUST_ON", |avr| avr
+        .sound()
+        .set_subwoofer_level_adjust(true)),
+    call!("SUBWOOFER_LEVEL_ADJUST_OFF", |avr| avr
+        .sound()
+        .set_subwoofer_level_adjust(false)),
     call!("NETWORK_NEXT", |avr| avr.send(
         Zone::Main,
         Command::NetworkAudio(NetworkAudioCommand::Next)

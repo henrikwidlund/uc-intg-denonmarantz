@@ -5616,9 +5616,11 @@ async fn sweep_one(ctx: &mut Ctx, kind: &str, option: &Value) -> Result<Outcome,
 /// only while that input is used, so it cannot be set back. A tuner preset goes to a stored
 /// frequency: preset up and down do not come back to the start frequency, and the sweep does not
 /// set the frequency back. The tuner band, frequency and mode have no query that the set back
-/// uses, so they cannot be set back either. `RESET` counts only as a whole part between `_`, so
-/// the speaker and Auro-Matic 3D presets are sent: the queries of [`restore::HEAD`] set them
-/// back. [`send_commands`] also leaves out the commands that [`set_back_rule`] leaves out.
+/// uses, so they cannot be set back either. Subwoofer level adjust on or off changes whether the
+/// subwoofer level trims apply, so the subwoofer can get louder. `RESET` counts only as a whole
+/// part between `_`, so the speaker and Auro-Matic 3D presets are sent: the queries of
+/// [`restore::HEAD`] set them back. [`send_commands`] also leaves out the commands that
+/// [`set_back_rule`] leaves out.
 fn skipped(name: &str) -> bool {
     name.split('_').any(|part| part == "RESET")
         || [
@@ -5636,6 +5638,7 @@ fn skipped(name: &str) -> bool {
             "REMOTE_CONTROL_LOCK",
             "ALL_ZONE_STEREO_ON",
             "LFE_7_1_IN",
+            "SUBWOOFER_LEVEL_ADJUST",
         ]
         .iter()
         .any(|p| name.contains(p))
@@ -8341,6 +8344,14 @@ mod tests {
         assert!(!skipped("AUROMATIC_3D_PRESET_SMALL"));
         assert!(skipped("QUICK_SELECT_1"));
         assert!(skipped("VOLUME_UP"));
+        assert!(
+            skipped("SUBWOOFER_LEVEL_ADJUST_OFF"),
+            "it can make the subwoofer louder"
+        );
+        assert!(skipped("SUBWOOFER_LEVEL_ADJUST_ON"));
+        assert!(skipped("SUBWOOFER_LEVEL_ADJUST_TOGGLE"));
+        assert!(!skipped("SUBWOOFER1_LEVEL_UP"));
+        assert!(!skipped("SUBWOOFER_ON"));
     }
 
     #[test]

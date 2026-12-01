@@ -312,6 +312,54 @@ mod tests {
         assert!(!dirac.is_empty() && !no_dynamic_eq.is_empty());
     }
 
+    /// A receiver that reported `CVSW` and `PSMDAX MED` gets these forms from the subwoofer and
+    /// MDAX commands. The values differ from the ones that the commands set.
+    #[tokio::test]
+    async fn the_subwoofer_and_mdax_commands_use_the_form_that_the_receiver_reported() {
+        use crate::test_support::{FakeTelnet, test_builder};
+        use denon_marantz::proto::Mdax;
+        let http = Fake::start_marantz().await;
+        let telnet = FakeTelnet::start(|_| Vec::new()).await;
+        let avr = test_builder(http.port(), telnet.port, Avr::builder("127.0.0.1"))
+            .connect()
+            .await
+            .expect("connect");
+        avr.telnet_connect().await.expect("telnet");
+        let reported = || {
+            let state = avr.snapshot();
+            let sound = &state.device().sound_settings;
+            sound.subwoofer_cv && sound.mdax_medium_med && sound.mdax == Some(Mdax::Low)
+        };
+        // The fake sends a line only once it has accepted the connection: send until the state
+        // has the values.
+        for _ in 0..100 {
+            telnet.send("CVSW OFF");
+            telnet.send("PSMDAX MED");
+            telnet.send("PSMDAX LOW");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            if reported() {
+                break;
+            }
+        }
+        assert!(reported(), "the forms were not reported");
+        for name in ["SUBWOOFER_ON", "MDAX_MEDIUM"] {
+            lookup(name).expect("typed")(&avr).await.expect(name);
+        }
+        // The telnet lines are written after the calls return.
+        let wanted = ["CVSW ON", "PSMDAX MED"];
+        let all_sent = || {
+            let sent = telnet.received();
+            wanted.iter().all(|line| sent.iter().any(|l| l == line))
+        };
+        for _ in 0..40 {
+            if all_sent() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(all_sent(), "{wanted:?} not in {:?}", telnet.received());
+    }
+
     /// No simple command is sent as raw text: each has a typed library call or a library toggle.
     #[test]
     fn every_command_has_a_typed_call_or_a_toggle() {

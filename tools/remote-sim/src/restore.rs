@@ -221,22 +221,29 @@ impl Queries {
     /// [`has_on_off_line`]), the on or off line and the `ON/OFF` toggle command have the part
     /// `ON/OFF`. Else, for a query whose answer has one line for each channel or subwoofer (see
     /// [`AnswerShape::PerChannel`] and [`AnswerShape::List`]), the part is the text before the
-    /// space, for example the channel `CVFL` or the subwoofer `PSSWL2`. For all other lines the
-    /// part is empty.
+    /// space, for example the channel `CVFL` or the subwoofer `PSSWL2`. A line of `CV?` whose
+    /// value is `ON`, `OFF` or `ON/OFF` has the part `ON/OFF`, for example `CVSW ON` of some
+    /// stereo receivers next to the level `CVSW 50`. For all other lines the part is empty.
     fn answer_kind<'l>(&self, line: &'l str) -> Option<(usize, &'l str)> {
+        let on_off = |value: &str| matches!(value.trim_end(), "ON" | "OFF" | "ON/OFF");
         self.position(line).map(|i| {
             let query = self.0[i];
             let part = if has_on_off_line(query)
                 && line
                     .strip_prefix(answer_prefix(query))
-                    .is_some_and(|rest| matches!(rest.trim_end(), " ON" | " OFF" | " ON/OFF"))
+                    .and_then(|rest| rest.strip_prefix(' '))
+                    .is_some_and(on_off)
             {
                 "ON/OFF"
             } else if matches!(
                 answer_shape(query),
                 AnswerShape::PerChannel | AnswerShape::List
             ) {
-                line.split_once(' ').map_or(line, |(channel, _)| channel)
+                match line.split_once(' ') {
+                    Some((_, value)) if query == "CV?" && on_off(value) => "ON/OFF",
+                    Some((channel, _)) => channel,
+                    None => line,
+                }
             } else {
                 ""
             };
@@ -2171,6 +2178,8 @@ pub fn test_info(
         friendly_name: String::new(),
         comm_api_version: Some(version.into()),
         mac_address: None,
+        absent: denon_marantz::QuerySet::default(),
+        firmware: None,
         dirac_live: true,
         tuner: denon_marantz::TunerInfo::Unknown,
         quick_select_count: None,
@@ -2739,6 +2748,35 @@ mod tests {
         let answered = Answered::new(&saved);
         assert!(answered.can_set_back("PSSWL OFF"));
         assert!(answered.can_set_back("PSSWL UP"));
+    }
+
+    #[test]
+    fn the_cvsw_on_line_is_a_kind_of_its_own() {
+        let q = Queries::for_lines(&current(), ["CVSW 50"]);
+        let (loaded, left_out) = super::load(&q, "CVFL 50\nCVSW 50\nCVSW ON\n");
+        assert_eq!(loaded.lines().len(), 3);
+        assert!(left_out.is_empty());
+        let read = owned(&["CVFL 50", "CVSW 50", "CVSW ON"]);
+        assert!(super::changed_values(&q, &read).is_empty());
+        let cv = q.position("CVSW 50").expect("CV?");
+        assert_eq!(Some((cv, "ON/OFF")), q.answer_kind("CVSW OFF"));
+        assert_eq!(Some((cv, "CVSW")), q.answer_kind("CVSW UP"));
+        let saved = Saved::new(&q, owned(&["CVSW 50"]));
+        let answered = Answered::new(&saved);
+        assert!(answered.can_set_back("CVSW UP"));
+        assert!(!answered.can_set_back("CVSW ON"));
+        let saved = Saved::new(&q, owned(&["CVSW OFF"]));
+        let answered = Answered::new(&saved);
+        assert!(answered.can_set_back("CVSW ON/OFF"));
+        assert!(!answered.can_set_back("CVSW UP"));
+    }
+
+    #[test]
+    fn each_trigger_is_a_kind_of_its_own() {
+        let q = Queries::for_lines(&current(), ["TR1 ON"]);
+        let tr = q.position("TR1 ON").expect("TR?");
+        assert_eq!(Some((tr, "TR1")), q.answer_kind("TR1 ON"));
+        assert_eq!(Some((tr, "TR2")), q.answer_kind("TR2 OFF"));
     }
 
     #[test]
