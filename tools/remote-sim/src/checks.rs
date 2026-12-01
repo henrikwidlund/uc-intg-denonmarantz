@@ -3,11 +3,12 @@
 
 //! The checks of the steps in `crate::STEPS`.
 
+use crate::guard::{self, NotDone, Switched};
 use crate::oracle::{self, Oracle, driver_name, label_suffix};
 use crate::restore;
 use crate::ws::{Client, close_echo, field_ids, field_value};
 use crate::{Check, Ctx, Fail};
-use denon_marantz::proto::{DiracFilter, Power, SourceInfo, SourceLevels};
+use denon_marantz::proto::{DiracFilter, Power, SourceInfo};
 use denon_marantz::{Command, Query, Source, Zone};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -29,7 +30,7 @@ pub use media::media_info;
 use prompt::{
     Answer, Ask, ENDED_EARLY, NO_WATCH, Note, Raised, SKIP_CHECK, STOP_TEXT, Watched, add_failure,
     ask, ask_watched, end_watch, listen_watched, note_rise, owner_ask_watched, rise_result,
-    sound_allowed, stop_fail, stops, watched, watched_any,
+    sound_allowed, stop_fail, stops, watched, watched_any, without_stop,
 };
 pub use prompt::{Rises, stdin_lines, stop_text_once, terminal};
 pub use signal::signal;
@@ -122,17 +123,20 @@ fn dirac_filter(name: &str) -> Option<DiracFilter> {
 /// such a slot.
 fn empty_slot(ctx: &Ctx, filter: DiracFilter) -> bool {
     ctx.oracle.as_ref().is_some_and(|oracle| {
-        oracle
-            .state()
-            .device()
-            .dirac_slot(filter)
-            .is_some_and(|s| !s.has_filter())
+        oracle.with_state(|state| {
+            state
+                .device()
+                .dirac_slot(filter)
+                .is_some_and(|s| !s.has_filter())
+        })
     })
 }
 
 /// The Dirac filter that the second connection has. `None` without that connection.
 fn oracle_dirac(ctx: &Ctx) -> Option<DiracFilter> {
-    ctx.oracle.as_ref()?.state().device().dirac_filter
+    ctx.oracle
+        .as_ref()?
+        .with_state(|state| state.device().dirac_filter)
 }
 
 /// Wait for a state of the media player that is not `UNAVAILABLE`.
@@ -206,13 +210,18 @@ fn mismatches(ctx: &Ctx, offered: &BTreeSet<String>) -> Vec<String> {
         return Vec::new();
     };
     let telnet_signal = oracle.avr().info().has_signal_check();
-    let state = oracle.state();
-    let on = matches!(state.zone(Zone::Main).power, Some(Power::On));
-    if !on || !is_on(&ctx.client.text(&ctx.mp(), "state")) {
+    if !is_on(&ctx.client.text(&ctx.mp(), "state")) {
         return Vec::new();
     }
+    // Only the expected values are copied, not the whole state.
+    let expected = oracle.with_state(|state| {
+        (state.zone(Zone::Main).power == Some(Power::On)).then(|| oracle::expected(state))
+    });
+    let Some(expected) = expected else {
+        return Vec::new();
+    };
     let mut bad = Vec::new();
-    for (name, expected) in oracle::expected(&state) {
+    for (name, expected) in expected {
         let Some((kind, rest)) = name.split_once('.') else {
             continue;
         };
@@ -454,8 +463,15 @@ fn with_rise<T>(waited: Result<Watched<T>, Fail>) -> Result<T, Fail> {
 /// Switch the receiver on. A power on can set the power-on volume of the receiver: it is lowered
 /// at once if it is above the limit. The library keeps the volume of before the standby, so the
 /// driver can show that old volume at once. The receiver is asked on the second connection, and
-/// without that connection the receiver is not switched on.
+/// without that connection the receiver is not switched on. Each power on of the tool goes through
+/// here. A skip, and nothing is sent, while the mute guard holds its mute ([`guard::mute_held`]): a
+/// power on can unmute the receiver.
 async fn power_on(ctx: &mut Ctx) -> Result<String, Fail> {
+    if guard::mute_held() {
+        return Err(Fail::skip(
+            "the mute guard holds its mute: the receiver is not switched on",
+        ));
+    }
     if ctx.oracle.is_none() {
         return Err(Fail::skip(
             "no second connection: no power on, the volume after it cannot be read from the receiver",
@@ -748,8 +764,11 @@ async fn lower_volume(ctx: &mut Ctx, before: Option<f64>) -> Result<Option<f64>,
 }
 
 /// Unmute, but first lower the volume with [`lower_volume`]. Unmutes only if the higher of the
-/// receiver and the driver volume is at or below the limit.
+/// receiver and the driver volume is at or below the limit. Each set back of the mute state goes
+/// through here, also the one of `restore_power`. Error, and nothing is sent, after a stop of the
+/// mute guard, see [`guard::unmute_gate`]: the owner unmutes by hand.
 async fn unmute_safely(ctx: &mut Ctx, before: Option<f64>) -> Result<(), Fail> {
+    guard::unmute_gate()?;
     let mp = ctx.mp();
     let limit = unmute_limit(before);
     lower_volume(ctx, before)
@@ -1596,8 +1615,15 @@ pub async fn remote_commands(ctx: &mut Ctx) -> Check {
 }
 
 /// Mute and unmute. Runs only if the receiver is not muted and its volume is at or below the
-/// limit: the unmute at the end must not make it loud.
+/// limit: the unmute at the end must not make it loud. Skips while the mute guard holds its mute
+/// ([`guard::mute_held`]). The unmute and its set back after an error go through
+/// [`guard::unmute_gate`].
 pub async fn mute(ctx: &mut Ctx) -> Check {
+    if guard::mute_held() {
+        return Err(Fail::skip(
+            "the mute guard holds its mute (the receiver can be muted): the owner unmutes it by hand",
+        ));
+    }
     ensure_on(ctx).await?;
     let mp = ctx.mp();
     ctx.client.listen_ms(300).await?;
@@ -1630,6 +1656,7 @@ pub async fn mute(ctx: &mut Ctx) -> Check {
                     now <= limit,
                     "volume {now} above {limit} while muted, not unmuted by the check"
                 );
+                guard::unmute_gate()?;
             }
             ctx.client
                 .command_ok("media_player", &mp, "mute_toggle", json!({}))
@@ -1649,17 +1676,20 @@ pub async fn mute(ctx: &mut Ctx) -> Check {
     first_error(result, undo)
 }
 
-/// Select another source and set the start source back. The checks that work in standby run
-/// before [`ensure_on`], so that the receiver is not switched on only to skip. The start source,
-/// the web interface read of [`read_sources`] and the volume are checked after it: the driver
-/// shows no source in standby. A skip of [`source_start`] puts a receiver that was off (see
-/// [`was_off`]) back to standby with [`standby_again`]. Only this check and `heos` do that: they
-/// can skip right after they switched the receiver on. The other steps leave the power to
-/// `restore_power` at the end. While the new source plays and while the start source is set
-/// back, the receiver volume is watched with the start volume (see [`watched`] and
-/// [`restore_source`]): a rise is lowered and fails. If a rise was not lowered or a volume read
-/// failed, the check selects no source: the owner is asked with [`owner_source_back`]. Such a rise
-/// or failed read right after a set back that worked asks no owner: the source is back.
+/// Select another source and set the start source back. The checks that work in standby run before
+/// [`ensure_on`], so that the receiver is not switched on only to skip. The start source, the web
+/// interface read of [`read_sources`] and the volume are checked after it: the driver shows no
+/// source in standby. A skip of [`source_start`] or of the mute guard puts a receiver that was off
+/// (see [`was_off`]) back to standby with [`standby_again`]. Only this check and `heos` do that:
+/// they can skip right after they switched the receiver on. The other steps leave the power to
+/// `restore_power` at the end. While the new source plays and while the start source is set back,
+/// the receiver volume is watched with the start volume (see [`watched`] and [`restore_source`]): a
+/// rise is lowered and fails. If a rise was not lowered or a volume read failed, the check selects
+/// no source: the owner is asked with [`owner_source_back`]. Such a rise or failed read right after
+/// a set back that worked asks no owner: the source is back. The new source and the set back are
+/// selected with the mute guard (see [`select_new`] and [`select_again`]). If the levels of the new
+/// source do not pass the guard, the guard selects the start source again and the check skips. If
+/// the guard cannot start, the check skips too.
 pub async fn source(ctx: &mut Ctx) -> Check {
     source_oracle(ctx).map_err(Fail::skip)?;
     let mp = ctx.mp();
@@ -1688,20 +1718,10 @@ pub async fn source(ctx: &mut Ctx) -> Check {
         volume,
         "while the check waited for the source",
         async |ctx: &mut Ctx| {
-            let start = Instant::now();
-            ctx.client
-                .command_ok(
-                    "media_player",
-                    &mp,
-                    "select_source",
-                    json!({ "source": new }),
-                )
-                .await?;
-            ctx.client
-                .wait_text(&mp, "source", 8, &new)
-                .await
-                .map_err(|e| Fail::new(format!("{e}. Wanted: {new}, source list: {list:?}")))?;
-            let took = start.elapsed().as_millis();
+            let took = match select_new(ctx, &new, &list, 8, volume).await?.done() {
+                Ok(took) => took,
+                Err(not_done) => return Ok(Err(not_done)),
+            };
             ctx.client
                 .wait_text(&ctx.select("input_source"), "current_option", 4, &new)
                 .await?;
@@ -1717,11 +1737,31 @@ pub async fn source(ctx: &mut Ctx) -> Check {
                     "the title is not checked: a playing source, or the name fits no single source"
                 }
             };
-            Ok((took, title))
+            Ok(Ok((took, title)))
         },
     )
     .await;
     let (result, rise) = end_watch(waited);
+    let (result, rise) = match result {
+        Ok(Ok(done)) => (Ok(done), rise),
+        // The mute guard selected the start source again, or selected nothing: nothing is set
+        // back.
+        Ok(Err(NotDone::Skip(why))) => {
+            let result = add_failure(
+                Err(Fail::skip(format!("{old} -> {new}: {why}"))),
+                rise_result(rise),
+            );
+            return match result {
+                Err(e) if e.skip && was_off => Err(standby_again(ctx, e).await),
+                result => result,
+            };
+        }
+        Ok(Err(NotDone::VolumeStop(why))) => (
+            Err(Fail::new(GUARD_STOPPED)),
+            Some(guard_stop(ctx, rise, &why)),
+        ),
+        Err(e) => (Err(e), rise),
+    };
     if stops(&rise) {
         // The check selects no source: the owner sets it back.
         let back = owner_source_back(ctx, &old, VOLUME_NOT_SAFE, volume).await;
@@ -1828,7 +1868,23 @@ async fn read_sources(ctx: &Ctx) -> Result<Vec<SourceInfo>, String> {
     let oracle = source_gate(&ctx.opt, ctx.oracle.as_ref())
         .await
         .map_err(|e| format!("{e}: no source is selected"))?;
-    Ok(oracle.state().device().sources.as_slice().to_vec())
+    Ok(oracle.with_state(|state| state.device().sources.as_slice().to_vec()))
+}
+
+/// The sources as [`read_sources`] gives them, but without the levels gate: [`oracle_gate`], then
+/// the pages are read with [`guard::read_pages`]. For a set back of the start source: the guard
+/// checks the levels of the start source after the switch. Error: why no source may be selected.
+async fn sources_without_levels(ctx: &Ctx) -> Result<Vec<SourceInfo>, String> {
+    let names = async {
+        let oracle = oracle_gate(&ctx.opt, ctx.oracle.as_ref())?;
+        guard::read_pages(oracle.avr(), |state| {
+            state.device().sources.as_slice().to_vec()
+        })
+        .await
+    };
+    names
+        .await
+        .map_err(|e| format!("{e}: no source is selected"))
 }
 
 /// The second connection that [`read_sources`] reads. Error: why no source may be selected, see
@@ -1853,41 +1909,22 @@ fn oracle_gate<'a>(
     Ok(oracle)
 }
 
-/// Time between the two reads of the web pages in [`source_gate`]. While `NET` plays, the receiver
-/// can give an input levels page that cannot be read.
-const SOURCE_PAGES_RETRY: Duration = Duration::from_secs(1);
-
-/// The gates before a source is selected: [`oracle_gate`], then the source names and the input
-/// levels are read from the web interface, and the levels must pass [`levels_ok`]. A failed read
-/// is done once more after [`SOURCE_PAGES_RETRY`]. Returns the second connection. Error: why no
-/// source may be selected.
+/// The gates before a check selects a new source: [`oracle_gate`], then the source names and the
+/// input levels are read from the web interface with [`guard::read_pages`], and the levels must
+/// pass [`guard::levels_ok`]. The levels belong to the source now, which the guard or a set back
+/// can select again. The levels of the new source are checked by [`guard::select`] after the
+/// switch. A set back of the start source reads only the names, see [`sources_without_levels`].
+/// Returns the second connection. Error: why no source may be selected.
 async fn source_gate<'a>(
     opt: &crate::Options,
     oracle: Option<&'a Oracle>,
 ) -> Result<&'a Oracle, String> {
     let oracle = oracle_gate(opt, oracle)?;
-    if oracle.read_source_names().await.is_err() {
-        sleep(SOURCE_PAGES_RETRY).await;
-        oracle
-            .read_source_names()
-            .await
-            .map_err(|e| format!("{}, also in a second read", e.msg))?;
-    }
-    levels_ok(&oracle.state().device().source_levels)?;
+    guard::read_pages(oracle.avr(), |state| {
+        guard::levels_ok(&state.device().source_levels)
+    })
+    .await??;
     Ok(oracle)
-}
-
-/// Sources may be selected only while the receiver adds no level to the analog and the digital
-/// inputs: another source can then not be louder at the same volume. Error if a level is above
-/// 0 dB or not known.
-fn levels_ok(levels: &SourceLevels) -> Result<(), String> {
-    match (levels.analog_db, levels.digital_db) {
-        (Some(analog), Some(digital)) if analog <= 0 && digital <= 0 => Ok(()),
-        (Some(analog), Some(digital)) => Err(format!(
-            "the input levels are above 0 dB (analog {analog} dB, digital {digital} dB)"
-        )),
-        _ => Err("the input levels are not known".to_owned()),
-    }
 }
 
 /// Why the saved source `saved` of an earlier run may not be set back, or `None` if it may: it and
@@ -2004,42 +2041,249 @@ async fn restore_source(
         ctx,
         start,
         "while the source was set back",
-        async |ctx: &mut Ctx| select_again(ctx, old, secs).await,
+        async |ctx: &mut Ctx| select_again(ctx, old, secs, start).await,
     )
     .await;
     end_watch(waited)
 }
 
-/// Select the old source again. It is always sent: after an error the driver can show a source
-/// that is old. The receiver can ignore a source command that comes soon after another one, so
-/// the command is sent again if [`wait_source`] with `secs` fails.
-async fn select_again(ctx: &mut Ctx, old: &str, secs: u64) -> Result<u32, Fail> {
+/// Select the old source again with the mute guard, see [`guard::select`]. `start` is the volume at
+/// the start of the check, on the scale of the Remote (dB plus 80), for the unmute. It is always
+/// sent: after an error the driver can show a source that is old. The select goes through
+/// [`driver_select`] with [`SelectCommand::MediaPlayer`]; the guard waits up to `secs` seconds for
+/// the driver. Returns the number of tries.
+///
+/// Error, and nothing is sent, if the second connection does not know the source `old`. Error, and
+/// no source is sent, if the guard could not start. Error if the select fails, or if the levels of
+/// `old` do not pass the guard (the guard then selected the source before again). If the guard does
+/// not unmute ([`Switched::VolumeStop`]), the stop is noted with [`guard_stop`], so no more source
+/// selects follow, and the error makes the caller ask the owner to set the source back.
+async fn select_again(ctx: &mut Ctx, old: &str, secs: u64, start: f64) -> Result<u32, Fail> {
+    let target = label_source(ctx, old).ok_or_else(|| {
+        Fail::new(format!(
+            "the second connection does not know the source {old}: no source is selected"
+        ))
+    })?;
     // A source command switches the receiver on: switch it on with the volume check first.
     // Without the second connection, `power_on` skips, so no source is sent.
     ctx.client.listen_ms(300).await?;
     if receiver_off(ctx) || !is_on(&ctx.client.text(&ctx.mp(), "state")) {
         switch_on(ctx).await?;
     }
-    let mp = ctx.mp();
-    let mut last = None;
-    for tries in 1..=3 {
-        ctx.client
-            .command_ok(
-                "media_player",
-                &mp,
-                "select_source",
-                json!({ "source": old }),
-            )
-            .await?;
-        match wait_source(ctx, old, secs).await {
-            Ok(()) => return Ok(tries),
-            Err(e) => last = Some(e),
+    let switched = driver_select(ctx, start, &target, secs, SelectCommand::MediaPlayer)
+        .await
+        .map_err(|e| Fail::new(format!("the source did not go back to {old}: {e}")))?;
+    match switched {
+        Switched::Done(selected) => Ok(selected.tries),
+        Switched::Back(why) => Err(Fail::new(format!(
+            "the mute guard did not keep {old}: {why}"
+        ))),
+        Switched::NotSent(why) => Err(Fail::new(format!("the mute guard did not start: {why}"))),
+        Switched::VolumeStop(why) => Err(guard_stop(ctx, None, &why).fail),
+    }
+}
+
+/// A driver command that selects a source, see [`driver_select`].
+#[derive(Clone, Copy)]
+enum SelectCommand<'a> {
+    /// The `select_source` command of the media player, with the name that the guard gives.
+    MediaPlayer,
+    /// The source or tuner command `name` of the remote entity `remote`.
+    Remote { remote: &'a str, name: &'a str },
+}
+
+impl SelectCommand<'_> {
+    /// What a refusal of the first try means: the one place that chooses it. A media player
+    /// select that the driver refuses failed. A remote command that the driver refuses is done:
+    /// [`send_commands`] notes it as refused.
+    const fn refusal(self) -> guard::RefusalIs {
+        match self {
+            Self::MediaPlayer => guard::RefusalIs::FailedTry,
+            Self::Remote { .. } => guard::RefusalIs::Done,
         }
     }
-    let last = last.map_or_else(String::new, |e| format!(", last: {e}"));
-    Err(Fail::new(format!(
-        "the source did not go back to {old} in 3 tries{last}"
-    )))
+
+    /// Send the command once, with `label`, the name of the source in the driver. The answer
+    /// counts as [`select_sent`] says.
+    async fn send(
+        self,
+        ctx: &mut Ctx,
+        label: &str,
+    ) -> Result<guard::Sent<(Value, Duration)>, Fail> {
+        let answer = match self {
+            Self::MediaPlayer => {
+                let mp = ctx.mp();
+                let params = json!({ "source": label });
+                ctx.client
+                    .command("media_player", &mp, "select_source", params)
+                    .await?
+            }
+            Self::Remote { remote, name } => {
+                let params = json!({ "command": name });
+                ctx.client
+                    .command("remote", remote, "send_cmd", params)
+                    .await?
+            }
+        };
+        Ok(select_sent(answer))
+    }
+}
+
+/// Select `target` with `command` and the mute guard, see [`guard::select`]. `start` is the
+/// volume at the start of the check, on the scale of the Remote (dB plus 80). The guard waits up
+/// to `secs` seconds until the driver shows the source. A refusal counts as
+/// [`SelectCommand::refusal`] says.
+async fn driver_select(
+    ctx: &mut Ctx,
+    start: f64,
+    target: &Source,
+    secs: u64,
+    command: SelectCommand<'_>,
+) -> Result<Switched<guard::Selected<(Value, Duration)>>, Fail> {
+    let oracle = guard_oracle(ctx)?;
+    guard::select(
+        oracle.avr(),
+        ctx,
+        start,
+        target,
+        secs,
+        command.refusal(),
+        async |ctx: &mut Ctx, label: &str| command.send(ctx, label).await,
+    )
+    .await
+}
+
+/// The codes with which the driver refuses a command: it sent nothing to the receiver.
+const REFUSED_CODES: [u64; 3] = [409, 503, 501];
+
+/// The driver refused the command of the answer `answer`, see [`REFUSED_CODES`].
+fn driver_refused(answer: &Value) -> bool {
+    answer["code"]
+        .as_u64()
+        .is_some_and(|code| REFUSED_CODES.contains(&code))
+}
+
+/// How the driver answer `answer` (the answer and the time it took) of a source select counts
+/// for the guard: [`guard::Sent::Refused`] only if the driver refused it (see [`driver_refused`]).
+/// Any other answer, also another error code, may have reached the receiver, so it is
+/// [`guard::Sent::Sent`]: the guard waits for the source.
+fn select_sent(answer: (Value, Duration)) -> guard::Sent<(Value, Duration)> {
+    if driver_refused(&answer.0) {
+        guard::Sent::Refused(answer)
+    } else {
+        guard::Sent::Sent(answer)
+    }
+}
+
+impl guard::Driver for Ctx {
+    async fn wait_shown(&mut self, label: &str, secs: u64) -> Result<(), Fail> {
+        let mp = self.mp();
+        self.client.wait_text(&mp, "source", secs, label).await
+    }
+
+    fn label(&self, source: &Source) -> Option<String> {
+        driver_label(self, source)
+    }
+}
+
+/// The source with the name `label` of the driver list, from the sources of the second connection
+/// (see [`source_of_label`]). `None` without that connection.
+fn label_source(ctx: &Ctx, label: &str) -> Option<Source> {
+    ctx.oracle
+        .as_ref()?
+        .with_state(|state| source_of_label(state.device().sources.as_slice(), label).cloned())
+}
+
+/// The source in `sources` that the name `label` of the driver list fits (see [`label_fits`]).
+/// `None` if it fits no source or more than one.
+fn source_of_label<'a>(sources: &'a [SourceInfo], label: &str) -> Option<&'a Source> {
+    let mut found = sources.iter().filter(|s| label_fits(s, label));
+    match (found.next(), found.next()) {
+        (Some(info), None) => Some(&info.source),
+        _ => None,
+    }
+}
+
+/// The name of `source` in the source list of the driver, from one state of the second
+/// connection, see [`label_of_source`]. `None` without that connection or without the driver
+/// list.
+fn driver_label(ctx: &Ctx, source: &Source) -> Option<String> {
+    let oracle = ctx.oracle.as_ref()?;
+    let list = ctx.client.attr(&ctx.mp(), "source_list")?.as_array()?;
+    let labels = list.iter().filter_map(Value::as_str);
+    oracle.with_state(|state| {
+        label_of_source(state.device().sources.as_slice(), labels, source).map(str::to_owned)
+    })
+}
+
+/// The name of `source` in the driver names `labels`: the only name that [`source_of_label`]
+/// reads back as `source` (compared with [`Source::is_same`]) in `sources`. `None` if `sources`
+/// does not list `source`, or if no name or more than one fits.
+fn label_of_source<'a>(
+    sources: &[SourceInfo],
+    labels: impl IntoIterator<Item = &'a str>,
+    source: &Source,
+) -> Option<&'a str> {
+    let info = sources.iter().find(|info| info.source.is_same(source))?;
+    let mut found = labels.into_iter().filter(|label| {
+        label_fits(info, label)
+            && source_of_label(sources, label).is_some_and(|s| s.is_same(source))
+    });
+    match (found.next(), found.next()) {
+        (Some(label), None) => Some(label),
+        _ => None,
+    }
+}
+
+/// The error of a check that [`Switched::VolumeStop`] stopped. [`guard_stop`] has the reason.
+const GUARD_STOPPED: &str = "stopped by the mute guard";
+
+/// Handle a [`Switched::VolumeStop`] of the mute guard, with the text `why`, like a rise that was
+/// not lowered: note it for the step (see [`note_rise`]), so no more source selects follow, and
+/// join it with `rise`, the rise of the volume watch. The caller asks the owner to set the source
+/// back, as after [`stops`].
+fn guard_stop(ctx: &mut Ctx, rise: Option<Raised>, why: &str) -> Raised {
+    let mut stop = note_rise(
+        ctx,
+        Raised::new(format!("the mute guard did not unmute: {why}"), false),
+    );
+    if let Some(rise) = rise {
+        stop.add(without_stop(&rise.fail.msg));
+    }
+    stop
+}
+
+/// A copy of the second connection for [`guard::select`], which needs `ctx` too. Error without
+/// that connection: no source is selected without the guard.
+fn guard_oracle(ctx: &Ctx) -> Result<Oracle, Fail> {
+    ctx.oracle.clone().ok_or_else(|| {
+        Fail::new("no second connection: no source is selected without the mute guard")
+    })
+}
+
+/// Select the source `new` of the driver list with the mute guard (see [`guard::select`]) through
+/// [`driver_select`] with [`SelectCommand::MediaPlayer`]; the guard waits up to `secs`
+/// seconds for the driver. `start` is the volume at the start of the check, on the scale of the
+/// Remote (dB plus 80). `list` is the source list of the driver, for the error text. The value is
+/// the switch time in ms: from the first select until the driver and the second connection have
+/// the source. [`Switched::NotSent`] if the second connection does not know the source `new`.
+async fn select_new(
+    ctx: &mut Ctx,
+    new: &str,
+    list: &[String],
+    secs: u64,
+    start: f64,
+) -> Result<Switched<u128>, Fail> {
+    guard_oracle(ctx)?;
+    let Some(target) = label_source(ctx, new) else {
+        return Ok(Switched::NotSent(format!(
+            "the second connection does not know the source {new}: no source is selected"
+        )));
+    };
+    driver_select(ctx, start, &target, secs, SelectCommand::MediaPlayer)
+        .await
+        .map(|switched| switched.map(|selected| selected.ms))
+        .map_err(|e| Fail::new(format!("{e}. Wanted: {new}, source list: {list:?}")))
 }
 
 /// Wait up to `secs` seconds until the driver shows the source `old`, then up to `secs` seconds
@@ -2253,7 +2497,7 @@ async fn back_rule_read(
     if let Err(why) = back_volume_ok(volume, start_volume) {
         return Ok(Back::Owner(why));
     }
-    let sources = match read_sources(ctx).await {
+    let sources = match sources_without_levels(ctx).await {
         Ok(sources) => sources,
         Err(why) => return Ok(Back::Owner(why)),
     };
@@ -2626,7 +2870,14 @@ async fn restore_sound(ctx: &mut Ctx, old: &str, list: &[String], force: bool) -
         .map_err(|e| Fail::new(format!("sound mode {old}: {e}")))
 }
 
+/// Change the volume and set it back. Skips while the mute guard holds its mute
+/// ([`guard::mute_held`]): a volume command can unmute the receiver.
 pub async fn volume(ctx: &mut Ctx) -> Check {
+    if guard::mute_held() {
+        return Err(Fail::skip(
+            "the mute guard holds its mute (the receiver can be muted): a volume command could unmute it",
+        ));
+    }
     ensure_on(ctx).await?;
     let mp = ctx.mp();
     // The start volume comes from the receiver: the driver can show an old, higher volume.
@@ -2714,9 +2965,16 @@ async fn volume_back(ctx: &mut Ctx, start: f64) -> Result<(), Fail> {
     Ok(())
 }
 
+/// Switch the receiver off and on. Skips while the mute guard holds its mute
+/// ([`guard::mute_held`]): a power on can unmute the receiver.
 pub async fn power(ctx: &mut Ctx) -> Check {
     if ctx.opt.no_power {
         return Err(Fail::skip("--no-power"));
+    }
+    if guard::mute_held() {
+        return Err(Fail::skip(
+            "the mute guard holds its mute (the receiver can be muted): a power on could unmute it",
+        ));
     }
     if ctx.oracle.is_none() {
         return Err(Fail::skip(
@@ -3272,58 +3530,73 @@ async fn http_checks(ctx: &mut Ctx, old_sound: &str, changes: &mut HttpChanges) 
         Ok((new, volume)) => {
             changes.source = Some((old.clone(), volume));
             changes.volume = Some(volume);
-            let start = Instant::now();
             // The new source can play: the receiver volume is watched until it is set back.
             let waited = watched(
                 ctx,
                 volume,
                 "while the check waited for the source",
-                async |ctx: &mut Ctx| {
-                    ctx.client
-                        .command_ok(
-                            "media_player",
-                            &mp,
-                            "select_source",
-                            json!({ "source": new }),
-                        )
-                        .await?;
-                    ctx.client.wait_text(&mp, "source", 12, &new).await
-                },
+                async |ctx: &mut Ctx| select_new(ctx, &new, &list, 12, volume).await,
             )
             .await;
-            let took = start.elapsed().as_millis();
             let (result, rise) = end_watch(waited);
-            let (back, back_rise) = if stops(&rise) {
-                // The check selects no source: the owner sets it back, and `http_mode` does not.
-                changes.source = None;
-                let owner = owner_source_back(ctx, &old, VOLUME_NOT_SAFE, volume).await;
-                (owner_not_skipped(owner), None)
-            } else {
-                let (back, back_rise) = restore_source(ctx, &old, 12, volume).await;
-                // After a failed set back the owner sets the source back at once: the switch to
-                // telnet in `http_mode` is not watched. After a rise that was not lowered the
-                // source is back, but `http_mode` selects no source.
-                let back = match back {
-                    Err(e) => {
+            let changed = match result.map(Switched::done) {
+                // The mute guard selected the start source again, or selected nothing: nothing is
+                // set back.
+                Ok(Err(NotDone::Skip(why))) => {
+                    if stops(&rise) {
                         changes.source = None;
-                        let why = format!("the set back failed: {e}");
-                        let owner = owner_source_back(ctx, &old, &why, volume).await;
-                        owner_not_skipped(owner_result(Some(e.msg), owner))
                     }
-                    Ok(_) => {
-                        if stops(&back_rise) {
-                            changes.source = None;
-                        }
-                        Ok(())
-                    }
-                };
-                (back, back_rise)
+                    rise_result(rise)?;
+                    note.push(format!("source not changed: {why}"));
+                    None
+                }
+                // The guard did not unmute: as after a rise that was not lowered, the owner sets
+                // the source back.
+                Ok(Err(NotDone::VolumeStop(why))) => Some((
+                    Err(Fail::new(GUARD_STOPPED)),
+                    Some(guard_stop(ctx, rise, &why)),
+                )),
+                Ok(Ok(took)) => Some((Ok(took), rise)),
+                Err(e) => Some((Err(e), rise)),
             };
-            add_failure(
-                first_error(add_failure(result, rise_result(rise)), back),
-                rise_result(back_rise),
-            )?;
-            note.push(format!("source {took} ms"));
+            if let Some((result, rise)) = changed {
+                let took = result.as_ref().ok().copied();
+                let result = result.map(|_| ());
+                let (back, back_rise) = if stops(&rise) {
+                    // The check selects no source: the owner sets it back, and `http_mode`
+                    // does not.
+                    changes.source = None;
+                    let owner = owner_source_back(ctx, &old, VOLUME_NOT_SAFE, volume).await;
+                    (owner_not_skipped(owner), None)
+                } else {
+                    let (back, back_rise) = restore_source(ctx, &old, 12, volume).await;
+                    // After a failed set back the owner sets the source back at once: the
+                    // switch to telnet in `http_mode` is not watched. After a rise that was
+                    // not lowered the source is back, but `http_mode` selects no source.
+                    let back = match back {
+                        Err(e) => {
+                            changes.source = None;
+                            let why = format!("the set back failed: {e}");
+                            let owner = owner_source_back(ctx, &old, &why, volume).await;
+                            owner_not_skipped(owner_result(Some(e.msg), owner))
+                        }
+                        Ok(_) => {
+                            if stops(&back_rise) {
+                                changes.source = None;
+                            }
+                            Ok(())
+                        }
+                    };
+                    (back, back_rise)
+                };
+                add_failure(
+                    first_error(add_failure(result, rise_result(rise)), back),
+                    rise_result(back_rise),
+                )?;
+                if let Some(took) = took {
+                    note.push(format!("source {took} ms"));
+                }
+            }
         }
         Err(why) => note.push(format!("source not changed: {why}")),
     }
@@ -3819,11 +4092,13 @@ pub async fn ws_keepalive(ctx: &mut Ctx) -> Check {
 }
 
 /// A Remote that sends nothing stays connected: the driver pings every 20 s and closes after 40 s
-/// without a message. Another WebSocket connection only reads for 45 s, so only its pongs (sent by
-/// the library) keep the connection open. Then it must still get an answer to a request.
+/// without a message. Another WebSocket connection sends nothing for 45 s, so only its pongs keep
+/// the connection open (each client answers the pings of the driver in its reader task, see
+/// [`crate::ws::Client`]). Then it must still get an answer to a request.
 pub async fn ws_idle(ctx: &mut Ctx) -> Check {
     let mut client = Client::connect(ctx.driver.port).await?;
-    // The main connection is read too, so it answers the pings of the driver and stays open.
+    // Both connections are read, so their events are handled and their states stay current. A
+    // closed connection fails the check.
     let (idle, main) = tokio::join!(client.listen(IDLE_SECS), ctx.client.listen(IDLE_SECS));
     idle.map_err(|e| Fail::new(format!("idle connection: {e}")))?;
     main.map_err(|e| Fail::new(format!("main connection: {e}")))?;
@@ -3875,10 +4150,18 @@ fn session_end(log: &str, id: &str) -> (bool, bool) {
     (closed, stopped)
 }
 
+/// Configure an address that does not answer: the receiver must become unavailable, and a dimmer
+/// command must fail fast, unless the driver finds the receiver again by its id. Then the address
+/// is configured again, and the dimmer is set back to its start option. Without a known start
+/// option no dimmer command is sent, so nothing needs a set back.
 pub async fn unreachable(ctx: &mut Ctx) -> Check {
     ensure_on(ctx).await?;
     let mp = ctx.mp();
     let address = ctx.opt.address.clone();
+    // The command below can change the dimmer, which is set back at the end.
+    let old_dimmer = ctx.client.text(&ctx.select("dimmer"), "current_option");
+    // The Dim command was sent: the set back is sent also if the driver shows the start option.
+    let mut dim_sent = false;
     // 192.0.2.0/24 is for documentation: nothing answers.
     configure(ctx, "192.0.2.1", None).await?;
     let result = async {
@@ -3886,7 +4169,13 @@ pub async fn unreachable(ctx: &mut Ctx) -> Check {
         if down.is_err() {
             return Ok("the driver found the receiver again by its id".to_owned());
         }
+        if old_dimmer.is_empty() || old_dimmer == "--" {
+            return Ok(
+                "unavailable, no dimmer command: the start dimmer option is not known".to_owned(),
+            );
+        }
         let select = ctx.select("dimmer");
+        dim_sent = true;
         let (response, took) = ctx
             .client
             .command(
@@ -3930,9 +4219,22 @@ pub async fn unreachable(ctx: &mut Ctx) -> Check {
         ))
     }
     .await;
-    configure(ctx, &address, None).await?;
-    wait_available(ctx, 60).await?;
-    result
+    let restored = async {
+        configure(ctx, &address, None).await?;
+        wait_available(ctx, 60).await.map(drop)
+    }
+    .await;
+    if let Err(e) = restored {
+        if !dim_sent {
+            return Err(e);
+        }
+        return Err(Fail::new(match result {
+            Ok(_) => format!("dimmer not set back: {e}"),
+            Err(body) => format!("{body}; dimmer not set back: {e}"),
+        }));
+    }
+    let back = select_back(ctx, "dimmer", &old_dimmer, 6, dim_sent).await;
+    first_error(result, back)
 }
 
 /// The `address` field of a configuration is `address`, or one of `ips`, the IP addresses of
@@ -4646,7 +4948,8 @@ pub async fn broken_config(ctx: &mut Ctx) -> Check {
 /// an unmute goes through [`unmute_safely`] with the start volume. [`volume_answer`] runs first,
 /// unless the second connection says that the main zone is off or in standby. Does nothing without
 /// a device key (set by `entities`), and does not switch on without the start values (read by
-/// `states`) or without the second connection (see [`power_on`]).
+/// `states`), without the second connection, or while the mute guard holds its mute (see
+/// [`power_on`]): then the receiver stays off and the skip tells the owner why.
 pub async fn restore_power(ctx: &mut Ctx) -> Check {
     if ctx.key.is_empty() {
         return Ok("no device key, nothing to do".into());
@@ -4912,9 +5215,11 @@ impl Tally {
 fn receiver_has(ctx: &Ctx, kind: &str) -> bool {
     let name = format!("select.{kind}");
     ctx.oracle.as_ref().is_some_and(|oracle| {
-        oracle::expected(&oracle.state())
-            .iter()
-            .any(|(n, v)| *n == name && v.is_some())
+        oracle.with_state(|state| {
+            oracle::expected(state)
+                .iter()
+                .any(|(n, v)| *n == name && v.is_some())
+        })
     })
 }
 
@@ -5241,7 +5546,7 @@ async fn sweep_one(ctx: &mut Ctx, kind: &str, option: &Value) -> Result<Outcome,
             json!({ "option": option }),
         )
         .await?;
-    if [409, 503, 501].contains(&response["code"].as_u64().unwrap_or(0)) {
+    if driver_refused(&response) {
         let reason = response["msg_data"]["message"]
             .as_str()
             .unwrap_or("no reason");
@@ -5432,7 +5737,7 @@ pub async fn settings_restore(ctx: &mut Ctx) -> Check {
         // The write stopped because of the source or the speaker preset. The sleep timer is the
         // same for every source and preset, so it is set back. The check changes no other setting,
         // so then nothing is left to set back.
-        if let restore::Missed::NotSent(_, why) = missed {
+        if let Some(why) = missed.stopped() {
             return Err(match sleep_back(avr, &sleep).await {
                 Ok(()) => {
                     restore::forget().await;
@@ -5524,7 +5829,8 @@ async fn sleep_back(avr: &denon_marantz::Avr, sleep: &str) -> Result<(), Fail> {
 /// [`owner_source_back`] if the source changed. The owner is also asked if the source changed and
 /// the set back stopped early or failed, for example when the receiver lost the source in the set
 /// back, or when the volume after the set back was above the limit or not known (see
-/// [`CAP_NOT_SAFE`]).
+/// [`CAP_NOT_SAFE`]). After a stop of the mute guard in a source command, the set back selects no
+/// source and the owner is asked too.
 pub async fn simple_commands(ctx: &mut Ctx) -> Check {
     println!("{SET_BACK_WARNING}");
     ensure_on(ctx).await?;
@@ -5566,10 +5872,9 @@ pub async fn simple_commands(ctx: &mut Ctx) -> Check {
         .is_some_and(|now| plan.allows(now));
     // Without a start volume the set back is not watched against it: no source is selected.
     let allowed = !volume.stop && sound_allowed(ctx).is_ok();
-    let source = if plan.start_ok && now_ok && allowed && volume.start.is_some() {
-        restore::SourceSend::Allowed
-    } else {
-        restore::SourceSend::Never
+    let source = match volume.start {
+        Some(start) if plan.start_ok && now_ok && allowed => restore::SourceSend::Allowed { start },
+        _ => restore::SourceSend::Never,
     };
     // Without a start volume no command was sent: the limit is the start volume.
     let start = volume.start.unwrap_or(MAX_VOLUME);
@@ -5588,12 +5893,19 @@ pub async fn simple_commands(ctx: &mut Ctx) -> Check {
     let cap = restore::cap_volume(&oracle).await;
     // A set back that stopped early can leave another source.
     let stopped = match &missed {
-        Ok(restore::Missed::NotSent(_, why)) => Some((*why).to_owned()),
-        Ok(restore::Missed::Lines { .. }) => None,
+        Ok(missed) => missed.stopped().map(str::to_owned),
         Err(e) => Some(e.msg.clone()),
     };
+    // The mute guard of the source line did not unmute: as after a rise that was not lowered.
+    let guard_stopped = match missed.as_ref().ok().and_then(restore::Missed::guard_stop) {
+        Some(why) => {
+            guard_stop(ctx, None, &format!("in the set back: {why}"));
+            true
+        }
+        None => false,
+    };
     // A cap that lowered or could not check the volume sends the source set back to the owner too.
-    let why = if volume.stop || stops(&rise) {
+    let why = if volume.stop || stops(&rise) || guard_stopped {
         Some(VOLUME_NOT_SAFE.to_owned())
     } else if !cap.is_empty() {
         Some(CAP_NOT_SAFE.to_owned())
@@ -5655,10 +5967,7 @@ async fn set_back_result(
     saved: &restore::Saved<'_>,
 ) -> Check {
     let (sound, answer_note) = missed.take_notes();
-    let not_sent = match &missed {
-        restore::Missed::Lines { .. } => None,
-        restore::Missed::NotSent(_, why) => Some(*why),
-    };
+    let not_sent = missed.stopped().map(str::to_owned);
     let sent = not_sent.is_none();
     let mut missed = missed.into_lines();
     if missed.is_empty() {
@@ -5865,7 +6174,7 @@ struct CommandVolume {
     start: Option<f64>,
     /// A volume read failed, or a volume above the limit was not lowered, also in a watched
     /// compare (see [`watched_compare`]): the volume can still be above the start volume, so the
-    /// set back selects no source.
+    /// set back selects no source. A stop of the mute guard ([`Switched::VolumeStop`]) sets it too.
     stop: bool,
 }
 
@@ -5885,7 +6194,8 @@ async fn send_simple_commands(
 /// The commands of [`send_simple_commands`], from [`CommandTable::candidates`]. A command whose
 /// value the set back cannot set back is left out, see [`set_back_rule`]. `volume` gets the start
 /// volume and the stop flag. The compares after the source commands and the last compare run with
-/// [`watched_compare`].
+/// [`watched_compare`]. A source command that gives [`Switched::Back`] or [`Switched::NotSent`]
+/// ends the commands with a note; [`Switched::VolumeStop`] ends them with an error.
 async fn send_commands(
     ctx: &mut Ctx,
     plan: &SourcePlan,
@@ -5894,7 +6204,6 @@ async fn send_commands(
     volume: &mut CommandVolume,
 ) -> Check {
     let remote = ctx.remote();
-    let offered = &commands.offered;
     // The sources of the source (`SI`) commands. The table built into the driver counts too, in
     // case `--commands` is another file.
     let source_codes: Vec<(&str, &str)> = COMMANDS
@@ -5921,26 +6230,17 @@ async fn send_commands(
         })
         .map(|(name, _)| name)
         .filter(|n| {
-            let codes: Vec<&str> = source_codes
-                .iter()
-                .filter(|(name, _)| name == n)
-                .map(|(_, code)| *code)
-                .collect();
-            let ok = plan.command_ok(n, &codes);
-            source_count += usize::from(ok && !codes.is_empty());
+            let code = code_of(&source_codes, n);
+            let ok = plan.command_ok(changes_source(n, &source_codes), code);
+            source_count += usize::from(ok && code != CodeOf::None);
             ok
         })
         .collect();
     // Source and tuner commands go last: some settings are kept for each source, so the other
     // commands change the settings of the start source, which the set back compares.
     names.sort_by_key(|n| changes_source(n, &source_codes));
-    // `skipped` leaves out all tuner commands of the command table: the tuner rule matters only
-    // for a `TUNER_` command that it does not leave out.
-    let tuner_offered = offered.iter().any(|o| o.starts_with("TUNER_"));
-    let mut source_note = if plan.start_ok && (plan.tuner_ok || !tuner_offered) {
+    let mut source_note = if plan.start_ok {
         format!(", {source_count} source commands")
-    } else if plan.start_ok {
-        format!(", {source_count} source commands, no tuner command")
     } else {
         format!(", no source or tuner command: {}", plan.why)
     };
@@ -5992,17 +6292,54 @@ async fn send_commands(
             problems.insert(
                 0,
                 format!(
-                    "{name} and the source and tuner commands after it not sent: the main zone is not on"
+                    "{name} and the source commands after it not sent: the main zone is not on"
                 ),
             );
             sent = i;
             break;
         }
-        let (response, took) = ctx
-            .client
-            .command("remote", &remote, "send_cmd", json!({ "command": name }))
-            .await?;
-        if [409, 503, 501].contains(&response["code"].as_u64().unwrap_or(0)) {
+        let (response, took) = if changes_source(name, &source_codes) {
+            match send_source_command(ctx, &remote, name, &source_codes, watch_start).await {
+                Ok(Switched::Done(answer)) => answer,
+                Ok(Switched::Back(why)) => {
+                    let _ = write!(
+                        source_note,
+                        ". {name} did not pass the mute guard: {why}. The source commands after it not sent"
+                    );
+                    sent = i + 1;
+                    break;
+                }
+                Ok(Switched::NotSent(why)) => {
+                    let _ = write!(
+                        source_note,
+                        ". {name} and the source commands after it not sent: {why}"
+                    );
+                    sent = i;
+                    break;
+                }
+                // As after a rise that was not lowered: no more command, and the set back selects
+                // no source.
+                Ok(Switched::VolumeStop(why)) => {
+                    volume.stop = true;
+                    let text = guard_stop(ctx, None, &format!("{name}: {why}")).fail.msg;
+                    return Err(Fail::new(format!(
+                        "{text}. Earlier problems: {}",
+                        problems.join(" | ")
+                    )));
+                }
+                Err(e) => {
+                    return Err(Fail::new(format!(
+                        "{name}: {e}. Earlier problems: {}",
+                        problems.join(" | ")
+                    )));
+                }
+            }
+        } else {
+            ctx.client
+                .command("remote", &remote, "send_cmd", json!({ "command": name }))
+                .await?
+        };
+        if driver_refused(&response) {
             let reason = response["msg_data"]["message"]
                 .as_str()
                 .unwrap_or("no reason");
@@ -6109,18 +6446,82 @@ async fn send_commands(
         // The effect of one command is not checked: only that the entities showed the values of
         // the receiver after each group of 10 commands.
         Ok(format!(
-            "{} commands accepted ({} refused with a reason: {refused:?}){source_note}, the effect of each is not verified, entities matched the receiver after every 10 commands{start_note}",
-            names.len() - refused.len(),
+            "{sent} of {} commands sent, {} accepted ({} refused with a reason: {refused:?}){source_note}, the effect of each is not verified, entities matched the receiver after every 10 commands{start_note}",
+            names.len(),
+            sent - refused.len(),
             refused.len()
         ))
     } else {
         problems.truncate(12);
         Err(Fail::new(format!(
-            "{sent} commands sent{source_note}. Problems: {}{start_note}",
+            "{sent} of {} commands sent{source_note}. Problems: {}{start_note}",
+            names.len(),
             problems.join(" | ")
         )))
     }
 }
+
+/// Send the source or tuner command `name` of the remote entity `remote` with the mute guard, see
+/// [`guard::select`]. `start` is the volume at the start of the commands, on the scale of the
+/// Remote (dB plus 80), for the unmute. The target is the source of the code of `name` in
+/// `source_codes`; the guard waits until the driver shows its name ([`driver_label`]) and the
+/// second connection reports it, see [`driver_select`] with [`SelectCommand::Remote`]: a command
+/// that the driver refuses on the first try is done, and its answer says so.
+/// [`Switched::NotSent`], and nothing is sent, if the tables give `name` more than one code, or if
+/// the guard does not start (for example when the driver has no single name for the source). Error,
+/// and nothing is sent, if [`Source::from_name`] does not read the code. Returns the answer of the
+/// driver and the time it took.
+async fn send_source_command(
+    ctx: &mut Ctx,
+    remote: &str,
+    name: &str,
+    source_codes: &[(&str, &str)],
+    start: f64,
+) -> Result<Switched<(Value, Duration)>, Fail> {
+    let code = match code_of(source_codes, name) {
+        CodeOf::One(code) => Some(code),
+        CodeOf::None => None,
+        CodeOf::Many => {
+            return Ok(Switched::NotSent(format!(
+                "the command tables give {name} more than one source code: no source is selected"
+            )));
+        }
+    };
+    let target = code
+        .and_then(Source::from_name)
+        .ok_or_else(|| Fail::new(format!("{name} has no known source code")))?;
+    let command = SelectCommand::Remote { remote, name };
+    let switched = driver_select(ctx, start, &target, SOURCE_COMMAND_SECS, command).await?;
+    Ok(switched.map(|selected| selected.value))
+}
+
+/// The source code of a simple command in the command tables, see [`code_of`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodeOf<'a> {
+    /// No table gives the command a code.
+    None,
+    /// The tables give the command this code, maybe more than once.
+    One(&'a str),
+    /// The tables give the command different codes.
+    Many,
+}
+
+/// The source code of the command `name` in `source_codes`, the pairs of command name and code.
+fn code_of<'a>(source_codes: &[(&str, &'a str)], name: &str) -> CodeOf<'a> {
+    let mut codes = source_codes
+        .iter()
+        .filter(|(n, _)| *n == name)
+        .map(|(_, code)| *code);
+    match codes.next() {
+        None => CodeOf::None,
+        Some(code) if codes.all(|other| other == code) => CodeOf::One(code),
+        Some(_) => CodeOf::Many,
+    }
+}
+
+/// The longest wait in seconds until the driver shows the source of a source command, see
+/// [`send_source_command`].
+const SOURCE_COMMAND_SECS: u64 = 12;
 
 /// Run the compare `wait` of [`send_commands`] with [`watched_any`] and the start volume `start`: a
 /// source command can play. The watch reads the volume once more after the wait. A rise goes to
@@ -6193,10 +6594,6 @@ struct SourcePlan {
     /// The start source may be selected. The set back at the end selects it again, so no source
     /// or tuner command is sent without it.
     start_ok: bool,
-    /// The start source may be selected, a tuner source exists and each tuner source may be
-    /// selected: a tuner command can select the tuner. [`skipped`] leaves out all tuner commands of
-    /// the command table, so this matters only for a `TUNER_` command that it does not leave out.
-    tuner_ok: bool,
     /// The sources that may be selected.
     allowed: Vec<Source>,
     /// Why no source command is sent, when `start_ok` is false.
@@ -6207,11 +6604,6 @@ impl SourcePlan {
     /// The plan for the start source `start`.
     fn new(rule: &SourceRule<'_>, start: Option<&Source>) -> Self {
         let start_ok = start.is_some_and(|source| rule.source_ok(source));
-        let mut tuners = TUNERS
-            .iter()
-            .filter(|tuner| rule.info(tuner).is_some())
-            .peekable();
-        let tuner_ok = start_ok && tuners.peek().is_some() && tuners.all(|t| rule.source_ok(t));
         let allowed = rule
             .sources
             .iter()
@@ -6228,7 +6620,6 @@ impl SourcePlan {
         };
         Self {
             start_ok,
-            tuner_ok,
             allowed,
             why,
         }
@@ -6238,7 +6629,6 @@ impl SourcePlan {
     fn none(why: String) -> Self {
         Self {
             start_ok: false,
-            tuner_ok: false,
             allowed: Vec::new(),
             why,
         }
@@ -6249,17 +6639,19 @@ impl SourcePlan {
         self.allowed.iter().any(|a| a.is_same(source))
     }
 
-    /// The simple command `name` may be sent. `codes` are the telnet names of the sources that it
-    /// selects: empty if it is not a source command.
-    fn command_ok(&self, name: &str, codes: &[&str]) -> bool {
-        if !codes.is_empty() {
-            return self.start_ok
-                && codes
-                    .iter()
-                    .all(|c| Source::from_name(c).is_some_and(|s| self.allows(&s)));
+    /// A simple command may be sent. `changes` tells if it can change the source (see
+    /// [`changes_source`]). `code` is the telnet name of the source that it selects (see
+    /// [`code_of`]). A command that can change the source is sent only with the start source
+    /// allowed and exactly one code, a known source that may be selected: the mute guard needs
+    /// the source.
+    fn command_ok(&self, changes: bool, code: CodeOf<'_>) -> bool {
+        if !changes {
+            return true;
         }
-        // Only for a `TUNER_` command that `skipped` does not leave out.
-        self.tuner_ok || !name.starts_with("TUNER_")
+        let CodeOf::One(c) = code else {
+            return false;
+        };
+        self.start_ok && Source::from_name(c).is_some_and(|s| self.allows(&s))
     }
 }
 
@@ -6342,9 +6734,9 @@ pub async fn extra_entities(ctx: &mut Ctx) -> Check {
                 .client
                 .command("switch", &tone, "toggle", json!({}))
                 .await?;
-            if [409, 503].contains(&response["code"].as_u64().unwrap_or(0)) {
+            if driver_refused(&response) {
                 tone_changed = false;
-                // A Dirac filter blocks the tone control.
+                // The driver refuses it, for example when a Dirac filter blocks the tone control.
                 notes.push(format!(
                     "tone control refused: {}",
                     response["msg_data"]["message"]
@@ -6387,9 +6779,10 @@ pub async fn extra_entities(ctx: &mut Ctx) -> Check {
                     };
                     let moved = if start < 6 { start + 1 } else { start - 1 };
                     let (response, _) = ctx.client.command("number", &bass, up, json!({})).await?;
-                    if response["code"] == 409 {
+                    if driver_refused(&response) {
                         bass_start = None;
-                        // A Dirac filter blocks the tone control.
+                        // The driver refuses it, for example when a Dirac filter blocks the tone
+                        // control.
                         notes.push(format!(
                             "bass refused: {}",
                             response["msg_data"]["message"]
@@ -7090,7 +7483,8 @@ async fn heos_start(
 ) -> Result<HeosStart, Fail> {
     let receiver = receiver_volume(ctx).await?;
     let volume = start_volume(receiver, driver_volume(ctx).await?).map_err(heos_not_playing)?;
-    // The input levels must pass `levels_ok`: a higher level makes the source louder.
+    // The input levels of the current source must pass `guard::levels_ok`: a higher level makes the
+    // source louder.
     let sources = read_sources(ctx).await.map_err(heos_not_playing)?;
     let rule = source_rule(ctx, &sources);
     // The start source is set back at the end, so it must be one that may be selected.
@@ -8737,6 +9131,94 @@ mod tests {
     }
 
     #[test]
+    fn a_driver_name_maps_to_one_source_and_back() {
+        let sources = [
+            source("GAME", Some("TV"), None),
+            source("TV", Some("TV"), None),
+            source("SAT/CBL", Some("Cable"), None),
+            source("IRADIO", Some("Radio"), None),
+            source("BD", Some("OPPO"), None),
+        ];
+        let labels = ["TV (GAME)", "TV (TV)", "Cable (SAT/CBL)", "Radio", "OPPO"];
+        // A shared name fits both sources; the name with the suffix fits one.
+        assert_eq!(source_of_label(&sources, "TV"), None, "shared name");
+        assert_eq!(source_of_label(&sources, "TV (GAME)"), Some(&src("GAME")));
+        assert_eq!(
+            label_of_source(&sources, labels, &src("GAME")),
+            Some("TV (GAME)")
+        );
+        assert_eq!(
+            label_of_source(&sources, labels, &src("TV")),
+            Some("TV (TV)")
+        );
+        assert_eq!(
+            source_of_label(&sources, "Cable (SAT/CBL)"),
+            Some(&src("SAT/CBL"))
+        );
+        assert_eq!(
+            label_of_source(&sources, labels, &src("SAT/CBL")),
+            Some("Cable (SAT/CBL)")
+        );
+        // Both telnet names of internet radio are the same input.
+        assert_eq!(
+            label_of_source(&sources, labels, &src("IRP")),
+            Some("Radio")
+        );
+        assert_eq!(source_of_label(&sources, "Foo"), None, "no match");
+        assert_eq!(
+            label_of_source(&sources, ["Foo"], &src("BD")),
+            None,
+            "no name in the driver"
+        );
+        assert_eq!(
+            label_of_source(&sources, ["OPPO", "OPPO"], &src("BD")),
+            None,
+            "two names"
+        );
+        assert_eq!(
+            label_of_source(&sources, labels, &src("CD")),
+            None,
+            "not a source of the receiver"
+        );
+    }
+
+    #[test]
+    fn a_command_has_one_source_code_or_none() {
+        let codes = [
+            ("INPUT_TV", "TV"),
+            ("INPUT_TV", "TV"),
+            ("INPUT_X", "TV"),
+            ("INPUT_X", "BD"),
+        ];
+        assert_eq!(code_of(&codes, "INPUT_TV"), CodeOf::One("TV"));
+        assert_eq!(code_of(&codes, "INPUT_X"), CodeOf::Many);
+        assert_eq!(code_of(&codes, "SLEEP_OFF"), CodeOf::None);
+    }
+
+    #[test]
+    fn only_a_refusal_of_the_driver_means_nothing_was_sent() {
+        let sent = |code: u64| {
+            matches!(
+                select_sent((json!({ "code": code }), Duration::ZERO)),
+                guard::Sent::Sent(_)
+            )
+        };
+        for code in [409, 503, 501] {
+            assert!(!sent(code), "{code}");
+        }
+        for code in [200, 400, 500, 504] {
+            assert!(sent(code), "{code}");
+        }
+        assert!(
+            matches!(
+                select_sent((json!({}), Duration::ZERO)),
+                guard::Sent::Sent(_)
+            ),
+            "no code"
+        );
+    }
+
+    #[test]
     fn other_source_is_one_that_may_be_selected() {
         let opt = options(&["oppo"]);
         let sources = receiver_sources();
@@ -8795,20 +9277,6 @@ mod tests {
     }
 
     #[test]
-    fn sources_are_selected_only_without_added_input_levels() {
-        let levels = |analog_db, digital_db| SourceLevels {
-            analog_db,
-            digital_db,
-        };
-        assert!(levels_ok(&levels(Some(0), Some(0))).is_ok());
-        assert!(levels_ok(&levels(Some(-12), Some(-3))).is_ok());
-        assert!(levels_ok(&levels(Some(1), Some(0))).is_err());
-        assert!(levels_ok(&levels(Some(0), Some(12))).is_err());
-        assert!(levels_ok(&levels(None, Some(0))).is_err(), "not known");
-        assert!(levels_ok(&levels(Some(0), None)).is_err(), "not known");
-    }
-
-    #[test]
     fn source_and_tuner_commands_are_sent_last() {
         let codes = [("INPUT_TV", "TV")];
         let mut names = vec!["INPUT_TV", "MUTE_ON", "TUNER_BAND_FM", "SLEEP_OFF"];
@@ -8830,22 +9298,22 @@ mod tests {
             tuner: true,
         };
         let plan = SourcePlan::new(&rule, Some(&src("MPLAY")));
-        assert!(plan.command_ok("INPUT_TV", &["TV"]));
-        assert!(!plan.command_ok("INPUT_BD", &["BD"]), "avoided");
-        assert!(!plan.command_ok("INPUT_CD", &["CD"]), "not a source");
+        assert!(plan.command_ok(true, CodeOf::One("TV")));
+        assert!(!plan.command_ok(true, CodeOf::One("BD")), "avoided");
+        assert!(!plan.command_ok(true, CodeOf::One("CD")), "not a source");
+        assert!(!plan.command_ok(true, CodeOf::Many), "more than one code");
         assert!(
-            !plan.command_ok("INPUT_X", &["TV", "BD"]),
-            "one source avoided"
+            !plan.command_ok(true, CodeOf::None),
+            "a tuner command has no source code"
         );
-        assert!(plan.command_ok("TUNER_BAND_FM", &[]));
-        assert!(plan.command_ok("SLEEP_OFF", &[]));
+        assert!(plan.command_ok(false, CodeOf::None));
 
         let avoided_start = SourcePlan::new(&rule, Some(&src("BD")));
         assert!(!avoided_start.start_ok);
         assert!(avoided_start.why.contains("BD"), "{}", avoided_start.why);
-        assert!(!avoided_start.command_ok("INPUT_TV", &["TV"]));
-        assert!(!avoided_start.command_ok("TUNER_BAND_FM", &[]));
-        assert!(avoided_start.command_ok("SLEEP_OFF", &[]));
+        assert!(!avoided_start.command_ok(true, CodeOf::One("TV")));
+        assert!(!avoided_start.command_ok(true, CodeOf::None));
+        assert!(avoided_start.command_ok(false, CodeOf::None));
         assert!(!SourcePlan::new(&rule, None).start_ok, "unknown start");
         assert!(
             !SourcePlan::new(&rule, Some(&src("CD"))).start_ok,
@@ -8859,7 +9327,10 @@ mod tests {
         };
         let plan = SourcePlan::new(&rule, Some(&src("MPLAY")));
         assert!(plan.start_ok);
-        assert!(!plan.command_ok("TUNER_BAND_FM", &[]), "tuner avoided");
+        assert!(
+            !plan.command_ok(true, CodeOf::One("TUNER")),
+            "tuner avoided"
+        );
         let no_tuner = &sources[..3];
         let rule = SourceRule {
             opt: &opt,
@@ -8867,12 +9338,15 @@ mod tests {
             tuner: false,
         };
         let plan = SourcePlan::new(&rule, Some(&src("MPLAY")));
-        assert!(!plan.command_ok("TUNER_BAND_FM", &[]), "no tuner source");
+        assert!(
+            !plan.command_ok(true, CodeOf::One("TUNER")),
+            "no tuner source"
+        );
 
         let none = SourcePlan::none("no --avoid-sources".to_owned());
-        assert!(!none.command_ok("INPUT_TV", &["TV"]));
-        assert!(!none.command_ok("TUNER_BAND_FM", &[]));
-        assert!(none.command_ok("SLEEP_OFF", &[]));
+        assert!(!none.command_ok(true, CodeOf::One("TV")));
+        assert!(!none.command_ok(true, CodeOf::None));
+        assert!(none.command_ok(false, CodeOf::None));
     }
 
     #[test]

@@ -5,7 +5,8 @@
 //! [`mark_source`]), and sets them back. The saved lines are also written to a file. If a run stops
 //! before the settings are set back, the next run sets them back at its start.
 
-use crate::oracle::{self, Oracle};
+use crate::guard::{self, Switched};
+use crate::oracle::{self, ANSWER_LIMIT, Oracle};
 use crate::{Fail, Options, checks};
 use denon_marantz::proto::telnet::{
     AnswerShape, EventZone, answer_prefix, answer_shape, answered_query, has_on_off_line,
@@ -332,18 +333,15 @@ impl<'q> Saved<'q> {
     }
 }
 
-/// The longest wait for the answers, see [`oracle::ask_wait`]. The receiver answers late while
-/// other queries of the connection wait before them.
-const ANSWER_LIMIT: Duration = Duration::from_secs(15);
-
 /// The answer lines of the receiver to the queries of `part`, in the order of its [`Queries`].
 /// Each answer is also the command that sets the value again. A query with no answer gives no
-/// line. [`oracle::ask_wait`] waits for the answers: a query that the receiver does not answer
-/// while it answers others, for example `PSPAN ?` in some sound modes, counts as not answered
-/// after a quiet time. While the receiver answers no query, the queries are asked again until
-/// [`ANSWER_LIMIT`]. The queries that still had no answer at that limit are late: they are printed
-/// and kept in the result. A skip if a value changed during the read, see [`changed_values`]: then
-/// it is not known which line is the value. Fails if the connection ends during the read.
+/// line. [`oracle::ask_wait`] waits for the answers, at most [`ANSWER_LIMIT`]: a query that the
+/// receiver does not answer while it answers others, for example `PSPAN ?` in some sound modes,
+/// counts as not answered after a short quiet time. While the receiver answers none of the
+/// queries, they are asked again. The queries that still have no answer at [`ANSWER_LIMIT`] are
+/// late: they are printed and kept in the result. A skip if a value changed during the read, see
+/// [`changed_values`]: then it is not known which line is the value. Fails if the connection ends
+/// during the read.
 pub async fn read<'q>(avr: &Avr, part: &Part<'q>) -> Result<Saved<'q>, Fail> {
     let queries = part.queries;
     if part.asked.is_empty() {
@@ -522,14 +520,19 @@ impl<'a> Answered<'a> {
 /// Send the saved lines of `saved` that differ from the receiver. The reads ask the queries of the
 /// lines, and `SI?` when the lines hold a source (also a marked one). Lines that did not come back
 /// are sent once more. A source and a speaker preset that differ are sent first, each alone, and
-/// the receiver is read again after each. Nothing is sent, or nothing more, if the source differs
-/// and `source` is [`SourceSend::Never`] or the main zone is not on, if the receiver did not take
-/// the source or the speaker preset, if it does not report the source later (also in the last
-/// read after the retry), or if the marked lines (see [`mark_source`]) do not hold exactly one
-/// code or another source than that one is selected in any read. Nothing is sent if the lines
-/// hold a marked and an unmarked source line with a code, see [`mixed_sources`]. Then all lines
-/// without the marked ones are returned as [`Missed::NotSent`], with the reason. Else returns as
-/// [`Missed::Lines`] the lines that the receiver did not take: they have a different value when
+/// the receiver is read again after each. The source line is sent with the mute guard (see
+/// [`guard::select_telnet`]), which waits until the receiver reports the source. Nothing is sent,
+/// or nothing more, if the source differs and `source` is [`SourceSend::Never`] or the main zone is
+/// not on, if the saved source does not pass the guard (the guard then selects the source before
+/// again, [`SOURCE_LEVELS`]), if the guard could not start ([`GUARD_NOT_STARTED`]), if the receiver
+/// did not take the source or the speaker preset, if it does not report the source later (also in
+/// the last read after the retry), or if the marked lines (see [`mark_source`]) do not hold exactly
+/// one code or another source than that one is selected in any read. If the guard did not unmute,
+/// the result is [`Missed::GuardStop`]. An error of the guard is an error of this call, and so is a
+/// source code that [`Source::from_name`] does not read (then nothing is sent). Nothing is sent if
+/// the lines hold a marked and an unmarked source line with a code, see [`mixed_sources`]. Then all
+/// lines without the marked ones are returned as [`Missed::NotSent`], with the reason. Else returns
+/// as [`Missed::Lines`] the lines that the receiver did not take: they have a different value when
 /// read again. Lines that do not pass [`Queries::sendable`] are never sent, returned or compared.
 pub async fn write(avr: &Avr, saved: &Saved<'_>, source: SourceSend) -> Result<Missed, Fail> {
     let queries = saved.queries;
@@ -570,15 +573,43 @@ pub async fn write(avr: &Avr, saved: &Saved<'_>, source: SourceSend) -> Result<M
         {
             if prefix == SOURCE {
                 // The caller checked the source rule only for a source line that may be sent.
-                if source == SourceSend::Never {
+                let SourceSend::Allowed { start: volume } = source else {
                     return Ok(Missed::NotSent(lines.to_vec(), SOURCE_NOT_ALLOWED));
-                }
+                };
                 // A source command can switch the zone on, at a volume that nothing lowers here.
                 if avr.snapshot().zone(Zone::Main).power != Some(Power::On) {
                     return Ok(Missed::NotSent(lines.to_vec(), ZONE_NOT_ON));
                 }
+                let target = line
+                    .strip_prefix(SOURCE)
+                    .and_then(source_code)
+                    .and_then(Source::from_name)
+                    .ok_or_else(|| Fail::new(format!("{line} has no known source code")))?;
+                let switched = guard::select_telnet(avr, volume, &target, async || {
+                    send(avr, &allow, std::slice::from_ref(line)).await?;
+                    Ok(guard::Sent::Sent(()))
+                })
+                .await?;
+                match switched {
+                    Switched::Done(_) => {}
+                    Switched::Back(why) => {
+                        eprintln!("      {why}");
+                        return Ok(Missed::NotSent(lines.to_vec(), SOURCE_LEVELS));
+                    }
+                    Switched::NotSent(why) => {
+                        eprintln!("      {why}");
+                        return Ok(Missed::NotSent(lines.to_vec(), GUARD_NOT_STARTED));
+                    }
+                    Switched::VolumeStop(why) => {
+                        return Ok(Missed::GuardStop {
+                            lines: lines.to_vec(),
+                            why,
+                        });
+                    }
+                }
+            } else {
+                send(avr, &allow, std::slice::from_ref(line)).await?;
             }
-            send(avr, &allow, std::slice::from_ref(line)).await?;
             tokio::time::sleep(SLOW_WAIT).await;
             now = read(avr, &ask).await?.lines;
             if not_start_source(marked, start, &now) {
@@ -908,11 +939,14 @@ fn changes_sound(line: &str) -> bool {
 }
 
 /// If [`write()`] may send a source line that differs from the receiver.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum SourceSend {
     /// The caller checked that the saved source and the current source may be selected. [`write()`]
     /// does not check the source of its own first read against the source that the caller checked.
-    Allowed,
+    /// The source line is sent with the mute guard (see [`guard::select_telnet`]). `start` is the
+    /// receiver volume before the set back, on the scale of the Remote (dB plus 80), for the unmute
+    /// of the guard.
+    Allowed { start: f64 },
     /// A source line that differs stops the write: [`Missed::NotSent`].
     Never,
 }
@@ -931,6 +965,10 @@ pub enum Missed {
     /// [`write()`] stopped early because of the source or the speaker preset, for the reason in the
     /// text. Some of these lines may already be sent, but they were not checked.
     NotSent(Vec<String>, &'static str),
+    /// [`write()`] stopped because the mute guard of the source line did not unmute
+    /// ([`Switched::VolumeStop`]). `simple_commands` handles it as a rise that was not lowered; at
+    /// the start of a run the file stays. `why` is the text of the guard.
+    GuardStop { lines: Vec<String>, why: String },
 }
 
 /// Reasons of [`Missed::NotSent`].
@@ -940,11 +978,32 @@ const SOURCE_NOT_ALLOWED: &str = "the receiver source is not the saved source or
      this set back may not select a source";
 const ZONE_NOT_ON: &str = "the source differs or is not known, and the main zone is not on";
 const SOURCE_NOT_TAKEN: &str = "the receiver did not take the saved source";
+const SOURCE_LEVELS: &str = "the saved source did not pass the mute guard (input levels above 0 \
+     dB, not known, or not read), so the source before was selected again";
+const GUARD_NOT_STARTED: &str = "the mute guard could not start (mute state or source not known, \
+     the mute failed, or the guard holds its mute), so no source was selected";
 const PRESET_NOT_TAKEN: &str = "the receiver did not take the saved speaker preset";
 const SOURCE_LOST: &str = "the receiver lost the saved source again, or did not report it";
 const MIXED_SOURCES: &str = "the lines have a marked and an unmarked source line with a code";
 
 impl Missed {
+    /// The text of the guard if [`write()`] stopped with [`Missed::GuardStop`].
+    pub fn guard_stop(&self) -> Option<&str> {
+        match self {
+            Self::GuardStop { why, .. } => Some(why),
+            _ => None,
+        }
+    }
+
+    /// Why [`write()`] stopped early, or `None` for [`Missed::Lines`].
+    pub fn stopped(&self) -> Option<&str> {
+        match self {
+            Self::Lines { .. } => None,
+            Self::NotSent(_, why) => Some(why),
+            Self::GuardStop { why, .. } => Some(why),
+        }
+    }
+
     /// Take the sound mode lines out of lines that the receiver did not take. The receiver refuses
     /// a sound mode that does not fit the input signal, so such a line is only a note: it does not
     /// keep [`FILE`]. Lines that were not sent are kept.
@@ -953,7 +1012,7 @@ impl Missed {
             Self::Lines { lines, .. } => lines
                 .extract_if(.., |line| line.starts_with(SOUND_MODE))
                 .collect(),
-            Self::NotSent(..) => Vec::new(),
+            Self::NotSent(..) | Self::GuardStop { .. } => Vec::new(),
         }
     }
 
@@ -979,7 +1038,9 @@ impl Missed {
     /// All lines, sent or not.
     pub fn into_lines(self) -> Vec<String> {
         match self {
-            Self::Lines { lines, .. } | Self::NotSent(lines, _) => lines,
+            Self::Lines { lines, .. } | Self::NotSent(lines, _) | Self::GuardStop { lines, .. } => {
+                lines
+            }
         }
     }
 }
@@ -1087,15 +1148,17 @@ pub async fn forget() {
 
 /// Set back the settings of a run that stopped early. Nothing is sent and the file stays if
 /// [`file_source`] gives a reason. The file also stays when a setting was not set back. When all
-/// was set back but the receiver does not offer the query of a line (see [`not_offered`]), the
-/// file keeps only those lines and the marked source, see [`lines_to_keep`]. The volume is read
-/// before the write, and after the write a volume above it or above the limit is lowered (see
-/// [`lower_to`]). If that read fails, only a volume above the limit is lowered, and the result
-/// says so. The write itself is not watched: a rise is lowered only after it. The queries come
-/// from the lines of the file and the receiver info, see [`Queries::for_lines`]. Returns what was
-/// done, with the lines of the file that [`load`] leaves out: the lines of [`not_offered`] apart
-/// from the lines that are never sent. `None` if there is nothing to set back. Without a
-/// connection the lines that are left out are not known.
+/// was set back but the receiver does not offer the query of a line (see [`not_offered`]), the file
+/// keeps only those lines and the marked source, see [`lines_to_keep`]. The volume is read before
+/// the write, and after the write a volume above it or above the limit is lowered (see
+/// [`lower_to`]). If that read fails, or it is above -40 dB, and the saved source differs from the
+/// source now, nothing is sent, nothing is lowered and the file stays (see [`file_source`]). If it
+/// fails and the source is the same, only a volume above the limit is lowered and the result says
+/// so. The write itself is not watched: a rise is lowered only after it. The queries come from the
+/// lines of the file and the receiver info, see [`Queries::for_lines`]. Returns what was done, with
+/// the lines of the file that [`load`] leaves out: the lines of [`not_offered`] apart from the
+/// lines that are never sent. `None` if there is nothing to set back. Without a connection the
+/// lines that are left out are not known.
 pub async fn after_early_stop(opt: &Options) -> Option<String> {
     let text = tokio::fs::read_to_string(&*FILE).await.ok()?;
     let oracle = match Oracle::connect(&opt.address).await {
@@ -1112,15 +1175,21 @@ pub async fn after_early_stop(opt: &Options) -> Option<String> {
     let (saved, left_out) = load(&queries, &text);
     let lost = not_offered(&queries, &left_out);
     let result = async {
-        let source = match file_source(&oracle, opt, saved.lines()).await {
+        // The write or the owner can change the volume, for example with a speaker preset. In
+        // standby nothing is sent (see `file_source`), so the volume is not asked then.
+        let start = if oracle.main_on() {
+            oracle.fresh_volume().await
+        } else {
+            Err(Fail::new("the main zone is not on"))
+        };
+        let known = start.as_ref().ok().copied();
+        let source = match file_source(&oracle, opt, saved.lines(), known).await {
             Ok(source) => source,
             Err(why) => {
                 oracle.close().await;
                 return Ok(Err(why));
             }
         };
-        // The write or the owner can change the volume, for example with a speaker preset.
-        let start = oracle.fresh_volume().await;
         let missed = write(oracle.avr(), &saved, source).await;
         let limit = start
             .as_ref()
@@ -1137,10 +1206,17 @@ pub async fn after_early_stop(opt: &Options) -> Option<String> {
     }
     .await;
     let mut note = match result {
-        Ok(Ok((Missed::NotSent(_, why), volume))) => format!(
-            "settings of the last run not set back, the set back stopped: {why}. They stay in {}{volume}",
-            FILE.display()
-        ),
+        Ok(Ok((ref missed, ref volume))) if let Some(why) = missed.stopped() => {
+            let muted = if missed.guard_stop().is_some() {
+                ". The mute guard holds its mute (the receiver can be muted): unmute it by hand"
+            } else {
+                ""
+            };
+            format!(
+                "settings of the last run not set back, the set back stopped: {why}. They stay in {}{volume}{muted}",
+                FILE.display()
+            )
+        }
         Ok(Ok((mut missed, volume))) => {
             let (sound, late) = missed.take_notes();
             let mut missed = missed.into_lines();
@@ -1364,11 +1440,14 @@ fn all_zone_stereo_ok(line: &str) -> bool {
 /// Nothing is sent while the main zone is not on: a receiver in standby answers few queries.
 /// [`SourceSend::Allowed`] only if the saved source is not the source now and may be set back. If
 /// it is the source now, [`SourceSend::Never`]: the source rule is not checked, so [`write()`]
-/// sends no source line if the source changes before it.
+/// sends no source line if the source changes before it. `start` is the receiver volume before the
+/// set back, on the scale of the Remote (dB plus 80), for the mute guard: without it, or above
+/// [`checks::MAX_VOLUME`], no source is selected.
 async fn file_source(
     oracle: &Oracle,
     opt: &Options,
     lines: &[String],
+    start: Option<f64>,
 ) -> Result<SourceSend, String> {
     if let Some(why) = source_lines_refused(lines) {
         return Err(why.to_owned());
@@ -1392,9 +1471,19 @@ async fn file_source(
     match saved_source(lines).and_then(Source::from_name) {
         Some(saved) if state.main_source_is(&saved) => Ok(SourceSend::Never),
         None => Err("no single saved source".to_owned()),
-        Some(saved) => match checks::source_set_back(oracle, opt, &saved).await {
-            Some(why) => Err(why),
-            None => Ok(SourceSend::Allowed),
+        Some(saved) => match (checks::source_set_back(oracle, opt, &saved).await, start) {
+            (Some(why), _) => Err(why),
+            (None, Some(start)) if start <= checks::MAX_VOLUME => {
+                Ok(SourceSend::Allowed { start })
+            }
+            (None, Some(_)) => Err(
+                "the volume before the set back is above -40 dB, so the saved source is not selected"
+                    .to_owned(),
+            ),
+            (None, None) => Err(
+                "the volume before the set back is not known, so the saved source is not selected"
+                    .to_owned(),
+            ),
         },
     }
 }
@@ -1555,6 +1644,30 @@ mod tests {
             order(&dirac),
             "the Dirac dependent values are asked even when the earlier reads did not ask them"
         );
+    }
+
+    #[test]
+    fn a_guard_stop_keeps_the_lines_and_the_reason() {
+        let lines = || vec!["SIBD".to_owned(), "MSDOLBY AUDIO-DSUR".to_owned()];
+        let why = "the volume -30 dB is above -40 dB, the guard did not unmute";
+        let mut stop = Missed::GuardStop {
+            lines: lines(),
+            why: why.to_owned(),
+        };
+        assert_eq!(stop.guard_stop(), Some(why));
+        assert_eq!(stop.stopped(), Some(why));
+        assert!(stop.late_note().is_empty());
+        assert!(stop.take_sound_mode().is_empty());
+        assert_eq!(stop.into_lines(), lines());
+        let not_sent = Missed::NotSent(lines(), SOURCE_LOST);
+        assert_eq!(not_sent.guard_stop(), None);
+        assert_eq!(not_sent.stopped(), Some(SOURCE_LOST));
+        let missed = Missed::Lines {
+            lines: lines(),
+            late: Vec::new(),
+        };
+        assert_eq!(missed.guard_stop(), None);
+        assert_eq!(missed.stopped(), None);
     }
 
     #[test]

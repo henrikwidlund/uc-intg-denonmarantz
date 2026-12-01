@@ -9,14 +9,15 @@ use super::prompt::{
     owner_ask_watched, rise_back, rise_result, stop_fail, stops, terminal, watched,
 };
 use super::{
-    SourceRule, VOLUME_NOT_SAFE, add_back_note, add_set_back, cap_volume, driver_volume, ensure_on,
-    join_errors, join_rises, label_fits, main_source_is, owner_back, owner_result,
-    owner_source_back, read_sources, receiver_volume, restore_source, source_back, source_rule,
-    start_source_ok, start_volume, strings,
+    GUARD_STOPPED, SourceRule, VOLUME_NOT_SAFE, add_back_note, add_set_back, cap_volume,
+    driver_volume, ensure_on, guard_stop, join_errors, join_rises, label_fits, main_source_is,
+    owner_back, owner_result, owner_source_back, read_sources, receiver_volume, restore_source,
+    select_new, source_back, source_rule, start_source_ok, start_volume, strings,
 };
+use crate::guard::NotDone;
 use crate::{Check, Ctx, Fail};
 use denon_marantz::Source;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
@@ -103,7 +104,9 @@ fn tuner_source(rule: &SourceRule<'_>, old: &str, list: &[String]) -> Result<Str
 /// watched with the same start volume: a failed set back of the check is a failure also when the
 /// owner sets the source back. Returns the result, and true only if the start source is back, no
 /// rise stayed not lowered and the reads before the tuner plays did not fail. A rise that was
-/// lowered does not make it false. False means that no more sound part may run.
+/// lowered does not make it false. False means that no more sound part may run. The tuner is
+/// selected with the mute guard (see [`select_new`]): if its levels do not pass, the guard selects
+/// the start source again and the part skips. If the guard cannot start, the part skips too.
 async fn tuner_part(ctx: &mut Ctx, old: &str, list: &[String]) -> (Check, bool) {
     let (label, start) = match tuner_label(ctx, old, list).await {
         Ok((label, start, None)) => (label, start),
@@ -117,34 +120,36 @@ async fn tuner_part(ctx: &mut Ctx, old: &str, list: &[String]) -> (Check, bool) 
         }
     };
     let selected = label != old;
-    let mp = ctx.mp();
     let waited = watched(
         ctx,
         start,
         "while the tuner played",
         async |ctx: &mut Ctx| {
-            if selected {
-                ctx.client
-                    .command_ok(
-                        "media_player",
-                        &mp,
-                        "select_source",
-                        json!({ "source": label }),
-                    )
-                    .await?;
-                ctx.client
-                    .wait_text(&mp, "source", 8, &label)
-                    .await
-                    .map_err(|e| {
-                        Fail::new(format!("{e}. Wanted: {label}, source list: {list:?}"))
-                    })?;
+            if selected && let Err(not_done) = select_new(ctx, &label, list, 8, start).await?.done()
+            {
+                return Ok(Err(not_done));
             }
-            tuner_shown(ctx, &label).await
+            tuner_shown(ctx, &label).await.map(Ok)
         },
     )
     .await;
     // The volume goes back first: a source set back must not start at a volume that the owner set.
     let (result, rise) = end_watch(waited);
+    let (result, rise) = match result {
+        Ok(Ok(note)) => (Ok(note), rise),
+        // The mute guard selected the start source again, or selected nothing: nothing is set
+        // back. The part skips, and the next part may run if no rise stays.
+        Ok(Err(NotDone::Skip(why))) => {
+            let stop = stops(&rise);
+            let result = Err(Fail::skip(format!("{label}: {why}")));
+            return (add_failure(result, rise_result(rise)), !stop);
+        }
+        Ok(Err(NotDone::VolumeStop(why))) => (
+            Err(Fail::new(GUARD_STOPPED)),
+            Some(guard_stop(ctx, rise, &why)),
+        ),
+        Err(e) => (Err(e), rise),
+    };
     let stop = stops(&rise);
     let volume = rise_result(rise);
     if !selected {
@@ -302,7 +307,8 @@ async fn bluetooth_part(ctx: &mut Ctx, old: &str, list: &[String]) -> Check {
     };
     let start = start_volume(Some(receiver), driver_volume(ctx).await?)
         .map_err(|why| Fail::skip(format!("{why}: {NO_SOUND}")))?;
-    // The input levels must pass `levels_ok`: a higher level makes the source louder.
+    // The input levels of the current source must pass `guard::levels_ok`: a higher level makes the
+    // source louder.
     read_sources(ctx).await.map_err(Fail::skip)?;
     if let Some(rise) = rise_back(ctx, start, "while the check read the sources").await {
         return Err(rise.fail);

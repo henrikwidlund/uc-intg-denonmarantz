@@ -15,6 +15,7 @@
 
 mod checks;
 mod driver;
+mod guard;
 mod oracle;
 mod restore;
 mod ws;
@@ -518,6 +519,33 @@ fn step_list(flag: &str, value: Option<String>) -> Result<Vec<String>, String> {
         .collect()
 }
 
+/// Write the log of the tool, with the telnet queries and event codes of the second connection, to
+/// `sim.log` in `dir`. Only if `RUST_LOG` is set; it selects what is logged.
+fn start_log(dir: &Path) {
+    if std::env::var_os("RUST_LOG").is_none() {
+        return;
+    }
+    let filter = match tracing_subscriber::EnvFilter::try_from_default_env() {
+        Ok(filter) => filter,
+        Err(e) => {
+            eprintln!("RUST_LOG not valid: {e}, no sim.log");
+            return;
+        }
+    };
+    let path = dir.join("sim.log");
+    match std::fs::File::create(&path) {
+        Ok(file) => {
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_writer(std::sync::Mutex::new(file))
+                .with_ansi(false)
+                .init();
+            println!("Log of the tool: {}", path.display());
+        }
+        Err(e) => eprintln!("cannot create {}: {e}", path.display()),
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let mut opt = match parse() {
@@ -574,6 +602,7 @@ async fn main() {
         eprintln!("cannot create {}: {e}", dir.display());
         std::process::exit(2);
     }
+    start_log(&dir);
     if let Some(note) = restore::after_early_stop(&opt).await {
         println!("{note}");
     }

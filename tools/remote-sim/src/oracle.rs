@@ -5,10 +5,10 @@
 //! them with the values that the driver shows.
 
 use crate::Fail;
-use denon_marantz::proto::telnet::answer_prefix;
-use denon_marantz::proto::{DeviceState, DiracFilter, Sleep, SourceInfo};
+use crate::restore::no_answer;
+use denon_marantz::proto::{DeviceState, DiracFilter, Power, Sleep, SourceInfo};
 use denon_marantz::{
-    Ask, AskWait, Avr, Brand, Feature, Query, QueryGroup, Setting, SettingStatus, Source,
+    Ask, AskWait, Avr, Feature, Info, Query, QueryGroup, Setting, SettingStatus, Source,
     StartOptions, State, Zone,
 };
 use std::borrow::Cow;
@@ -16,11 +16,15 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
+/// The longest wait for the answers, see [`ask_wait`]. The receiver answers late while other
+/// queries of the connection wait before them.
+pub const ANSWER_LIMIT: Duration = Duration::from_secs(15);
+
 /// The longest wait for the answer to the volume query, see [`ask_wait`]. The receiver answers
 /// late while other queries of the connection wait before them.
 const VOLUME_ANSWER: Duration = Duration::from_secs(10);
 
-/// The result of [`ask_wait`].
+/// The result of [`ask_wait`] and [`ask_again`].
 #[derive(Debug)]
 pub struct Asked {
     /// The queries that were not answered, each once.
@@ -30,7 +34,8 @@ pub struct Asked {
     pub late: bool,
 }
 
-/// What [`ask_wait`] does after a call of [`Avr::telnet_ask_wait`].
+/// What [`ask_again`] does after a call of [`Avr::telnet_ask_wait`] or
+/// [`Avr::telnet_refresh_wait`].
 #[derive(Debug, PartialEq, Eq)]
 enum AskStep {
     /// The receiver answered no query: ask the unanswered queries again.
@@ -39,12 +44,13 @@ enum AskStep {
     Done { late: bool },
 }
 
-/// The [`AskStep`] after a call that waited for the queries `waited` (each once) and gave `wait`.
-/// `limit_reached` tells if the limit of the caller is reached. A receiver that answers no query
-/// in the quiet time is busy, so the queries are asked again until the limit. A query that counts
-/// as not answered while other queries got answers is not late: a receiver does not answer some
-/// queries in some modes.
-fn ask_step(waited: &[Cow<'_, str>], wait: &AskWait, limit_reached: bool) -> AskStep {
+/// The [`AskStep`] after a call that gave `wait`, which lists the queries that it waited for in
+/// [`AskWait::waited`]. `limit_reached` tells if the limit of the caller is reached. A receiver
+/// that answers no query in the quiet time is busy, so the queries are asked again until the limit.
+/// A query that counts as not answered while other queries got answers is not late: a receiver does
+/// not answer some queries in some modes.
+fn ask_step(wait: &AskWait, limit_reached: bool) -> AskStep {
+    let waited = &wait.waited;
     let none_answered = !waited.is_empty() && waited.iter().all(|q| wait.unanswered.contains(q));
     if wait.timed_out {
         AskStep::Done { late: true }
@@ -57,36 +63,26 @@ fn ask_step(waited: &[Cow<'_, str>], wait: &AskWait, limit_reached: bool) -> Ask
     }
 }
 
-/// The query texts of `asks` for `brand` that [`Avr::telnet_ask_wait`] waits for, each once.
-fn waited_texts<'a>(brand: Brand, asks: &[Ask<'a>]) -> Vec<Cow<'a, str>> {
-    let mut texts: Vec<Cow<'a, str>> = Vec::with_capacity(asks.len());
-    for ask in asks {
-        let text = match *ask {
-            Ask::Query(query) => query.text(brand).map(Cow::Borrowed),
-            Ask::Raw(text) => Some(Cow::Borrowed(text)),
-            _ => None,
-        };
-        if let Some(text) = text
-            && !answer_prefix(&text).is_empty()
-            && !texts.contains(&text)
-        {
-            texts.push(text);
-        }
-    }
-    texts
-}
-
-/// Asks `asks` with [`Avr::telnet_ask_wait`] and waits at most `limit` in all. While the receiver
-/// answers none of the queries, the unanswered queries are asked again with the time that is
-/// left, see [`ask_step`]. To read the answer lines, subscribe to [`Avr::telnet_events`] before
-/// this call.
+/// Asks `asks` with [`Avr::telnet_ask_wait`] and waits at most `limit` in all, see [`ask_again`].
+/// To read the answer lines, subscribe to [`Avr::telnet_events`] before this call.
 pub async fn ask_wait(avr: &Avr, asks: &[Ask<'_>], limit: Duration) -> Result<Asked, Fail> {
     let start = Instant::now();
-    let waited = waited_texts(avr.info().brand, asks);
-    let mut wait = avr.telnet_ask_wait(asks, limit).await?;
+    let wait = avr.telnet_ask_wait(asks, limit).await?;
+    ask_again(avr, wait, start, limit).await
+}
+
+/// Go on after the first wait `wait` of a read that started at `start`, until `limit` in all:
+/// while the receiver answers none of the queries of [`AskWait::waited`], the unanswered queries
+/// are asked again with the time that is left, see [`ask_step`].
+async fn ask_again(
+    avr: &Avr,
+    mut wait: AskWait,
+    start: Instant,
+    limit: Duration,
+) -> Result<Asked, Fail> {
     loop {
         let left = limit.saturating_sub(start.elapsed());
-        match ask_step(&waited, &wait, left.is_zero()) {
+        match ask_step(&wait, left.is_zero()) {
             AskStep::Done { late } => {
                 return Ok(Asked {
                     unanswered: wait.unanswered,
@@ -131,20 +127,35 @@ impl Oracle {
     pub async fn connect(host: &str) -> Result<Self, Fail> {
         let avr = Arc::new(Avr::builder(host).connect().await?);
         avr.start_with(StartOptions::new()).await?;
-        // The sound group and the Bluetooth level are not in the default groups.
-        avr.telnet_refresh_group(QueryGroup::Sound).await?;
-        avr.telnet_ask(&[Ask::Query(Query::BluetoothLevel)]).await?;
-        Ok(Self { avr })
+        let oracle = Self { avr };
+        // The sound group and the Bluetooth level are not in the default groups. A receiver that
+        // is not on answers few queries: then they are asked without a wait.
+        let extra = extra_asks(oracle.avr.info());
+        if oracle.main_on() {
+            print_late(&ask_wait(&oracle.avr, extra, ANSWER_LIMIT).await?);
+        } else {
+            oracle.avr.telnet_ask(extra).await?;
+        }
+        Ok(oracle)
     }
 
-    /// Read all values from the receiver again.
+    /// Read all values from the receiver again with [`Avr::telnet_refresh_wait`] and wait at most
+    /// [`ANSWER_LIMIT`] for the answers, with the rule of [`ask_again`]. So the receiver is not
+    /// busy with these answers when the next read starts. Besides the refresh, it asks
+    /// [`extra_asks`]. Late queries are printed, see [`print_late`].
     pub async fn refresh(&self) -> Result<(), Fail> {
-        self.avr.telnet_refresh().await?;
-        self.avr.telnet_refresh_group(QueryGroup::Sound).await?;
-        self.avr
-            .telnet_ask(&[Ask::Query(Query::BluetoothLevel)])
+        let start = Instant::now();
+        let wait = self
+            .avr
+            .telnet_refresh_wait(extra_asks(self.avr.info()), ANSWER_LIMIT)
             .await?;
+        print_late(&ask_again(&self.avr, wait, start, ANSWER_LIMIT).await?);
         Ok(())
+    }
+
+    /// The main zone is on, as the connection knows it.
+    pub(crate) fn main_on(&self) -> bool {
+        self.with_state(|state| state.zone(Zone::Main).power == Some(Power::On))
     }
 
     /// Ask again for the values that a speaker preset change changes: the receiver does not send
@@ -169,53 +180,104 @@ impl Oracle {
         self.avr.setting_status(feature)
     }
 
-    /// Ask the receiver for the volume of the main zone and wait for the answer. The volume is on
-    /// the scale of the Remote (dB plus 80).
+    /// See [`fresh_volume`].
     pub async fn fresh_volume(&self) -> Result<f64, Fail> {
-        let asked = ask_wait(&self.avr, &[Ask::Query(Query::Volume)], VOLUME_ANSWER).await?;
-        if !asked.unanswered.is_empty() {
-            return Err(Fail::new("the receiver did not answer the volume query"));
-        }
-        remote_volume(&self.state())
-            .ok_or_else(|| Fail::new("the receiver has no volume of the main zone"))
+        fresh_volume(&self.avr).await
     }
 
     /// The volume of the main zone that the connection has, on the scale of the Remote. It is not
     /// asked again: see [`Oracle::fresh_volume`].
     pub fn volume(&self) -> Option<f64> {
-        remote_volume(&self.state())
+        self.with_state(remote_volume)
     }
 
     pub fn avr(&self) -> &Avr {
         &self.avr
     }
 
-    /// Read the default and automatic names of the sources and the input levels from the web
-    /// interface. Telnet gives only the names that the user gave. Error if the names page or the
-    /// levels page was not read now, so that no older value is used.
-    pub async fn read_source_names(&self) -> Result<(), Fail> {
-        let details = self.avr.update_source_details().await?;
-        if !details.names.is_read() {
-            return Err(Fail::new(format!(
-                "source names page not read: {:?}",
-                details.names
-            )));
-        }
-        if !details.levels.is_read() {
-            return Err(Fail::new(format!(
-                "input levels page not read: {:?}",
-                details.levels
-            )));
-        }
-        Ok(())
-    }
-
     pub fn state(&self) -> State {
         self.avr.snapshot()
     }
 
+    /// Read the state now with `read`, without a copy of the state.
+    pub fn with_state<T>(&self, read: impl FnOnce(&State) -> T) -> T {
+        read(&self.avr.state().borrow())
+    }
+
     pub async fn close(&self) {
         self.avr.telnet_disconnect().await;
+    }
+}
+
+/// Ask the receiver for the volume of the main zone with [`ask_fresh`]. The volume is on the scale
+/// of the Remote (dB plus 80).
+pub async fn fresh_volume(avr: &Avr) -> Result<f64, Fail> {
+    let asks = [Ask::Query(Query::Volume)];
+    ask_fresh(avr, &asks, VOLUME_ANSWER, remote_volume)
+        .await?
+        .ok_or_else(|| Fail::new("the receiver has no volume of the main zone"))
+}
+
+/// Ask the queries `asks`, wait at most `limit`, and read the answers from the state with `read`,
+/// without a copy of the state. Error if a query was not answered: a value from before the
+/// question is not used.
+pub async fn ask_fresh<T>(
+    avr: &Avr,
+    asks: &[Ask<'_>],
+    limit: Duration,
+    read: impl FnOnce(&State) -> T,
+) -> Result<T, Fail> {
+    let asked = ask_wait(avr, asks, limit).await?;
+    if !asked.unanswered.is_empty() {
+        return Err(Fail::new(format!(
+            "the receiver did not answer {}",
+            asked.unanswered.join(", ")
+        )));
+    }
+    Ok(read(&avr.state().borrow()))
+}
+
+/// Read the default and automatic names of the sources and the input levels of the current
+/// source from the web interface into the state of `avr`. Telnet gives only the names that the
+/// user gave. Error if the names page or the levels page was not read now, so that no older value
+/// is used.
+pub async fn read_source_names(avr: &Avr) -> Result<(), Fail> {
+    let details = avr.update_source_details().await?;
+    if !details.names.is_read() {
+        return Err(Fail::new(format!(
+            "source names page not read: {:?}",
+            details.names
+        )));
+    }
+    if !details.levels.is_read() {
+        return Err(Fail::new(format!(
+            "input levels page not read: {:?}",
+            details.levels
+        )));
+    }
+    Ok(())
+}
+
+/// Print the queries of `asked` that are late, with [`no_answer`], as
+/// [`restore::read`](crate::restore::read) prints them.
+fn print_late(asked: &Asked) {
+    if asked.late && !asked.unanswered.is_empty() {
+        let late: Vec<&str> = asked.unanswered.iter().map(AsRef::as_ref).collect();
+        eprintln!("      {}", no_answer(&late));
+    }
+}
+
+/// The queries that the second connection asks besides the default groups: the sound group and the
+/// Bluetooth level, if the receiver offers it (see [`Info::offers`]).
+fn extra_asks(info: &Info) -> &'static [Ask<'static>] {
+    const WITH_BLUETOOTH: &[Ask<'static>] = &[
+        Ask::Group(QueryGroup::Sound),
+        Ask::Query(Query::BluetoothLevel),
+    ];
+    if info.offers(Query::BluetoothLevel) {
+        WITH_BLUETOOTH
+    } else {
+        &WITH_BLUETOOTH[..1]
     }
 }
 
@@ -431,27 +493,28 @@ pub fn signal_expected(state: &State) -> [Expected; 6] {
 mod tests {
     use super::*;
     use denon_marantz::proto::telnet::Message;
+    use denon_marantz::{Brand, DeviceFeature, DeviceFeatures};
 
     #[test]
-    fn waited_texts_are_the_answered_texts_once() {
-        let quick = |brand| Query::QuickSelect.text(brand).expect("query text");
-        assert_ne!(quick(Brand::Denon), quick(Brand::Marantz));
-        for brand in [Brand::Denon, Brand::Marantz] {
-            let asks = [
-                Ask::Query(Query::QuickSelect),
-                Ask::Raw("PSXYZ ?"),
-                Ask::Raw("?"),
-                Ask::Raw(quick(brand)),
-                Ask::Query(Query::QuickSelect),
-                Ask::Raw("PSXYZ ?"),
-            ];
-            assert_eq!(
-                vec![Cow::Borrowed(quick(brand)), Cow::Borrowed("PSXYZ ?")],
-                waited_texts(brand, &asks),
-                "{brand:?}"
-            );
+    fn the_extra_asks_have_the_sound_group_and_an_offered_bluetooth_level() {
+        let features = DeviceFeatures::default();
+        let infos = [
+            crate::restore::test_info(Brand::Denon, "0301", Some(features)),
+            crate::restore::test_info(
+                Brand::Denon,
+                "0301",
+                Some(features.with(DeviceFeature::Bttx)),
+            ),
+        ];
+        assert!(!infos[0].offers(Query::BluetoothLevel));
+        assert!(infos[1].offers(Query::BluetoothLevel));
+        for info in &infos {
+            let asks = extra_asks(info);
+            assert_eq!(asks[0], Ask::Group(QueryGroup::Sound));
+            let bluetooth = info.offers(Query::BluetoothLevel);
+            assert_eq!(asks.contains(&Ask::Query(Query::BluetoothLevel)), bluetooth);
+            assert_eq!(asks.len(), 1 + usize::from(bluetooth));
         }
-        assert!(waited_texts(Brand::Denon, &[]).is_empty());
     }
 
     fn state(lines: &[&str]) -> State {
@@ -483,6 +546,7 @@ mod tests {
         let mut wait = AskWait::default();
         wait.unanswered = unanswered.iter().map(|q| Cow::Borrowed(*q)).collect();
         wait.timed_out = timed_out;
+        wait.waited = WAITED.to_vec();
         wait
     }
 
@@ -491,22 +555,19 @@ mod tests {
     #[test]
     fn a_silent_receiver_is_asked_again_until_the_limit() {
         let silent = wait(&["MV?", "PSPAN ?"], false);
-        assert_eq!(ask_step(&WAITED, &silent, false), AskStep::Again);
-        assert_eq!(
-            ask_step(&WAITED, &silent, true),
-            AskStep::Done { late: true }
-        );
+        assert_eq!(ask_step(&silent, false), AskStep::Again);
+        assert_eq!(ask_step(&silent, true), AskStep::Done { late: true });
     }
 
     #[test]
     fn queries_missed_while_others_were_answered_are_not_late() {
         for limit_reached in [false, true] {
             assert_eq!(
-                ask_step(&WAITED, &wait(&["PSPAN ?"], false), limit_reached),
+                ask_step(&wait(&["PSPAN ?"], false), limit_reached),
                 AskStep::Done { late: false }
             );
             assert_eq!(
-                ask_step(&WAITED, &wait(&[], false), limit_reached),
+                ask_step(&wait(&[], false), limit_reached),
                 AskStep::Done { late: false }
             );
         }
@@ -515,11 +576,11 @@ mod tests {
     #[test]
     fn unanswered_queries_at_the_library_limit_are_late() {
         assert_eq!(
-            ask_step(&WAITED, &wait(&["PSPAN ?"], true), false),
+            ask_step(&wait(&["PSPAN ?"], true), false),
             AskStep::Done { late: true }
         );
         assert_eq!(
-            ask_step(&WAITED, &wait(&["MV?", "PSPAN ?"], true), false),
+            ask_step(&wait(&["MV?", "PSPAN ?"], true), false),
             AskStep::Done { late: true }
         );
     }
@@ -527,7 +588,7 @@ mod tests {
     #[test]
     fn nothing_to_wait_for_is_done_at_once() {
         assert_eq!(
-            ask_step(&[], &wait(&[], false), false),
+            ask_step(&AskWait::default(), false),
             AskStep::Done { late: false }
         );
     }

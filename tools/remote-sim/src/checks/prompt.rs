@@ -348,13 +348,17 @@ pub(crate) fn sound_allowed(ctx: &Ctx) -> Result<(), Fail> {
 /// that its result does not hold, so a later error cannot drop a rise. A rise that was not
 /// lowered sets the stop of [`sound_allowed`].
 pub(crate) fn note_rise(ctx: &mut Ctx, rise: Raised) -> Raised {
-    let msg = rise.fail.msg.as_str();
-    let text = msg
-        .strip_suffix(STOP_TEXT)
-        .map_or(msg, |m| m.trim_end_matches("; "));
-    ctx.rises.texts.push(text.to_owned());
+    ctx.rises
+        .texts
+        .push(without_stop(&rise.fail.msg).to_owned());
     ctx.rises.stop |= !rise.lowered;
     rise
+}
+
+/// The text `msg` of a rise without [`STOP_TEXT`] at its end.
+pub(crate) fn without_stop(msg: &str) -> &str {
+    msg.strip_suffix(STOP_TEXT)
+        .map_or(msg, |m| m.trim_end_matches("; "))
 }
 
 /// The rises of the current step, see [`note_rise`].

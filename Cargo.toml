@@ -22,7 +22,7 @@ dhat-heap = ["dep:dhat"]
 
 [dependencies]
 uc_api = { git = "https://github.com/unfoldedcircle/api-model-rs", rev = "336beb1" }
-denon-marantz = { git = "https://github.com/henrikwidlund/rusty-denon-marantz", rev = "5560706a79fa03a479ad03a907857010132703f6", features = ["mdns", "serde", "heos"] }
+denon-marantz = { git = "https://github.com/henrikwidlund/rusty-denon-marantz", rev = "52c6b24bc0e04e49705ccd453bb7e6057fe2b493", features = ["mdns", "serde", "heos"] }
 
 # WebSocket server
 actix = "0.13"

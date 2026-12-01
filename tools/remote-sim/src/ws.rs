@@ -11,6 +11,8 @@ use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::{Bytes, Message, Utf8Bytes};
@@ -21,9 +23,17 @@ type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 /// Longest time to wait for the answer to a request. The driver must answer in less than 10 s.
 const ANSWER_LIMIT: Duration = Duration::from_secs(15);
 
+/// A frame from [`read_frames`], or the error that ended the connection.
+type Frame = Result<Message, Fail>;
+
+/// The WebSocket connection to the driver. A reader task reads it all the time and answers the
+/// pings of the driver, see [`read_frames`].
 pub struct Client {
     sink: SplitSink<Ws, Message>,
-    stream: SplitStream<Ws>,
+    /// The frames that [`read_frames`] read and the client did not handle yet.
+    frames: mpsc::UnboundedReceiver<Frame>,
+    /// The task of [`read_frames`]. It ends with the client.
+    reader: JoinHandle<()>,
     /// Local address of the socket. The driver logs it as the id of the session.
     local: SocketAddr,
     next_id: u32,
@@ -43,9 +53,11 @@ impl Client {
             _ => return Err(Fail::new("not a plain TCP connection")),
         };
         let (sink, stream) = ws.split();
+        let (tx, frames) = mpsc::unbounded_channel();
         let mut client = Self {
             sink,
-            stream,
+            frames,
+            reader: tokio::spawn(read_frames(stream, tx)),
             local,
             next_id: 0,
             attrs: HashMap::new(),
@@ -67,11 +79,10 @@ impl Client {
     /// The next frame. `None` at `deadline`. Fails if the connection ends.
     async fn next_frame(&mut self, deadline: Instant) -> Result<Option<Message>, Fail> {
         let wait = deadline.saturating_duration_since(Instant::now());
-        match timeout(wait, self.stream.next()).await {
+        match timeout(wait, self.frames.recv()).await {
             Err(_) => Ok(None),
             Ok(None) => Err(Fail::new("connection closed")),
-            Ok(Some(Err(e))) => Err(e.into()),
-            Ok(Some(Ok(frame))) => Ok(Some(frame)),
+            Ok(Some(frame)) => frame.map(Some),
         }
     }
 
@@ -90,7 +101,7 @@ impl Client {
                 None => return Ok(None),
                 Some(Message::Close(_)) => return Err(Fail::new("connection closed")),
                 Some(Message::Text(text)) => return self.text_message(text.as_str()).map(Some),
-                // Pings are answered by the library.
+                // Pings are answered while read_frames reads.
                 Some(_) => {}
             }
         }
@@ -410,6 +421,25 @@ impl Client {
     }
 }
 
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+/// Read every frame of `stream` and pass it to `frames`, until the connection or the client ends.
+/// The task reads also while the tool waits for other work, for example a long telnet or HTTP
+/// read, so the library answers each ping of the driver at once: the pong goes out with the next
+/// read, which follows at once. Else the driver closes the connection after its heartbeat fails.
+async fn read_frames(mut stream: SplitStream<Ws>, frames: mpsc::UnboundedSender<Frame>) {
+    while let Some(frame) = stream.next().await {
+        let end = frame.is_err();
+        if frames.send(frame.map_err(Fail::from)).is_err() || end {
+            return;
+        }
+    }
+}
+
 /// A pong with `data`.
 fn is_pong(frame: &Message, data: &[u8]) -> bool {
     matches!(frame, Message::Pong(got) if got == data)
@@ -461,6 +491,44 @@ pub fn field_value(page: &Value, id: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_ping_is_answered_while_the_client_does_other_work() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.map_err(|e| e.to_string())?;
+            let mut ws = tokio_tungstenite::accept_async(tcp)
+                .await
+                .map_err(|e| e.to_string())?;
+            // After the first read of `Client::connect`.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            ws.send(Message::Ping(Bytes::from_static(b"hb")))
+                .await
+                .map_err(|e| e.to_string())?;
+            while let Some(frame) = ws.next().await {
+                if let Message::Pong(data) = frame.map_err(|e| e.to_string())? {
+                    return Ok((data, ws));
+                }
+            }
+            Err("closed without a pong".to_owned())
+        });
+        let client = Client::connect(port)
+            .await
+            .map_err(|e| e.msg)
+            .expect("connect");
+        // The client is not read here: only its reader task can answer the ping.
+        let (pong, ws) = timeout(Duration::from_secs(2), server)
+            .await
+            .expect("a pong in 2 s")
+            .expect("server task")
+            .expect("pong");
+        assert_eq!(pong.as_ref(), b"hb");
+        drop(client);
+        drop(ws);
+    }
 
     #[test]
     fn only_a_pong_with_the_same_data_matches() {

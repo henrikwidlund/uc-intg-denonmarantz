@@ -48,6 +48,13 @@ cargo run --release --manifest-path tools/remote-sim/Cargo.toml -- <receiver add
 - It opens a second connection to the receiver and checks that every select and sensor shows what the receiver
   has, after each change. The source select and sensor are not compared when two sources of the receiver have
   the same name (a source without a name counts with its display name).
+- A read on the second connection waits for the answers, at most 15 s. Queries of sound settings that the
+  current sound mode does not use are asked, but not waited for. A query that the receiver does not answer while
+  it answers others counts as not answered after a short quiet time. While the receiver answers none of the
+  queries, they are asked again; the note "no answer within 15 s" names the queries that still have no answer
+  at 15 s. While the main zone is not on, the first read does not wait.
+- The tool reads the WebSocket of the driver all the time, also during long telnet or HTTP work, so it answers
+  the pings of the driver and the driver does not close the connection.
 - Some checks ask you to do something. See [Questions on the terminal](#questions-on-the-terminal).
 - The checks switch the receiver on and off and change source, sound mode and some settings, and restore them,
   also when a check fails, unless you choose at a question to leave the source as it is.
@@ -77,7 +84,11 @@ cargo run --release --manifest-path tools/remote-sim/Cargo.toml -- <receiver add
 - While the simple commands are sent, the sound can stop for some seconds, for example when HDMI audio goes to
   the TV.
 - The simple command check sends the source commands after the other commands. It sends no tuner command: the
-  tuner band, frequency, mode and presets cannot be set back.
+  tuner band, frequency, mode and presets cannot be set back. A command that can change the source is sent only
+  if the command tables give it exactly one known source code and that source may be selected. Each source
+  command goes through the mute guard (see [Safety rules for the volume](#safety-rules-for-the-volume)). If a
+  source does not pass the guard, or the guard cannot start, the source commands after it are not sent and the
+  note says why.
 - The compares of `simple_commands` after its source commands and the compare at the end are watched (see the
   [volume watch](#volume-watch)): a rise is set back and the check fails; if a volume read or a lowering fails
   there, no more commands are sent.
@@ -95,14 +106,75 @@ cargo run --release --manifest-path tools/remote-sim/Cargo.toml -- <receiver add
   driver to show -40 dB or less: then it does not fail. This wait is watched too.
 - If the second connection cannot read the volume, a check that makes sound or changes the source fails. If a
   source must be set back then, it asks you to do it.
-- The `mute` check runs only if the mute state is known, the receiver is not muted, its volume is at or below
-  -40 dB and the driver shows the same volume as the receiver. An unmute comes only after the volume is at or
-  below the volume before the change and at or below -40 dB (the volume of the receiver, or of the driver
-  without the second connection).
-- At the end, `restore_power` sets the power and the mute state back to the start and, with the second
-  connection, lowers the volume to the start volume (not above -40 dB) if it is higher. It does not wait for a
-  volume answer while the main zone is known to be off or in standby. If the receiver does not answer the volume
-  query, it starts new queries for up to 30 s, and each query waits up to 10 s for its answer.
+- The `mute` check runs only if the mute guard does not hold its mute (see step 6 of the mute guard), the mute
+  state is known, the receiver is not muted, its volume is at or below -40 dB and the driver shows the same
+  volume as the receiver. An unmute comes only after the volume is at or below the volume before the change and
+  at or below -40 dB (the volume of the receiver, or of the driver without the second connection). While the
+  mute guard holds its mute, the `volume` and `power` checks skip too: a volume command or a power on can
+  unmute the receiver.
+- Mute guard: the receiver gives the input levels only for the current source, so a new source can be checked
+  only after the switch. Each source that a check selects itself (the `source` check, the source change of
+  `http_mode`, the tuner part of `media_info`, the source commands of `simple_commands`, every set back of the
+  start source, and the set back of the saved source from the restore file) goes through the guard, and only
+  the guard selects a source. The guard asks, mutes, reads the pages, selects the source from before and
+  unmutes on the second connection. The checks select the new source through the driver; the set back of saved
+  settings (`simple_commands` and the restore file) selects it on the second connection. The steps:
+  1. It asks the mute state and the source. If the receiver is not muted, it mutes it. If a query is not
+     answered, the mute state or the source is not known, the driver has no single name for the new source or
+     the source from before (for a select through the driver), or the mute fails, no source is selected. The
+     check (or the part) then skips, `http_mode` and `simple_commands` only add a note, and a set back fails.
+     After a failed mute it tries to unmute with the rule of step 4. Each value of the receiver that the guard
+     uses comes from a question that the receiver answered at that time.
+  2. It selects the source and waits until the receiver has it, by one rule for every select: for a select
+     through the driver, the driver must show the name of the source and then the second connection must
+     report it; for a select on the second connection, only the second connection counts. A try that does not
+     get there is sent again, at most 3 times in all. The driver refuses a command only with the codes 409,
+     501 and 503; any other answer counts as sent. If the driver refuses a source command of `simple_commands`
+     on the first try, nothing reached the receiver: the guard reads no levels, selects nothing back, only
+     unmutes as in step 4, and the note lists the command as refused. A refusal after an earlier try (also a
+     try that ended in an error), or a refusal of a source select of the media player, fails that try. A
+     select that was tried counts as a source that is not checked until the guard checks it (see step 6); only
+     a guard that tried no select, or got that first refusal, never holds its mute for this reason. The
+     `source` check switch time runs from the first select until the receiver has the source. If the source is
+     not known on the second connection, nothing is asked, muted or selected: the check (or the part) skips,
+     or the check fails; `simple_commands` adds a note.
+  3. It reads the source names and input levels pages again (once more after 1 s if the read fails).
+  4. If the levels pass (see `--avoid-sources` in [Options](#options)), it unmutes, but only if it muted the
+     receiver itself, and only while the receiver volume is at or below -40 dB and at or below the volume at
+     the start of the check (for the restore file: the volume before the set back).
+  5. If the levels do not pass, cannot be read, or the select failed, it selects the source from before again
+     on the second connection while the receiver is still muted, and waits by the rule of step 2 (for a select
+     through the driver, also until the driver shows the name of that source). Then it unmutes with the same
+     rule. A new source then skips the check (or the part), or fails it if the select failed; `http_mode` adds
+     the note "source not changed". A set back of the start source fails, and the check asks you to set the
+     source back. `simple_commands` sends no more source commands and adds a note, and the set back from the
+     restore file stops. If the source from before cannot be selected again, the source is not checked: the
+     guard holds its mute as in step 6, also if the receiver was muted before the guard. If the guard muted the
+     receiver itself, it is a stop as in step 6; else the check fails.
+  6. If an unmute of the guard is not allowed (the volume is above a limit or not known) or fails, or the
+     current source is not checked (see step 5 and the end of this list), the guard holds its mute for the rest
+     of the run and after it: the receiver stays muted, or, if the mute of the guard failed, it is not
+     unmuted. No part of the tool unmutes it then: not later guards, not the `mute` check (it skips) and not
+     `restore_power`. No part of the tool switches the receiver on then (a check that needs it skips: "the
+     mute guard holds its mute: the receiver is not switched on"), because a power on can unmute it. A power
+     off still works. No guard selects a source then, also if the receiver is muted: the guard gives "the mute
+     guard holds its mute: no source is selected". Unmute it by hand. The guard stops the check like a volume
+     rise that was not lowered (see the [volume watch](#volume-watch)): the check fails, selects no more
+     source, and asks you to set the source back. `simple_commands` sends no more commands and its set back
+     selects no source. The set back from the restore file stops; at the start of a run the file stays.
+
+  A receiver that was muted before the guard stays muted. Sources that you select yourself after a question
+  (`NET` for HEOS, `BT`) do not go through the guard. If the volume watch ends a wait after the guard tried a
+  select and before it checked the source, the levels of the source were not checked: the guard holds its mute
+  as in step 6, also if the receiver was muted before the guard, and the receiver stays muted until you unmute
+  it by hand. A hard stop (Ctrl-C or a crash) while the guard holds the mute leaves the receiver muted, and the
+  next run takes muted as its start state.
+- At the end, `restore_power` sets the power and the mute state back to the start (but while the mute guard
+  holds its mute, see step 6 of the mute guard, it does not unmute and does not switch the receiver on: it
+  skips and says why) and, with the second connection, lowers the volume to the start volume (not above -40 dB)
+  if it is higher. It does not wait for a volume answer while the main zone is known to be off or in standby. If
+  the receiver does not answer the volume query, it starts new queries for up to 30 s, and each query waits up
+  to 10 s for its answer.
 
 ## Volume watch
 
@@ -182,7 +254,11 @@ When nothing is set back and the file stays:
   while the main zone is off.
 
 The source is set back only if the main zone is on, exactly one source was saved, and both the saved source and
-the current source may be selected (see `--avoid-sources` in [Options](#options)).
+the current source may be selected (see `--avoid-sources` in [Options](#options)). At the start of a run the
+volume before the set back must be known and at or below -40 dB too; else the file stays. The saved source is
+selected with the mute guard (see [Safety rules for the volume](#safety-rules-for-the-volume)). If the guard
+does not unmute in the set back at the start of a run, it holds its mute for the whole run and after it (see
+step 6 of the mute guard).
 
 When the set back stops:
 
@@ -191,7 +267,7 @@ When the set back stops:
   sent and the file stays.
 - If the receiver does not take the saved source or the saved speaker preset, nothing more is set back and the
   file stays: the other settings could change the settings of another source or preset. This is also true if the
-  receiver loses the saved source during the set back.
+  receiver loses the saved source during the set back, and if the saved source does not pass the mute guard.
 - The note says why the set back stopped.
 - If the source changed and the set back of `simple_commands` stopped early, it asks you to set the source back.
   `settings_restore` then sets only the sleep timer back and removes the file: it changes no other setting.
@@ -209,10 +285,11 @@ too: that line can change it.
 A sound mode that the receiver does not take is only a note and does not keep the file: the input signal can limit
 the sound modes.
 
-A read waits up to 15 s for the answers. While the receiver answers none of the queries, they are asked again.
-The queries that still have no answer then are printed on the terminal, and the note of the settings that were not
-set back names them: the receiver may have taken such a setting but not reported it. For the read before the
-simple commands, the note of the commands left out because their value was not saved names them.
+A read waits for the answers, at most 15 s. A query that the receiver does not answer while it answers others
+counts as not answered after a short quiet time. While the receiver answers none of the queries, they are asked
+again. The queries that still have no answer at 15 s are printed on the terminal, and the note of the settings
+that were not set back names them: the receiver may have taken such a setting but not reported it. For the read
+before the simple commands, the note of the commands left out because their value was not saved names them.
 
 Volume during the set back:
 
@@ -234,7 +311,8 @@ Volume during the set back:
   value.
 - `signal` (after `values`) asks you to play an HDR10 or Dolby Vision source, then an SDR source. Each question
   lists the sources in `--avoid-sources`: do not use them. With `--avoid-sources`, the check is skipped if the
-  source names page cannot be read, or if the input levels are above 0 dB or not known.
+  source names page cannot be read, or if the input levels of the current source do not pass (see
+  `--avoid-sources` in [Options](#options)).
   - Signal: it waits up to 20 s until the second connection has the signal, else it asks again. HDR means
     BT.2020 or an HDR format on the input or the output. SDR means a known color space without BT.2020 and
     without an HDR format. Then it compares the color space, HDR and pixel depth sensors with the second
@@ -261,8 +339,8 @@ Volume during the set back:
   - If HEOS plays nothing on the main zone, it asks you to start HEOS Music. The question is not asked, and the
     check is skipped, if one of these is true: no terminal, no `--avoid-sources`, no second connection, no
     volume is known, the higher of the receiver and the driver volume is above -40 dB, the source names page
-    cannot be read, the input levels are above 0 dB or not known, the start source cannot be set back, or the
-    second connection does not know the start source after one `SI?` query.
+    cannot be read, the input levels of the current source do not pass, the start source cannot be set back,
+    or the second connection does not know the start source after one `SI?` query.
   - If the receiver was off, the check switched it on and then skips before the question or because you do not
     say that HEOS plays, the receiver is put back to standby.
   - You select the HEOS source (`NET`), so `--avoid-sources` does not apply to it.
@@ -284,6 +362,9 @@ Volume during the set back:
   if both parts are skipped. The start source is read once, before the parts. The parts:
   - Tuner: it selects the `TUNER` source (not HD Radio) and checks the title (the title from the receiver, else
     the frequency text) and the artist (the artist from the receiver, else the band).
+    - The tuner and the set back of the start source are selected with the mute guard (see
+      [Safety rules for the volume](#safety-rules-for-the-volume)). If the tuner does not pass the guard, the
+      guard selects the start source again and the part is skipped.
     - While the tuner plays and while the source is set back, the volume is watched (see the
       [volume watch](#volume-watch)). Then it sets a receiver volume above the volume at the start back (the
       part then fails, also if the volume is not known), and sets the start source back. If that fails, it asks
@@ -300,9 +381,10 @@ Volume during the set back:
       fails there, the Bluetooth part is skipped.
   - Bluetooth: it asks you to play music from a phone over Bluetooth, then shows the media info and asks if it
     is right.
-    - The part runs only with a terminal, input levels at or below 0 dB and a volume of the receiver and the
-      driver at or below -40 dB. It is skipped if the start source is not back after the tuner part, or if a
-      volume read or a lowering failed in the tuner part. A rise that was set back does not skip it by itself.
+    - The part runs only with a terminal, input levels of the current source that pass and a volume of the
+      receiver and the driver at or below -40 dB. It is skipped if the start source is not back after the tuner
+      part, or if a volume read or a lowering failed in the tuner part. A rise that was set back does not skip it
+      by itself.
     - You select the `BT` source, so `--avoid-sources` does not apply to it.
     - If the receiver volume is above the volume at the start after the source names page is read, it is set
       back and the part fails before the play prompt. If the volume is above -40 dB when Bluetooth starts, it is
@@ -351,6 +433,9 @@ Volume during the set back:
   - The checks that work in standby run first (`--avoid-sources`, the second connection, two sources in the
     driver list), so the receiver is not switched on only to skip. It is skipped if the volume is above -40 dB
     or not known.
+  - The new source and the set back are selected with the mute guard (see
+    [Safety rules for the volume](#safety-rules-for-the-volume)). If the new source does not pass the guard, the
+    guard selects the start source again and the check is skipped.
   - While the new source plays and while the start source is set back, the volume is watched (see the
     [volume watch](#volume-watch)).
   - If a volume read or a lowering fails, or the set back fails, the check asks you to set the source back. If a
@@ -367,7 +452,9 @@ Volume during the set back:
     telnet).
   - Source: it selects another source (see `--avoid-sources`), but not if the volume is above -40 dB or not
     known. The source change and its set back are watched like in `source` (see the
-    [volume watch](#volume-watch)).
+    [volume watch](#volume-watch)) and go through the mute guard (see
+    [Safety rules for the volume](#safety-rules-for-the-volume)). If the new source does not pass the guard,
+    the guard selects the start source again and the note says that the source was not changed.
   - It sets the signal check time, the source, the dimmer and the sound mode back.
   - If the set back of the source in HTTP mode fails, or a volume read or a lowering fails while the new source
     plays, it asks you at once to set the source back, before the switch back to telnet. If a volume read or a
@@ -396,6 +483,10 @@ Volume during the set back:
   - Search: without a host name, the driver must find the receiver by its MAC address or serial number within
     20 s. While the driver still connects, the dimmer is set to the option it already has: the command must wait
     for the connect and work. The part is skipped if the connect ended before the dimmer command was sent.
+- `unreachable` configures the documentation address `192.0.2.1`, where nothing answers. The receiver must
+  become unavailable, and the Dim dimmer command must fail fast, unless the driver finds the receiver again by
+  its id. Then the address is configured again and the dimmer is set back to its start option. If the start
+  option is not known, no dimmer command is sent.
 - `configure_options` (after `http_mode`) changes "Show all sources", sets it back and checks the source list
   without a restart of the driver.
 - `ws_keepalive` and `ws_close` use another WebSocket connection to the driver. `ws_keepalive` sends a ping every
@@ -418,7 +509,8 @@ This applies to `signal`, `heos`, the Bluetooth part of `media_info`, and next a
   (see `--avoid-sources` in [Options](#options)), and no volume read or lowering failed.
 - The read of the source names for this rule is watched too (see the [volume watch](#volume-watch)). If the
   volume goes above the volume at the start while or right after the read of the source names, the check does
-  not select it.
+  not select it. This read does not check the input levels: the mute guard checks the levels of the start
+  source after the switch.
 - Else it asks you to set it back and waits up to 15 s for the driver to show it, then up to 15 s more for the
   second connection. The question and this wait are watched (see the [volume watch](#volume-watch)).
 - After your answer, also after s + Enter or the end of the input, a receiver volume above the volume at the
@@ -428,8 +520,10 @@ This applies to `signal`, `heos`, the Bluetooth part of `media_info`, and next a
   power on. The check is skipped if the driver or the receiver volume is above -40 dB, or without the second
   connection.
 
-When any check selects the start source again, it waits for the driver to show it, and then for the second
-connection to have it too.
+When any check selects the start source again, it uses the mute guard (see
+[Safety rules for the volume](#safety-rules-for-the-volume)). It waits for the driver to show the source, and
+then for the second connection to have it too. If the start source does not pass the guard, the guard selects
+the source from before again, and the set back fails: the check asks you to set the source back.
 
 ## Questions on the terminal
 
@@ -457,8 +551,14 @@ connection to have it too.
   - A source without a name from the receiver, a source that is not on the source names page, a source that the
     receiver does not report as in use, and a tuner source without a tuner are not selected either.
   - Without the second connection or the source names page of the web interface, no source is selected.
-  - No source is selected either while the receiver adds a level above 0 dB to the analog or the digital inputs,
-    or when these levels are not known: another source could then be louder at the same volume.
+  - The input levels page has the levels of the current source only: one level for the whole source (for
+    example `NET`), or a level for the analog and one for the digital inputs (a source with physical inputs).
+    The levels pass when each known level is at or below 0 dB and the page has the level of the whole source
+    or both input levels. A higher level makes the source louder at the same volume.
+  - No check selects a new source while the levels of the current source (the start source, which the set back
+    selects again) do not pass. The levels of the new source are checked after the switch by the mute guard
+    (see [Safety rules for the volume](#safety-rules-for-the-volume)). A set back of the start source after a
+    question does not read the levels first: the guard checks them after the switch.
   - If the source names page or the input levels cannot be read, they are read once more after 1 s.
   - Without this option and without names in `tools/remote-sim/avoid-sources.txt`, the checks select no source:
     the `source` and `media_info` checks are skipped, `heos` does not ask you to start HEOS Music, `signal` asks
@@ -490,6 +590,10 @@ connection to have it too.
 
 ## Log
 
+- With `RUST_LOG` set, the tool also writes its own log `sim.log`, with the telnet queries and event codes of
+  the second connection, in the same folder as the driver log. `RUST_LOG` selects what is logged; the tool
+  prints the path. If `RUST_LOG` is not a valid filter, the tool prints "RUST_LOG not valid: {e}, no sim.log",
+  where `{e}` is the error, and writes no `sim.log`.
 - `RUST_LOG` is added after the default driver log filter. A level in it replaces the default level for the same
   name, for example `denon_marantz=trace,denon_marantz_heos=trace`.
 - The checks read debug lines of the driver, so do not set `uc_intg_denonmarantz` or `denon_marantz` below
