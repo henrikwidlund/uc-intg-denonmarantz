@@ -388,14 +388,20 @@ mod tests {
         assert!(has(&marantz_2013, "DYNAMIC_COMPRESSION_LOW"));
         assert!(has(&marantz_2013, "SOURCE_MENU_ON"));
         assert!(!has(&marantz_2013, "DIALOG_LEVEL_UP"));
-        // No Marantz spec of 2014 to 2016: all are offered.
-        assert!(has(&with(false, "0300"), "DIALOG_LEVEL_UP"));
+        // Marantz receivers of 2014 and 2015 follow the Denon specs of these years.
+        let marantz_2015 = with(false, "0300");
+        assert!(has(&marantz_2015, "DIALOG_LEVEL_UP"));
+        assert!(!has(&marantz_2015, "INSTA_PREVUE_ON"));
+        assert!(!has(&marantz_2015, "SURROUND_BACK_MODE_ON"));
         let denon_now = with(true, "0301");
         assert!(!has(&denon_now, "PRO_LOGIC_MODE_CINEMA"));
         assert!(!has(&denon_now, "FRONT_HEIGHT_ON"));
         assert!(!has(&denon_now, "NETWORK_NEXT"));
         assert!(has(&denon_now, "INPUT_MODE_7_1_IN"));
         assert!(has(&denon_now, "INPUT_MODE_SELECT"));
+        // The dialog level is also in the current specs of both brands.
+        assert!(has(&denon_now, "DIALOG_LEVEL_UP"));
+        assert!(has(&with(false, "0301"), "DIALOG_LEVEL_UP"));
         assert!(!has(&with(false, "0301"), "FRONT_HEIGHT_ON"));
         assert!(!has(&with(false, "0301"), "AUTO_FLAG_DETECT_ON"));
     }

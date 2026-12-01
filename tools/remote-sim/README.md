@@ -77,7 +77,7 @@ cargo run --release --manifest-path tools/remote-sim/Cargo.toml -- <receiver add
   - no query reads its value, for example the panel lock, the HDMI CEC and the repeat and random modes of
     network audio, and on current receivers the commands of older models;
   - the saved settings have no value for it: for example the receiver does not answer the query, such as the
-    Auro-Matic 3D preset outside the Auro modes, or the sleep timer counts down.
+    room size (`PSRSZ ?`) in a sound mode without it, or the sleep timer counts down.
 - Some commands change no setting and are always sent: the info, channel level and source menus, the
   status and the next and previous item or page of network audio. Page up and down are not in this list: with the
   tuner as source they can change the tuner preset, so they are left out as commands that no query reads.
@@ -199,6 +199,8 @@ What happens:
 - If a volume read or a lowering fails, the check fails, and for the rest of the check it asks no more sound
   questions, sends no sound command and selects no source: if the source changed, it asks you to set it back.
 - A rise is always in the result, also when the check stops with another error.
+- If the wait ends while the set back is in its Auro detour (see [Restore file](#restore-file)), the receiver
+  can stay in the Auro-3D sound mode until the next run sets the settings back.
 - The volume at the start is the receiver volume: a check that makes sound is skipped without the second
   connection. When HEOS already plays at the start, the check only reads the volume at the start.
 
@@ -281,6 +283,37 @@ last blocked setting. Inner settings go back first: tone control and Dynamic EQ 
 a Dirac line it waits 1 s when a setting that the filter blocks follows. A blocking setting that the receiver
 already has at the value that allows the change is not sent, unless a line of an outer blocking setting is sent
 too: that line can change it.
+
+The receiver takes the Auro settings (Auro-3D mode, Auro-Matic preset and strength) only in an Auro sound mode
+(Auro-3D or Auro 2D Surround). It still answers their queries in other modes. The library has a block rule for
+this. When the set back sends Auro lines, it first picks one way into an Auro mode:
+
+1. The saved sound mode is an Auro mode: it is sent first, unless the receiver already has it.
+2. The saved sound mode is not an Auro mode: it goes back after the Auro lines. This way is used only when the
+   volume is known and at or below -40 dB, and the library can select the saved sound mode. If the receiver
+   already reports an Auro mode, no sound mode is sent first. Else a detour selects Auro-3D first.
+3. There is no saved sound mode line (for example `MS?` had no answer at the save), and the receiver already
+   reports an Auro mode: no sound mode is sent.
+4. Else there is no way: there is no saved sound mode line and the receiver is not in an Auro mode, or the
+   volume or the saved sound mode does not allow way 2. The Auro lines are not sent and count as not set back,
+   the note gives the reason, and the file stays.
+
+For the first three ways the set back follows one rule: it waits up to 5 s until the receiver reports an Auro
+mode, waits 0.5 s, sends the Auro lines, and reads them back in the Auro mode after 1 s. Each Auro line gets one
+result from all passes of the set back: the newest read in an Auro mode that asked for the line decides if it has
+an answer. If it has no answer, or no such read was made, the last read decides. A saved sound mode is selected by
+its group, for example `DOLBY AUDIO-DSUR` with `MSDOLBY DIGITAL`: the name that the receiver reports is not a
+command.
+
+- After the Auro lines, a saved sound mode that is not an Auro mode is always sent, also after an error.
+- If the receiver does not report an Auro mode, the Auro lines are not sent. This is only a note, like a sound
+  mode that the receiver does not take, and does not keep the file. A line that an earlier pass of the same set
+  back sent in an Auro mode is not a note: it is judged as above, and if it is not taken it counts as not set
+  back.
+- If the receiver is still in an Auro mode at the end, the saved sound mode line counts as not set back, and the
+  file stays.
+- If the volume watch ends the set back during the detour, the receiver can stay in the Auro mode until the next
+  run sets the settings back.
 
 A sound mode that the receiver does not take is only a note and does not keep the file: the input signal can limit
 the sound modes.

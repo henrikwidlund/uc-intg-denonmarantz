@@ -471,9 +471,29 @@ pub(crate) mod tests {
         assert_eq!(Vec::<SensorKind>::new(), sensors(false, true, "0301"));
         assert_eq!(Vec::<SensorKind>::new(), sensors(true, false, "0300"));
         let denon_2015 = sensors(true, true, "0300");
-        assert!(denon_2015.contains(&SensorKind::DialogLevel));
+        assert!(denon_2015.contains(&SensorKind::AudysseyDsx));
         assert!(!denon_2015.contains(&SensorKind::SurroundBackMode));
-        assert_eq!(12, sensors(true, true, "none").len());
+        assert_eq!(10, sensors(true, true, "none").len());
+    }
+
+    #[test]
+    fn the_dialog_level_sensors_are_on_both_brands_from_2014() {
+        use crate::config_store::read_with_version;
+        let has = |is_denon: bool, version: &str, kind: SensorKind| {
+            let c = DeviceConfig {
+                is_denon,
+                ..cfg(true, true)
+            };
+            EntityKind::all(&read_with_version(c, version)).any(|k| k == EntityKind::Sensor(kind))
+        };
+        for kind in [SensorKind::DialogLevel, SensorKind::DialogLevelAdjust] {
+            for version in ["0300", "0301"] {
+                assert!(has(true, version, kind), "{kind:?} {version}");
+                assert!(has(false, version, kind), "{kind:?} {version}");
+            }
+            assert!(!has(true, "0210", kind), "{kind:?} 0210");
+            assert!(!has(false, "0210", kind), "{kind:?} 0210");
+        }
     }
 
     /// HTTP mode, as after a read of a receiver with this update method and these listed queries.

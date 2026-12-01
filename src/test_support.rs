@@ -58,8 +58,8 @@ const UPDATE_NAMES: [&str; 13] = [
 
 /// The answer to an `AppCommand` request: the items for the queries that the request has, in the
 /// order of the request.
-fn answer_for(request: &[u8], power_on: bool, main_source: &str) -> Vec<u8> {
-    let whole = String::from_utf8(update_answer(power_on, main_source)).expect("text");
+fn answer_for(request: &[u8], power_on: bool, main_source: &str, surround: &str) -> Vec<u8> {
+    let whole = String::from_utf8(update_answer(power_on, main_source, surround)).expect("text");
     let request = String::from_utf8_lossy(request);
     let mut asked: Vec<(usize, usize)> = UPDATE_NAMES
         .iter()
@@ -81,7 +81,7 @@ fn answer_for(request: &[u8], power_on: bool, main_source: &str) -> Vec<u8> {
 }
 
 /// The answer to the update request: the main zone is on if `power_on`.
-fn update_answer(power_on: bool, main_source: &str) -> Vec<u8> {
+fn update_answer(power_on: bool, main_source: &str, surround: &str) -> Vec<u8> {
     let power = if power_on { "ON" } else { "OFF" };
     format!(
         "<rx>\
@@ -94,7 +94,7 @@ fn update_answer(power_on: bool, main_source: &str) -> Vec<u8> {
         <cmd><zone1><volume>-36.5</volume><limit>-10</limit></zone1>\
             <zone2><volume>--</volume><limit>OFF</limit></zone2></cmd>\
         <cmd><zone1>off</zone1><zone2>ON</zone2></cmd>\
-        <cmd><surround>DOLBY  ATMOS</surround></cmd>\
+        <cmd><surround>{surround}</surround></cmd>\
         <cmd><functionrename>\
             <list><name>Media Player</name><rename>Apple TV </rename></list>\
             <list><name>CD</name><rename></rename></list></functionrename></cmd>\
@@ -212,6 +212,7 @@ impl Fake {
             command_delay_ms: AtomicU64::new(0),
             audyssey_answers: AtomicUsize::new(0),
             main_source: Mutex::new("MPLAY"),
+            surround: Mutex::new("DOLBY  ATMOS"),
         });
         let (port, listeners) = bind_loopback(0, "bind the fake receiver").await;
         let commands = Arc::new(Mutex::new(Vec::new()));
@@ -289,6 +290,12 @@ impl Fake {
         *self.pages.main_source.lock().expect("lock") = source;
     }
 
+    /// The receiver answers reads of the state with this main-zone sound mode. It is
+    /// `DOLBY  ATMOS` at the start.
+    pub fn set_surround(&self, surround: &'static str) {
+        *self.pages.surround.lock().expect("lock") = surround;
+    }
+
     /// How often the receiver was asked for its description: once for each connect that looks the
     /// receiver up.
     pub fn description_reads(&self) -> usize {
@@ -358,6 +365,8 @@ struct Pages {
     audyssey_answers: AtomicUsize,
     /// The main-zone source in the answer to a read of the state.
     main_source: Mutex<&'static str>,
+    /// The main-zone sound mode in the answer to a read of the state.
+    surround: Mutex<&'static str>,
 }
 
 async fn serve(
@@ -412,7 +421,8 @@ async fn serve(
                     tokio::time::sleep(Duration::from_millis(delay)).await;
                 }
                 let source = *pages.main_source.lock().expect("lock");
-                Some(answer_for(&body, power_on, source))
+                let surround = *pages.surround.lock().expect("lock");
+                Some(answer_for(&body, power_on, source, surround))
             }
             // Every receiver that is read with `AppCommand` is asked. A receiver with Dirac Live
             // answers the Audyssey values blank.

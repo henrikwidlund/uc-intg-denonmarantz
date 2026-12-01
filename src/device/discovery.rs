@@ -486,7 +486,7 @@ impl Missing {
 
 /// Values that the driver reads after the connect, in addition to the ones of the library. The
 /// entities need them. The picture mode is last.
-pub(crate) const EXTRA_QUERIES: [Query; 16] = [
+pub(crate) const EXTRA_QUERIES: [Query; 17] = [
     Query::Sleep,
     Query::HdmiOutput,
     Query::SpeakerPreset,
@@ -501,19 +501,19 @@ pub(crate) const EXTRA_QUERIES: [Query; 16] = [
     Query::BluetoothLevel,
     Query::SoundModeCategory,
     // The toggles of these need the current value.
+    Query::DialogLevel,
     Query::Imax,
     Query::TactileChannel,
     Query::PictureMode,
 ];
 
 /// The values of older receivers. The library tells which ones the receiver has.
-pub(crate) const OLDER_QUERIES: [Query; 11] = [
+pub(crate) const OLDER_QUERIES: [Query; 10] = [
     Query::ProLogicMode,
     Query::SurroundBackMode,
     Query::FrontHeight,
     Query::DynamicCompression,
     Query::AutoFlagDetect,
-    Query::DialogLevel,
     Query::AudysseyDsx,
     Query::StageWidth,
     Query::StageHeight,
@@ -546,7 +546,7 @@ pub async fn read_extra_values(avr: &Avr) {
     let asks: Vec<Ask<'_>> = EXTRA_QUERIES
         .into_iter()
         .chain(OLDER_QUERIES)
-        .filter(|&query| query.text(info.brand).is_some() && info.offers(query))
+        .filter(|&query| info.offers(query))
         .map(Ask::from)
         .collect();
     if let Err(e) = avr.telnet_ask(&asks).await {

@@ -489,12 +489,16 @@ impl DeviceConfig {
             return info.spec_generation();
         }
         let version = self.comm_api_version.map(|CommApiVersion(v)| v);
-        let brand = if self.is_denon {
+        SpecGeneration::of_version(version, self.setting_brand())
+    }
+
+    /// The brand of the brand setting (`is_denon`).
+    const fn setting_brand(&self) -> Brand {
+        if self.is_denon {
             Brand::Denon
         } else {
             Brand::Marantz
-        };
-        SpecGeneration::of_version(version, brand)
+        }
     }
 
     /// The receiver may have the feature: a spec of its generation has it, or no spec is known.
@@ -507,8 +511,8 @@ impl DeviceConfig {
         }
     }
 
-    /// The number of network audio favorites: 36 on Denon 2014 and 2015 receivers, `None` on
-    /// receivers with HEOS, else 56.
+    /// The number of network audio favorites: 36 on 2014 and 2015 receivers (0250 and 0300),
+    /// `None` on receivers with HEOS, else 56.
     pub fn network_favorites(&self) -> Option<u8> {
         self.generation().network_presets()
     }
@@ -527,9 +531,14 @@ impl DeviceConfig {
         self.info.as_ref().is_none_or(|info| info.offers_line(line))
     }
 
-    /// The receiver may have the value (see `Info::offers`). True before the receiver is read.
+    /// The receiver may have the value, see `Info::offers`. That includes the check that the brand
+    /// has a query for it, for example `PSMDAX ?` is Marantz only. Before the receiver is read,
+    /// only this brand check is made, with the brand setting.
     pub fn offers_query(&self, query: Query) -> bool {
-        self.info.as_ref().is_none_or(|info| info.offers(query))
+        self.info.as_ref().map_or_else(
+            || query.text(self.setting_brand()).is_some(),
+            |info| info.offers(query),
+        )
     }
 
     /// Take what a device actor found on the receiver: the address and the host name, the receiver
@@ -1123,6 +1132,28 @@ mod tests {
 
     /// A file written by the Python integration.
     const PYTHON_CONFIG: &str = r#"[{"id": "SERIAL0000001", "name": "Denon AVC-A10H", "address": "192.0.2.6", "support_sound_mode": true, "show_all_inputs": false, "use_telnet": true, "update_audyssey": false, "zone2": false, "zone3": false, "volume_step": 1.0, "timeout": 2000, "is_denon": true, "is_dirac_supported": true}]"#;
+
+    #[test]
+    fn a_config_that_is_not_read_offers_only_the_queries_of_its_brand() {
+        let marantz = device();
+        assert!(marantz.info.is_none() && !marantz.is_denon);
+        assert!(
+            !marantz.offers_query(Query::RoomSize),
+            "PSRSZ ? is Denon only"
+        );
+        assert!(
+            marantz.offers_query(Query::Mdax),
+            "PSMDAX ? is Marantz only"
+        );
+        assert!(marantz.offers_query(Query::DialogLevel));
+        let denon = DeviceConfig {
+            is_denon: true,
+            ..device()
+        };
+        assert!(denon.offers_query(Query::RoomSize));
+        assert!(!denon.offers_query(Query::Mdax));
+        assert!(denon.offers_query(Query::DialogLevel));
+    }
 
     #[test]
     fn receiver_generation_maps_to_the_library_type_and_back() {

@@ -5657,7 +5657,7 @@ pub async fn settings_restore(ctx: &mut Ctx) -> Check {
     let receiver = receiver_volume(ctx).await?;
     let start = start_volume(receiver, driver_volume(ctx).await?).map_err(Fail::skip)?;
     let avr = oracle.avr();
-    let queries = &restore::HEAD_QUERIES;
+    let queries = &restore::Queries::for_commands(avr.info(), []);
     let mut saved = restore::read(avr, &queries.whole()).await?;
     restore::ensure_source(saved.lines())?;
     if let Some(line) = saved.lines().iter().find(|l| restore::sleep_counts(l)) {
@@ -5751,7 +5751,9 @@ pub async fn settings_restore(ctx: &mut Ctx) -> Check {
                 )),
             });
         }
-        let (sound, late) = missed.take_notes();
+        let restore::Notes {
+            sound, note: late, ..
+        } = missed.take_notes();
         let missed = missed.into_lines();
         let body = if missed.is_empty() {
             Ok(())
@@ -5774,7 +5776,7 @@ pub async fn settings_restore(ctx: &mut Ctx) -> Check {
             restore::FILE.display()
         );
         let sound_note = if sound.is_empty() {
-            String::new()
+            late
         } else {
             format!(
                 ", sound mode not taken: {sound:?}{}{late}",
@@ -5966,7 +5968,11 @@ async fn set_back_result(
     mut missed: restore::Missed,
     saved: &restore::Saved<'_>,
 ) -> Check {
-    let (sound, answer_note) = missed.take_notes();
+    let restore::Notes {
+        sound,
+        unsent,
+        note: answer_note,
+    } = missed.take_notes();
     let not_sent = missed.stopped().map(str::to_owned);
     let sent = not_sent.is_none();
     let mut missed = missed.into_lines();
@@ -6001,7 +6007,9 @@ async fn set_back_result(
     match (result, missed.is_empty()) {
         (Ok(note), true) => Ok(format!(
             "{note}, {} settings set back{late_note}",
-            saved.sent_count().saturating_sub(late.len() + sound.len())
+            saved
+                .sent_count()
+                .saturating_sub(late.len() + sound.len() + unsent)
         )),
         (Ok(note), false) => Err(Fail::new(format!(
             "{note}. Settings not set back: {missed:?}{late_note}"
@@ -8101,6 +8109,7 @@ mod tests {
                 "PSLFE ?",
                 "PSBSC ?",
                 "PV?",
+                "PSDIL ?",
             ]
         );
         // An early query that no command has is not asked.
@@ -8167,7 +8176,8 @@ mod tests {
     }
 
     #[test]
-    fn a_marantz_receiver_has_no_query_of_the_denon_only_values() {
+    fn a_marantz_receiver_has_no_query_of_values_that_it_does_not_have() {
+        // The dialog level is not in the specs of 2013.
         let marantz = restore::test_info(Brand::Marantz, "0210", None);
         let queries =
             restore::Queries::for_commands(&marantz, all_candidates().map(|(_, text)| text));
@@ -8186,6 +8196,12 @@ mod tests {
         }
         // The Pro Logic mode has a query for both brands.
         assert!(queries.all().contains(&"PSMODE: ?"));
+        // The room size is Denon only. The dialog level is in the current specs of both brands.
+        let current = restore::test_info(Brand::Marantz, "0301", None);
+        let queries =
+            restore::Queries::for_commands(&current, all_candidates().map(|(_, text)| text));
+        assert!(!queries.all().contains(&"PSRSZ ?"));
+        assert!(queries.all().contains(&"PSDIL ?"));
     }
 
     #[test]
@@ -8274,11 +8290,6 @@ mod tests {
                 "AUTO_FLAG_DETECT_ON",
                 "AUTO_FLAG_DETECT_OFF",
                 "AUTO_FLAG_DETECT_TOGGLE",
-                "DIALOG_LEVEL_ADJUST_ON",
-                "DIALOG_LEVEL_ADJUST_OFF",
-                "DIALOG_LEVEL_ADJUST_TOGGLE",
-                "DIALOG_LEVEL_UP",
-                "DIALOG_LEVEL_DOWN",
                 "AUDYSSEY_DSX_OFF",
                 "AUDYSSEY_DSX_HEIGHT",
                 "AUDYSSEY_DSX_WIDE",

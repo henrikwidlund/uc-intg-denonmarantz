@@ -77,6 +77,7 @@ pub fn name_count() -> usize {
 mod tests {
     use super::*;
     use crate::entities::simple_commands::{ENTRIES, Entry};
+    use crate::errors::ServiceError;
     use crate::test_support::Fake;
 
     /// Texts that the library sends and that are not the text of the table. The library has the
@@ -141,8 +142,14 @@ mod tests {
     /// Texts of the library for a Marantz receiver that are not the text of the table.
     const LIBRARY_TEXT_MARANTZ: &[(&str, &str)] = &[("PICTURE_MODE_CUSTOM", "PVCTM")];
 
+    /// The Auro settings: the library refuses them outside the Auro sound modes.
+    fn is_auro(name: &str) -> bool {
+        name.starts_with("AURO")
+    }
+
     /// Runs the typed commands of a brand on a fake receiver and compares what they send with the
-    /// text of the table. Returns the differences.
+    /// text of the table. The Auro settings run in a Dolby sound mode first: they must be blocked
+    /// and send nothing. Then they run in the Auro-3D sound mode. Returns the differences.
     async fn differences(denon: bool) -> Vec<String> {
         let fake = if denon {
             Fake::start(true).await
@@ -151,35 +158,70 @@ mod tests {
         };
         let avr = fake.avr().await;
         let mut wrong = Vec::new();
-        let entries = typed_entries().filter(|e| {
-            if denon {
-                e.for_denon()
-            } else {
-                e.for_marantz()
-            }
-        });
-        for entry in entries {
-            if NOT_ON_FAKE.contains(&entry.name) {
-                continue;
-            }
+        let entries: Vec<&Entry> = typed_entries()
+            .filter(|e| {
+                let brand = if denon {
+                    e.for_denon()
+                } else {
+                    e.for_marantz()
+                };
+                brand && !NOT_ON_FAKE.contains(&e.name)
+            })
+            .collect();
+        let auro = entries.iter().filter(|e| is_auro(e.name)).count();
+        if auro != 9 {
+            wrong.push(format!("{auro} Auro settings, expected 9"));
+        }
+        for entry in &entries {
             let known = fake.commands().len();
-            let run = lookup(entry.name).expect("typed");
-            if let Err(e) = run(&avr).await {
-                wrong.push(format!("{}: error {e}", entry.name));
-                continue;
-            }
-            let sent: Vec<String> = fake.commands()[known..].iter().map(|p| decode(p)).collect();
-            let brand_text = if denon { &[][..] } else { LIBRARY_TEXT_MARANTZ };
-            let expected = brand_text
-                .iter()
-                .chain(LIBRARY_TEXT)
-                .find(|(name, _)| *name == entry.name)
-                .map_or_else(|| entry.text(denon), |(_, text)| text);
-            if sent.join(" + ") != expected {
-                wrong.push(format!("{}: sent {sent:?}, table {expected:?}", entry.name));
+            let result = lookup(entry.name).expect("typed")(&avr).await;
+            if is_auro(entry.name) {
+                let blocked = matches!(result, Err(Error::AuroBlockedBySoundMode))
+                    && matches!(
+                        result.map_err(ServiceError::from),
+                        Err(ServiceError::Blocked(_))
+                    );
+                if !blocked || fake.commands().len() != known {
+                    wrong.push(format!("{}: not blocked outside Auro", entry.name));
+                }
+            } else {
+                compare(&fake, entry, result, known, denon, &mut wrong);
             }
         }
+        fake.set_surround("AURO-3D");
+        avr.update().await.expect("read the fake receiver");
+        for entry in entries.iter().filter(|e| is_auro(e.name)) {
+            let known = fake.commands().len();
+            let result = lookup(entry.name).expect("typed")(&avr).await;
+            compare(&fake, entry, result, known, denon, &mut wrong);
+        }
         wrong
+    }
+
+    /// Compares what `entry` sent after the first `known` commands with the text of the table.
+    /// Adds a difference to `wrong`.
+    fn compare(
+        fake: &Fake,
+        entry: &Entry,
+        result: Result<(), Error>,
+        known: usize,
+        denon: bool,
+        wrong: &mut Vec<String>,
+    ) {
+        if let Err(e) = result {
+            wrong.push(format!("{}: error {e}", entry.name));
+            return;
+        }
+        let sent: Vec<String> = fake.commands()[known..].iter().map(|p| decode(p)).collect();
+        let brand_text = if denon { &[][..] } else { LIBRARY_TEXT_MARANTZ };
+        let expected = brand_text
+            .iter()
+            .chain(LIBRARY_TEXT)
+            .find(|(name, _)| *name == entry.name)
+            .map_or_else(|| entry.text(denon), |(_, text)| text);
+        if sent.join(" + ") != expected {
+            wrong.push(format!("{}: sent {sent:?}, table {expected:?}", entry.name));
+        }
     }
 
     #[tokio::test]

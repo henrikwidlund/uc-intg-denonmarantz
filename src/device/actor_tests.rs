@@ -255,9 +255,15 @@ async fn the_values_of_older_receivers_are_read_only_on_older_receivers() {
     let rig = rig(answers_all, QUICK).await;
     after_the_extra_values(&rig).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
-    for line in ["PSDIL ?", "PSMODE: ?", "MNPRV?"] {
+    for line in ["PSMODE: ?", "MNPRV?"] {
         assert_eq!(0, rig.telnet.count(line), "{line}");
     }
+    // The dialog level is also in the current specs of both brands.
+    assert_eq!(1, rig.telnet.count("PSDIL ?"));
+    let marantz = rig_on(Fake::start_marantz().await, |_| cfg(), answers_all, QUICK).await;
+    after_the_extra_values(&marantz).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(1, marantz.telnet.count("PSDIL ?"));
 
     let old = rig_on(older_receiver().await, |_| cfg(), answers_all, QUICK).await;
     for line in ["PSDIL ?", "PSMODE: ?", "PSDSX ?"] {

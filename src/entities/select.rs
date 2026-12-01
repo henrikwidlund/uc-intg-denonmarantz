@@ -683,6 +683,11 @@ mod tests {
         assert_eq!((1, "Favorite 1".to_owned()), all[0]);
         cfg.comm_api_version = CommApiVersion::parse("0300");
         assert_eq!(36, labels(&cfg, &state).len());
+        let other = DeviceConfig {
+            is_denon: !cfg.is_denon,
+            ..cfg.clone()
+        };
+        assert_eq!(36, labels(&other, &state).len(), "both brands");
         for line in ["NSH00Radio 1   ", "NSH02  Jazz"] {
             let message = denon_marantz::proto::telnet::Message::parse(line).expect("message");
             state.apply_message(&message);

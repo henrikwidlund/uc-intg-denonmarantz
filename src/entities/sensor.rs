@@ -155,8 +155,6 @@ pub(super) const fn is_older(kind: SensorKind) -> bool {
             | S::FrontHeight
             | S::DynamicCompression
             | S::AutoFlagDetect
-            | S::DialogLevelAdjust
-            | S::DialogLevel
             | S::AudysseyDsx
             | S::StageWidth
             | S::StageHeight

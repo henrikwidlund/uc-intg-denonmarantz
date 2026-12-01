@@ -98,8 +98,8 @@ Bluetooth or with zone 2. Please report problems as
 - A value that the receiver does not have shows `--`, for example the Audyssey settings of a receiver without a
   feature list and without Audyssey.
 - A setting that the receiver does not accept in its current state, for example the reference level without
-  Dynamic EQ or the tone control with a Dirac filter, is ignored. The driver answers OK, so the Remote shows no
-  error, and writes a line to the log that says why.
+  Dynamic EQ, the tone control with a Dirac filter, or the Auro settings outside the Auro sound modes, is
+  ignored. The driver answers OK, so the Remote shows no error, and writes a line to the log that says why.
 
 ## Compared to the Python integration
 
@@ -288,7 +288,7 @@ are offered, from the Denon and Marantz protocol specs:
 | `CommApiVers` | Receivers | Spec |
 |---|---|---|
 | 0210 Denon | 2012 and 2013, for example AVR-3313, AVR-X2000, AVR-X4000 | Denon 2011 to 2013 |
-| 0250, 0300 Denon | 2014 and 2015, for example AVR-X1100W, AVR-X2100W, AVR-X4100W | Denon 2014 and 2015 |
+| 0250, 0300 | 2014 and 2015, for example AVR-X1100W, AVR-X2100W, AVR-X4100W | Denon 2014 and 2015 |
 | 0210 Marantz | 2013, for example SR5008, NR1604 | Marantz 2013 |
 | 0301 and higher | 2016 and later, with HEOS | current specs |
 
@@ -300,11 +300,14 @@ that it does not have, so a button can do nothing on some models.
   `AUTO_FLAG_DETECT_*`, `DIALOG_LEVEL_ADJUST_*`, `DIALOG_LEVEL_UP`/`DOWN`, `AUDYSSEY_DSX_*`,
   `STAGE_WIDTH_UP`/`DOWN`, `STAGE_HEIGHT_UP`/`DOWN`, `HEIGHT_GAIN_*`, `EFFECT_SPEAKER_SELECTION_OFF`,
   `INSTA_PREVUE_*`, `SOURCE_MENU_*`, `INPUT_MODE_7_1_IN`, `LFE_7_1_IN_*`, and `NETWORK_*` (repeat, random,
-  next, previous, page) for network audio on receivers without HEOS. Toggles need telnet.
+  next, previous, page) for network audio on receivers without HEOS. Toggles need telnet. The dialog level
+  commands are also in the current specs.
 - Sensors (telnet): Pro Logic mode, surround back mode, front height, dynamic compression, auto flag detect,
-  Dialog Level Adjust and dialog level, Audyssey DSX, stage width and height, height gain, InstaPrevue. The
-  driver asks for these values after each connect.
-- Selects (telnet): network favorites on receivers without HEOS (36 on Denon 0250 and 0300, else 56), and the
+  Audyssey DSX, stage width and height, height gain, InstaPrevue. The driver asks for these values after each
+  connect.
+- Sensors (telnet): Dialog Level Adjust and dialog level. They are in the specs of 2014 and 2015 and in the
+  current ones. The driver asks for them after each connect.
+- Selects (telnet): network favorites on receivers without HEOS (36 on 0250 and 0300, else 56), and the
   tuner presets on receivers that may have a tuner.
   - They show the names that the receiver reports, or the frequency of a tuner preset without a name.
   - The driver asks for the names once per connection, the first time the receiver is on and the tuner or
@@ -318,8 +321,8 @@ Commands with a number are sent as raw text with the remote entity:
 
 | Text | What it does |
 |---|---|
-| `NSB00` to `NSB55` | Play network favorite 1 to 56, 1 to 36 on Denon 0250 and 0300 (receivers without HEOS) |
-| `NSC00` to `NSC55` | Save what plays as network favorite 1 to 56, 1 to 36 on Denon 0250 and 0300 |
+| `NSB00` to `NSB55` | Play network favorite 1 to 56, 1 to 36 on 0250 and 0300 (receivers without HEOS) |
+| `NSC00` to `NSC55` | Save what plays as network favorite 1 to 56, 1 to 36 on 0250 and 0300 |
 | `TFAN` + 6 digits | Tune the tuner (FM: `TFAN010110` = 101.10 MHz, AM: `TFAN105000` = 1050 kHz) |
 | `TPANMEM01` to `TPANMEM56` | Save the tuned station as tuner preset 1 to 56 |
 | `TFHD` + 6 digits | Tune the HD Radio tuner, in the same way (North America models) |

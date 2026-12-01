@@ -9,11 +9,13 @@ use crate::guard::{self, Switched};
 use crate::oracle::{self, ANSWER_LIMIT, Oracle};
 use crate::{Fail, Options, checks};
 use denon_marantz::proto::telnet::{
-    AnswerShape, EventZone, answer_prefix, answer_shape, answered_query, has_on_off_line,
+    AnswerShape, EventZone, Message, answer_prefix, answer_shape, answered_query, has_on_off_line,
     is_list_end, query_for_command, query_for_text,
 };
-use denon_marantz::proto::{BLOCK_RULES, BlockRule, Power, Volume};
-use denon_marantz::{Ask, Avr, Brand, Command, Info, Query, Setting, Source, TelnetEvent, Zone};
+use denon_marantz::proto::{BLOCK_RULES, BlockRule, Power, SoundModeGroup, Volume};
+use denon_marantz::{
+    Ask, Avr, Brand, Command, Info, Query, Setting, Source, State, TelnetEvent, Zone,
+};
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -28,16 +30,22 @@ pub static FILE: LazyLock<PathBuf> =
 
 /// Queries of the settings, in the order in which they are set back. The source goes first: some
 /// settings are kept for each source. The sound mode goes next: it can change the sound settings.
-/// The speaker preset goes before the Dirac filter: each preset has its own filter. The Dirac
+/// The Auro settings follow it, so that a detour to an Auro sound mode (see [`send`]) holds only
+/// them. The speaker preset goes before the Dirac filter: each preset has its own filter. The Dirac
 /// filter goes before MultEQ, and the tone control before bass and treble. [`send_order`] changes
 /// this order for the settings of the library block rules, and [`write()`] sends a source and a
 /// speaker preset that differ first. A caller that does not set the source back marks the source
 /// line with [`mark_source`].
 /// [`Queries`] puts the queries of [`EARLY`] that the commands have and the receiver offers right
-/// after the source, and adds the queries of the other commands at the end.
+/// after the source, adds the queries of the other commands at the end, and leaves out the queries
+/// that the brand of the receiver does not have (see [`of_brand`]).
 pub const HEAD: &[&str] = &[
     "SI?",
     "MS?",
+    // The receiver takes the Auro settings only in the Auro sound modes, see [`send`].
+    "PSAUROST ?",
+    "PSAUROMODE ?",
+    "PSAUROPR ?",
     "VSAUDIO ?",
     "VSMONI ?",
     "VSVPM ?",
@@ -71,9 +79,6 @@ pub const HEAD: &[&str] = &[
     "PSIMAXLPF ?",
     "PSIMAXSWM ?",
     "PSIMAXSWO ?",
-    "PSAUROST ?",
-    "PSAUROMODE ?",
-    "PSAUROPR ?",
     "PSDIC ?",
     "PSDELAY ?",
     "PSDEL ?",
@@ -94,14 +99,15 @@ pub const HEAD: &[&str] = &[
 /// in this order, so that they are set back before the sound mode.
 const EARLY: &[&str] = &["SD?", "DC?"];
 
-/// The queries that the tests and the checks with a fixed list use: only [`HEAD`].
+/// The queries that the tests and the checks with a fixed list use: only [`HEAD`]. Not filtered
+/// by brand: a read of all queries of a receiver uses [`Queries::for_commands`].
 pub static HEAD_QUERIES: Queries = Queries::head();
 
 /// The queries of the saved settings, each once: the source, the offered queries of [`EARLY`],
-/// the rest of [`HEAD`], then the other library queries of the commands that a check sends. The
-/// answer lines are sorted and set back in this order, except that [`write()`] sends a source and
-/// a speaker preset that differ first, each alone: the speaker preset goes right after the source,
-/// before the input mode and the digital codec.
+/// the rest of [`HEAD`] that the brand has (see [`of_brand`]), then the other library queries of
+/// the commands that a check sends. The answer lines are sorted and set back in this order, except
+/// that [`write()`] sends a source and a speaker preset that differ first, each alone: the speaker
+/// preset goes right after the source, before the input mode and the digital codec.
 #[derive(Debug, Clone)]
 pub struct Queries(Cow<'static, [&'static str]>);
 
@@ -127,7 +133,7 @@ impl Queries {
         let mut list = Vec::with_capacity(HEAD.len() + found.len());
         list.push(*source);
         list.extend(EARLY.iter().filter(|query| found.contains(query)));
-        list.extend_from_slice(rest);
+        list.extend(rest.iter().filter(|query| of_brand(query, info.brand)));
         list.extend(found.into_iter().filter(|query| !EARLY.contains(query)));
         Self(Cow::Owned(list))
     }
@@ -274,6 +280,12 @@ fn query_text(line: &str, info: &Info) -> Option<&'static str> {
     query
         .text(info.brand)
         .filter(|text| line.starts_with(answer_prefix(text)))
+}
+
+/// The brand has a query for `text`, a text of [`HEAD`] (see [`Query::text`]). For example
+/// `PSRSZ ?` (room size) is Denon only. True for a text that is not a library query.
+fn of_brand(text: &str, brand: Brand) -> bool {
+    query_for_text(text).is_none_or(|query| query.text(brand).is_some())
 }
 
 /// The query may be in [`Queries`]: it asks for a value of the main zone or of the whole receiver,
@@ -504,10 +516,10 @@ impl<'a> Answered<'a> {
     /// Returns true if [`write()`] can set back the value of the command `text`: a query of the
     /// list reads it, and the saved settings have a line of the same kind (see
     /// [`Queries::answer_kind`]). The saved settings can miss a value: a receiver does not answer
-    /// a query that its model or its mode does not have, for example `PSAUROPR ?` outside the
-    /// Auro modes, a query with an on or off line (see [`has_on_off_line`]) can come without its
-    /// value line, and a sleep timer that counts down is not saved. Source commands are always
-    /// allowed: the caller has its own source rule.
+    /// a query that its model or its mode does not have, for example `PSRSZ ?` (room size) in a
+    /// sound mode without it, a query with an on or off line (see [`has_on_off_line`]) can come
+    /// without its value line, and a sleep timer that counts down is not saved. Source commands
+    /// are always allowed: the caller has its own source rule.
     pub fn can_set_back(&self, text: &str) -> bool {
         match self.queries.answer_kind(text) {
             None => false,
@@ -534,6 +546,9 @@ impl<'a> Answered<'a> {
 /// lines without the marked ones are returned as [`Missed::NotSent`], with the reason. Else returns
 /// as [`Missed::Lines`] the lines that the receiver did not take: they have a different value when
 /// read again. Lines that do not pass [`Queries::sendable`] are never sent, returned or compared.
+/// The Auro lines are sent in an Auro sound mode (see [`send`] and [`AuroRoute::pick`]) and judged
+/// by the read in that mode (see [`AuroJudge::outcome`]). A retry sends the missed Auro lines (see
+/// [`AuroJudge::missed`]) again in the same way. See [`AuroEnd`] for what the Auro passes left.
 pub async fn write(avr: &Avr, saved: &Saved<'_>, source: SourceSend) -> Result<Missed, Fail> {
     let queries = saved.queries;
     let lines = saved.lines.as_slice();
@@ -586,7 +601,15 @@ pub async fn write(avr: &Avr, saved: &Saved<'_>, source: SourceSend) -> Result<M
                     .and_then(Source::from_name)
                     .ok_or_else(|| Fail::new(format!("{line} has no known source code")))?;
                 let switched = guard::select_telnet(avr, volume, &target, async || {
-                    send(avr, &allow, std::slice::from_ref(line)).await?;
+                    send(
+                        avr,
+                        &allow,
+                        queries,
+                        lines,
+                        std::slice::from_ref(line),
+                        &now,
+                    )
+                    .await?;
                     Ok(guard::Sent::Sent(()))
                 })
                 .await?;
@@ -608,7 +631,15 @@ pub async fn write(avr: &Avr, saved: &Saved<'_>, source: SourceSend) -> Result<M
                     }
                 }
             } else {
-                send(avr, &allow, std::slice::from_ref(line)).await?;
+                send(
+                    avr,
+                    &allow,
+                    queries,
+                    lines,
+                    std::slice::from_ref(line),
+                    &now,
+                )
+                .await?;
             }
             tokio::time::sleep(SLOW_WAIT).await;
             now = read(avr, &ask).await?.lines;
@@ -632,6 +663,7 @@ pub async fn write(avr: &Avr, saved: &Saved<'_>, source: SourceSend) -> Result<M
         return Ok(Missed::Lines {
             lines: changed,
             late: Vec::new(),
+            auro: AuroEnd::default(),
         });
     }
     // A source line is sent only alone, after the power check above: here the receiver lost the
@@ -639,18 +671,20 @@ pub async fn write(avr: &Avr, saved: &Saved<'_>, source: SourceSend) -> Result<M
     if changed.iter().any(|l| l.starts_with(SOURCE)) {
         return Ok(Missed::NotSent(lines.to_vec(), SOURCE_LOST));
     }
-    send(avr, &allow, &changed).await?;
+    let mut auro = AuroJudge::default();
+    auro.add(send(avr, &allow, queries, lines, &changed, &now).await?);
     // The lines can hold a line of [`changes_sound`], and the receiver is busy after many lines.
     tokio::time::sleep(SLOW_WAIT).await;
     let now = read(avr, &ask).await?;
     if not_start_source(marked, start, &now.lines) {
         return Ok(Missed::NotSent(lines.to_vec(), NOT_START_SOURCE));
     }
-    let missed = differing(lines, &now.lines);
+    let missed = auro.missed(queries, lines, &now.lines);
     if missed.is_empty() {
         return Ok(Missed::Lines {
             lines: missed,
             late: Vec::new(),
+            auro: auro.end(queries, &allow, lines, &now.lines),
         });
     }
     // A busy receiver can answer too late, or ignore a line while it applies the source, the sound
@@ -663,7 +697,7 @@ pub async fn write(avr: &Avr, saved: &Saved<'_>, source: SourceSend) -> Result<M
         return Ok(Missed::NotSent(lines.to_vec(), SOURCE_LOST));
     }
     let missed = with_detour(queries, lines, &allow, missed);
-    send(avr, &allow, &missed).await?;
+    auro.add(send(avr, &allow, queries, lines, &missed, &now.lines).await?);
     // The receiver is slow to take the settings after a Dirac filter change.
     let slow = missed
         .iter()
@@ -679,16 +713,12 @@ pub async fn write(avr: &Avr, saved: &Saved<'_>, source: SourceSend) -> Result<M
     if not_start_source(marked, start, &now.lines) {
         return Ok(Missed::NotSent(lines.to_vec(), NOT_START_SOURCE));
     }
-    Ok(source_lost(
-        lines,
-        lines
-            .iter()
-            .filter(|line| queries.query_of(line).is_some_and(|q| again.contains(q)))
-            .filter(|line| !taken(&now.lines, line))
-            .cloned()
-            .collect(),
-        now.late,
-    ))
+    let asked = lines
+        .iter()
+        .filter(|line| queries.query_of(line).is_some_and(|q| again.contains(q)));
+    let missed = auro.missed(queries, asked, &now.lines);
+    let end = auro.end(queries, &allow, lines, &now.lines);
+    Ok(source_lost(lines, missed, now.late, end))
 }
 
 /// Another source than the start source `start` of the marked lines is selected in the read `now`,
@@ -731,18 +761,177 @@ fn retry_queries<'q>(ask: &Part<'q>, missed: &[String], source: bool) -> Part<'q
 }
 
 /// The lines `missed` of the last read of [`write()`] as [`Missed::Lines`], with the queries
-/// `late` of that read. If they hold a source line, the receiver lost the source in the retry:
-/// all `lines` are [`Missed::NotSent`] with [`SOURCE_LOST`], as in the earlier steps of
-/// [`write()`].
-fn source_lost(lines: &[String], missed: Vec<String>, late: Vec<&'static str>) -> Missed {
+/// `late` of that read and the end `auro` of the Auro detours. If they hold a source line, the
+/// receiver lost the source in the retry: all `lines` are [`Missed::NotSent`] with
+/// [`SOURCE_LOST`], as in the earlier steps of [`write()`].
+fn source_lost(
+    lines: &[String],
+    missed: Vec<String>,
+    late: Vec<&'static str>,
+    auro: AuroEnd,
+) -> Missed {
     if missed.iter().any(|l| l.starts_with(SOURCE)) {
         Missed::NotSent(lines.to_vec(), SOURCE_LOST)
     } else {
         Missed::Lines {
             lines: missed,
             late,
+            auro,
         }
     }
+}
+
+/// The outcome of a saved line in [`write()`], see [`AuroJudge::outcome`].
+#[derive(Debug, PartialEq)]
+enum Outcome<'a> {
+    /// The receiver has the line.
+    Taken,
+    /// The receiver does not have the line. The file stays. With the reason of the newest pass
+    /// that did not send the line, see [`AuroPass::Refused`] and [`RETRY_NOT_REPORTED`].
+    Missed(Option<&'a str>),
+    /// The line was not sent: the receiver did not report an Auro sound mode. Only a note: the
+    /// file does not keep it.
+    Note,
+}
+
+/// The passes of [`send`] in one [`write()`] (the first pass and the retry), see [`AuroPass`].
+/// [`AuroJudge::outcome`] decides each saved line from them and the last read.
+#[derive(Debug, Default)]
+struct AuroJudge {
+    passes: Vec<AuroPass>,
+}
+
+impl AuroJudge {
+    /// Add the pass of one [`send`].
+    fn add(&mut self, pass: AuroPass) {
+        if pass != AuroPass::Plain {
+            self.passes.push(pass);
+        }
+    }
+
+    /// The outcome of the saved line `line`, with the last read `now`. The only place that judges
+    /// a line. The passes are looked at from the newest to the oldest:
+    ///
+    /// - A read in an Auro mode with an answer of the query of `line` decides: taken if the answer
+    ///   is `line`. The receiver also answers the Auro queries outside the Auro modes, but there a
+    ///   change does not apply. This holds also when a newer pass did not send the line; then the
+    ///   reason of that pass is kept ([`RETRY_NOT_REPORTED`] for [`AuroPass::NotReported`]).
+    /// - Else `line` is [`Outcome::Taken`] if `now` has it. A read in an Auro mode that asked the
+    ///   query but got no answer does not decide: its older answers are out of date.
+    /// - Else the newest pass that did not send `line` decides: [`AuroPass::NotReported`] gives
+    ///   [`Outcome::Note`], but [`Outcome::Missed`] with [`RETRY_NOT_REPORTED`] if an older read in
+    ///   an Auro mode asked the query (the line was sent there); [`AuroPass::Refused`] gives
+    ///   [`Outcome::Missed`] with its reason.
+    /// - Else `line` is [`Outcome::Missed`].
+    fn outcome<'a>(&'a self, queries: &Queries, line: &str, now: &[String]) -> Outcome<'a> {
+        let query = queries.query_of(line);
+        let mut not_sent: Option<&AuroPass> = None;
+        // A read in an Auro mode asked the query of `line` but got no answer.
+        let mut sent_in_auro = false;
+        for pass in self.passes.iter().rev() {
+            match pass {
+                AuroPass::Read { asked, lines } if query.is_some_and(|q| asked.contains(&q)) => {
+                    let Some(answer) = lines.iter().find(|l| queries.query_of(l) == query) else {
+                        // Asked but not answered: the older answers are out of date.
+                        sent_in_auro = true;
+                        break;
+                    };
+                    if answer == line {
+                        return Outcome::Taken;
+                    }
+                    return Outcome::Missed(match not_sent {
+                        Some(AuroPass::Refused { why, .. }) => Some(why.as_str()),
+                        Some(AuroPass::NotReported(_)) => Some(RETRY_NOT_REPORTED),
+                        _ => None,
+                    });
+                }
+                AuroPass::NotReported(lines) | AuroPass::Refused { lines, .. }
+                    if lines.iter().any(|l| l == line) =>
+                {
+                    not_sent.get_or_insert(pass);
+                }
+                _ => {}
+            }
+        }
+        if taken(now, line) {
+            return Outcome::Taken;
+        }
+        match not_sent {
+            Some(AuroPass::NotReported(_)) if sent_in_auro => {
+                Outcome::Missed(Some(RETRY_NOT_REPORTED))
+            }
+            Some(AuroPass::NotReported(_)) => Outcome::Note,
+            Some(AuroPass::Refused { why, .. }) => Outcome::Missed(Some(why.as_str())),
+            _ => Outcome::Missed(None),
+        }
+    }
+
+    /// The lines of `lines` with [`Outcome::Missed`], see [`AuroJudge::outcome`].
+    fn missed<'l>(
+        &self,
+        queries: &Queries,
+        lines: impl IntoIterator<Item = &'l String>,
+        now: &[String],
+    ) -> Vec<String> {
+        lines
+            .into_iter()
+            .filter(|line| matches!(self.outcome(queries, line, now), Outcome::Missed(_)))
+            .cloned()
+            .collect()
+    }
+
+    /// The [`AuroEnd`] of the write of `lines`, with the last read `now`: the lines with
+    /// [`Outcome::Note`], the reasons of the lines with [`Outcome::Missed`], and
+    /// [`left_in_auro`].
+    fn end(
+        &self,
+        queries: &Queries,
+        allow: &AllowLines,
+        lines: &[String],
+        now: &[String],
+    ) -> AuroEnd {
+        let mut end = AuroEnd {
+            stayed: left_in_auro(allow, lines, now),
+            ..AuroEnd::default()
+        };
+        for line in lines {
+            match self.outcome(queries, line, now) {
+                Outcome::Note => end.not_sent.push(line.clone()),
+                Outcome::Missed(Some(why)) if !end.refused.iter().any(|r| r == why) => {
+                    end.refused.push(why.to_owned());
+                }
+                _ => {}
+            }
+        }
+        end
+    }
+}
+
+/// The read `now` shows a sound mode that the sound mode rule of `allow` allows (an Auro mode),
+/// but the saved sound mode line of `lines` is not such a mode.
+fn left_in_auro(allow: &AllowLines, lines: &[String], now: &[String]) -> bool {
+    let Some((rule, _)) = sound_mode_rule(allow) else {
+        return false;
+    };
+    let mode = |list: &'_ [String]| {
+        list.iter()
+            .find(|line| sets(Query::SoundMode, line))
+            .map(|line| allows(rule, line))
+    };
+    mode(lines) == Some(false) && mode(now) == Some(true)
+}
+
+/// What the Auro passes of [`write()`] left, see [`AuroJudge::end`].
+#[derive(Debug, Default, PartialEq)]
+pub struct AuroEnd {
+    /// The lines with [`Outcome::Note`]: the receiver did not report an Auro sound mode. They are
+    /// a note, like a sound mode that the receiver did not take.
+    not_sent: Vec<String>,
+    /// The reasons of the lines with [`Outcome::Missed`] that were not sent, each once.
+    refused: Vec<String>,
+    /// The receiver is in an Auro sound mode at the end, but the saved sound mode is not one. The
+    /// saved sound mode line is then a missed line, not a note.
+    stayed: bool,
 }
 
 fn differing(lines: &[String], now: &[String]) -> Vec<String> {
@@ -833,9 +1022,10 @@ fn allow_lines(brand: Brand) -> Result<AllowLines, Fail> {
 
 /// Adds the saved lines of the settings `by` of all rules of `allow` (see [`allow_lines`]) that
 /// block a line of `list`, directly or through nested rules (see [`blocked_by`]): [`send_order`]
-/// needs them. An added line that is the allow line of its rule is left out again: the receiver
-/// has it, and it already allows the blocked lines. It stays if `list` has a line of an outer rule
-/// that blocks it (see [`detoured`]): that line can change it.
+/// needs them. An added line that allows the blocked lines (see [`allows`]) is left out again: the
+/// receiver has it. It stays if `list` has a line of an outer rule that blocks it (see
+/// [`detoured`]): that line can change it. When a line is added, the result is sorted by
+/// [`Queries::position`].
 fn with_detour(
     queries: &Queries,
     lines: &[String],
@@ -843,14 +1033,14 @@ fn with_detour(
     mut list: Vec<String>,
 ) -> Vec<String> {
     let mut added = false;
-    // For each rule: an allow line was added.
+    // For each rule: the added line allows the blocked lines.
     let mut added_allow = [false; RULES];
-    for ((rule, allow_line), added_allow) in allow.iter().zip(&mut added_allow) {
+    for ((rule, _), added_allow) in allow.iter().zip(&mut added_allow) {
         if list.iter().any(|line| blocked_by(rule, line))
             && let Some(line) = lines.iter().find(|line| sets(rule.by, line))
             && !list.contains(line)
         {
-            *added_allow = line == allow_line;
+            *added_allow = allows(rule, line);
             list.push(line.clone());
             added = true;
         }
@@ -859,9 +1049,9 @@ fn with_detour(
         return list;
     }
     // Outer rules first: an inner line at its allow value stays only if an outer line stays.
-    for ((rule, allow_line), _) in allow.iter().zip(added_allow).rev().filter(|(_, a)| *a) {
+    for ((rule, _), _) in allow.iter().zip(added_allow).rev().filter(|(_, a)| *a) {
         if !detoured(rule, allow, &list)
-            && let Some(i) = list.iter().position(|line| line == allow_line)
+            && let Some(i) = list.iter().position(|line| sets(rule.by, line))
         {
             list.swap_remove(i);
         }
@@ -879,16 +1069,393 @@ fn detoured(rule: &BlockRule, allow: &AllowLines, list: &[String]) -> bool {
         .any(|(outer, _)| blocks(outer.by, rule.by) && list.iter().any(|line| sets(outer.by, line)))
 }
 
-/// Send `lines` in the order of [`send_order`]. Waits [`SLOW_WAIT`] after a line of
-/// [`changes_sound`] when more lines follow, and 1 s after a Dirac line when a line follows that
-/// the Dirac filter blocks, directly or through nested rules (see [`blocks`]).
-async fn send(avr: &Avr, allow: &AllowLines, lines: &[String]) -> Result<(), Fail> {
+/// The receiver as [`send`] uses it. [`Avr`] is the real receiver; the tests use a fake.
+trait Link {
+    /// Send `command` to the main zone on the telnet connection.
+    async fn send(&self, command: Command<'_>) -> Result<(), Fail>;
+    /// Wait for `time`.
+    async fn pause(&self, time: Duration);
+    /// The volume of the main zone, asked now, on the scale of the Remote (dB plus 80).
+    async fn volume(&self) -> Result<f64, Fail>;
+    /// Wait at most `limit` until the state shows a value of the setting `by` of `rule` that lets
+    /// the blocked settings change, see [`BlockRule::blocks_now`].
+    async fn reports_allowed(&self, rule: &BlockRule, limit: Duration) -> bool;
+    /// The answer lines to the queries of `part`, see [`read`].
+    async fn read_lines(&self, part: &Part<'_>) -> Result<Vec<String>, Fail>;
+}
+
+impl Link for Avr {
+    async fn send(&self, command: Command<'_>) -> Result<(), Fail> {
+        self.telnet_send(Zone::Main, command).await?;
+        Ok(())
+    }
+
+    async fn pause(&self, time: Duration) {
+        tokio::time::sleep(time).await;
+    }
+
+    async fn volume(&self) -> Result<f64, Fail> {
+        oracle::fresh_volume(self).await
+    }
+
+    async fn reports_allowed(&self, rule: &BlockRule, limit: Duration) -> bool {
+        let mut state = self.state();
+        tokio::time::timeout(
+            limit,
+            state.wait_for(|state| rule.blocks_now(state) == Some(false)),
+        )
+        .await
+        .is_ok_and(|reported| reported.is_ok())
+    }
+
+    async fn read_lines(&self, part: &Part<'_>) -> Result<Vec<String>, Fail> {
+        Ok(read(self, part).await?.lines)
+    }
+}
+
+/// The longest wait in [`send`] until the receiver reports an Auro sound mode.
+const AURO_WAIT: Duration = Duration::from_secs(5);
+
+/// What one [`send`] did with the lines that the sound mode rule blocks (the Auro lines), see
+/// [`AuroJudge`].
+#[derive(Debug, PartialEq)]
+enum AuroPass {
+    /// The list has no Auro line.
+    Plain,
+    /// The Auro lines `lines` were not sent, for the reason `why`: see [`detour_refused`] and
+    /// [`NO_SAVED_MODE`].
+    Refused { why: String, lines: Vec<String> },
+    /// The receiver did not report an Auro sound mode within [`AURO_WAIT`]. These Auro lines were
+    /// not sent.
+    NotReported(Vec<String>),
+    /// The Auro lines were sent in an Auro sound mode, and the queries `asked` were read there.
+    /// `lines` are the answers: a query can have none.
+    Read {
+        asked: Vec<&'static str>,
+        lines: Vec<String>,
+    },
+}
+
+/// Why [`send`] does not send Auro lines when the saved lines have no sound mode line and the
+/// receiver does not report an Auro mode: it could not leave the Auro mode again. See
+/// [`AuroRoute::pick`].
+const NO_SAVED_MODE: &str = "there is no saved sound mode";
+
+/// Why an Auro line that a read in an Auro mode showed as not taken was not sent again: the
+/// receiver did not report an Auro sound mode in the retry.
+const RETRY_NOT_REPORTED: &str = "the receiver did not report an Auro sound mode in the retry";
+
+/// How [`send`] reaches an Auro sound mode for the lines that the sound mode rule blocks (the
+/// Auro lines), see [`AuroRoute::pick`].
+#[derive(Debug, PartialEq)]
+enum AuroWay<'a> {
+    /// The saved sound mode line is an Auro mode: it is sent first.
+    SavedMode(&'a str),
+    /// The receiver reports an Auro mode now, or the saved sound mode is an Auro mode that the
+    /// receiver has: no sound mode line is sent first.
+    AlreadyIn,
+    /// The allow line (Auro-3D) is sent first. The saved sound mode goes back after the Auro
+    /// lines.
+    Detour(&'a str),
+    /// No way: the Auro lines are not sent, for this reason ([`detour_refused`] or
+    /// [`NO_SAVED_MODE`]).
+    Impossible(String),
+}
+
+/// The lines of one [`send`] with Auro lines, in their order: `pre`, then the Auro lines, then
+/// the rest. The way into the Auro mode and the saved sound mode line `back` are not in it.
+struct AuroRoute<'a> {
+    list: Vec<&'a str>,
+    /// The number of lines before the Auro lines.
+    pre: usize,
+    /// The number of Auro lines.
+    auro: usize,
+    /// The saved sound mode line if it is not an Auro mode: it is sent after the Auro lines.
+    back: Option<&'a str>,
+}
+
+impl<'a> AuroRoute<'a> {
+    /// The route of `order` (see [`send_order`]) for `rule`, and the way into the Auro mode:
+    ///
+    /// 1. [`AuroWay::SavedMode`] if the saved sound mode line of `order` is an Auro mode.
+    /// 2. With a saved sound mode line that is not an Auro mode ([`with_detour`] always adds it):
+    ///    [`AuroWay::Impossible`] for the reason of [`detour_refused`] (volume, or a sound mode
+    ///    that the library cannot select). Else [`AuroWay::AlreadyIn`] if the receiver reports an
+    ///    Auro mode now, else [`AuroWay::Detour`]. The saved sound mode goes back after both.
+    /// 3. [`AuroWay::AlreadyIn`] if `saved` has a sound mode line: it is an Auro mode that the
+    ///    receiver has, so [`with_detour`] left it out.
+    /// 4. [`AuroWay::AlreadyIn`] if the receiver reports an Auro mode now: without a saved sound
+    ///    mode line, nothing changes the sound mode.
+    /// 5. Else [`AuroWay::Impossible`] with [`NO_SAVED_MODE`].
+    ///
+    /// `None` if `order` has no Auro line.
+    async fn pick(
+        link: &impl Link,
+        rule: &BlockRule,
+        allow_line: &'a str,
+        order: &[&'a str],
+        saved: &[String],
+    ) -> Option<(Self, AuroWay<'a>)> {
+        let first = order.iter().position(|line| blocked_by(rule, line))?;
+        // The places of the allow line of a detour of [`send_order`] and of the saved sound mode
+        // line.
+        let (detour, mode) = match sound_detour(order, allow_line) {
+            Some((start, back)) => (Some(start), Some(back)),
+            None => (
+                None,
+                order.iter().position(|line| sets(Query::SoundMode, line)),
+            ),
+        };
+        let saved_auro = mode.filter(|&i| allows(rule, order[i])).map(|i| order[i]);
+        let back = mode.filter(|_| saved_auro.is_none()).map(|i| order[i]);
+        let keep = |i: &usize| Some(*i) != detour && Some(*i) != mode;
+        let mut list: Vec<&str> = (0..first).filter(keep).map(|i| order[i]).collect();
+        let pre = list.len();
+        list.extend(order.iter().filter(|line| blocked_by(rule, line)));
+        let auro = list.len() - pre;
+        list.extend(
+            (first..order.len())
+                .filter(|i| keep(i) && !blocked_by(rule, order[*i]))
+                .map(|i| order[i]),
+        );
+        let way = if let Some(line) = saved_auro {
+            AuroWay::SavedMode(line)
+        } else if let Some(back) = back {
+            if let Some(why) = detour_refused(link, back).await {
+                AuroWay::Impossible(why)
+            } else if link.reports_allowed(rule, Duration::ZERO).await {
+                AuroWay::AlreadyIn
+            } else {
+                AuroWay::Detour(allow_line)
+            }
+        } else if saved.iter().any(|line| sets(Query::SoundMode, line))
+            || link.reports_allowed(rule, Duration::ZERO).await
+        {
+            AuroWay::AlreadyIn
+        } else {
+            AuroWay::Impossible(NO_SAVED_MODE.to_owned())
+        };
+        Some((
+            Self {
+                list,
+                pre,
+                auro,
+                back,
+            },
+            way,
+        ))
+    }
+
+    fn auro_lines(&self) -> &[&'a str] {
+        &self.list[self.pre..self.pre + self.auro]
+    }
+
+    fn auro_owned(&self) -> Vec<String> {
+        self.auro_lines()
+            .iter()
+            .map(|&line| line.to_owned())
+            .collect()
+    }
+}
+
+/// Send `lines` in the order of [`send_order`], see [`send_range`]. The receiver takes the Auro
+/// settings only in an Auro sound mode. Without Auro lines, all lines are sent:
+/// [`AuroPass::Plain`]. Else [`AuroRoute::pick`] picks the way into an Auro mode (it checks the
+/// volume when a saved sound mode that is not an Auro mode goes back), and one flow sends the
+/// lines for every way:
+///
+/// - [`AuroWay::Impossible`]: the Auro lines are not sent, the other lines are. The saved sound
+///   mode line is left out if the last read `now` has it: [`with_detour`] added it only for the
+///   detour.
+/// - Else the lines before the Auro lines are sent, then the line of the way, if any. [`send`]
+///   waits up to [`AURO_WAIT`] until the receiver reports an Auro mode. Without the report, the
+///   Auro lines are not sent: [`AuroPass::NotReported`]. Else, after [`AURO_SETTLE`], the Auro
+///   lines are sent and read in the Auro mode, see [`read_in_auro`]. Then the saved sound mode
+///   line goes back if it is not an Auro mode, also after an error, and then the rest.
+async fn send(
+    link: &impl Link,
+    allow: &AllowLines,
+    queries: &Queries,
+    saved: &[String],
+    lines: &[String],
+    now: &[String],
+) -> Result<AuroPass, Fail> {
     let order = send_order(lines, allow);
-    for (i, line) in order.iter().enumerate() {
-        avr.telnet_send(Zone::Main, Command::Raw(line)).await?;
+    let picked = match sound_mode_rule(allow) {
+        Some((rule, allow_line)) => AuroRoute::pick(link, rule, allow_line, &order, saved)
+            .await
+            .map(|picked| (*rule, picked)),
+        None => None,
+    };
+    let Some((rule, (route, way))) = picked else {
+        send_range(link, &order, 0..order.len()).await?;
+        return Ok(AuroPass::Plain);
+    };
+    let list = &route.list;
+    let (pre, end) = (route.pre, route.pre + route.auro);
+    let reach = match way {
+        AuroWay::Impossible(why) => {
+            eprintln!("      the Auro lines are not sent: {why}");
+            let back = route.back.filter(|back| !taken(now, back));
+            let rest: Vec<&str> = list[..pre]
+                .iter()
+                .chain(&back)
+                .chain(&list[end..])
+                .copied()
+                .collect();
+            send_range(link, &rest, 0..rest.len()).await?;
+            return Ok(AuroPass::Refused {
+                why,
+                lines: route.auro_owned(),
+            });
+        }
+        AuroWay::SavedMode(line) | AuroWay::Detour(line) => Some(line),
+        AuroWay::AlreadyIn => None,
+    };
+    // All lines in one list, so that [`send_range`] sees the lines that follow each line: the
+    // lines before the Auro lines, the line of the way, the Auro lines, the saved sound mode line
+    // that goes back, and the rest.
+    let mut all: Vec<&str> = Vec::with_capacity(list.len() + 2);
+    all.extend_from_slice(&list[..pre]);
+    all.extend(reach);
+    let auro = all.len();
+    all.extend_from_slice(&list[pre..end]);
+    let back_at = all.len();
+    all.extend(route.back);
+    let rest = all.len();
+    all.extend_from_slice(&list[end..]);
+    send_range(link, &all, 0..pre).await?;
+    let sent = async {
+        send_range(link, &all, pre..auro).await?;
+        if !link.reports_allowed(rule, AURO_WAIT).await {
+            eprintln!(
+                "      the receiver did not report an Auro sound mode: the Auro lines are not sent"
+            );
+            return Ok(AuroPass::NotReported(route.auro_owned()));
+        }
+        link.pause(AURO_SETTLE).await;
+        send_range(link, &all, auro..back_at).await?;
+        read_in_auro(link, queries, rule, &all[auro..back_at]).await
+    }
+    .await;
+    let Some(back) = route.back else {
+        let sent = sent?;
+        send_range(link, &all, rest..all.len()).await?;
+        return Ok(sent);
+    };
+    // The receiver must not stay in the Auro mode: the saved sound mode goes back also after an
+    // error.
+    let not_back = |e: Fail| format!("The saved sound mode {back} was not sent back: {}", e.msg);
+    match sent {
+        Ok(sent) => {
+            send_range(link, &all, back_at..rest)
+                .await
+                .map_err(|e| Fail::new(not_back(e)))?;
+            send_range(link, &all, rest..all.len()).await?;
+            Ok(sent)
+        }
+        // No line follows the saved sound mode here: no wait after it.
+        Err(e) => match send_range(link, &all[..rest], back_at..rest).await {
+            Ok(()) => Err(e),
+            Err(back_e) => Err(Fail::new(format!("{}. {}", e.msg, not_back(back_e)))),
+        },
+    }
+}
+
+/// The wait after the receiver reports an Auro sound mode, before [`send`] sends the Auro lines.
+const AURO_SETTLE: Duration = Duration::from_millis(500);
+
+/// After 1 s, read the queries of the lines of `sent` that `rule` blocks (the Auro lines), in an
+/// Auro sound mode: [`AuroPass::Read`].
+async fn read_in_auro(
+    link: &impl Link,
+    queries: &Queries,
+    rule: &BlockRule,
+    sent: &[&str],
+) -> Result<AuroPass, Fail> {
+    // The receiver needs time to take the settings.
+    link.pause(Duration::from_secs(1)).await;
+    let part = queries.select(|q| {
+        sent.iter()
+            .any(|line| blocked_by(rule, line) && queries.query_of(line) == Some(q))
+    });
+    let lines = link.read_lines(&part).await?;
+    Ok(AuroPass::Read {
+        asked: part.asked.into_owned(),
+        lines,
+    })
+}
+
+/// The detour of [`send_order`] for the sound mode rule in `order`: the place of its allow line
+/// `allow_line`, and the place of the saved sound mode line after the lines that the rule
+/// blocks. `None` if `order` has no such detour.
+fn sound_detour(order: &[&str], allow_line: &str) -> Option<(usize, usize)> {
+    let start = order.iter().position(|line| *line == allow_line)?;
+    let back = start
+        + 1
+        + order[start + 1..]
+            .iter()
+            .position(|line| sets(Query::SoundMode, line))?;
+    Some((start, back))
+}
+
+/// The rule of `allow` with the setting `by` sound mode, and its allow line (Auro-3D).
+fn sound_mode_rule(allow: &AllowLines) -> Option<&(&'static BlockRule, String)> {
+    allow.iter().find(|(rule, _)| rule.by == Query::SoundMode)
+}
+
+/// Why [`send`] may not make a sound mode detour that ends with the saved sound mode line `back`.
+/// `None` if it may: the library can select `back` (see [`command_of`]), and the volume is known
+/// and at or below [`checks::MAX_VOLUME`]. An Auro sound mode can use more speakers.
+async fn detour_refused(link: &impl Link, back: &str) -> Option<String> {
+    if command_of(back).is_none() {
+        return Some(format!(
+            "the library cannot select the saved sound mode {back}"
+        ));
+    }
+    match link.volume().await {
+        Ok(volume) if volume <= checks::MAX_VOLUME => None,
+        Ok(volume) => Some(format!(
+            "the volume {volume} is above the limit {}",
+            checks::MAX_VOLUME
+        )),
+        Err(e) => Some(format!("the volume is not known: {}", e.msg)),
+    }
+}
+
+/// The command that sends a saved line. A sound mode line selects the group of its raw sound mode
+/// (see [`SoundModeGroup::from_raw`] and [`SoundModeGroup::select_code`]): the raw name that the
+/// receiver reports is not a command. Every other line is sent as it is. `None` for a sound mode
+/// that the library cannot select.
+fn command_of(line: &str) -> Option<Command<'_>> {
+    match line.strip_prefix(SOUND_MODE) {
+        Some(raw) if sets(Query::SoundMode, line) => SoundModeGroup::from_raw(raw)?
+            .select_code()
+            .map(Command::SelectSoundMode),
+        _ => Some(Command::Raw(line)),
+    }
+}
+
+/// Send the lines of `order` in `range`, see [`command_of`]. A sound mode that the library cannot
+/// select is not sent. Waits [`SLOW_WAIT`] after a line of [`changes_sound`] when more lines of
+/// `order` follow, and 1 s after a Dirac line when a line follows that the Dirac filter blocks,
+/// directly or through nested rules (see [`blocks`]). The lines that follow can be outside
+/// `range`: a caller that sends a list in parts passes the whole list each time.
+async fn send_range(
+    link: &impl Link,
+    order: &[&str],
+    range: impl IntoIterator<Item = usize>,
+) -> Result<(), Fail> {
+    for i in range {
+        let line = order[i];
+        let Some(command) = command_of(line) else {
+            eprintln!("      {line}: the library cannot select this sound mode, not sent");
+            continue;
+        };
+        link.send(command).await?;
         let rest = &order[i + 1..];
         if changes_sound(line) && !rest.is_empty() {
-            tokio::time::sleep(SLOW_WAIT).await;
+            link.pause(SLOW_WAIT).await;
         }
         // The receiver may ignore the blocked settings while it changes the Dirac filter.
         if sets(Query::DiracFilter, line)
@@ -896,26 +1463,37 @@ async fn send(avr: &Avr, allow: &AllowLines, lines: &[String]) -> Result<(), Fai
                 query_for_command(line).is_some_and(|query| blocks(Query::DiracFilter, query))
             })
         {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            link.pause(Duration::from_secs(1)).await;
         }
     }
     Ok(())
 }
 
+/// The line sets a value of the setting `by` of `rule` that lets the blocked settings change, see
+/// [`BlockRule::blocks_now`]. False if the library does not know the value.
+fn allows(rule: &BlockRule, line: &str) -> bool {
+    let Some(message) = Message::parse(line) else {
+        return false;
+    };
+    let mut state = State::new(false);
+    state.apply_message(&message);
+    rule.blocks_now(&state) == Some(false)
+}
+
 /// The lines in the order to send them. The receiver ignores the settings that a rule of
-/// [`detour_rules`] blocks while its setting `by` does not have the value that allows them. For
+/// [`detour_rules`] blocks while its setting `by` does not have a value that allows them. For
 /// each rule of `allow` (see [`allow_lines`]), inner rules first: when a line that the rule blocks
-/// (see [`blocked_by`]) comes after the line of `by`, and that line is not the allow line of the
-/// rule, the line of `by` is replaced by the allow line, and is sent after the last line that the
-/// rule blocks. So an inner setting goes back to its value before an outer one, while the outer
-/// allow value is still in place.
+/// (see [`blocked_by`]) comes after the line of `by`, and that line does not allow them (see
+/// [`allows`]), the line of `by` is replaced by the allow line, and is sent after the last line
+/// that the rule blocks. So an inner setting goes back to its value before an outer one, while the
+/// outer allow value is still in place.
 fn send_order<'a>(lines: &'a [String], allow: &'a AllowLines) -> Vec<&'a str> {
     let mut order: Vec<&str> = lines.iter().map(String::as_str).collect();
     for (rule, allow) in allow {
         if let Some(last) = order.iter().rposition(|line| blocked_by(rule, line))
             && let Some(i) = order.iter().position(|line| sets(rule.by, line))
             && i < last
-            && order[i] != allow
+            && !allows(rule, order[i])
         {
             let saved = std::mem::replace(&mut order[i], allow);
             order.insert(last + 1, saved);
@@ -961,6 +1539,8 @@ pub enum Missed {
         /// The queries of the last read that had no answer at [`ANSWER_LIMIT`]: a line of such a
         /// query can be taken but not reported.
         late: Vec<&'static str>,
+        /// What the Auro passes left.
+        auro: AuroEnd,
     },
     /// [`write()`] stopped early because of the source or the speaker preset, for the reason in the
     /// text. Some of these lines may already be sent, but they were not checked.
@@ -1006,47 +1586,100 @@ impl Missed {
 
     /// Take the sound mode lines out of lines that the receiver did not take. The receiver refuses
     /// a sound mode that does not fit the input signal, so such a line is only a note: it does not
-    /// keep [`FILE`]. Lines that were not sent are kept.
+    /// keep [`FILE`]. A sound mode line stays if the receiver stayed in an Auro mode (see
+    /// [`AuroEnd::stayed`]). Lines that were not sent are kept.
     fn take_sound_mode(&mut self) -> Vec<String> {
         match self {
-            Self::Lines { lines, .. } => lines
-                .extract_if(.., |line| line.starts_with(SOUND_MODE))
-                .collect(),
+            Self::Lines { lines, auro, .. } => {
+                if auro.stayed {
+                    Vec::new()
+                } else {
+                    lines
+                        .extract_if(.., |line| line.starts_with(SOUND_MODE))
+                        .collect()
+                }
+            }
             Self::NotSent(..) | Self::GuardStop { .. } => Vec::new(),
         }
     }
 
-    /// The sound mode lines taken out (see [`Missed::take_sound_mode`]) and the note of
-    /// [`Missed::late_note`]. The note is made first, so a late `MS?` is named also when the only
-    /// missed line is a sound mode line.
-    pub fn take_notes(&mut self) -> (Vec<String>, String) {
-        let late = self.late_note();
-        (self.take_sound_mode(), late)
+    /// The [`Notes`]: the sound mode lines taken out (see [`Missed::take_sound_mode`]), the Auro
+    /// lines of [`AuroEnd::not_sent`] taken out, and the note of [`Missed::late_note`], with
+    /// [`AURO_NOT_REPORTED`] and those lines, the reasons of [`AuroEnd::refused`] and
+    /// [`AURO_STAYED`] when they apply. The note is made first, so a late `MS?` is named also when
+    /// the only missed line is a sound mode line.
+    pub fn take_notes(&mut self) -> Notes {
+        let mut note = self.late_note();
+        let mut unsent = 0;
+        if let Self::Lines { auro, .. } = self {
+            // The Auro lines that were not sent are only named in the note: they do not keep
+            // [`FILE`].
+            let not_sent = std::mem::take(&mut auro.not_sent);
+            if !not_sent.is_empty() {
+                unsent = not_sent.len();
+                let _ = write!(note, "{AURO_NOT_REPORTED}{not_sent:?}");
+            }
+            for why in &auro.refused {
+                let _ = write!(note, ". The Auro lines were not sent: {why}");
+            }
+            if auro.stayed {
+                note.push_str(AURO_STAYED);
+            }
+        }
+        Notes {
+            sound: self.take_sound_mode(),
+            unsent,
+            note,
+        }
     }
 
     /// A note that names the late queries of [`Missed::Lines`], to add after the missed lines.
     /// Empty if there are no late queries or no missed lines.
     pub fn late_note(&self) -> String {
         match self {
-            Self::Lines { lines, late } if !lines.is_empty() && !late.is_empty() => {
+            Self::Lines { lines, late, .. } if !lines.is_empty() && !late.is_empty() => {
                 format!(". The receiver gave {}", no_answer(late))
             }
             _ => String::new(),
         }
     }
 
-    /// All lines, sent or not.
+    /// All lines, sent or not, with the Auro lines of [`AuroEnd::not_sent`] that
+    /// [`Missed::take_notes`] did not take.
     pub fn into_lines(self) -> Vec<String> {
         match self {
-            Self::Lines { lines, .. } | Self::NotSent(lines, _) | Self::GuardStop { lines, .. } => {
+            Self::Lines {
+                mut lines, auro, ..
+            } => {
+                lines.extend(auro.not_sent);
                 lines
             }
+            Self::NotSent(lines, _) | Self::GuardStop { lines, .. } => lines,
         }
     }
 }
 
 /// Text after a sound mode that the receiver did not take.
 pub const SOUND_NOTE: &str = " (the input signal can limit the sound modes)";
+
+/// Start of the note of [`Missed::take_notes`] for [`AuroEnd::not_sent`]. The lines follow.
+const AURO_NOT_REPORTED: &str =
+    ". The receiver did not report an Auro sound mode, so these Auro lines were not sent: ";
+
+/// What [`Missed::take_notes`] takes out of [`Missed::Lines`].
+#[derive(Debug, PartialEq)]
+pub struct Notes {
+    /// The sound mode lines that are only a note, see [`Missed::take_sound_mode`].
+    pub sound: Vec<String>,
+    /// The number of Auro lines that were not sent because the receiver did not report an Auro
+    /// sound mode (see [`AuroEnd::not_sent`]). The note names them. They are not set back.
+    pub unsent: usize,
+    /// The note to add after the missed lines.
+    pub note: String,
+}
+
+/// Note of [`Missed::take_notes`] for [`AuroEnd::stayed`].
+const AURO_STAYED: &str = ". The receiver stayed in an Auro sound mode";
 
 const SOURCE: &str = "SI";
 const SOURCE_QUERY: &str = "SI?";
@@ -1218,7 +1851,11 @@ pub async fn after_early_stop(opt: &Options) -> Option<String> {
             )
         }
         Ok(Ok((mut missed, volume))) => {
-            let (sound, late) = missed.take_notes();
+            let Notes {
+                sound,
+                unsent,
+                note: late,
+            } = missed.take_notes();
             let mut missed = missed.into_lines();
             if !missed.is_empty() {
                 // The file stays: the next run tries again.
@@ -1229,9 +1866,9 @@ pub async fn after_early_stop(opt: &Options) -> Option<String> {
                     FILE.display()
                 )
             } else {
-                let set = saved.sent_count().saturating_sub(sound.len());
+                let set = saved.sent_count().saturating_sub(sound.len() + unsent);
                 let mut note = if sound.is_empty() {
-                    format!("{set} settings of the last run set back{volume}")
+                    format!("{set} settings of the last run set back{late}{volume}")
                 } else {
                     format!(
                         "{set} settings of the last run set back, sound mode not taken: {sound:?}{SOUND_NOTE}{late}{volume}"
@@ -1548,6 +2185,7 @@ pub fn test_info(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
 
     fn owned(lines: &[&str]) -> Vec<String> {
         lines.iter().map(|l| (*l).to_owned()).collect()
@@ -1665,6 +2303,7 @@ mod tests {
         let missed = Missed::Lines {
             lines: lines(),
             late: Vec::new(),
+            auro: AuroEnd::default(),
         };
         assert_eq!(missed.guard_stop(), None);
         assert_eq!(missed.stopped(), None);
@@ -1676,6 +2315,7 @@ mod tests {
         let mut missed = Missed::Lines {
             lines: lines(),
             late: vec!["PSRSTR ?"],
+            auro: AuroEnd::default(),
         };
         assert_eq!(missed.take_sound_mode(), ["MSDOLBY AUDIO-DSUR"]);
         assert!(missed.take_sound_mode().is_empty());
@@ -1691,6 +2331,7 @@ mod tests {
         let nothing_missed = Missed::Lines {
             lines: Vec::new(),
             late: vec!["MS?"],
+            auro: AuroEnd::default(),
         };
         assert!(nothing_missed.late_note().is_empty());
     }
@@ -1700,8 +2341,11 @@ mod tests {
         let mut missed = Missed::Lines {
             lines: vec!["MSSTEREO".to_owned()],
             late: vec!["MS?"],
+            auro: AuroEnd::default(),
         };
-        let (sound, late) = missed.take_notes();
+        let Notes {
+            sound, note: late, ..
+        } = missed.take_notes();
         assert_eq!(sound, ["MSSTEREO"]);
         assert_eq!(
             late,
@@ -1715,21 +2359,28 @@ mod tests {
         let lines = vec!["SITV".to_owned(), "PSRSTR OFF".to_owned()];
         let missed = vec!["PSRSTR OFF".to_owned()];
         assert_eq!(
-            source_lost(&lines, missed.clone(), vec!["PSRSTR ?"]),
+            source_lost(&lines, missed.clone(), vec!["PSRSTR ?"], AuroEnd::default()),
             Missed::Lines {
                 lines: missed,
-                late: vec!["PSRSTR ?"]
+                late: vec!["PSRSTR ?"],
+                auro: AuroEnd::default(),
             }
         );
         assert_eq!(
-            source_lost(&lines, Vec::new(), Vec::new()),
+            source_lost(&lines, Vec::new(), Vec::new(), AuroEnd::default()),
             Missed::Lines {
                 lines: Vec::new(),
-                late: Vec::new()
+                late: Vec::new(),
+                auro: AuroEnd::default(),
             }
         );
         assert_eq!(
-            source_lost(&lines, vec!["SITV".to_owned()], vec!["SI?"]),
+            source_lost(
+                &lines,
+                vec!["SITV".to_owned()],
+                vec!["SI?"],
+                AuroEnd::default()
+            ),
             Missed::NotSent(lines.clone(), SOURCE_LOST)
         );
     }
@@ -2110,7 +2761,7 @@ mod tests {
 
     #[test]
     fn the_dialog_level_on_line_and_level_line_are_kinds_of_their_own() {
-        // The dialog level is a query of the Denon receivers of 2015.
+        // The dialog level is a query of the Denon receivers of 2015 and of the current ones.
         let q = Queries::for_lines(&test_info(Brand::Denon, "0300", None), ["PSDIL ON"]);
         assert!(q.all().contains(&"PSDIL ?"));
         let read = owned(&["PSDIL ON", "PSDIL 00"]);
@@ -2125,7 +2776,7 @@ mod tests {
     fn the_file_adds_the_query_of_each_saved_line() {
         let text = "SITV\nDIM OFF\nPSSWL 49\nPSSWL2 49\nSTBY60M\nSDHDMI\nMV80\nMUOFF\nMSQUICK1\n\
                     DCAUTO\nPVSTD\nPSDIL ON\nCVTTR 50\n";
-        // The dialog level is a query of the Denon receivers of 2015.
+        // The dialog level is a query of the Denon receivers of 2015 and of the current ones.
         let q = Queries::for_lines(&test_info(Brand::Denon, "0300", None), text.lines());
         let (saved, left_out) = super::load(&q, text);
         assert_eq!(
@@ -2163,27 +2814,27 @@ mod tests {
 
     #[test]
     fn a_saved_setting_that_the_receiver_does_not_offer_keeps_the_file() {
-        // The dialog level is a query only of the Denon receivers of 2015.
-        let text = "SITV\nPSDIL ON\n#PSDIL 00\nMV80\nMUOFF\nMSQUICK1\nPSSWL 49\nPSSWL 50\nCVEND\n\
+        // Audyssey DSX is a query only of older receivers.
+        let text = "SITV\nPSDSX ONH\n#PSDSX OFF\nMV80\nMUOFF\nMSQUICK1\nPSSWL 49\nPSSWL 50\nCVEND\n\
                     Z2PSBAS 50\n";
         let q = Queries::for_lines(&current(), text.lines());
         let (_, left_out) = super::load(&q, text);
         assert!(left_out.iter().any(|l| l == "Z2PSBAS 50"));
         assert_eq!(
             not_offered(&q, &left_out),
-            ["PSDIL ON"],
+            ["PSDSX ONH"],
             "not a marked line, the volume, the mute, a quick select, a second answer, an end line \
              or a line of another zone"
         );
         let saved = owned(&["SITV", "PSSWL 49"]);
         assert_eq!(
-            lines_to_keep(&saved, &["PSDIL ON"]),
-            Some(owned(&["#SITV", "PSDIL ON"])),
+            lines_to_keep(&saved, &["PSDSX ONH"]),
+            Some(owned(&["#SITV", "PSDSX ONH"])),
             "only the lost lines, on the start source"
         );
         assert_eq!(
-            lines_to_keep(&owned(&["#SICD", "PSSWL 49"]), &["PSDIL ON"]),
-            Some(owned(&["#SICD", "PSDIL ON"]))
+            lines_to_keep(&owned(&["#SICD", "PSSWL 49"]), &["PSDSX ONH"]),
+            Some(owned(&["#SICD", "PSDSX ONH"]))
         );
         assert_eq!(
             lines_to_keep(&saved, &[]),
@@ -2191,16 +2842,16 @@ mod tests {
             "nothing lost: the file is removed"
         );
         // A file written by `lines_to_keep`, read by a later run.
-        let kept = "#SITV\nPSDIL ON\n";
+        let kept = "#SITV\nPSDSX ONH\n";
         let offered = Queries::for_lines(&test_info(Brand::Denon, "0300", None), kept.lines());
         let (saved, left_out) = super::load(&offered, kept);
-        assert_eq!(saved.lines(), ["#SITV", "PSDIL ON"]);
+        assert_eq!(saved.lines(), ["#SITV", "PSDSX ONH"]);
         assert_eq!(saved.sent_count(), 1);
         assert!(left_out.is_empty());
         let not_now = Queries::for_lines(&current(), kept.lines());
         let (saved, left_out) = super::load(&not_now, kept);
         assert_eq!(saved.lines(), ["#SITV"]);
-        assert_eq!(not_offered(&not_now, &left_out), ["PSDIL ON"]);
+        assert_eq!(not_offered(&not_now, &left_out), ["PSDSX ONH"]);
         let older = Queries::for_lines(&test_info(Brand::Denon, "0300", None), text.lines());
         let (_, left_out) = super::load(&older, text);
         assert!(not_offered(&older, &left_out).is_empty());
@@ -2227,9 +2878,20 @@ mod tests {
             "Z2PSBAS 50",
             "#SITV",
         ];
-        // A Marantz receiver has no surround back query, and a quick select is never asked.
+        // A Marantz receiver has no surround back query, and a quick select is never asked. Its
+        // list has no Denon only query of HEAD.
         let q = Queries::for_lines(&test_info(Brand::Marantz, "0210", None), lines);
-        assert_eq!(q.all()[HEAD.len()..], ["PSSWL ?", "PSNEURAL ?"]);
+        let denon_only = ["PSRSTR ?", "PSDEL ?", "PSRSZ ?"];
+        let head = HEAD.len() - denon_only.len();
+        assert!(denon_only.iter().all(|query| !q.all().contains(query)));
+        assert_eq!(
+            q.all()[..head],
+            HEAD.iter()
+                .filter(|query| !denon_only.contains(query))
+                .copied()
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(q.all()[head..], ["PSSWL ?", "PSNEURAL ?"]);
         // A Denon receiver of 2013 has the surround back query.
         let q = Queries::for_lines(&test_info(Brand::Denon, "0210", None), lines);
         assert_eq!(q.all()[HEAD.len()..], ["PSSB: ?", "PSSWL ?", "PSNEURAL ?"]);
@@ -2313,9 +2975,12 @@ mod tests {
         for query in HEAD {
             match query_for_text(query) {
                 Some(found) => {
+                    // A brand without the query: see [`of_brand`].
                     for brand in [Brand::Denon, Brand::Marantz] {
-                        assert_eq!(found.text(brand), Some(*query), "{query} {brand:?}");
+                        let text = found.text(brand);
+                        assert!(text.is_none_or(|text| text == *query), "{query} {brand:?}");
                     }
+                    assert_eq!(found.text(Brand::Denon), Some(*query), "{query}");
                 }
                 None => assert!(SIM_ONLY.contains(query), "{query} is not a library query"),
             }
@@ -2455,6 +3120,785 @@ mod tests {
         }
     }
 
+    /// [`AuroRoute::pick`] sends the lines after the first Auro line that are not Auro lines after
+    /// the saved sound mode. With the order of [`HEAD`], the Auro lines have no other line between
+    /// them, and every library query that the sound mode rule blocks is in [`HEAD`].
+    #[test]
+    fn the_auro_queries_are_together_in_head() {
+        let rule = sound_rule();
+        let auro: Vec<usize> = HEAD
+            .iter()
+            .enumerate()
+            .filter(|(_, text)| query_for_text(text).is_some_and(|q| blocks(rule.by, q)))
+            .map(|(i, _)| i)
+            .collect();
+        let (first, last) = (auro[0], auro[auro.len() - 1]);
+        assert_eq!(
+            auro,
+            (first..=last).collect::<Vec<_>>(),
+            "{:?}",
+            &HEAD[first..=last]
+        );
+        for query in rule.blocks {
+            let text = query.text(Brand::Denon).expect("query text");
+            assert!(HEAD.contains(&text), "{text} is not in HEAD");
+        }
+    }
+
+    /// The block rule of the sound mode: it blocks the Auro settings outside the Auro modes.
+    fn sound_rule() -> &'static BlockRule {
+        BLOCK_RULES
+            .iter()
+            .find(|rule| rule.by == Query::SoundMode)
+            .expect("sound mode rule")
+    }
+
+    /// A receiver for [`send`]. It has a sound mode and the values of other settings, and takes an
+    /// Auro value only in an Auro sound mode.
+    struct FakeLink {
+        /// The lines that [`send`] sent, as the library writes them.
+        sent: RefCell<Vec<String>>,
+        /// The raw sound mode.
+        mode: RefCell<String>,
+        /// The other values, one line for each query.
+        values: RefCell<Vec<String>>,
+        /// The volume on the scale of the Remote. None: the read fails.
+        volume: Option<f64>,
+        /// The receiver does not take the Auro-3D sound mode.
+        no_auro: bool,
+        /// The receiver does not leave an Auro sound mode.
+        stays: bool,
+        /// The send of an Auro line fails.
+        auro_fails: bool,
+        /// The send of a sound mode that is not an Auro mode fails.
+        back_fails: bool,
+        /// The receiver does not take the Auro lines, also in an Auro sound mode.
+        ignores: bool,
+        /// The read in [`send`] has no answers to the Auro queries.
+        late: bool,
+        /// The waits of [`send`], with the number of lines sent before each.
+        pauses: RefCell<Vec<(usize, Duration)>>,
+    }
+
+    impl FakeLink {
+        /// In `STEREO`, with the volume 30 and the values `values`.
+        fn new(values: &[&str]) -> Self {
+            Self {
+                sent: RefCell::new(Vec::new()),
+                mode: RefCell::new("STEREO".to_owned()),
+                values: RefCell::new(owned(values)),
+                volume: Some(30.0),
+                no_auro: false,
+                stays: false,
+                auro_fails: false,
+                back_fails: false,
+                ignores: false,
+                late: false,
+                pauses: RefCell::new(Vec::new()),
+            }
+        }
+
+        /// The sound mode line and the values.
+        fn lines(&self) -> Vec<String> {
+            let mut lines = vec![format!("MS{}", self.mode.borrow())];
+            lines.extend(self.values.borrow().iter().cloned());
+            lines
+        }
+
+        /// The receiver is in an Auro sound mode.
+        fn in_auro(&self) -> bool {
+            allows(sound_rule(), &format!("MS{}", self.mode.borrow()))
+        }
+    }
+
+    impl Link for FakeLink {
+        async fn send(&self, command: Command<'_>) -> Result<(), Fail> {
+            let mut line = String::new();
+            command
+                .write_line(Brand::Denon, Zone::Main, &mut line)
+                .map_err(|e| Fail::new(e.to_string()))?;
+            line.truncate(line.trim_end_matches('\r').len());
+            self.sent.borrow_mut().push(line.clone());
+            if let Some(raw) = line.strip_prefix(SOUND_MODE) {
+                let auro = allows(sound_rule(), &line);
+                if !auro && self.back_fails {
+                    return Err(Fail::new("the sound mode was not sent"));
+                }
+                if auro && !self.no_auro || !auro && !(self.stays && self.in_auro()) {
+                    raw.clone_into(&mut self.mode.borrow_mut());
+                }
+                return Ok(());
+            }
+            if blocked_by(sound_rule(), &line) {
+                if self.auro_fails {
+                    return Err(Fail::new("the connection ended"));
+                }
+                if self.ignores || !self.in_auro() {
+                    return Ok(());
+                }
+            }
+            let query = query_for_command(&line);
+            let mut values = self.values.borrow_mut();
+            values.retain(|value| query_for_command(value) != query);
+            values.push(line);
+            Ok(())
+        }
+
+        async fn pause(&self, wait: Duration) {
+            let sent = self.sent.borrow().len();
+            self.pauses.borrow_mut().push((sent, wait));
+        }
+
+        async fn volume(&self) -> Result<f64, Fail> {
+            self.volume.ok_or_else(|| Fail::new("no answer"))
+        }
+
+        async fn reports_allowed(&self, rule: &BlockRule, _: Duration) -> bool {
+            allows(rule, &format!("MS{}", self.mode.borrow()))
+        }
+
+        async fn read_lines(&self, part: &Part<'_>) -> Result<Vec<String>, Fail> {
+            let mut lines = self.lines();
+            lines.retain(|line| {
+                part.queries
+                    .query_of(line)
+                    .is_some_and(|q| part.contains(q))
+                    && !(self.late && blocked_by(sound_rule(), line))
+            });
+            Ok(lines)
+        }
+    }
+
+    /// The saved lines of the Auro tests. The fake receiver of these tests starts with `STEREO`,
+    /// `PSAUROPR SMA` and `CVFL 49`.
+    const AURO_SAVED: [&str; 3] = ["MSSTEREO", "PSAUROPR MED", "CVFL 50"];
+
+    /// Send the lines of `saved` that differ from `fake`, as [`write()`] does. Returns the result
+    /// and the lines that `fake` got.
+    async fn send_to(fake: &FakeLink, saved: &[String]) -> (Result<AuroPass, Fail>, Vec<String>) {
+        let allow = denon_allow();
+        let list = with_detour(
+            &HEAD_QUERIES,
+            saved,
+            &allow,
+            differing(saved, &fake.lines()),
+        );
+        let result = send(fake, &allow, &HEAD_QUERIES, saved, &list, &fake.lines()).await;
+        (result, fake.sent.take())
+    }
+
+    #[tokio::test]
+    async fn auro_lines_are_sent_in_an_auro_mode_and_read_there() {
+        let fake = FakeLink::new(&["PSAUROPR SMA", "CVFL 49"]);
+        let saved = owned(&AURO_SAVED);
+        let (result, sent) = send_to(&fake, &saved).await;
+        assert_eq!(
+            sent,
+            ["MSAURO3D", "PSAUROPR MED", "MSSTEREO", "CVFL 50"],
+            "the saved sound mode goes back right after the Auro lines"
+        );
+        assert_eq!(
+            result.map_err(|e| e.msg),
+            Ok(AuroPass::Read {
+                asked: vec!["PSAUROPR ?"],
+                lines: owned(&["PSAUROPR MED"]),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn no_detour_without_a_known_volume_at_or_below_the_limit() {
+        for volume in [Some(checks::MAX_VOLUME + 0.5), None] {
+            let fake = FakeLink {
+                volume,
+                ..FakeLink::new(&["PSAUROPR SMA", "CVFL 49"])
+            };
+            let saved = owned(&AURO_SAVED);
+            let (result, sent) = send_to(&fake, &saved).await;
+            assert_eq!(
+                sent,
+                ["CVFL 50"],
+                "{volume:?}: the receiver has the sound mode"
+            );
+            let why = match volume {
+                Some(_) => "the volume 40.5 is above the limit 40",
+                None => "the volume is not known: no answer",
+            };
+            assert_eq!(
+                result.map_err(|e| e.msg),
+                Ok(AuroPass::Refused {
+                    why: why.to_owned(),
+                    lines: owned(&["PSAUROPR MED"]),
+                })
+            );
+        }
+        // A sound mode that differs is sent without the detour.
+        let fake = FakeLink {
+            volume: None,
+            ..FakeLink::new(&["PSAUROPR SMA", "CVFL 49"])
+        };
+        fake.mode.replace("DOLBY DIGITAL".to_owned());
+        let saved = owned(&AURO_SAVED);
+        let (result, sent) = send_to(&fake, &saved).await;
+        assert_eq!(sent, ["MSSTEREO", "CVFL 50"]);
+        assert!(matches!(result, Ok(AuroPass::Refused { .. })));
+        // At the limit the detour is made.
+        let fake = FakeLink {
+            volume: Some(checks::MAX_VOLUME),
+            ..FakeLink::new(&["PSAUROPR SMA"])
+        };
+        let (_, sent) = send_to(&fake, &owned(&AURO_SAVED[..2])).await;
+        assert_eq!(sent, ["MSAURO3D", "PSAUROPR MED", "MSSTEREO"]);
+    }
+
+    #[tokio::test]
+    async fn an_error_in_the_detour_still_sends_the_saved_sound_mode() {
+        let fake = FakeLink {
+            auro_fails: true,
+            ..FakeLink::new(&["PSAUROPR SMA", "CVFL 49"])
+        };
+        let (result, sent) = send_to(&fake, &owned(&AURO_SAVED)).await;
+        assert_eq!(
+            result.map_err(|e| e.msg),
+            Err("the connection ended".to_owned())
+        );
+        assert_eq!(sent, ["MSAURO3D", "PSAUROPR MED", "MSSTEREO"]);
+        assert_eq!(*fake.mode.borrow(), "STEREO");
+        // The send of the saved sound mode fails too: the error names both.
+        let fake = FakeLink {
+            auro_fails: true,
+            back_fails: true,
+            ..FakeLink::new(&["PSAUROPR SMA", "CVFL 49"])
+        };
+        let (result, sent) = send_to(&fake, &owned(&AURO_SAVED)).await;
+        assert_eq!(
+            result.map_err(|e| e.msg),
+            Err(
+                "the connection ended. The saved sound mode MSSTEREO was not sent back: the \
+                 sound mode was not sent"
+                    .to_owned()
+            )
+        );
+        assert_eq!(sent, ["MSAURO3D", "PSAUROPR MED", "MSSTEREO"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_send_of_the_saved_sound_mode_after_the_detour_names_it() {
+        let fake = FakeLink {
+            back_fails: true,
+            ..FakeLink::new(&["PSAUROPR SMA", "CVFL 49"])
+        };
+        let (result, sent) = send_to(&fake, &owned(&AURO_SAVED)).await;
+        assert_eq!(
+            result.map_err(|e| e.msg),
+            Err(
+                "The saved sound mode MSSTEREO was not sent back: the sound mode was not sent"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            sent,
+            ["MSAURO3D", "PSAUROPR MED", "MSSTEREO"],
+            "no line after the failed sound mode"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_detour_for_a_saved_sound_mode_that_cannot_be_selected() {
+        let fake = FakeLink::new(&["PSAUROPR SMA"]);
+        let saved = owned(&["MSNEW MODE", "PSAUROPR MED"]);
+        let (result, sent) = send_to(&fake, &saved).await;
+        assert!(sent.is_empty(), "{sent:?}");
+        assert_eq!(
+            result.map_err(|e| e.msg),
+            Ok(AuroPass::Refused {
+                why: "the library cannot select the saved sound mode MSNEW MODE".to_owned(),
+                lines: owned(&["PSAUROPR MED"]),
+            })
+        );
+        assert_eq!(*fake.mode.borrow(), "STEREO");
+    }
+
+    #[tokio::test]
+    async fn no_auro_line_is_sent_without_a_saved_sound_mode() {
+        let fake = FakeLink::new(&["PSAUROPR SMA", "CVFL 49"]);
+        let (result, sent) = send_to(&fake, &owned(&AURO_SAVED[1..])).await;
+        assert_eq!(sent, ["CVFL 50"]);
+        assert_eq!(
+            result.map_err(|e| e.msg),
+            Ok(AuroPass::Refused {
+                why: NO_SAVED_MODE.to_owned(),
+                lines: owned(&["PSAUROPR MED"]),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn each_way_into_an_auro_mode_sends_the_auro_lines_only_there() {
+        // The saved sound mode is an Auro mode that the receiver does not take.
+        let fake = FakeLink {
+            no_auro: true,
+            ..FakeLink::new(&["PSAUROPR SMA", "CVFL 49"])
+        };
+        let saved = owned(&["MSAURO3D", "PSAUROPR MED", "CVFL 50"]);
+        let (result, sent) = send_to(&fake, &saved).await;
+        assert_eq!(sent, ["MSAURO3D", "CVFL 50"]);
+        assert_eq!(
+            result.map_err(|e| e.msg),
+            Ok(AuroPass::NotReported(owned(&["PSAUROPR MED"])))
+        );
+        // The receiver is in an Auro mode: no allow line, the saved sound mode goes back.
+        let fake = FakeLink::new(&["PSAUROPR SMA", "CVFL 49"]);
+        fake.mode.replace("AURO3D".to_owned());
+        let (result, sent) = send_to(&fake, &owned(&AURO_SAVED)).await;
+        assert_eq!(sent, ["PSAUROPR MED", "MSSTEREO", "CVFL 50"]);
+        assert!(matches!(result, Ok(AuroPass::Read { .. })));
+        assert_eq!(*fake.mode.borrow(), "STEREO");
+    }
+
+    #[tokio::test]
+    async fn the_waits_follow_the_sound_mode_lines() {
+        const READ: Duration = Duration::from_secs(1);
+        // Detour: the allow line and the saved sound mode are each followed by more lines.
+        let fake = FakeLink::new(&["PSAUROPR SMA", "CVFL 49"]);
+        let (_, sent) = send_to(&fake, &owned(&AURO_SAVED)).await;
+        assert_eq!(sent, ["MSAURO3D", "PSAUROPR MED", "MSSTEREO", "CVFL 50"]);
+        assert_eq!(
+            fake.pauses.take(),
+            [(1, SLOW_WAIT), (1, AURO_SETTLE), (2, READ), (3, SLOW_WAIT)]
+        );
+        // An error in the detour: no wait after the saved sound mode, nothing follows it.
+        let fake = FakeLink {
+            auro_fails: true,
+            ..FakeLink::new(&["PSAUROPR SMA", "CVFL 49"])
+        };
+        let (_, sent) = send_to(&fake, &owned(&AURO_SAVED)).await;
+        assert_eq!(sent, ["MSAURO3D", "PSAUROPR MED", "MSSTEREO"]);
+        assert_eq!(fake.pauses.take(), [(1, SLOW_WAIT), (1, AURO_SETTLE)]);
+        // No way into an Auro mode: the saved sound mode is followed by the other lines.
+        let fake = FakeLink {
+            volume: None,
+            ..FakeLink::new(&["PSAUROPR SMA", "CVFL 49"])
+        };
+        fake.mode.replace("DOLBY DIGITAL".to_owned());
+        let (_, sent) = send_to(&fake, &owned(&AURO_SAVED)).await;
+        assert_eq!(sent, ["MSSTEREO", "CVFL 50"]);
+        assert_eq!(fake.pauses.take(), [(1, SLOW_WAIT)]);
+    }
+
+    #[tokio::test]
+    async fn the_lines_before_the_auro_lines_go_first_with_their_waits() {
+        // The input mode is a query of [`EARLY`]: it comes before the sound mode, and it is a line
+        // of [`changes_sound`].
+        let queries = Queries::for_commands(&current(), ["SDHDMI"]);
+        let saved = owned(&["SDHDMI", "MSSTEREO", "PSAUROPR MED", "CVFL 50"]);
+        let fake = FakeLink::new(&["SDAUTO", "PSAUROPR SMA", "CVFL 49"]);
+        let allow = denon_allow();
+        let list = with_detour(&queries, &saved, &allow, differing(&saved, &fake.lines()));
+        let result = send(&fake, &allow, &queries, &saved, &list, &fake.lines()).await;
+        assert!(
+            matches!(result, Ok(AuroPass::Read { .. })),
+            "{:?}",
+            result.map_err(|e| e.msg)
+        );
+        assert_eq!(
+            fake.sent.take(),
+            ["SDHDMI", "MSAURO3D", "PSAUROPR MED", "MSSTEREO", "CVFL 50"]
+        );
+        assert_eq!(
+            fake.pauses.take(),
+            [
+                (1, SLOW_WAIT),
+                (2, SLOW_WAIT),
+                (2, AURO_SETTLE),
+                (3, Duration::from_secs(1)),
+                (4, SLOW_WAIT),
+            ]
+        );
+    }
+
+    /// What the fake receiver does in one pass of [`auro_lines_get_one_outcome`].
+    #[derive(Clone, Copy, Debug)]
+    enum Act {
+        /// The receiver takes the lines.
+        Normal,
+        /// The volume is above [`checks::MAX_VOLUME`].
+        Loud,
+        /// The volume is not known.
+        NoVolume,
+        /// The receiver does not report an Auro sound mode.
+        NoAuro,
+        /// The receiver does not take the Auro lines.
+        Ignores,
+        /// The read in the Auro mode has no Auro answers. The receiver takes the lines.
+        Late,
+        /// As [`Act::Late`], but the receiver does not take the Auro lines.
+        LateIgnored,
+        /// The send of an Auro line fails.
+        Fails,
+        /// The receiver does not leave the Auro mode.
+        Stays,
+    }
+
+    impl Act {
+        fn apply(self, fake: &mut FakeLink) {
+            fake.volume = match self {
+                Self::Loud => Some(50.0),
+                Self::NoVolume => None,
+                _ => Some(30.0),
+            };
+            fake.no_auro = matches!(self, Self::NoAuro);
+            fake.ignores = matches!(self, Self::Ignores | Self::LateIgnored);
+            fake.late = matches!(self, Self::Late | Self::LateIgnored);
+            fake.auro_fails = matches!(self, Self::Fails);
+            fake.stays = matches!(self, Self::Stays);
+        }
+    }
+
+    /// The passes of [`write()`] with [`AuroJudge`]: one pass for each act of `acts`, while lines
+    /// are missed. Returns the number of passes and the [`Missed::Lines`] after the last read.
+    async fn judged(
+        fake: &mut FakeLink,
+        saved: &[String],
+        acts: &[Act],
+    ) -> Result<(usize, Missed), Fail> {
+        let allow = denon_allow();
+        let mut judge = AuroJudge::default();
+        let mut list = with_detour(
+            &HEAD_QUERIES,
+            saved,
+            &allow,
+            differing(saved, &fake.lines()),
+        );
+        let mut passes = 0;
+        for act in acts {
+            if list.is_empty() {
+                break;
+            }
+            act.apply(fake);
+            let now = fake.lines();
+            judge.add(send(&*fake, &allow, &HEAD_QUERIES, saved, &list, &now).await?);
+            passes += 1;
+            let missed = judge.missed(&HEAD_QUERIES, saved, &fake.lines());
+            list = with_detour(&HEAD_QUERIES, saved, &allow, missed);
+        }
+        let now = fake.lines();
+        Ok((
+            passes,
+            Missed::Lines {
+                lines: judge.missed(&HEAD_QUERIES, saved, &now),
+                late: Vec::new(),
+                auro: judge.end(&HEAD_QUERIES, &allow, saved, &now),
+            },
+        ))
+    }
+
+    /// The expected end of [`judged`]: the passes, the sound mode notes, the number of Auro lines
+    /// that were not sent, the note, and the lines that keep the file.
+    struct Expect {
+        passes: usize,
+        sound: &'static [&'static str],
+        unsent: usize,
+        note: String,
+        lines: &'static [&'static str],
+    }
+
+    /// A case of [`auro_lines_get_one_outcome`]: the start values of the fake receiver, the saved
+    /// lines, the acts, and the expected end or error.
+    type Row = (
+        &'static [&'static str],
+        &'static [&'static str],
+        &'static [Act],
+        Result<Expect, &'static str>,
+    );
+
+    #[tokio::test]
+    async fn auro_lines_get_one_outcome() {
+        use Act::*;
+        let refused = |why: &str| format!(". The Auro lines were not sent: {why}");
+        let loud = refused("the volume 50 is above the limit 40");
+        let unknown = refused("the volume is not known: no answer");
+        let not_reported = format!("{AURO_NOT_REPORTED}[\"PSAUROPR MED\"]");
+        let fine = |passes| {
+            Ok(Expect {
+                passes,
+                sound: &[],
+                unsent: 0,
+                note: String::new(),
+                lines: &[],
+            })
+        };
+        let missed = |passes, note: &str| {
+            Ok(Expect {
+                passes,
+                sound: &[],
+                unsent: 0,
+                note: note.to_owned(),
+                lines: &["PSAUROPR MED"],
+            })
+        };
+        let note = |passes| {
+            Ok(Expect {
+                passes,
+                sound: &[],
+                unsent: 1,
+                note: not_reported.clone(),
+                lines: &[],
+            })
+        };
+        let stayed = |passes| {
+            Ok(Expect {
+                passes,
+                sound: &[],
+                unsent: 0,
+                note: AURO_STAYED.to_owned(),
+                lines: &["MSSTEREO"],
+            })
+        };
+        let failed = || Err("the connection ended");
+        let start: &[&str] = &["PSAUROPR SMA", "CVFL 49"];
+        let saved: &[&str] = &AURO_SAVED;
+        let no_mode: &[&str] = &AURO_SAVED[1..];
+        let in_auro: &[&str] = &["MSAURO3D", "PSAUROPR SMA", "CVFL 49"];
+        let auro_mode: &[&str] = &["MSAURO3D", "PSAUROPR MED", "CVFL 50"];
+        let new_mode: &[&str] = &["MSNEW MODE", "PSAUROPR MED"];
+        let rows: Vec<Row> = vec![
+            // No detour needed.
+            (&["PSAUROPR MED", "CVFL 49"], saved, &[Normal], fine(1)),
+            // Read taken.
+            (start, saved, &[Normal], fine(1)),
+            // Not reported: a note, no retry.
+            (start, saved, &[NoAuro], note(1)),
+            // Error in the detour.
+            (start, saved, &[Fails], failed()),
+            // A read without an answer is judged by the last read.
+            (start, saved, &[Late], fine(1)),
+            (start, saved, &[LateIgnored, Normal], fine(2)),
+            (start, saved, &[LateIgnored, LateIgnored], missed(2, "")),
+            // Refused by the volume, then each retry.
+            (start, saved, &[Loud, Normal], fine(2)),
+            (start, saved, &[Loud, Loud], missed(2, &loud)),
+            (start, saved, &[Loud, NoVolume], missed(2, &unknown)),
+            (start, saved, &[Loud, NoAuro], note(2)),
+            (start, saved, &[Loud, Ignores], missed(2, "")),
+            (start, saved, &[Loud, Late], fine(2)),
+            (start, saved, &[Loud, LateIgnored], missed(2, "")),
+            (start, saved, &[Loud, Fails], failed()),
+            (start, saved, &[Loud, Stays], stayed(2)),
+            // Refused for an unknown volume.
+            (start, saved, &[NoVolume, Normal], fine(2)),
+            (start, saved, &[NoVolume, NoVolume], missed(2, &unknown)),
+            // Read not taken, then each retry. A read answer decides over a later pass that did
+            // not send the line.
+            (start, saved, &[Ignores, Normal], fine(2)),
+            (start, saved, &[Ignores, Loud], missed(2, &loud)),
+            (start, saved, &[Ignores, NoVolume], missed(2, &unknown)),
+            (
+                start,
+                saved,
+                &[Ignores, NoAuro],
+                missed(2, &refused(RETRY_NOT_REPORTED)),
+            ),
+            // The Auro read had no answer, and the retry got no Auro report: as above.
+            (
+                start,
+                saved,
+                &[LateIgnored, NoAuro],
+                missed(2, &refused(RETRY_NOT_REPORTED)),
+            ),
+            (start, saved, &[Ignores, Ignores], missed(2, "")),
+            (start, saved, &[Ignores, Late], fine(2)),
+            (start, saved, &[Ignores, LateIgnored], missed(2, "")),
+            (start, saved, &[Ignores, Fails], failed()),
+            (start, saved, &[Ignores, Stays], stayed(2)),
+            // Stayed in Auro: the retry sends only the saved sound mode.
+            (start, saved, &[Stays, Normal], fine(2)),
+            (start, saved, &[Stays, Stays], stayed(2)),
+            // Refused: the saved sound mode cannot be selected. The retry is refused again.
+            (
+                start,
+                new_mode,
+                &[Normal, Normal],
+                Ok(Expect {
+                    passes: 2,
+                    sound: &["MSNEW MODE"],
+                    unsent: 0,
+                    note: refused("the library cannot select the saved sound mode MSNEW MODE"),
+                    lines: &["PSAUROPR MED"],
+                }),
+            ),
+            // No saved sound mode. The retry is refused again.
+            (
+                start,
+                no_mode,
+                &[Normal, Normal],
+                missed(2, &refused(NO_SAVED_MODE)),
+            ),
+            // No saved sound mode, but the receiver is in an Auro mode: the lines are sent and read
+            // there.
+            (in_auro, no_mode, &[Normal], fine(1)),
+            (in_auro, no_mode, &[Ignores, Normal], fine(2)),
+            (in_auro, no_mode, &[Ignores, Ignores], missed(2, "")),
+            (in_auro, no_mode, &[LateIgnored, LateIgnored], missed(2, "")),
+            (in_auro, no_mode, &[Fails], failed()),
+            // The receiver is in an Auro mode, the saved sound mode is not: no allow line, the
+            // saved sound mode goes back after the Auro lines. The volume is checked too.
+            (in_auro, saved, &[Normal], fine(1)),
+            (in_auro, saved, &[Loud, Loud], missed(2, &loud)),
+            (in_auro, saved, &[NoVolume, Normal], fine(2)),
+            // A saved sound mode that the library cannot select: refused, the receiver stays in
+            // its Auro mode.
+            (
+                in_auro,
+                new_mode,
+                &[Normal, Normal],
+                Ok(Expect {
+                    passes: 2,
+                    sound: &[],
+                    unsent: 0,
+                    note: format!(
+                        "{}{AURO_STAYED}",
+                        refused("the library cannot select the saved sound mode MSNEW MODE")
+                    ),
+                    lines: &["MSNEW MODE", "PSAUROPR MED"],
+                }),
+            ),
+            (in_auro, saved, &[Ignores, Ignores], missed(2, "")),
+            (in_auro, saved, &[Fails], failed()),
+            // The saved sound mode is an Auro mode: it is sent first. The retry finds the receiver
+            // in the Auro mode.
+            (start, auro_mode, &[Normal], fine(1)),
+            (start, auro_mode, &[Ignores, Normal], fine(2)),
+            (start, auro_mode, &[Ignores, Ignores], missed(2, "")),
+            (start, auro_mode, &[Fails], failed()),
+            // The receiver does not take the saved Auro mode: the Auro lines are a note, and so is
+            // the sound mode.
+            (
+                start,
+                auro_mode,
+                &[NoAuro, NoAuro],
+                Ok(Expect {
+                    passes: 2,
+                    sound: &["MSAURO3D"],
+                    unsent: 1,
+                    note: not_reported.clone(),
+                    lines: &[],
+                }),
+            ),
+        ];
+        for (start, saved, acts, expect) in rows {
+            // A sound mode line of `start` sets the sound mode of the fake receiver.
+            let (mode, values): (Vec<&str>, Vec<&str>) =
+                start.iter().partition(|line| line.starts_with(SOUND_MODE));
+            let mut fake = FakeLink::new(&values);
+            if let Some(mode) = mode.first() {
+                fake.mode.replace(mode[SOUND_MODE.len()..].to_owned());
+            }
+            let result = judged(&mut fake, &owned(saved), acts).await;
+            let case = format!("{start:?} {saved:?} {acts:?}");
+            let ((passes, mut missed), expect) = match (result, expect) {
+                (Ok(result), Ok(expect)) => (result, expect),
+                (Err(e), Err(expect)) => {
+                    assert_eq!(e.msg, expect, "{case}");
+                    continue;
+                }
+                (result, _) => panic!("{case}: {:?}", result.map(|(p, _)| p).map_err(|e| e.msg)),
+            };
+            assert_eq!(passes, expect.passes, "{case}");
+            let notes = missed.take_notes();
+            assert_eq!(notes.sound, expect.sound, "{case}");
+            assert_eq!(notes.unsent, expect.unsent, "{case}");
+            assert_eq!(notes.note, expect.note, "{case}");
+            assert_eq!(
+                missed.into_lines(),
+                expect.lines,
+                "{case}: the lines that keep the file"
+            );
+        }
+    }
+
+    #[test]
+    fn the_detour_adds_the_saved_sound_mode_in_its_place() {
+        let allow = denon_allow();
+        let saved = owned(&["MSSTEREO", "PSAUROST 4", "PSAUROPR MED", "CVFL 50"]);
+        // The list of a retry is not in the order of the queries.
+        let list = with_detour(
+            &HEAD_QUERIES,
+            &saved,
+            &allow,
+            owned(&["CVFL 50", "PSAUROPR MED"]),
+        );
+        assert_eq!(list, ["MSSTEREO", "PSAUROPR MED", "CVFL 50"]);
+        assert_eq!(
+            send_order(&list, &allow),
+            ["MSAURO3D", "PSAUROPR MED", "MSSTEREO", "CVFL 50"]
+        );
+        // A saved Auro mode allows the Auro lines: no detour.
+        let saved = owned(&["MSAURO2DSURR", "PSAUROPR MED", "CVFL 50"]);
+        let list = with_detour(
+            &HEAD_QUERIES,
+            &saved,
+            &allow,
+            owned(&["CVFL 50", "PSAUROPR MED"]),
+        );
+        assert_eq!(list, ["PSAUROPR MED", "CVFL 50"]);
+        let list = owned(&["MSAURO-3D", "PSAUROPR MED"]);
+        assert_eq!(send_order(&list, &allow), ["MSAURO-3D", "PSAUROPR MED"]);
+    }
+
+    #[test]
+    fn a_retry_makes_the_detour_again() {
+        let allow = denon_allow();
+        let saved = owned(&AURO_SAVED);
+        let retry = with_detour(&HEAD_QUERIES, &saved, &allow, owned(&["PSAUROPR MED"]));
+        assert_eq!(
+            send_order(&retry, &allow),
+            ["MSAURO3D", "PSAUROPR MED", "MSSTEREO"]
+        );
+        // The receiver stayed in the Auro mode: the retry sends the saved sound mode again.
+        assert_eq!(
+            with_detour(&HEAD_QUERIES, &saved, &allow, owned(&["MSSTEREO"])),
+            ["MSSTEREO"]
+        );
+    }
+
+    #[test]
+    fn a_saved_sound_mode_is_selected_by_its_group() {
+        let text = |line| {
+            let mut out = String::new();
+            command_of(line).map(|command| {
+                command
+                    .write_line(Brand::Denon, Zone::Main, &mut out)
+                    .map(|()| out.trim_end().to_owned())
+            })
+        };
+        assert_eq!(
+            text("MSDOLBY AUDIO-DSUR").map(Result::ok),
+            Some(Some("MSDOLBY DIGITAL".to_owned()))
+        );
+        assert_eq!(
+            text("MSAURO-3D").map(Result::ok),
+            Some(Some("MSAURO3D".to_owned()))
+        );
+        assert!(text("MSALL ZONE STEREO").is_none(), "no sound mode code");
+        assert!(text("MSNEW MODE").is_none(), "not known");
+        assert_eq!(
+            text("PSAUROPR MED").map(Result::ok),
+            Some(Some("PSAUROPR MED".to_owned()))
+        );
+    }
+
+    #[test]
+    fn the_receiver_left_in_auro_is_found_in_the_read() {
+        let allow = denon_allow();
+        let saved = owned(&["MSSTEREO", "PSAUROPR MED"]);
+        assert!(left_in_auro(&allow, &saved, &owned(&["MSAURO3D"])));
+        assert!(!left_in_auro(&allow, &saved, &owned(&["MSSTEREO"])));
+        assert!(!left_in_auro(&allow, &saved, &[]), "no sound mode read");
+        let auro = owned(&["MSAURO2DSURR"]);
+        assert!(!left_in_auro(&allow, &auro, &owned(&["MSAURO3D"])));
+    }
+
     #[test]
     fn nested_blockers_are_restored_once_inner_first() {
         let allow = allow_lines(Brand::Denon).unwrap_or_else(|e| panic!("{}", e.msg));
@@ -2577,7 +4021,7 @@ mod tests {
         let allow = allow_lines(Brand::Denon).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!(
             allow.each_ref().map(|(_, line)| line.as_str()),
-            ["PSDYNEQ ON", "PSTONE CTRL ON", "PSDIRAC OFF"]
+            ["PSDYNEQ ON", "PSTONE CTRL ON", "PSDIRAC OFF", "MSAURO3D"]
         );
         let lines = ["PSTONE CTRL OFF", "PSBAS 50", "PSTRE 48", "CVFL 50"].map(String::from);
         assert_eq!(
