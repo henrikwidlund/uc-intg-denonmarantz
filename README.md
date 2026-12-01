@@ -62,8 +62,9 @@ Bluetooth or with zone 2. Please report problems as
   and `OFF`), commands of older receivers (see [Older receivers](#older-receivers)), up to 15 UI pages, button
   mapping, repeat and button sequences.
   - `SUBWOOFER_ON`, `SUBWOOFER_OFF`, `SUBWOOFER_TOGGLE` and `MDAX_MEDIUM` send the form that the receiver
-    reports: `CVSW` on some stereo receivers, `PSMDAX MED` on some Marantz receivers. Before the receiver
-    reports it, they send `PSSWR` and `PSMDAX MID`, and `SUBWOOFER_TOGGLE` sends nothing.
+    reports: `CVSW` on some stereo receivers, `PSMDAX MED` on some Marantz receivers. The form is read at
+    the telnet connect. Before that answer, they send `PSSWR` and `PSMDAX MID`, and `SUBWOOFER_TOGGLE`
+    sends nothing.
   - Text of up to 28 characters is sent to the receiver as it is.
   - `volume`, `select_source` and `select_sound_mode` are not simple commands: they need a parameter.
 - **Selects**: sound mode, input source, reference level, dynamic volume, dimmer, eco mode. With telnet also

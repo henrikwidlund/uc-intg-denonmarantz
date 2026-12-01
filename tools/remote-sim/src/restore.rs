@@ -218,21 +218,18 @@ impl Queries {
 
     /// The kind of answer of `line`: the query as a place in the list, and a part that tells apart
     /// the lines of one query. For a query whose answer can have an on or off line (see
-    /// [`has_on_off_line`]), the on or off line and the `ON/OFF` toggle command have the part
-    /// `ON/OFF`. Else, for a query whose answer has one line for each channel or subwoofer (see
-    /// [`AnswerShape::PerChannel`] and [`AnswerShape::List`]), the part is the text before the
-    /// space, for example the channel `CVFL` or the subwoofer `PSSWL2`. A line of `CV?` whose
-    /// value is `ON`, `OFF` or `ON/OFF` has the part `ON/OFF`, for example `CVSW ON` of some
-    /// stereo receivers next to the level `CVSW 50`. For all other lines the part is empty.
+    /// [`has_on_off_line`]), a line whose value after the first space is `ON` or `OFF`, and the
+    /// `ON/OFF` toggle command, have the part `ON/OFF`, for example `CVSW ON` next to the level
+    /// `CVSW 50` in the `CV?` list. Else, for a query whose answer has one line for each channel
+    /// or subwoofer (see [`AnswerShape::PerChannel`] and [`AnswerShape::List`]), the part is the
+    /// text before the space, for example the channel `CVFL` or the subwoofer `PSSWL2`. For all
+    /// other lines the part is empty.
     fn answer_kind<'l>(&self, line: &'l str) -> Option<(usize, &'l str)> {
         let on_off = |value: &str| matches!(value.trim_end(), "ON" | "OFF" | "ON/OFF");
         self.position(line).map(|i| {
             let query = self.0[i];
             let part = if has_on_off_line(query)
-                && line
-                    .strip_prefix(answer_prefix(query))
-                    .and_then(|rest| rest.strip_prefix(' '))
-                    .is_some_and(on_off)
+                && line.split_once(' ').is_some_and(|(_, value)| on_off(value))
             {
                 "ON/OFF"
             } else if matches!(
@@ -240,7 +237,6 @@ impl Queries {
                 AnswerShape::PerChannel | AnswerShape::List
             ) {
                 match line.split_once(' ') {
-                    Some((_, value)) if query == "CV?" && on_off(value) => "ON/OFF",
                     Some((channel, _)) => channel,
                     None => line,
                 }
@@ -2976,7 +2972,7 @@ mod tests {
 
     #[test]
     fn the_answer_kinds_follow_the_library_answer_shapes() {
-        for query in ["BTTX ?", "CVTTR ?", "PSDIL ?", "PSSWL ?"] {
+        for query in ["BTTX ?", "CVTTR ?", "PSDIL ?", "PSSWL ?", "CV?"] {
             assert!(has_on_off_line(query), "{query}");
         }
         assert_eq!(answer_shape("CV?"), AnswerShape::List);
