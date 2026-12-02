@@ -56,7 +56,8 @@ Bluetooth or with zone 2. Please report problems as
     shuffle go to HEOS. Volume and mute stay on the receiver: HEOS shares one volume for all zones. HEOS and
     covers need open ports, see [Requirements](#requirements).
   - Volume up and down use the step of the receiver (0.5 dB). The volume step of a Python integration
-    configuration is not used. A volume above the top of the scale that the receiver lists is set to the top.
+    configuration is not used. A volume above the top of the scale that the receiver lists is set to the highest
+    0.5 dB step at or below the top.
 - **Remote**: the simple commands of the Python integration (about 370), `BT_LEVEL_UP`/`DOWN`,
   `TACTILE_CHANNEL_*` (the channel of the tactile transducer, `CVTTR`), `SUBWOOFER_LEVEL_ADJUST_*` (`PSSWL ON`
   and `OFF`), commands of older receivers (see [Older receivers](#older-receivers)), up to 15 UI pages, button
@@ -355,7 +356,9 @@ that it does not have, so a button can do nothing on some models.
   current ones. The driver asks for them after each connect.
 - Selects (telnet): network favorites on receivers without HEOS (36 on 0250 and 0300, else 56), and the
   tuner presets on receivers that may have a tuner.
-  - They show the names that the receiver reports, or the frequency of a tuner preset without a name.
+  - They show the names that the receiver reports, or the frequency of a tuner preset without a name. A tuner
+    preset that the receiver reports empty is not shown. While no tuner preset has a name or a frequency, the
+    select shows `Preset n` for all.
   - The driver asks for the names once per connection, the first time the receiver is on and the tuner or
     network audio plays, and keeps them in `config.json`. Until then the selects show `Preset n` and
     `Favorite n`.

@@ -788,16 +788,9 @@ pub async fn keep_telnet(avr: Arc<Avr>, fast_until: Instant, name: String) {
 
 /// Time before a web page or a telnet query that failed is tried again.
 pub const PAGE_RETRY_DELAY: Duration = Duration::from_secs(4);
-/// How often a web page that failed is read again.
+/// How often a web page that failed ([`PageStatus::is_failed`]) is read again. A page that the
+/// receiver does not have is not retried.
 const PAGE_RETRIES: usize = 3;
-
-/// The receiver refused the page or did not answer. A page that it does not have is not retried.
-const fn failed(status: PageStatus) -> bool {
-    matches!(
-        status,
-        PageStatus::Refused(_) | PageStatus::NoAnswer | PageStatus::Unreadable
-    )
-}
 
 /// The web pages of the start that the receiver did not give.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -808,15 +801,17 @@ struct Missing {
 
 impl Missing {
     fn of(report: &StartReport) -> Self {
-        let signal = failed(report.signal);
+        let signal = report.signal.is_failed();
         report.web_interface.as_ref().map_or(
             Self {
                 availability: true,
                 signal: true,
             },
             |pages| Self {
-                availability: pages.availability.pages.iter().any(|(_, s)| failed(*s)),
-                signal: signal || failed(pages.video_signal) || failed(pages.audio_channels),
+                availability: pages.availability.pages.iter().any(|(_, s)| s.is_failed()),
+                signal: signal
+                    || pages.video_signal.is_failed()
+                    || pages.audio_channels.is_failed(),
             },
         )
     }
@@ -961,7 +956,7 @@ async fn read_missing_pages(
         debug!("[{name}] reading web pages again, try {attempt}");
         if missing.availability {
             match avr.update_settings_availability().await {
-                Ok(read) => missing.availability = read.pages.iter().any(|(_, s)| failed(*s)),
+                Ok(read) => missing.availability = read.pages.iter().any(|(_, s)| s.is_failed()),
                 Err(e) => debug!("[{name}] settings pages not read: {e}"),
             }
         }
@@ -1117,9 +1112,11 @@ impl Names {
         let reported = |i: usize, text: &mut String| -> bool {
             text.clear();
             match self {
-                // A preset that the receiver reported has a frequency.
+                // A preset that was not reported is left out. An empty preset clears the text.
                 Self::TunerPresets => {
-                    let preset = &device.tuner.presets[i];
+                    let Some(preset) = &device.tuner.presets[i] else {
+                        return false;
+                    };
                     let name = preset
                         .name
                         .as_deref()
@@ -1131,7 +1128,7 @@ impl Names {
                             use std::fmt::Write;
                             let _ = write!(text, "{frequency}");
                         }
-                        (None, None) => return false,
+                        (None, None) => {}
                     }
                 }
                 // The answers come in order: the names up to the last one are reported.

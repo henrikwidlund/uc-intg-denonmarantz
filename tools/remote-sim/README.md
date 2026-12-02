@@ -278,13 +278,13 @@ When the set back stops:
 
 Some settings block others: the receiver ignores a change of the blocked setting while the blocking setting
 does not have a certain value. For example a Dirac filter blocks tone control, Dynamic EQ, reference level,
-dynamic volume, LFC and containment amount, Dynamic EQ off blocks the reference level, and tone control off
-blocks bass and treble. The set back uses the rules of the library. When it sends a blocked setting, it first
-sets the blocking setting to the value that allows the change, and sets it back to its saved value after the
-last blocked setting. Inner settings go back first: tone control and Dynamic EQ before the Dirac filter. After
-a Dirac line it waits 1 s when a setting that the filter blocks follows. A blocking setting that the receiver
-already has at the value that allows the change is not sent, unless a line of an outer blocking setting is sent
-too: that line can change it.
+dynamic volume, LFC and containment amount, Dynamic EQ off blocks the reference level, tone control off blocks
+bass and treble, and tactile transducer off blocks the tactile channel. The set back uses the rules of the
+library. When it sends a blocked setting, it first sets the blocking setting to the value that allows the
+change, and sets it back to its saved value after the last blocked setting. Inner settings go back first: tone
+control and Dynamic EQ before the Dirac filter. After a Dirac line it waits 1 s when a setting that the filter
+blocks follows. A blocking setting that the receiver already has at the value that allows the change is not
+sent, unless a line of an outer blocking setting is sent too: that line can change it.
 
 The receiver takes the Auro settings (Auro-3D mode, Auro-Matic preset and strength) only in an Auro sound mode
 (Auro-3D or Auro 2D Surround). It still answers their queries in other modes. The library has a block rule for
@@ -405,7 +405,9 @@ Volume during the set back:
   if the driver shows no tuner entities and there is no terminal. It fails if a part fails and is skipped only
   if both parts are skipped. The start source is read once, before the parts. The parts:
   - Tuner: it selects the `TUNER` source (not HD Radio) and checks the title (the title from the receiver, else
-    the frequency text) and the artist (the artist from the receiver, else the band).
+    the frequency text) and the artist (the artist from the receiver, else the band). If the text is still
+    wrong after the wait and the receiver reports no frequency and no title (the tuner is not tuned), the part
+    is skipped. If the driver still shows a frequency then, the part fails: the value is old.
     - The tuner and the set back of the start source are selected with the mute guard (see
       [Safety rules for the volume](#safety-rules-for-the-volume)). If the tuner does not pass the guard, the
       guard selects the start source again and the part is skipped.

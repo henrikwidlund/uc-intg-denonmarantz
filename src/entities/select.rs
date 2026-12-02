@@ -490,8 +490,6 @@ fn dirac_labels(v: &View<'_>) -> Vec<String> {
             device
                 .dirac_slot(filter)
                 .and_then(|slot| slot.name.as_deref())
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
                 .map_or_else(|| filter.label().to_owned(), str::to_owned)
         })
         .collect();
@@ -558,10 +556,8 @@ fn sound_mode_choice<'a>(modes: &'a [SoundModeEntry], option: &str) -> Option<So
         .find(|e| e.name == option)
         .map(SoundModeChoice::Entry)
         .or_else(|| {
-            SoundModeGroup::ALL
-                .iter()
-                .filter_map(|g| g.select_code())
-                .find(|code| code.eq_ignore_ascii_case(option))
+            SoundModeGroup::from_select_code(option)
+                .and_then(SoundModeGroup::select_code)
                 .map(SoundModeChoice::Group)
         })
 }
@@ -778,6 +774,25 @@ mod tests {
                 (1, "1 Old".to_owned()),
                 (3, "3 KEXP".to_owned()),
                 (5, "5 101.10 MHz".to_owned())
+            ],
+            v(&cfg, &state)
+        );
+        // A preset that the receiver reported empty clears the stored text. A preset that it did
+        // not report keeps its text, also after the last reported one.
+        cfg.tuner_preset_names[1] = "0.00 MHz".to_owned();
+        cfg.tuner_preset_names[3] = "Keep".to_owned();
+        cfg.tuner_preset_names.push("Later".to_owned());
+        let message = denon_marantz::proto::telnet::Message::parse("OPTPN02         000000")
+            .expect("message");
+        state.apply_message(&message);
+        cfg.tuner_preset_names = presets.merged(&cfg, &state).expect("new names");
+        assert_eq!(
+            vec![
+                (1, "1 Old".to_owned()),
+                (3, "3 KEXP".to_owned()),
+                (4, "4 Keep".to_owned()),
+                (5, "5 101.10 MHz".to_owned()),
+                (6, "6 Later".to_owned())
             ],
             v(&cfg, &state)
         );

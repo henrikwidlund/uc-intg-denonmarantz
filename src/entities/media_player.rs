@@ -327,12 +327,12 @@ pub enum Action {
 }
 
 /// Receiver volume for a volume of the Remote. `scale` is the volume range that the receiver
-/// lists: its highest value is the top of the scale. The library refuses a volume above it.
+/// lists: its highest value is the top of the scale. The library refuses a volume above it, so such
+/// a volume is lowered to the highest 0.5 dB step at or below the top.
 pub fn receiver_volume(volume: u8, scale: Option<ValueRange>) -> Volume {
-    let max = scale.map_or(MAX_VOLUME, |range| {
-        (f32::from(range.max_tenths) / 10.0).clamp(0.0, MAX_VOLUME)
-    });
-    Volume::from_db_above_min_rounded(f32::from(volume).min(max)).unwrap_or(Volume::MIN)
+    let volume =
+        Volume::from_db_above_min_rounded(f32::from(volume).min(MAX_VOLUME)).unwrap_or(Volume::MIN);
+    scale.map_or(volume, |range| volume.clamped_to(range))
 }
 
 /// Map a media player command to an action.
@@ -455,6 +455,8 @@ mod tests {
         assert!((receiver_volume(70, scale(600)).db() - -20.0).abs() < f32::EPSILON);
         assert!((receiver_volume(50, scale(600)).db() - -30.0).abs() < f32::EPSILON);
         assert!((receiver_volume(100, scale(-10)).db() - -80.0).abs() < f32::EPSILON);
+        // A partial step rounds down to the step below the highest value.
+        assert!((receiver_volume(81, scale(803)).db() - 0.0).abs() < f32::EPSILON);
     }
 
     #[test]

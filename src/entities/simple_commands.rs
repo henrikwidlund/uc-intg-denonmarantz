@@ -39,8 +39,9 @@ pub struct Entry {
     feature: Option<Feature>,
     /// The library toggle that the command sends.
     toggle: Option<Toggle>,
-    /// The text of the other form of the command, see [`other_form`].
-    other_form: Option<&'static str>,
+    /// The toggle of the setting, if the library knows another form of the command, see
+    /// [`setting_of`].
+    setting: Option<Toggle>,
 }
 
 static ENTRIES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
@@ -64,7 +65,7 @@ static ENTRIES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
                 quick_select: quick_select_slot(name),
                 feature: parts.next().and_then(Feature::parse),
                 toggle: toggle_of(name),
-                other_form: other_form(name),
+                setting: setting_of(name),
             })
         })
         .collect()
@@ -92,8 +93,8 @@ impl Entry {
     }
 
     /// The receiver has the command: it has the brand, the quick select slot and the feature, the
-    /// library offers the text or the text of the other form, and telnet is on if the command needs
-    /// it.
+    /// library offers the text or the toggle of its setting (see [`setting_of`]), and telnet is on
+    /// if the command needs it.
     fn is_supported(&self, cfg: &DeviceConfig) -> bool {
         (cfg.use_telnet || !self.telnet_only)
             && match self.brand {
@@ -106,7 +107,7 @@ impl Entry {
                 .is_none_or(|slot| cfg.has_quick_select(slot))
             && self.feature.is_none_or(|feature| cfg.offers(feature))
             && (cfg.offers_line(self.text(cfg.is_denon))
-                || self.other_form.is_some_and(|text| cfg.offers_line(text)))
+                || self.setting.is_some_and(|toggle| cfg.offers_toggle(toggle)))
     }
 
     /// The text of the table for the brand. A command with a [`Entry::toggle`] has both values in
@@ -152,16 +153,13 @@ pub fn get(name: &str) -> Option<&'static Entry> {
     INDEX.get(name).copied()
 }
 
-/// The text of the other form of a command. The library sends it once the receiver has reported
-/// that form: some stereo receivers turn the subwoofer on and off with `CVSW`, not with `PSSWR`
-/// (see `SoundSettings::subwoofer_value`).
-fn other_form(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "SUBWOOFER_ON" => "CVSW ON",
-        "SUBWOOFER_OFF" => "CVSW OFF",
-        "SUBWOOFER_TOGGLE" => "CVSW ON/OFF",
-        _ => return None,
-    })
+/// The toggle of the setting that a command changes, for a command whose setting has another
+/// form. The library sends that form once the receiver has reported it: some stereo receivers
+/// turn the subwoofer on and off with `CVSW`, not with `PSSWR` (see `Toggle::command` and
+/// `Info::offers_toggle`).
+fn setting_of(name: &str) -> Option<Toggle> {
+    matches!(name, "SUBWOOFER_ON" | "SUBWOOFER_OFF" | "SUBWOOFER_TOGGLE")
+        .then_some(Toggle::Subwoofer)
 }
 
 /// The library toggle of a command name.
@@ -292,8 +290,8 @@ mod tests {
             assert!(!no_form.contains(&name), "{name}");
         }
         assert_eq!(
-            Some("CVSW ON/OFF"),
-            get("SUBWOOFER_TOGGLE").and_then(|e| e.other_form)
+            Some(Toggle::Subwoofer),
+            get("SUBWOOFER_TOGGLE").and_then(|e| e.setting)
         );
     }
 

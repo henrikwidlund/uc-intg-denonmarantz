@@ -13,7 +13,7 @@ use crate::entities::{
 use crate::errors::ServiceError;
 use denon_marantz::heos::PlayState;
 use denon_marantz::proto::{PlayingKind, Power};
-use denon_marantz::{Avr, Command, Error, RemoteKey, State, Toggle, Zone};
+use denon_marantz::{Avr, Command, RemoteKey, State, Toggle, Zone};
 use serde_json::{Map, Value};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -153,25 +153,17 @@ const fn power_command(action: &Action) -> Option<Command<'static>> {
 }
 
 /// Send the other value of `toggle`: of `state` if given, else of the state of the receiver. An
-/// unknown value is an error, and nothing is sent. Only the setup menu opens while its state is
-/// not known: the receiver gives it on telnet only.
+/// unknown value is an error, and nothing is sent. The library opens the setup menu while its
+/// state is not known.
 async fn send_toggle(
     avr: &Avr,
     state: Option<&State>,
     toggle: Toggle,
 ) -> Result<Command<'static>, ServiceError> {
-    let result = match state {
+    Ok(match state {
         Some(state) => avr.toggle_from(state, toggle).await,
         None => avr.toggle(toggle).await,
-    };
-    match result {
-        Err(Error::ToggleStateUnknown(Toggle::SetupMenu)) => {
-            let open = Command::SetupMenu(true);
-            avr.send(Toggle::SetupMenu.zone(), open).await?;
-            Ok(open)
-        }
-        result => Ok(result?),
-    }
+    }?)
 }
 
 /// The command does not read the state, so it can run before the start has read it. Next,

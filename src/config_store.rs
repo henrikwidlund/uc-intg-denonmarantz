@@ -12,7 +12,7 @@
 use denon_marantz::proto::PresetForm;
 use denon_marantz::{
     Brand, FirmwareIds, HttpReads, MacAddress, MissingSources, Probe, Query, QuerySet, ReceiverIds,
-    ReceiverType, SpecFeature, SpecGeneration,
+    ReceiverType, SpecFeature, SpecGeneration, Toggle,
 };
 use log::{error, info};
 use serde::de::DeserializeOwned;
@@ -754,6 +754,19 @@ impl DeviceConfig {
             .is_some_and(|probe| self.set_probe(probe.clone()))
     }
 
+    /// The receiver may have the setting of `toggle`, see `Info::offers_toggle`. Before the
+    /// receiver is read, only the brand check of [`Toggle::query`] is made, with the brand setting.
+    pub fn offers_toggle(&self, toggle: Toggle) -> bool {
+        self.info().map_or_else(
+            || {
+                toggle
+                    .query()
+                    .is_none_or(|query| query.text(self.setting_brand()).is_some())
+            },
+            |info| info.offers_toggle(toggle),
+        )
+    }
+
     /// The receiver may have the value, see `Info::offers`. That includes the check that the brand
     /// has a query for it, for example `PSMDAX ?` is Marantz only. Before the receiver is read,
     /// only this brand check is made, with the brand setting.
@@ -1411,6 +1424,8 @@ mod tests {
         assert!(denon.offers_query(Query::RoomSize));
         assert!(!denon.offers_query(Query::Mdax));
         assert!(denon.offers_query(Query::DialogLevel));
+        assert!(denon.offers_toggle(Toggle::Subwoofer));
+        assert!(marantz.offers_toggle(Toggle::Subwoofer));
     }
 
     /// A probe that found the vertical stretch missing, with the firmware `firmware`.

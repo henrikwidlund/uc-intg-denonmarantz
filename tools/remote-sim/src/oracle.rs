@@ -311,8 +311,6 @@ fn dirac_label(device: &DeviceState, filter: Option<DiracFilter>) -> Option<Stri
         device
             .dirac_slot(DIRAC_FILTERS[i])
             .and_then(|slot| slot.name.as_deref())
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
             .unwrap_or(DIRAC_FILTERS[i].label())
     };
     let i = DIRAC_FILTERS.iter().position(|f| Some(*f) == filter)?;

@@ -262,6 +262,15 @@ fn the_tuner_shows_the_frequency_and_the_band() {
     let am = state(&["PWON", "SITUNER", "TFAN105000"]);
     let player = attrs(&view(&am, &cfg), EntityKind::MediaPlayer);
     assert_eq!(json!("1050 kHz"), player["media_title"]);
+
+    let odd = state(&["PWON", "SITUNER", "TFAN105050"]);
+    let player = attrs(&view(&odd, &cfg), EntityKind::MediaPlayer);
+    assert_eq!(json!("1050.50 kHz"), player["media_title"]);
+
+    // 000000 means the tuner is not tuned: the frequency is cleared.
+    let not_tuned = state(&["PWON", "SITUNER", "TFAN008750", "TFAN000000"]);
+    let player = attrs(&view(&not_tuned, &cfg), EntityKind::MediaPlayer);
+    assert_eq!(json!(""), player["media_title"]);
 }
 
 #[test]
@@ -650,6 +659,13 @@ fn the_dirac_filter_shows_the_names_of_the_slots() {
     let dirac = select(&view(&same, &cfg), SelectKind::DiracFilter);
     assert_eq!(
         json!(["Cinema (Slot 1)", "Cinema (Slot 2)", "Slot 3", "Off"]),
+        dirac["options"]
+    );
+    // A blank name shows the slot label, a padded name is trimmed.
+    let padded = state(&["PWON", "OPDLSSL1NAME    ", "OPDLSSL2NAME Dirac ART      "]);
+    let dirac = select(&view(&padded, &cfg), SelectKind::DiracFilter);
+    assert_eq!(
+        json!(["Slot 1", "Dirac ART", "Slot 3", "Off"]),
         dirac["options"]
     );
 }

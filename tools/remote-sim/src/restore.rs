@@ -86,11 +86,11 @@ pub const HEAD: &[&str] = &[
     "PSTONE CTRL ?",
     "PSBAS ?",
     "PSTRE ?",
-    // The receiver takes the tactile channel only while the transducer is on.
-    "CVTTR ?",
     "SSTTR ?",
     "SSTTRLEV ?",
     "SSTTRLPF ?",
+    // Tactile transducer off blocks the tactile channel: the transducer goes first.
+    "CVTTR ?",
     "CV?",
 ];
 
@@ -2771,9 +2771,9 @@ mod tests {
         assert_eq!(Some("PSIMAXAUD ?"), query("PSIMAXAUD AUTO"));
         assert_eq!(Some("PSIMAXHPF ?"), query("PSIMAXHPF 080"));
         assert_eq!(Some("PSIMAXLPF ?"), query("PSIMAXLPF 120"));
-        // The tactile channel is also in the `CV?` list, and goes back before the transducer.
+        // The tactile channel is also in the `CV?` list, and goes back after the transducer.
         assert_eq!(Some("CVTTR ?"), query("CVTTR 50"));
-        assert!(position("CVTTR ON").unwrap() < position("SSTTR OFF").unwrap());
+        assert!(position("SSTTR OFF").unwrap() < position("CVTTR ON").unwrap());
         assert_eq!(Some("SPPR ?"), query("SPPR 2"));
         assert_eq!(Some("PSAUROPR ?"), query("PSAUROPR SMA"));
         assert!(position("SPPR 2").unwrap() < position("PSDIRAC 1").unwrap());
@@ -4142,7 +4142,13 @@ mod tests {
         let allow = allow_lines(Brand::Denon).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!(
             allow.each_ref().map(|(_, line)| line.as_str()),
-            ["PSDYNEQ ON", "PSTONE CTRL ON", "PSDIRAC OFF", "MSAURO3D"]
+            [
+                "PSDYNEQ ON",
+                "PSTONE CTRL ON",
+                "PSDIRAC OFF",
+                "SSTTR ON",
+                "MSAURO3D"
+            ]
         );
         let lines = ["PSTONE CTRL OFF", "PSBAS 50", "PSTRE 48", "CVFL 50"].map(String::from);
         assert_eq!(

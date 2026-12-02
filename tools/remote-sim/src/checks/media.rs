@@ -231,19 +231,26 @@ async fn tuner_shown(ctx: &mut Ctx, label: &str) -> Check {
         let artist = ctx.client.text(&mp, "media_artist");
         let freq = ctx.client.text(&frequency_id, "value");
         let band = ctx.client.text(&band_id, "current_option");
-        let (now_title, now_artist) = ctx.oracle.as_ref().map_or((None, None), |oracle| {
-            let state = oracle.state();
-            let now = &state.device().now_playing;
-            (now.title.clone(), now.artist.clone())
-        });
+        let (now_title, now_artist, tuned) =
+            ctx.oracle.as_ref().map_or((None, None, true), |oracle| {
+                let state = oracle.state();
+                let device = state.device();
+                let now = &device.now_playing;
+                (
+                    now.title.clone(),
+                    now.artist.clone(),
+                    device.tuner.frequency.is_some(),
+                )
+            });
+        let not_tuned = !tuned && now_title.is_none();
+        let stale = stale_frequency(not_tuned, &freq);
         let expected = tuner_expected(now_title.as_deref(), now_artist.as_deref(), &freq, &band);
-        let Some(wrong) = tuner_mismatch(&title, &artist, expected) else {
+        let stale_shown = stale.is_some();
+        let Some(wrong) = stale.or_else(|| tuner_mismatch(&title, &artist, expected)) else {
             return Ok(format!("{label}: title {title:?}, artist {artist:?}"));
         };
         if Instant::now() >= deadline {
-            return Err(Fail::new(format!(
-                "{label}: {wrong} (after {MEDIA_SECS} s)"
-            )));
+            return Err(tuner_fail(label, &wrong, not_tuned && !stale_shown));
         }
         ctx.client.listen_ms(200).await?;
     }
@@ -268,8 +275,27 @@ fn tuner_expected<'a>(
     )
 }
 
+/// What is wrong if the receiver is not tuned (`not_tuned`) but the driver shows the frequency
+/// `freq`: an old value. `None` if the driver shows no frequency, or the receiver is tuned.
+fn stale_frequency(not_tuned: bool, freq: &str) -> Option<String> {
+    known(freq)
+        .filter(|_| not_tuned)
+        .map(|freq| format!("the receiver is not tuned, but the driver shows {freq:?}"))
+}
+
+/// The result of a tuner text that is still `wrong` at the deadline. A skip (`skip`) if the
+/// receiver is not tuned (no frequency and no title) and the driver shows no frequency: the
+/// driver has no text to show.
+fn tuner_fail(label: &str, wrong: &str, skip: bool) -> Fail {
+    if skip {
+        Fail::skip(format!("{label}: the tuner is not tuned, {wrong}"))
+    } else {
+        Fail::new(format!("{label}: {wrong} (after {MEDIA_SECS} s)"))
+    }
+}
+
 /// What is wrong with the shown `title` and `artist`, or `None` if they are right. A title that is
-/// not known is wrong: the tuner always has a frequency.
+/// not known is wrong: a tuned tuner has a frequency.
 fn tuner_mismatch(title: &str, artist: &str, expected: (&str, &str)) -> Option<String> {
     let (want_title, want_artist) = expected;
     if want_title.is_empty() {
@@ -730,6 +756,14 @@ mod tests {
         assert!(tuner_mismatch("98.10 MHz", "", ("98.10 MHz", "FM")).is_some());
         assert!(tuner_mismatch("", "", ("", "")).is_some(), "no frequency");
         assert_eq!(tuner_mismatch("522 kHz", "", ("522 kHz", "")), None);
+        assert!(tuner_fail("Tuner", "x", true).skip, "not tuned");
+        assert!(!tuner_fail("Tuner", "x", false).skip);
+        assert!(
+            stale_frequency(true, "87.50 MHz").is_some(),
+            "old frequency"
+        );
+        assert_eq!(stale_frequency(true, ""), None);
+        assert_eq!(stale_frequency(false, "87.50 MHz"), None);
     }
 
     #[test]

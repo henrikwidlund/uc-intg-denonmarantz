@@ -5,7 +5,7 @@
 
 use crate::config_store::{BeforeRead, DeviceConfig, Feature};
 use crate::entities::{SelectKind, SensorKind, View, availability, is_off, select};
-use denon_marantz::proto::{InOut, SamplingRate, Sleep, TunerBand};
+use denon_marantz::proto::{InOut, SamplingRate, Sleep};
 use denon_marantz::{Query, Volume, Zone};
 use serde_json::{Map, Value, json};
 use uc_api::SensorDeviceClass;
@@ -333,13 +333,7 @@ fn value(v: &View<'_>, kind: SensorKind) -> (Value, Option<&'static str>) {
 
 /// The frequency of the tuner with its unit.
 pub fn tuner_text(device: &denon_marantz::DeviceState) -> Option<String> {
-    device.tuner.frequency.map(|f| {
-        let h = f.hundredths();
-        match f.band() {
-            TunerBand::Am => format!("{} kHz", h / 100),
-            _ => format!("{}.{:02} MHz", h / 100, h % 100),
-        }
-    })
+    device.tuner.frequency.map(|f| f.to_string())
 }
 
 fn round1(v: f64) -> f64 {

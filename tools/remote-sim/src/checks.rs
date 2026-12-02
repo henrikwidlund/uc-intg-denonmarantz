@@ -9,7 +9,7 @@ use crate::restore;
 use crate::ws::{Client, close_echo, field_ids, field_value};
 use crate::{Check, Ctx, Fail};
 use denon_marantz::proto::{DiracFilter, Power, SourceInfo};
-use denon_marantz::{Command, Query, Source, Zone};
+use denon_marantz::{Brand, Command, Query, Source, Volume, Zone};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -632,12 +632,13 @@ fn mv_command(target: f64) -> Option<String> {
     if !(0.0..=MAX_VOLUME).contains(&target) || (target * 2.0).fract() != 0.0 {
         return None;
     }
-    let whole = target.trunc();
-    Some(if target == whole {
-        format!("MV{whole:02}")
-    } else {
-        format!("MV{whole:02}5")
-    })
+    let volume = Volume::from_db_above_min_rounded(target as f32)?;
+    let mut line = String::new();
+    Command::SetVolume(volume)
+        .write_line(Brand::Denon, Zone::Main, &mut line)
+        .ok()?;
+    line.truncate(line.trim_end_matches('\r').len());
+    Some(line)
 }
 
 /// How a volume is sent.
@@ -2844,10 +2845,7 @@ fn sound_mode_has_code(name: &str) -> bool {
     SoundModeGroup::from_list_name(name)
         .and_then(SoundModeGroup::select_code)
         .is_some()
-        || SoundModeGroup::ALL
-            .iter()
-            .filter_map(|g| g.select_code())
-            .any(|code| code.eq_ignore_ascii_case(name))
+        || SoundModeGroup::from_select_code(name).is_some()
 }
 
 /// Prefer a plain mode that is not the current one. Only modes with a code, see
