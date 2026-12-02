@@ -1455,33 +1455,7 @@ impl Controller {
                 update,
                 replace,
                 probe,
-            } => {
-                // A device that was removed during the write is not added again.
-                if update && !self.devices.contains_key(cfg.key()) {
-                    Err(IntegrationSetupError::NotFound)
-                } else {
-                    if replace {
-                        self.remove_other_devices(cfg.key());
-                    }
-                    // A new device gets its actor here: the probe goes to it after its start.
-                    let key = probe.as_ref().map(|_| cfg.key().to_owned());
-                    if let Some(device) = self.devices.get_mut(cfg.key()) {
-                        let old = std::mem::replace(&mut device.cfg, *cfg);
-                        if update {
-                            take_unused(&mut device.cfg, old);
-                        }
-                        device.send_config();
-                    } else {
-                        self.add_device(*cfg, ctx);
-                    }
-                    if let (Some(probe), Some(key)) = (probe, key)
-                        && let Some(device) = self.devices.get(key.as_str())
-                    {
-                        device.addr.do_send(StoreProbe(probe));
-                    }
-                    Ok(())
-                }
-            }
+            } => self.apply_add(*cfg, update, replace, probe, ctx),
         };
         // Entities can come or go, for example when the connection mode changes. New devices
         // connect if a Remote uses them.
@@ -1493,6 +1467,41 @@ impl Controller {
             }
         }
         result
+    }
+
+    /// The [`DeviceChange::Add`] part of [`Self::apply_change`].
+    fn apply_add(
+        &mut self,
+        cfg: DeviceConfig,
+        update: bool,
+        replace: bool,
+        probe: Option<ProbeResult>,
+        ctx: &Context<Self>,
+    ) -> Result<(), IntegrationSetupError> {
+        // A device that was removed during the write is not added again.
+        if update && !self.devices.contains_key(cfg.key()) {
+            return Err(IntegrationSetupError::NotFound);
+        }
+        if replace {
+            self.remove_other_devices(cfg.key());
+        }
+        // A new device gets its actor here: the probe goes to it after its start.
+        let key = probe.as_ref().map(|_| cfg.key().to_owned());
+        if let Some(device) = self.devices.get_mut(cfg.key()) {
+            let old = std::mem::replace(&mut device.cfg, cfg);
+            if update {
+                take_unused(&mut device.cfg, old);
+            }
+            device.send_config();
+        } else {
+            self.add_device(cfg, ctx);
+        }
+        if let (Some(probe), Some(key)) = (probe, key)
+            && let Some(device) = self.devices.get(key.as_str())
+        {
+            device.addr.do_send(StoreProbe(probe));
+        }
+        Ok(())
     }
 
     /// End the setup after the request was acknowledged.
@@ -3202,6 +3211,41 @@ mod tests {
                     .expect("send")
                     .is_none()
             );
+        }
+
+        #[actix::test]
+        async fn an_update_does_not_add_a_receiver_that_was_removed_during_the_write() {
+            use_closed_port();
+            let name = "update-removed";
+            let controller = controller(name, Some(PYTHON_CONFIG));
+            let mut cfg = python_device();
+            cfg.address = "192.0.2.7".into();
+            controller
+                .send(ChangeDuringWrite {
+                    change: DeviceChange::Add {
+                        cfg: Box::new(cfg),
+                        update: true,
+                        replace: false,
+                        probe: None,
+                    },
+                    during: |act, _| {
+                        act.remove_device("SERIAL0000001");
+                    },
+                })
+                .await
+                .expect("send");
+            // The file has the updated receiver until the change is applied and the file is
+            // written again.
+            let end = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                controller.send(FlushStore).await.expect("send");
+                if config_file(name) == json!([]) {
+                    break;
+                }
+                assert!(std::time::Instant::now() < end, "file not written again");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(controller_cfg(&controller, "SERIAL0000001").await.is_none());
         }
 
         #[actix::test]
