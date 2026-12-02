@@ -103,8 +103,12 @@ stateDiagram-v2
     Discover --> ChooseDevice: receivers found
     Discover --> Done: none found, discovery failed
     ChooseDevice --> DeviceOptions: more than one receiver to choose from
-    ChooseDevice --> Done: receiver identified, config saved
-    DeviceOptions --> Done: receiver identified, config saved
+    ChooseDevice --> Done: receiver identified, probed, config saved
+    DeviceOptions --> Done: receiver identified, probed, config saved
+    ChooseDevice --> TurnOn: main zone off at the probe
+    DeviceOptions --> TurnOn: main zone off at the probe
+    Configure --> TurnOn: main zone off at the probe
+    TurnOn --> Done: probed or skipped, config saved
     Configure --> Done: config saved
     Restore --> Done: config saved
     Backup --> Done
@@ -117,6 +121,12 @@ stateDiagram-v2
   error.
 - `Configure` first asks the receiver for Dirac, and for the tuner when it was never set
   (`detect_opt`). A new host name is resolved before the save.
+- With telnet, a new receiver is probed before the save: which values does it not have
+  (`probe_and_save`). `Configure` probes again when _Check again which settings the receiver has_
+  is on. A configured receiver is probed through its device actor; only without an actor
+  connection the setup opens its own. With the main zone off, `TurnOn` asks to turn the receiver
+  on, then probes again or saves without a probe. Another probe error saves without a probe: the
+  actor probes later.
 - Every page that changes receivers writes `config.json` first (`apply_after_save`). If the
   write fails, nothing changes and the setup ends with an error.
 - A first setup and `reset` replace all receivers, but only when the setup ends with a
@@ -194,5 +204,7 @@ sequenceDiagram
 - The controller merges the attributes into its cache and sends only the changed ones as
   `entity_change`. A Remote in standby gets the missed entities at `exit_standby`.
 - Entity states go out in this order: media players, then remotes, then the other entities.
-- New names and receiver values come as `DeviceEvent::Config`. The controller saves them in
-  `config.json`.
+- New names, receiver values and probe results come as `DeviceEvent::Config`. The controller
+  saves them in `config.json`. If the receiver can have other entities, it removes the ones that
+  are gone and logs that the media player and remote entities must be added again: the Remote
+  keeps the definitions that it got when they were added.
