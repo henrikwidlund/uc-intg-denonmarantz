@@ -650,10 +650,11 @@ the source from before again, and the set back fails: the check asks you to set 
 
 ## Log
 
-- With `RUST_LOG` set, the tool also writes its own log `sim.log`, with the telnet queries and event codes of
-  the second connection, in the same folder as the driver log. `RUST_LOG` selects what is logged; the tool
-  prints the path. If `RUST_LOG` is not a valid filter, the tool prints "RUST_LOG not valid: {e}, no sim.log",
-  where `{e}` is the error, and writes no `sim.log`.
+- With `RUST_LOG` set and not empty, the tool also writes its own log `sim.log`, with the telnet queries and
+  event codes of the second connection, in the same folder as the driver log. `RUST_LOG` selects what is logged;
+  the tool prints the path. A filter for only some library modules, for example `denon_marantz::telnet=trace`,
+  leaves out the connection of each line: add `denon_marantz=info` to it. If `RUST_LOG` is not a valid filter,
+  the tool prints "RUST_LOG not valid: {e}, no sim.log", where `{e}` is the error, and writes no `sim.log`.
 - `RUST_LOG` is added after the default driver log filter. A level in it replaces the default level for the same
   name, for example `denon_marantz=trace,denon_marantz_heos=trace`.
 - The checks read debug lines of the driver, so do not set `uc_intg_denonmarantz` or `denon_marantz` below

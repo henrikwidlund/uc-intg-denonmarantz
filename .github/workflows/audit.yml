@@ -50,10 +50,15 @@ jobs:
             cargo install --force cargo-deny
           fi;
 
+      # Each check runs even if a check before it failed, so that all results show.
       - run: cargo audit
       - name: Audit tools/remote-sim
+        if: ${{ !cancelled() }}
         run: cargo audit --file tools/remote-sim/Cargo.lock
-      - run: cargo deny check
+      - name: Deny check
+        if: ${{ !cancelled() }}
+        run: cargo deny check
       - name: Deny check of tools/remote-sim
+        if: ${{ !cancelled() }}
         # cargo deny reads deny.toml from the current directory: the sim uses the rules of the driver.
         run: cargo deny --manifest-path tools/remote-sim/Cargo.toml check

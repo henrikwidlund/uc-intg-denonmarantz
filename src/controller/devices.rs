@@ -64,6 +64,9 @@ struct EntityChangeEvent<T> {
     msg_data: T,
 }
 
+/// Start size of the text of an event, in bytes.
+const EVENT_CAPACITY: usize = 512;
+
 /// Serialize an `entity_change` event once, to send it to each Remote.
 fn entity_change_text<T: Serialize>(data: T) -> Option<ByteString> {
     let event = EntityChangeEvent {
@@ -73,8 +76,11 @@ fn entity_change_text<T: Serialize>(data: T) -> Option<ByteString> {
         ts: jiff::Timestamp::now(),
         msg_data: data,
     };
-    match serde_json::to_string(&event) {
-        Ok(text) => Some(text.into()),
+    // Most events fit, so the text is not copied while it grows.
+    let mut buf = Vec::with_capacity(EVENT_CAPACITY);
+    match serde_json::to_writer(&mut buf, &event) {
+        // serde_json writes valid UTF-8, so this does not fail.
+        Ok(()) => String::from_utf8(buf).ok().map(Into::into),
         Err(e) => {
             warn!("entity_change serialize error: {e}");
             None
@@ -1184,6 +1190,56 @@ mod tests {
         let changed = diff(&mut cache, map(json!({ "media_position": 2 })), false);
         assert_eq!(Vec::<String>::new(), changed);
         assert_eq!(vec!["media_position"], keys(&cache));
+    }
+
+    /// The text of a volume event and of an event with a new title: the buffer and the shared
+    /// handle of the text. Most of the bytes are the [`EVENT_CAPACITY`] of the buffer. The bytes
+    /// limit is about 5 % above the measured value, because other targets and Rust versions can
+    /// allocate a little more.
+    #[test]
+    fn alloc_entity_change_text() {
+        let cache = map(json!({
+            "state": "PLAYING",
+            "volume": 45,
+            "muted": false,
+            "source": "Media Player",
+            "sound_mode": "DOLBY ATMOS",
+            "media_title": "A title of a song with a long name",
+            "media_artist": "An artist",
+            "media_album": "An album",
+            "media_image_url": "http://192.0.2.1/img/album%20art_S_.jpg",
+        }));
+        let volume = ["volume".to_string()];
+        let title = [
+            "media_title".to_string(),
+            "media_artist".to_string(),
+            "media_album".to_string(),
+            "media_image_url".to_string(),
+        ];
+        let text = |keys: &[String]| {
+            entity_change_text(EntityChangeRef {
+                entity_type: EntityType::MediaPlayer,
+                entity_id: "media_player.SERIAL0000001",
+                attributes: Picked {
+                    cache: &cache,
+                    keys,
+                },
+            })
+            .expect("text")
+        };
+        text(&volume);
+        for (name, keys) in [("volume", &volume[..]), ("title", &title[..])] {
+            let mut len = 0;
+            let info = allocation_counter::measure(|| len = std::hint::black_box(text(keys)).len());
+            println!(
+                "{name} event, {len} bytes of text: {} allocations, {} bytes",
+                info.count_total, info.bytes_total
+            );
+            assert!(
+                info.count_total <= 2 && info.bytes_total <= 563,
+                "{name}: {info:?}"
+            );
+        }
     }
 
     #[test]

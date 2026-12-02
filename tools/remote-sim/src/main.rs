@@ -521,9 +521,9 @@ fn step_list(flag: &str, value: Option<String>) -> Result<Vec<String>, String> {
 }
 
 /// Write the log of the tool, with the telnet queries and event codes of the second connection, to
-/// `sim.log` in `dir`. Only if `RUST_LOG` is set; it selects what is logged.
+/// `sim.log` in `dir`. Only if `RUST_LOG` is set and not empty; it selects what is logged.
 fn start_log(dir: &Path) {
-    if std::env::var_os("RUST_LOG").is_none() {
+    if std::env::var_os("RUST_LOG").is_none_or(|v| v.is_empty()) {
         return;
     }
     let filter = match tracing_subscriber::EnvFilter::try_from_default_env() {

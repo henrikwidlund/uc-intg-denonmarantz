@@ -495,7 +495,9 @@ The setup accepts an IP address or a host name. For a host name:
 ### Log format
 
 Log line layout: `[<UTC time> <level> <target>] <message> <fields> <spans>`. The spans name the receiver connection
-of the library, for example `avr{id=1 host=192.168.1.20}` or `heos{id=1 host=192.168.1.20}`.
+of the library, for example `avr{id=1 host=192.168.1.20}` or `heos{id=1 host=192.168.1.20}`. These spans are on
+at every level. A `RUST_LOG` without a global level that turns on only some library modules, for example
+`denon_marantz::telnet=debug`, turns them off: add `denon_marantz=info,denon_marantz_heos=info` to it.
 
 ### systemd journal
 
@@ -550,10 +552,14 @@ cargo audit --file tools/remote-sim/Cargo.lock
 These are the checks of CI. CI also runs the tests on all release targets and `cargo check` with the minimum
 Rust version (`rust-version` in `Cargo.toml`).
 
-The allocation tests in `src/entities/alloc_tests.rs` count the allocations of the test thread, so they run
-with the other tests. Each test fails when the mean allocations of one run, rounded up, are above its limit.
-Run `cargo test --locked alloc_ -- --nocapture` to see the measured allocations and bytes. A new test is named
-`alloc_…` and runs the measured code on the test thread: allocations of other threads are not counted.
+The allocation tests (`src/entities/alloc_tests.rs` and `alloc_entity_change_text` in
+`src/controller/devices.rs`) count the allocations of the test thread, so they run with the other tests. Each
+test fails when the allocations or the bytes of one run are above its limits. Run
+`cargo test --locked alloc_ -- --nocapture` to see the measured allocations and bytes. A new test is named
+`alloc_…` and runs the measured code on the test thread: allocations of other threads are not counted. Set the
+allocations limit to the measured value or a little above, and the bytes limit about 5 % above the measured
+value, because other targets and Rust versions can allocate a little more. Each run of the measured code must do
+the work of one real event: when it changes state that later runs read, change its input in each run.
 
 ### Device tests
 

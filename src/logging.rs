@@ -284,6 +284,37 @@ mod tests {
         assert_eq!(Some("DEBUG"), lines[3].split(' ').nth(1));
     }
 
+    /// Library `avr` spans have level error and target `denon_marantz`. Without the debug log, a
+    /// library warning keeps its span. A filter for only one other library module drops the span.
+    #[test]
+    fn library_span_without_debug_log() {
+        let emit = || {
+            let span = tracing::error_span!(target: "denon_marantz", "avr", id = 1_u64);
+            let _entered = span.enter();
+            tracing::warn!(target: "denon_marantz::telnet", "skipped");
+        };
+        let rest = |filter| {
+            let (sub, capture) = subscriber(filter, false);
+            tracing::subscriber::with_default(sub, emit);
+            capture
+                .lines()
+                .iter()
+                .map(|l| l.rsplit_once("] ").expect("message").1.to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(vec!["skipped avr{id=1}"], rest(option_filter(false)));
+        assert_eq!(
+            vec!["skipped"],
+            rest(env_filter_of("denon_marantz::telnet=debug"))
+        );
+        assert_eq!(
+            vec!["skipped avr{id=1}"],
+            rest(env_filter_of(
+                "denon_marantz=info,denon_marantz::telnet=debug"
+            ))
+        );
+    }
+
     #[test]
     fn span_context_follows_the_message() {
         let (sub, capture) = subscriber(option_filter(true), false);

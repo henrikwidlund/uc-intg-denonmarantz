@@ -5,8 +5,8 @@
 //! attributes of all entities. The counter counts only the allocations of the current thread, so
 //! these tests run with the other tests. The measured code runs on the test thread.
 //! Run `cargo test --locked alloc_ -- --nocapture` to see the measured values.
-//! The limits are a little above the measured counts. The margin covers changes in std or in the
-//! libraries.
+//! The limits are a little above the measured counts, and about 5 % above the measured bytes. The
+//! margin covers changes in std or in the libraries, other targets and Rust versions.
 
 use super::{EntityKind, SensorKind, View, attributes};
 use crate::config_store::DeviceConfig;
@@ -134,7 +134,10 @@ fn alloc_update_path() {
         "entities {}, attributes {keys}, per update: {blocks} allocations, {bytes} bytes",
         EntityKind::all(&cfg).count(),
     );
-    assert!(blocks <= 760, "{blocks} allocations");
+    assert!(
+        blocks <= 760 && bytes <= 71_300,
+        "{blocks} allocations, {bytes} bytes"
+    );
 }
 
 #[test]
@@ -147,7 +150,10 @@ fn alloc_state_copy() {
         },
     );
     println!("a copy of the state: {blocks} allocations, {bytes} bytes");
-    assert!(blocks <= 10, "{blocks} allocations");
+    assert!(
+        blocks <= 10 && bytes <= 260,
+        "{blocks} allocations, {bytes} bytes"
+    );
 }
 
 #[test]
@@ -169,5 +175,8 @@ fn alloc_volume_update() {
         },
     );
     println!("per volume update: {blocks} allocations, {bytes} bytes");
-    assert!(blocks <= 66, "{blocks} allocations");
+    assert!(
+        blocks <= 66 && bytes <= 6_210,
+        "{blocks} allocations, {bytes} bytes"
+    );
 }
