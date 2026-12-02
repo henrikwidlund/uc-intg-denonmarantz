@@ -174,7 +174,7 @@ cargo run --release --manifest-path tools/remote-sim/Cargo.toml -- <receiver add
   skips and says why) and, with the second connection, lowers the volume to the start volume (not above -40 dB)
   if it is higher. It does not wait for a volume answer while the main zone is known to be off or in standby. If
   the receiver does not answer the volume query, it starts new queries for up to 30 s, and each query waits up
-  to 10 s for its answer.
+  to 25 s for its answer.
 
 ## Volume watch
 
@@ -196,6 +196,9 @@ What happens:
   part) fails. This is also true when the volume goes up at the same time as your answer.
 - Right after each wait ends, also after s + Enter, the end of the input, an error or a time-out, the volume is
   read once more and set back the same way.
+- A volume read waits up to 25 s for its answer: the check can ask many queries on the second connection at
+  the same time, for example when it reads all values again (about 11 s on a real receiver), and the volume
+  query is sent after them. Meanwhile a rise is seen only when the answer comes.
 - If a volume read or a lowering fails, the check fails, and for the rest of the check it asks no more sound
   questions, sends no sound command and selects no source: if the source changed, it asks you to set it back.
 - A rise is always in the result, also when the check stops with another error.

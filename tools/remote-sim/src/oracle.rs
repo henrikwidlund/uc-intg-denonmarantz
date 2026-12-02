@@ -20,9 +20,11 @@ use tokio::time::Instant;
 /// queries of the connection wait before them.
 pub const ANSWER_LIMIT: Duration = Duration::from_secs(15);
 
-/// The longest wait for the answer to the volume query, see [`ask_wait`]. The receiver answers
-/// late while other queries of the connection wait before them.
-const VOLUME_ANSWER: Duration = Duration::from_secs(10);
+/// The longest wait of [`fresh_volume`]. The library sends the volume query after the queries that
+/// wait on the connection, and keeps unanswered queries after a time-out. Another task can ask many
+/// queries at the same time, for example [`Oracle::refresh`] (about 11 s on a real receiver). It
+/// waits [`ANSWER_LIMIT`] for the queries before it and 10 s for its own answer.
+const VOLUME_ANSWER: Duration = Duration::from_secs(10).saturating_add(ANSWER_LIMIT);
 
 /// The result of [`ask_wait`] and [`ask_again`].
 #[derive(Debug)]
