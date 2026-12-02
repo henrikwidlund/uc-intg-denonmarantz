@@ -1174,6 +1174,20 @@ async fn a_receiver_without_a_sound_mode_list_shows_the_groups_after_the_start()
     .await;
 }
 
+// All Zone Stereo has no group option: the kept group must not stay.
+#[actix::test]
+async fn a_group_without_an_option_drops_the_kept_group() {
+    let rig = rig(keeps_the_sound_mode, QUICK).await;
+    until("the first read", 5, || rig.telnet.count("SLP?") >= 1).await;
+    rig.telnet.send("PWON");
+    rig.telnet.send("MSSTEREO");
+    let select = EntityKind::Select(SelectKind::SoundMode);
+    let mode = || entity_state(&rig.events, select, "current_option");
+    until("the group", 5, || mode() == Some("STEREO".into())).await;
+    rig.telnet.send("MSALL ZONE STEREO");
+    until("no option", 5, || mode() == Some(EMPTY.into())).await;
+}
+
 // After a change, the receiver reports a mode that is not in its list for about 1 s.
 #[actix::test]
 async fn the_sound_mode_select_keeps_the_last_mode_that_is_in_the_list() {

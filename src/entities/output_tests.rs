@@ -71,7 +71,7 @@ fn view<'a>(state: &'a State, cfg: &'a DeviceConfig) -> View<'a> {
         connected: true,
         artwork_url: None,
         paused: false,
-        sound_mode: super::select::active_sound_mode(state, true),
+        sound_mode: super::select::active_sound_mode(state, true).option(),
         sound_groups: true,
         heos: None,
         position: None,
@@ -663,6 +663,8 @@ fn the_sound_mode_list_has_the_groups_without_a_receiver_list() {
     assert!(options.contains(&json!("MOVIE")), "{options:?}");
     assert!(options.contains(&json!("STEREO")), "{options:?}");
     assert!(!options.contains(&json!("MULTI CH IN")), "{options:?}");
+    // It has no `MS` code that selects it.
+    assert!(!options.contains(&json!("ALL ZONE STEREO")), "{options:?}");
 }
 
 /// The sound mode list of a receiver with a multichannel input.
@@ -704,7 +706,10 @@ fn the_sound_mode_select_marks_the_list_entry_of_the_reported_mode() {
     let mut lines = vec!["PWON"];
     lines.extend(SOUND_MODE_LIST);
     lines.push("MSDOLBY ATMOS");
-    assert_eq!(None, super::select::active_sound_mode(&state(&lines), true));
+    assert_eq!(
+        super::select::ActiveSoundMode::Unknown,
+        super::select::active_sound_mode(&state(&lines), true)
+    );
 }
 
 #[test]
@@ -712,7 +717,7 @@ fn before_the_receiver_list_can_come_no_sound_mode_is_shown() {
     let cfg = cfg();
     let state = state(&["PWON", "MSSTEREO"]);
     let v = View {
-        sound_mode: super::select::active_sound_mode(&state, false),
+        sound_mode: super::select::active_sound_mode(&state, false).option(),
         sound_groups: false,
         ..view(&state, &cfg)
     };
@@ -738,6 +743,22 @@ fn without_a_receiver_list_the_sound_mode_select_marks_the_group() {
             "{reported}"
         );
     }
+    // A group that is not an option.
+    let state = state(&["PWON", "MSALL ZONE STEREO"]);
+    assert_eq!(
+        Some("ALL ZONE STEREO"),
+        state.zone(Zone::Main).sound_mode.as_deref()
+    );
+    assert_eq!(
+        super::select::ActiveSoundMode::NoOption,
+        super::select::active_sound_mode(&state, true)
+    );
+    // A mode without a group.
+    let no_group = self::state(&["PWON", "MSFOO"]);
+    assert_eq!(
+        super::select::ActiveSoundMode::NoOption,
+        super::select::active_sound_mode(&no_group, true)
+    );
 }
 
 #[test]

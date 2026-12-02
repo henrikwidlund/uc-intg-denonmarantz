@@ -356,7 +356,8 @@ pub struct DenonActor {
     /// Last address of the picture of what plays.
     last_artwork: Option<String>,
     /// The option of the active sound mode. The last one is kept while the receiver reports a
-    /// mode that is not in its list: after a change, it reports another mode for about 1 s.
+    /// mode that is not in its list: after a change, it reports another mode for about 1 s. It is
+    /// cleared when the mode has no option.
     sound_mode: Option<String>,
     /// The sound mode groups are the choices while the receiver gave no list. See
     /// `View::sound_groups`.
@@ -573,10 +574,14 @@ impl DenonActor {
     fn emit_kinds(&mut self, keep: impl Fn(EntityKind) -> bool, labels: bool) {
         if let Some(avr) = &self.avr {
             self.last_artwork = avr.artwork_url();
-            if let Some(mode) = select::active_sound_mode(&avr.state().borrow(), self.sound_groups)
-                && self.sound_mode.as_deref() != Some(mode)
-            {
-                self.sound_mode = Some(mode.to_owned());
+            match select::active_sound_mode(&avr.state().borrow(), self.sound_groups) {
+                select::ActiveSoundMode::Option(mode)
+                    if self.sound_mode.as_deref() != Some(mode) =>
+                {
+                    self.sound_mode = Some(mode.to_owned());
+                }
+                select::ActiveSoundMode::NoOption => self.sound_mode = None,
+                select::ActiveSoundMode::Option(_) | select::ActiveSoundMode::Unknown => {}
             }
         }
         let player = |kind| kind == EntityKind::MediaPlayer;
@@ -3543,7 +3548,7 @@ mod tests {
     fn changed_kinds(before: &State, after: &State) -> Vec<EntityKind> {
         let cfg = test_cfg();
         let all = |state: &State| {
-            let mode = select::active_sound_mode(state, true);
+            let mode = select::active_sound_mode(state, true).option();
             let view = View {
                 state,
                 cfg: &cfg,

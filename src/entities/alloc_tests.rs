@@ -107,7 +107,7 @@ fn build_some(state: &State, cfg: &DeviceConfig, keep: impl Fn(EntityKind) -> bo
         connected: true,
         artwork_url: None,
         paused: false,
-        sound_mode: super::select::active_sound_mode(state, true),
+        sound_mode: super::select::active_sound_mode(state, true).option(),
         sound_groups: true,
         heos: None,
         position: None,

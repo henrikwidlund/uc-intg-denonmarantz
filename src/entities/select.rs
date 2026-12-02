@@ -29,22 +29,56 @@ pub struct Choices {
     pub numeric: bool,
 }
 
+/// The active sound mode as an option of the sound mode select.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveSoundMode<'a> {
+    /// The option that shows the mode.
+    Option(&'a str),
+    /// The mode is known, but no option shows it.
+    NoOption,
+    /// No mode is reported, the mode is not in the receiver list, or there are no options yet:
+    /// keep the last option.
+    Unknown,
+}
+
+#[cfg(test)]
+impl<'a> ActiveSoundMode<'a> {
+    /// The option, if there is one.
+    #[must_use]
+    pub const fn option(self) -> Option<&'a str> {
+        match self {
+            Self::Option(option) => Some(option),
+            Self::NoOption | Self::Unknown => None,
+        }
+    }
+}
+
 /// The option of the active sound mode. The receiver reports its own text for it, for example
-/// `MULTI CH IN` for the list entry `Multi Ch In`. `None` if no option fits. Without a list, the
-/// options are the groups if `groups` is true, else there is no option.
-pub fn active_sound_mode(state: &State, groups: bool) -> Option<&str> {
-    let raw = state.zone(Zone::Main).sound_mode.as_deref()?;
+/// `MULTI CH IN` for the list entry `Multi Ch In`. A mode that is not in the list is `Unknown`.
+/// Without a list, the options are the groups with a select code if `groups` is true, else the
+/// mode is `Unknown`. A mode without a group, or a group without a select code, is `NoOption`.
+pub fn active_sound_mode(state: &State, groups: bool) -> ActiveSoundMode<'_> {
+    let Some(raw) = state.zone(Zone::Main).sound_mode.as_deref() else {
+        return ActiveSoundMode::Unknown;
+    };
     let modes = &state.device().sound_modes;
     if modes.as_slice().is_empty() {
         if !groups {
-            return None;
+            return ActiveSoundMode::Unknown;
         }
-        // Without the list, the options are the groups.
         return SoundModeGroup::from_raw(raw)
             .or_else(|| SoundModeGroup::guess_from_raw(raw))
-            .map(|group| group_option(group).code());
+            .map_or(ActiveSoundMode::NoOption, |group| {
+                group_option(group)
+                    .select_code()
+                    .map_or(ActiveSoundMode::NoOption, ActiveSoundMode::Option)
+            });
     }
-    modes.entry_for(raw).map(|entry| entry.name.as_str())
+    modes
+        .entry_for(raw)
+        .map_or(ActiveSoundMode::Unknown, |entry| {
+            ActiveSoundMode::Option(entry.name.as_str())
+        })
 }
 
 /// The group option that shows a group. As in the Python integration, Multi Ch In is part of the
@@ -228,13 +262,15 @@ pub fn choices(v: &View<'_>, kind: SelectKind) -> Choices {
                     options.push(entry.name.clone());
                 }
             }
-            // Without telnet, or on a receiver without a list, the groups are the choices.
+            // Without telnet, or on a receiver without a list, the groups with a select code are
+            // the choices.
             if options.is_empty() && v.sound_groups {
                 options.extend(
                     SoundModeGroup::ALL
                         .iter()
                         .filter(|g| **g == group_option(**g))
-                        .map(|g| g.code().to_owned()),
+                        .filter_map(|g| g.select_code())
+                        .map(str::to_owned),
                 );
             }
             // The receiver reports its own text for the active mode: `active_sound_mode` maps it to an
@@ -510,11 +546,12 @@ pub fn source_label(v: &View<'_>, source: &Source) -> String {
 
 enum SoundModeChoice<'a> {
     Entry(&'a SoundModeEntry),
-    Group(SoundModeGroup),
+    /// The select code of a group.
+    Group(&'static str),
 }
 
-/// A name from the receiver list first, then a group name. The Remote can send a group name from
-/// the list it got before the receiver list arrived.
+/// A name from the receiver list first, then the name of a group with a select code. The Remote
+/// can send a group name from the list it got before the receiver list arrived.
 fn sound_mode_choice<'a>(modes: &'a [SoundModeEntry], option: &str) -> Option<SoundModeChoice<'a>> {
     modes
         .iter()
@@ -523,8 +560,9 @@ fn sound_mode_choice<'a>(modes: &'a [SoundModeEntry], option: &str) -> Option<So
         .or_else(|| {
             SoundModeGroup::ALL
                 .iter()
-                .find(|g| g.code().eq_ignore_ascii_case(option))
-                .map(|g| SoundModeChoice::Group(*g))
+                .filter_map(|g| g.select_code())
+                .find(|code| code.eq_ignore_ascii_case(option))
+                .map(SoundModeChoice::Group)
         })
 }
 
@@ -547,7 +585,7 @@ pub async fn select_option(
             let modes = v.state.device().sound_modes.as_slice();
             match sound_mode_choice(modes, option).ok_or_else(invalid)? {
                 SoundModeChoice::Entry(entry) => main.select_sound_mode_entry(entry).await?,
-                SoundModeChoice::Group(group) => main.select_sound_mode(group.code()).await?,
+                SoundModeChoice::Group(code) => main.select_sound_mode(code).await?,
             }
         }
         SelectKind::InputSource => {
@@ -789,13 +827,15 @@ mod tests {
         // A group name from the list sent before the receiver list.
         assert!(matches!(
             sound_mode_choice(&modes, "MCH STEREO"),
-            Some(SoundModeChoice::Group(SoundModeGroup::McHStereo))
+            Some(SoundModeChoice::Group("MCH STEREO"))
         ));
         assert!(matches!(
             sound_mode_choice(&[], "stereo"),
-            Some(SoundModeChoice::Group(SoundModeGroup::Stereo))
+            Some(SoundModeChoice::Group("STEREO"))
         ));
         assert!(sound_mode_choice(&modes, "Nonsense").is_none());
+        // A group without a select code.
+        assert!(sound_mode_choice(&[], "ALL ZONE STEREO").is_none());
     }
 
     #[test]

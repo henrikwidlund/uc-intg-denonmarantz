@@ -2837,19 +2837,17 @@ async fn owner_back(
     (result, rise)
 }
 
-/// True if the driver can select the sound mode `name`: the library has a code for it, or it is a
-/// group name with a select code, like the driver's `sound_mode_choice`. The category does not
-/// change the code.
+/// True if the driver can select the sound mode `name`: the library has a code for it as a list
+/// name, or it is a group name with a select code, like the driver's `sound_mode_choice`.
 fn sound_mode_has_code(name: &str) -> bool {
-    let entry = denon_marantz::SoundModeEntry {
-        category: denon_marantz::proto::SoundModeCategory::Movie,
-        index: 0,
-        name: name.to_owned(),
-    };
-    entry.code().is_some()
-        || denon_marantz::proto::SoundModeGroup::ALL
+    use denon_marantz::proto::SoundModeGroup;
+    SoundModeGroup::from_list_name(name)
+        .and_then(SoundModeGroup::select_code)
+        .is_some()
+        || SoundModeGroup::ALL
             .iter()
-            .any(|g| g.select_code().is_some() && g.code().eq_ignore_ascii_case(name))
+            .filter_map(|g| g.select_code())
+            .any(|code| code.eq_ignore_ascii_case(name))
 }
 
 /// Prefer a plain mode that is not the current one. Only modes with a code, see
@@ -7911,6 +7909,7 @@ mod tests {
         assert!(sound_mode_has_code("MCH STEREO"));
         assert!(sound_mode_has_code("MOVIE"));
         assert!(!sound_mode_has_code("All Zone Stereo"));
+        assert!(!sound_mode_has_code("ALL ZONE STEREO"));
         assert!(!sound_mode_has_code("Foo"));
         let list = ["All Zone Stereo", "Foo", "Multi Ch Stereo"].map(String::from);
         assert_eq!(

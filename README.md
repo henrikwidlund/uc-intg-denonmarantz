@@ -390,7 +390,7 @@ command.
   only `AppCommand0300` is read every 10 seconds, on receivers that use it (Audyssey, HDMI output, audio
   signal, sampling rate, HDMI signal and channels); the sensors of the signal web pages are not shown. Older
   receivers do not show the option: they use 5, or the stored value.
-- The sound mode select offers the sound mode groups, for example `MOVIE`.
+- The sound mode select offers the sound mode groups that can be selected, for example `MOVIE`.
 - While the receiver is busy, mostly in the first seconds after a connect, a changed dimmer or eco mode can take
   up to 10 seconds to show.
 
