@@ -16,7 +16,7 @@ pub mod sensor;
 pub mod simple_commands;
 pub mod switch;
 
-#[cfg(all(test, feature = "dhat-heap"))]
+#[cfg(test)]
 mod alloc_tests;
 #[cfg(test)]
 mod output_tests;
@@ -363,6 +363,7 @@ pub const fn availability(v: &View<'_>) -> &'static str {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     pub(crate) fn cfg(use_telnet: bool, dirac: bool) -> DeviceConfig {
         DeviceConfig {
@@ -789,5 +790,82 @@ pub(crate) mod tests {
         assert_eq!(None, EntityKind::parse("select.KEY"));
         assert_eq!(None, EntityKind::parse("select.unknown.KEY"));
         assert_eq!(None, EntityKind::parse("light.KEY"));
+    }
+
+    /// Any JSON value, with short strings, arrays and objects.
+    pub(crate) fn json_value() -> impl Strategy<Value = Value> {
+        let leaf = prop_oneof![
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::from),
+            any::<i64>().prop_map(Value::from),
+            any::<u64>().prop_map(Value::from),
+            any::<f64>().prop_map(Value::from),
+            "\\PC{0,30}".prop_map(Value::from),
+        ];
+        leaf.prop_recursive(3, 24, 6, |inner| {
+            prop_oneof![
+                proptest::collection::vec(inner.clone(), 0..6).prop_map(Value::from),
+                proptest::collection::btree_map("\\PC{0,10}", inner, 0..6)
+                    .prop_map(|m| Value::Object(m.into_iter().collect())),
+            ]
+        })
+    }
+
+    /// Command parameters: `None`, or an object with some of `keys` and other keys, each with
+    /// any JSON value.
+    pub(crate) fn json_params(
+        keys: &'static [&'static str],
+    ) -> impl Strategy<Value = Option<Map<String, Value>>> {
+        let key = prop_oneof![
+            3 => proptest::sample::select(keys).prop_map(str::to_owned),
+            1 => "\\PC{0,10}",
+        ];
+        proptest::option::of(
+            proptest::collection::btree_map(key, json_value(), 0..5)
+                .prop_map(|m| m.into_iter().collect()),
+        )
+    }
+
+    fn entity_kind() -> impl Strategy<Value = EntityKind> {
+        use proptest::sample::select;
+        use strum::VariantArray;
+        prop_oneof![
+            Just(EntityKind::MediaPlayer),
+            Just(EntityKind::Remote),
+            select(SelectKind::VARIANTS).prop_map(EntityKind::Select),
+            select(SensorKind::VARIANTS).prop_map(EntityKind::Sensor),
+            select(SwitchKind::VARIANTS).prop_map(EntityKind::Switch),
+            select(NumberKind::VARIANTS).prop_map(EntityKind::Number),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn any_entity_id_round_trips(kind in entity_kind(), key in "\\PC{0,30}", start in "\\PC{0,10}") {
+            let id = kind.entity_id(&key);
+            prop_assert_eq!(Some((key.as_str(), kind)), EntityKind::parse(&id));
+            // Appending keeps the text that is already there.
+            let mut out = start.clone();
+            kind.write_entity_id(&key, &mut out);
+            prop_assert_eq!(format!("{start}{id}"), out);
+        }
+
+        #[test]
+        fn parse_never_panics(id in "\\PC{0,40}") {
+            if let Some((key, kind)) = EntityKind::parse(&id) {
+                prop_assert_eq!(id.as_str(), kind.entity_id(key));
+            }
+        }
+
+        #[test]
+        fn parse_of_id_like_text_never_panics(
+            ty in "(media_player|remote|select|sensor|switch|number|light)",
+            rest in "[a-z_0-9.]{0,30}",
+        ) {
+            let id = format!("{ty}.{rest}");
+            if let Some((key, kind)) = EntityKind::parse(&id) {
+                prop_assert_eq!(id.as_str(), kind.entity_id(key));
+            }
+        }
     }
 }

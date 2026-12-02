@@ -247,6 +247,9 @@ fn param_u64(params: Option<&Map<String, Value>>, name: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::entities::tests::json_params;
+    use proptest::prelude::*;
+    use uc_api::MediaPlayerCommand;
 
     fn params(v: Value) -> Map<String, Value> {
         v.as_object().cloned().expect("object")
@@ -452,5 +455,70 @@ mod tests {
         assert!(command("send_cmd", Some(&p)).is_err());
         let p = params(json!({ "command": "" }));
         assert!(command("send_cmd", Some(&p)).is_err());
+    }
+
+    /// A remote command name, a media player command name, or any text.
+    fn cmd_id() -> impl Strategy<Value = String> {
+        use strum::VariantNames;
+        prop_oneof![
+            proptest::sample::select(IntgRemoteCommand::VARIANTS).prop_map(str::to_owned),
+            proptest::sample::select(MediaPlayerCommand::VARIANTS).prop_map(str::to_owned),
+            "\\PC{0,30}",
+        ]
+    }
+
+    /// A count as a number or as text.
+    fn count() -> impl Strategy<Value = (u64, Value)> {
+        prop_oneof![
+            any::<u64>().prop_map(|n| (n, Value::from(n))),
+            (0..30u64).prop_map(|n| (n, Value::from(n))),
+            (0..30u64).prop_map(|n| (n, Value::from(format!(" {n} ")))),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn command_never_panics(
+            cmd_id in cmd_id(),
+            params in json_params(&["command", "sequence", "repeat", "delay"]),
+        ) {
+            if let Ok(run) = command(&cmd_id, params.as_ref()) {
+                prop_assert!(run.repeat <= MAX_REPEAT);
+                prop_assert!(run.delay <= Duration::from_millis(MAX_DELAY_MS));
+                prop_assert!(run.actions.len() <= MAX_SEQUENCE);
+                prop_assert_eq!(is_stop(&cmd_id), run.actions.is_empty());
+                prop_assert_eq!(is_stop(&cmd_id), run.repeat == 0);
+            }
+        }
+
+        #[test]
+        fn send_cmd_with_any_command_never_panics(command_text in "\\PC{0,40}") {
+            let p = params(json!({ "command": command_text }));
+            if command("send_cmd", Some(&p)).is_ok() {
+                prop_assert!(!command_text.is_empty());
+                prop_assert!(!command_text.starts_with("remote."));
+            }
+        }
+
+        #[test]
+        fn sequence_keeps_its_commands(
+            sequence in proptest::collection::vec("[A-Z0-9]{1,20}", 1..=MAX_SEQUENCE),
+            (repeat_n, repeat_value) in count(),
+            (delay_n, delay_value) in count(),
+        ) {
+            let p = params(json!({
+                "sequence": sequence,
+                "repeat": repeat_value,
+                "delay": delay_value,
+            }));
+            let run = command("send_cmd_sequence", Some(&p)).expect("valid sequence");
+            prop_assert_eq!(sequence.len(), run.actions.len());
+            let repeat = match repeat_n {
+                0 | 4 => 1,
+                r => r.min(MAX_REPEAT),
+            };
+            prop_assert_eq!(repeat, run.repeat);
+            prop_assert_eq!(Duration::from_millis(delay_n.min(MAX_DELAY_MS)), run.delay);
+        }
     }
 }

@@ -517,7 +517,8 @@ cargo build --release
 The release build for the Remote uses the [UCR2 toolchain](https://github.com/unfoldedcircle/ucr2-toolchain).
 See `.github/workflows/build.yml`. A version tag, for example `v1.2.0`, creates a GitHub release with the archive
 for the Remote and binaries for Linux, macOS and Windows, for amd64 and arm64. A tag with `-`, for example
-`v1.2.0-beta.1`, creates a pre-release.
+`v1.2.0-beta.1`, creates a pre-release. The release notes are the section of the tag in `CHANGELOG.md`. The
+build fails when the section is missing.
 
 The version comes from the git tag, and the release date is the build date. A build without git data, for
 example in Docker, takes them from `UC_VERSION` and `UC_RELEASE_DATE` (`YYYY-MM-DD`).
@@ -527,23 +528,32 @@ example in Docker, takes them from `UC_VERSION` and `UC_RELEASE_DATE` (`YYYY-MM-
 How the driver works: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ```shell
+rustup component add llvm-tools-preview
+cargo install cargo-llvm-cov cargo-audit cargo-deny
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
-cargo clippy --locked --all-targets --features dhat-heap -- -D warnings
-cargo test --locked
+cargo clippy --locked --all-targets --no-default-features -- -D warnings
+cargo clippy --locked --all-targets --features sensitive-logs -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items
+cargo test --locked --no-fail-fast
+cargo fmt --all --check --manifest-path tools/remote-sim/Cargo.toml
+cargo clippy --locked --all-targets --manifest-path tools/remote-sim/Cargo.toml -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items --manifest-path tools/remote-sim/Cargo.toml
+cargo test --locked --manifest-path tools/remote-sim/Cargo.toml --no-fail-fast
+cargo llvm-cov --locked --all-features --summary-only --ignore-filename-regex '(test_support|test_util|tests)\.rs' --fail-under-lines 89
 cargo deny check
+cargo deny --manifest-path tools/remote-sim/Cargo.toml check
+cargo audit
+cargo audit --file tools/remote-sim/Cargo.lock
 ```
 
-The allocation tests use dhat. They count the allocations of all threads, so they run alone:
+These are the checks of CI. CI also runs the tests on all release targets and `cargo check` with the minimum
+Rust version (`rust-version` in `Cargo.toml`).
 
-```shell
-cargo test --locked --features dhat-heap dhat_ -- --ignored --test-threads=1
-```
-
-Each test fails when the mean allocations of one run, rounded up, are above its limit. The limit is the count
-measured with the minimum Rust version (`rust-version` in `Cargo.toml`), which CI uses. Add `--nocapture` to
-see the measured allocations and bytes. A new test is named `dhat_…`, is marked `#[ignore]` and goes in
-`src/entities/alloc_tests.rs`, which builds only with the `dhat-heap` feature.
+The allocation tests in `src/entities/alloc_tests.rs` count the allocations of the test thread, so they run
+with the other tests. Each test fails when the mean allocations of one run, rounded up, are above its limit.
+Run `cargo test --locked alloc_ -- --nocapture` to see the measured allocations and bytes. A new test is named
+`alloc_…` and runs the measured code on the test thread: allocations of other threads are not counted.
 
 ### Device tests
 

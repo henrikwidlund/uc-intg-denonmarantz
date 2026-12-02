@@ -33,8 +33,49 @@ env:
   LINKER: ucr2-aarch64-none-linux-gnu-gcc
 
 jobs:
+  release-notes:
+    name: Release notes
+    # Runs first, so a tag without a CHANGELOG.md section fails before the builds start.
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout the changelog
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
+
+      - name: Release notes
+        # The section of CHANGELOG.md for the tag, without the link lines at the end of the file.
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          version="${VERSION#v}"
+          awk -v head="## [$version]" '
+            /^## \[/ { if (found) exit; if (index($0, head) == 1) { found = 1; next } }
+            /^\[[^]]+\]: / { next }
+            found
+          ' CHANGELOG.md > release-notes.md
+          if ! grep -q '[^[:space:]]' release-notes.md; then
+            echo "::error::CHANGELOG.md has no section for $version"
+            exit 1
+          fi
+          cat release-notes.md
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          path: release-notes.md
+          if-no-files-found: error
+          retention-days: 3
+
   build:
     name: Remote build
+    # The release notes job is skipped for builds that are not tags. A skipped job does not stop
+    # this one, a failed one does.
+    needs: [release-notes]
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
@@ -109,8 +150,12 @@ jobs:
 
   native:
     name: Native build (${{ matrix.os }} ${{ matrix.arch }})
-    # Runs on main too, so tag builds can use the cache saved there.
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    # Runs on main too, so tag builds can use the cache saved there. Like the Remote build, it
+    # runs when the release notes job is skipped, not when it failed.
+    needs: [release-notes]
+    if: >-
+      ${{ !failure() && !cancelled() &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -209,8 +254,8 @@ jobs:
 
   release:
     name: GitHub release
-    if: contains(github.ref, 'tags/v')
-    needs: [build, native]
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [release-notes, build, native]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -222,7 +267,7 @@ jobs:
 
       - name: Collect artifacts
         run: |
-          # Artifacts are extracted into one directory each.
+          # Artifacts are extracted into one directory each. This also moves release-notes.md here.
           for D in *; do if [ -d "$D" ]; then mv "$D"/* ./; fi; done
           ls -lah
 
@@ -231,7 +276,7 @@ jobs:
         with:
           # Tags with a suffix, for example v0.1.0-beta.1, are pre-releases.
           prerelease: ${{ contains(github.ref_name, '-') }}
-          generate_release_notes: true
+          body_path: release-notes.md
           files: |
             *.tar.gz
             *.zip

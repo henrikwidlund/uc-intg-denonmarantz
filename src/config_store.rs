@@ -1377,6 +1377,7 @@ pub(crate) fn read_with_version(cfg: DeviceConfig, version: &str) -> DeviceConfi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     fn device() -> DeviceConfig {
         DeviceConfig {
@@ -2358,5 +2359,215 @@ mod tests {
         assert!(!path.exists());
 
         fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    fn probe_result() -> impl Strategy<Value = ProbeResult> {
+        (any::<u64>(), any::<bool>()).prop_map(|(number, complete)| ProbeResult {
+            number,
+            complete,
+            ..ProbeResult::default()
+        })
+    }
+
+    /// A valid device configuration with the id `id`.
+    fn device_config(id: String) -> impl Strategy<Value = DeviceConfig> {
+        use proptest::option::of;
+        use proptest::sample::select;
+        let text = || "\\PC{0,20}";
+        let ids = (
+            select(&[IdKind::Serial, IdKind::Mac][..]),
+            // A blank serial number reads as `None`.
+            of(text()).prop_map(|s| s.filter(|s| !s.trim().is_empty())),
+            of("[0-9A-F]{12}"),
+            text(),
+            text(),
+            of(text()),
+        );
+        let flags = proptest::array::uniform7(any::<bool>());
+        let numbers = (
+            // Steps of 0.5 are exact in JSON.
+            (0..=200u16).prop_map(|n| f32::from(n) * 0.5),
+            any::<u32>(),
+            of(any::<bool>()),
+            of(any::<u16>()),
+        );
+        let kind = (
+            of(select(
+                &[
+                    ReceiverGeneration::Avr,
+                    ReceiverGeneration::AvrX,
+                    ReceiverGeneration::AvrX2016,
+                ][..],
+            )),
+            of(select(
+                &[HttpReadMethod::AppCommand, HttpReadMethod::StatusPages][..],
+            )),
+            of((0..=9999u16).prop_map(CommApiVersion)),
+            of(any::<bool>()),
+            of(any::<bool>()),
+            of(any::<bool>()),
+        );
+        let lists = (
+            proptest::collection::vec(text(), 0..4),
+            proptest::collection::vec(text(), 0..4),
+            of(probe_result()),
+        );
+        (ids, flags, numbers, kind, lists).prop_map(
+            move |(
+                (id_kind, serial, mac, name, address, host),
+                [
+                    support_sound_mode,
+                    show_all_inputs,
+                    use_telnet,
+                    update_audyssey,
+                    zone2,
+                    zone3,
+                    is_denon,
+                ],
+                (volume_step, timeout, is_dirac_supported, signal_poll_secs),
+                (
+                    receiver_type,
+                    update_method,
+                    comm_api_version,
+                    has_tuner,
+                    tuner,
+                    tuner_presets_lettered,
+                ),
+                (tuner_preset_names, network_favorite_names, probe),
+            )| DeviceConfig {
+                id: id.clone(),
+                id_kind,
+                serial,
+                mac,
+                name,
+                address,
+                host,
+                support_sound_mode,
+                show_all_inputs,
+                use_telnet,
+                update_audyssey,
+                zone2,
+                zone3,
+                volume_step,
+                timeout,
+                is_denon,
+                is_dirac_supported,
+                signal_poll_secs,
+                receiver_type,
+                update_method,
+                comm_api_version,
+                has_tuner,
+                tuner_presets_lettered,
+                tuner,
+                tuner_preset_names,
+                network_favorite_names,
+                values: ReceiverValues { info: None, probe },
+                missing: MissingSources::default(),
+            },
+        )
+    }
+
+    /// 1 to 3 valid device configurations with different ids.
+    fn device_configs() -> impl Strategy<Value = Vec<DeviceConfig>> {
+        proptest::collection::btree_set("\\PC{1,12}", 1..4)
+            .prop_flat_map(|ids| ids.into_iter().map(device_config).collect::<Vec<_>>())
+    }
+
+    /// The JSON names of the device fields, to reach the readers of the field values.
+    const DEVICE_FIELDS: &[&str] = &[
+        "id",
+        "id_kind",
+        "serial",
+        "mac",
+        "name",
+        "address",
+        "host",
+        "support_sound_mode",
+        "show_all_inputs",
+        "use_telnet",
+        "update_audyssey",
+        "zone2",
+        "zone3",
+        "volume_step",
+        "timeout",
+        "is_denon",
+        "is_dirac_supported",
+        "signal_poll_secs",
+        "receiver_type",
+        "update_method",
+        "comm_api_version",
+        "has_tuner",
+        "tuner",
+        "tuner_presets_lettered",
+        "tuner_preset_names",
+        "network_favorite_names",
+        "info",
+        "probe",
+        "missing",
+    ];
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn any_valid_backup_round_trips(devices in device_configs()) {
+            let refs: Vec<&DeviceConfig> = devices.iter().collect();
+            let text = backup_json(&refs).expect("backup");
+            prop_assert_eq!(Some(devices), parse_backup(&text));
+        }
+
+        #[test]
+        fn parse_backup_of_any_device_fields_never_panics(
+            devices in proptest::collection::vec(
+                crate::entities::tests::json_params(DEVICE_FIELDS),
+                0..3,
+            ),
+        ) {
+            let devices: Vec<serde_json::Value> = devices
+                .into_iter()
+                .map(|d| serde_json::Value::Object(d.unwrap_or_default()))
+                .collect();
+            let text = serde_json::json!({ "version": BACKUP_VERSION, "devices": devices });
+            if let Some(read) = parse_backup(&text.to_string()) {
+                prop_assert_eq!(devices.len(), read.len());
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn parse_backup_never_panics(text in "\\PC{0,80}") {
+            let _ = parse_backup(&text);
+        }
+
+        #[test]
+        fn parse_backup_of_any_json_never_panics(value in crate::entities::tests::json_value()) {
+            if let Some(devices) = parse_backup(&value.to_string()) {
+                prop_assert!(!devices.is_empty());
+                prop_assert!(devices.iter().all(|d| !d.id.is_empty()));
+            }
+        }
+
+        #[test]
+        fn comm_api_version_parse_never_panics(text in "\\PC{0,10}") {
+            if let Some(version) = CommApiVersion::parse(&text) {
+                let text = text.trim();
+                prop_assert!(
+                    text == "none" || (text.len() == 4 && text.bytes().all(|b| b.is_ascii_digit()))
+                );
+                prop_assert!(version.0 <= 9999);
+            }
+        }
+
+        #[test]
+        fn comm_api_version_round_trips(n in 0..=9999u16) {
+            let text = format!("{n:04}");
+            let version = CommApiVersion::parse(&format!(" {text} ")).expect("4 digits");
+            prop_assert_eq!(n, version.0);
+            let json = serde_json::to_string(&version).expect("json");
+            let expected = if n == 0 { "\"none\"".to_owned() } else { format!("\"{text}\"") };
+            prop_assert_eq!(&expected, &json);
+            prop_assert_eq!(version, serde_json::from_str::<CommApiVersion>(&json).expect("read"));
+        }
     }
 }

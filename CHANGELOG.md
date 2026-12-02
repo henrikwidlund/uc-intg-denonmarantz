@@ -1,0 +1,208 @@
+# Changelog
+
+All notable changes to this project are listed in this file.
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+A version tag creates a GitHub release. The release notes are the section of the tag in this file,
+so add the section before you push the tag.
+
+## [Unreleased]
+
+### Added
+
+- Telnet keep-alive of 10 s: a silent connection is found after about 20 s.
+- Subwoofer level adjust commands (on, off, toggle).
+- The setup probes which settings the receiver has. A configured receiver can be probed again.
+  Reads leave out the values that the receiver does not have.
+- On the HD Radio source, channel up and down step through the HD Radio presets.
+- More sources are known as playing sources.
+- The log says when the media player and remote entities must be added again on the Remote, for
+  example after a new probe.
+
+### Changed
+
+- The sound mode select offers only sound mode groups that the receiver can select.
+- Auro settings are only sent in an Auro sound mode.
+- Stop is offered on all receivers, also on Marantz receivers.
+- Pause state, codec reads and the tuner preset and favorite lists follow only main zone changes.
+- Entity commands get an answer within 9 s. A command that timed out gets 408 "Command timed out".
+- Only WebSocket messages that are not a JSON object count as bad: 5 within 60 s close the
+  connection. Unknown JSON messages are skipped, and a request with an id gets 400 "Unknown message".
+- Connect, standby and disconnect of the Remote decide which receivers stay connected. The driver
+  does not change subscriptions.
+- Answers to requests are sent before later events.
+- The setup writes `config.json` first and changes the running values only after a good write.
+- A command is sent once more when it was surely not sent.
+- A command in the wait before a disconnect keeps the connection.
+- A command during the first connect waits until the connect ends.
+- Receivers and entity states have a fixed order: media players first, then remotes, then the rest.
+- The setup keeps an entered host name. The connect tries the stored IP address first, then the
+  host name, then a network search.
+- Logging uses `tracing-subscriber`. Library lines show their context, and on Linux the journal
+  gets log levels.
+- Refused commands and requests are logged at info, other errors at warn.
+- A connect event of the Remote wakes the driver like `exit_standby`.
+- `config.json` is moved away on any read error except a missing file.
+- `stop_send` also stops remote command runs that wait for the command lock, the delay or the
+  connect.
+- Dependency updates.
+
+### Removed
+
+- The remote entity does not offer `volume`, `select_source` and `select_sound_mode` as simple
+  commands. The media player has them.
+- The `dhat-heap` feature. The allocation tests run with the other tests.
+
+### Fixed
+
+- When a receiver is added, the setup saves the Dirac option that the user chose. With more than one
+  receiver to choose from, a page after the choice shows the options of the chosen receiver.
+
+### Development
+
+- `tools/remote-sim` has many new checks and sets back the receiver settings it changed.
+- CI checks the docs, the builds without default features and with `sensitive-logs`, the line
+  coverage, and runs `cargo deny` and `cargo audit` for `tools/remote-sim` too.
+- Property tests for the parsers of untrusted input.
+- The release notes come from this file.
+
+## [0.0.1-pre13] - 2026-11-23
+
+### Changed
+
+- Signal reads wait for an HTTP read after the telnet connection drops.
+- The poll, signal and reconnect reads of a removed receiver stop at once.
+
+## [0.0.1-pre12] - 2026-11-22
+
+### Changed
+
+- The signal check runs every 5 s. In HTTP mode, the signal pages are read in their own task.
+
+## [0.0.1-pre11] - 2026-11-22
+
+### Added
+
+- Sound mode category sensor, with telnet if the receiver lists it.
+
+### Changed
+
+- Commands and entities follow what `Deviceinfo.xml` of the receiver lists.
+- Zone 2 and zone 3 are not asked on receivers without that zone.
+- HTTP sources that the receiver does not have are stored, and the next connect does not ask them.
+- Settings that only telnet gave are read over HTTP when telnet is down.
+- The config fields `hdmi_output_over_http` and `listed_queries` are removed. Old files still load.
+- Dependency updates.
+
+### Fixed
+
+- Old config events are dropped after a setup. Learned names are kept.
+
+## [0.0.1-pre10] - 2026-11-21
+
+### Added
+
+- Bluetooth level sensor and commands, LFE level of the 7.1 input, tactile channel commands.
+
+### Changed
+
+- The video signal is read after hints of a signal change. A retry reads the signal pages over
+  HTTP.
+- Features and ranges come from `Deviceinfo.xml`. Queries of missing features are skipped.
+- Dirac commands and buttons only with Dirac. The Remote volume is capped at the receiver scale.
+- Only receivers with entities that an awake Remote subscribed are connected.
+- Faster connect after wake-up.
+
+## [0.0.1-pre09] - 2026-11-20
+
+### Added
+
+- IPv6 addresses.
+
+### Changed
+
+- Telnet queries without an answer are asked once more.
+- A failed first HEOS connect is tried again. No `CommApiVers` means no HEOS.
+- Fixes in setup, subscriptions, WebSocket handling and sources.
+- Dependency updates.
+
+## [0.0.1-pre08] - 2026-11-19
+
+### Changed
+
+- The second read of the video signal page at the start is logged.
+
+## [0.0.1-pre07] - 2026-11-19
+
+### Added
+
+- Tuner setup option. Tuner parts are hidden without a tuner.
+- Tuner preset and network favorite names are stored and read once per connection.
+
+### Changed
+
+- The start reads the video signal page first. AppCommand0300 is sent in two requests.
+
+## [0.0.1-pre06] - 2026-11-19
+
+### Added
+
+- Commands, sensors and selects of older receivers, by generation.
+- Input mode and Dolby Atmos commands.
+- Tuner preset form.
+
+### Changed
+
+- Names are read again after a raw save.
+- Telnet opens again after a failed start. HEOS retries faster after a network error.
+
+## [0.0.1-pre05] - 2026-11-18
+
+### Changed
+
+- A stalled connect starts again (at most 2 times). There is no parallel second connect.
+- Early commands are sent again while the connection cannot open, within one connect attempt.
+
+## [0.0.1-pre04] - 2026-11-18
+
+### Changed
+
+- Changed receiver values are sent before the start ends.
+- The connect uses the stored receiver values. The custom volume step is removed.
+
+## [0.0.1-pre03] - 2026-11-18
+
+### Added
+
+- HEOS repeat and shuffle.
+
+### Changed
+
+- A new HEOS connection after standby, and a faster stalled connect.
+
+## [0.0.1-pre02] - 2026-11-17
+
+Same code as 0.0.1-pre01.
+
+## [0.0.1-pre01] - 2026-11-17
+
+### Added
+
+- First pre-release.
+- HEOS media info and transport commands.
+
+[Unreleased]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.1-pre13...HEAD
+[0.0.1-pre13]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.1-pre12...v0.0.1-pre13
+[0.0.1-pre12]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.1-pre11...v0.0.1-pre12
+[0.0.1-pre11]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.1-pre10...v0.0.1-pre11
+[0.0.1-pre10]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.1-pre09...v0.0.1-pre10
+[0.0.1-pre09]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.1-pre08...v0.0.1-pre09
+[0.0.1-pre08]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.1-pre07...v0.0.1-pre08
+[0.0.1-pre07]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.1-pre06...v0.0.1-pre07
+[0.0.1-pre06]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.1-pre05...v0.0.1-pre06
+[0.0.1-pre05]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.1-pre04...v0.0.1-pre05
+[0.0.1-pre04]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.1-pre03...v0.0.1-pre04
+[0.0.1-pre03]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.1-pre02...v0.0.1-pre03
+[0.0.1-pre02]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.1-pre01...v0.0.1-pre02
+[0.0.1-pre01]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.1-pre01

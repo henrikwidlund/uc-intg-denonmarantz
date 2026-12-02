@@ -635,11 +635,10 @@ async fn a_dynamic_eq_change_reads_only_the_reference_level() {
     assert_eq!(volume, rig.telnet.count("PSDYNVOL ?"));
 }
 
-/// The number of dynamic EQ queries once the start has sent its own queries: the number does not
-/// change for a while.
+/// The number of dynamic EQ queries once the answers of the start are in.
 async fn dynamic_eq_queries_after_the_start(rig: &Rig) -> usize {
-    until("the first query", 5, || rig.telnet.count("PSDYNEQ ?") >= 1).await;
-    stable_count(rig, "PSDYNEQ ?", Duration::from_millis(1200)).await
+    until_probe_idle(rig).await;
+    rig.telnet.count("PSDYNEQ ?")
 }
 
 /// The number of times that `line` was received, once it has not changed for `quiet`.
@@ -659,13 +658,12 @@ async fn stable_count(rig: &Rig, line: &str, quiet: Duration) -> usize {
 
 #[actix::test]
 async fn queries_that_the_receiver_does_not_answer_are_asked_for_again_once() {
-    // The retry comes 3 s after the answers of the start are in: the count of the start is stable
-    // before.
-    let rig = rig(leaves_out_the_dynamic_eq, Duration::from_secs(3)).await;
+    // The retry comes one retry delay after the answers of the start are in: no page is missing.
+    let rig = rig(leaves_out_the_dynamic_eq, Duration::from_millis(500)).await;
     let base = dynamic_eq_queries_after_the_start(&rig).await;
-    until("the retry", 20, || rig.telnet.count("PSDYNEQ ?") > base).await;
-    // Not more than one try.
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    until("the retry", 5, || rig.telnet.count("PSDYNEQ ?") > base).await;
+    // Not more than one try: a second one would come 500 ms later.
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(base + 1, rig.telnet.count("PSDYNEQ ?"));
 }
 
@@ -686,9 +684,10 @@ async fn a_disconnect_drops_the_receiver_at_once() {
 
 #[actix::test]
 async fn queries_that_the_receiver_answers_are_not_asked_for_again() {
-    let rig = rig(answers_all, Duration::from_secs(3)).await;
+    // A retry would come within 4 retry delays: up to 3 page retries, then the queries.
+    let rig = rig(answers_all, Duration::from_millis(300)).await;
     let base = dynamic_eq_queries_after_the_start(&rig).await;
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(base, rig.telnet.count("PSDYNEQ ?"));
 }
 
@@ -714,7 +713,7 @@ async fn a_disconnect_during_the_read_after_a_telnet_reconnect_drops_the_receive
     let rig = rig_on_timeout(http, |_| cfg(), answers_all, QUICK, Duration::from_secs(30)).await;
     until("the first read", 5, || rig.telnet.count("SLP?") >= 1).await;
     // The start tasks of the library read the state too: let them end first.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    until_probe_idle(&rig).await;
     // Reads of the state get no answer for 60 s from now on.
     rig.http.set_read_delay(Duration::from_secs(60));
     rig.telnet.close();
@@ -1000,7 +999,8 @@ async fn a_reconnect_asks_for_each_group_of_the_start_once() {
     rig.telnet.close();
     until("a new connection", 5, || rig.telnet.connections() >= 2).await;
     // The library asks for its groups again. The driver adds its own groups, not these.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    until_relinked(&rig).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(2, rig.telnet.count("PSTONE CTRL ?"));
     assert_eq!(2, rig.telnet.count("PSDYNEQ ?"));
 }
@@ -1457,6 +1457,16 @@ async fn a_command_during_the_disconnect_wait_keeps_the_connection() {
     );
 }
 
+/// Wait until the command lock is free. A disconnect wait that waits for the lock gets it first,
+/// so it has ended then.
+async fn until_lock_free(rig: &Rig) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while !rig.actor.send(CommandLockFree).await.expect("send") {
+        assert!(Instant::now() < end, "the command lock is not free");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// A setup change that needs a new connection, in the wait of a disconnect. A command holds the
 /// lock for 1.5 s.
 async fn setup_change_during_the_disconnect_wait() -> (Rig, usize) {
@@ -1484,9 +1494,10 @@ async fn a_connect_after_a_setup_change_in_the_disconnect_wait_connects_again() 
         status_count(&rig.events, DeviceStatus::Connected) > connected
     })
     .await;
-    // The end of the wait keeps the new connection.
+    // The end of the wait keeps the new connection. The wait ends when it got the lock.
     let disconnected = status_count(&rig.events, DeviceStatus::Disconnected);
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    until_lock_free(&rig).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         disconnected,
         status_count(&rig.events, DeviceStatus::Disconnected)
@@ -1516,7 +1527,8 @@ async fn a_setup_change_in_a_disconnect_wait_that_closes_does_not_reconnect_late
         .expect("hold");
     rig.actor.send(Disconnect).await.expect("disconnect");
     rig.actor.send(Connect).await.expect("connect");
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    until_lock_free(&rig).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         disconnected,
         status_count(&rig.events, DeviceStatus::Disconnected)
@@ -3690,9 +3702,9 @@ async fn a_disconnect_during_a_read_of_the_state_drops_the_receiver_at_once() {
 async fn missing_pages_are_saved_once_and_not_asked_after_a_reconnect() {
     let web = FakeWeb::start(404).await;
     let (actor, events, _http, saved) = learn_missing_pages(&web).await;
-    // More polls and signal reads save nothing new.
+    // More polls and signal reads save nothing new. Both run every 100 ms.
     let before = configs(&events).len();
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
     let later = configs(&events);
     assert!(
         later[before..].iter().all(|c| c.missing == saved.missing),
@@ -3711,7 +3723,7 @@ async fn missing_pages_are_saved_once_and_not_asked_after_a_reconnect() {
         status_count(&events, DeviceStatus::Connected) == 1
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(
         (0, 0),
         (web.requests(VIDEO_PAGE), web.requests(CHANNELS_PAGE))
@@ -3941,6 +3953,15 @@ async fn until_probe_idle(rig: &Rig) -> ProbeStatus {
             return status;
         }
         assert!(Instant::now() < end, "the probe does not end: {status:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Wait until the reads after a telnet reconnect are in.
+async fn until_relinked(rig: &Rig) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while probe_status(rig).await.relinks == 0 {
+        assert!(Instant::now() < end, "no reads after the reconnect");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }

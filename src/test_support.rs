@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::AbortHandle;
@@ -885,12 +886,7 @@ async fn serve_telnet(
                     return;
                 }
                 buffer.extend_from_slice(&chunk[..read]);
-                while let Some(end) = buffer.iter().position(|b| *b == b'\r') {
-                    let line = String::from_utf8_lossy(&buffer[..end]).trim().to_owned();
-                    buffer.drain(..=end);
-                    if line.is_empty() {
-                        continue;
-                    }
+                while let Some(line) = take_line(&mut buffer) {
                     let hold = holds
                         .lock()
                         .expect("lock")
@@ -923,11 +919,56 @@ async fn serve_telnet(
                         return;
                     }
                 }
-                Some(Control::Close) | None => return,
+                Some(Control::Close) => {
+                    close_gracefully(reader, writer, &mut buffer, &received).await;
+                    return;
+                }
+                None => return,
             },
         }
     }
 }
+
+/// Close like a receiver does: the end of the stream comes after the lines that were sent. A
+/// socket that is dropped with unread data sends a reset, and on some systems the client then
+/// loses lines that it has not read yet. So this shuts down the write side and records the lines
+/// that the client still sends, until the client closes or [`DRAIN_WAIT`] passes.
+async fn close_gracefully(
+    mut reader: OwnedReadHalf,
+    mut writer: OwnedWriteHalf,
+    buffer: &mut Vec<u8>,
+    received: &Mutex<Vec<String>>,
+) {
+    let mut chunk = [0_u8; 1024];
+    let _ = tokio::time::timeout(DRAIN_WAIT, async {
+        if writer.shutdown().await.is_err() {
+            return;
+        }
+        while let Ok(read @ 1..) = reader.read(&mut chunk).await {
+            buffer.extend_from_slice(&chunk[..read]);
+            while let Some(line) = take_line(buffer) {
+                received.lock().expect("lock").push(line);
+            }
+        }
+    })
+    .await;
+}
+
+/// Removes the next line that ends with `\r` from `buffer` and returns it trimmed. Empty lines are
+/// skipped. `None` when `buffer` has no full line left.
+fn take_line(buffer: &mut Vec<u8>) -> Option<String> {
+    while let Some(end) = buffer.iter().position(|b| *b == b'\r') {
+        let line = String::from_utf8_lossy(&buffer[..end]).trim().to_owned();
+        buffer.drain(..=end);
+        if !line.is_empty() {
+            return Some(line);
+        }
+    }
+    None
+}
+
+/// How long [`close_gracefully`] waits for the client to close.
+const DRAIN_WAIT: Duration = Duration::from_secs(1);
 
 /// The settings of the library for a test: the fake receiver and a fast telnet connection.
 pub fn test_builder(

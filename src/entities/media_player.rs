@@ -433,6 +433,8 @@ fn param_f64(params: Option<&Map<String, Value>>, name: &str) -> Result<f64, Ser
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::entities::tests::json_params;
+    use proptest::prelude::*;
 
     #[test]
     fn volume_maps_to_db() {
@@ -507,5 +509,57 @@ mod tests {
         ));
         let text = json!({ "shuffle": "true" });
         assert!(command("shuffle", text.as_object()).is_err());
+    }
+
+    /// A media player command name, printable ASCII, or any text.
+    fn cmd_id() -> impl Strategy<Value = String> {
+        use strum::VariantNames;
+        prop_oneof![
+            proptest::sample::select(Cmd::VARIANTS).prop_map(str::to_owned),
+            "[ -~]{0,40}",
+            "\\PC{0,40}",
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn command_never_panics(
+            cmd_id in cmd_id(),
+            params in json_params(&["volume", "source", "mode", "repeat", "shuffle"]),
+        ) {
+            match command(&cmd_id, params.as_ref()) {
+                Ok(Action::Raw(text)) => {
+                    prop_assert_eq!(&cmd_id, &text);
+                    prop_assert!(text.len() <= MAX_RAW_LEN);
+                    prop_assert!(text.bytes().all(|b| (0x20..=0x7f).contains(&b)));
+                }
+                Ok(Action::Volume(v)) => prop_assert!(v <= 100),
+                _ => {}
+            }
+        }
+
+        #[test]
+        fn volume_accepts_0_to_100(v in any::<f64>(), as_text in any::<bool>()) {
+            let value = if as_text { Value::from(v.to_string()) } else { Value::from(v) };
+            let p = json!({ "volume": value });
+            let valid = v.is_finite() && (0.0..=100.0).contains(&v);
+            match command("volume", p.as_object()) {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                Ok(Action::Volume(n)) => prop_assert!(valid && n == v.round() as u8),
+                Ok(other) => prop_assert!(false, "{other:?}"),
+                Err(_) => prop_assert!(!valid),
+            }
+        }
+
+        #[test]
+        fn volume_in_range_maps_to_the_rounded_value(v in 0.0..=100.0f64) {
+            let p = json!({ "volume": v });
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let expected = v.round() as u8;
+            prop_assert!(matches!(
+                command("volume", p.as_object()),
+                Ok(Action::Volume(n)) if n == expected
+            ));
+        }
     }
 }

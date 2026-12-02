@@ -48,15 +48,28 @@ Describe breaking changes in the PR and explain why they are needed.
 4. Make and commit your changes to the branch.
     - See [Build](README.md#build) for how to build.
     - Follow [Commit Messages](#commit-messages).
-5. Add tests for your change, if applicable.
+5. Add tests for your change, if applicable. Add a line under `## [Unreleased]` in `CHANGELOG.md` for a change
+   that users can see.
+   When a property test fails, commit the new file in `proptest-regressions/`, so the failure runs again in CI.
 6. Run the checks from [Development](README.md#development):
     ```
+    rustup component add llvm-tools-preview
+    cargo install cargo-llvm-cov cargo-audit cargo-deny
     cargo fmt --all --check
     cargo clippy --locked --all-targets -- -D warnings
-    cargo clippy --locked --all-targets --features dhat-heap -- -D warnings
-    cargo test --locked
-    cargo test --locked --features dhat-heap dhat_ -- --ignored --test-threads=1
+    cargo clippy --locked --all-targets --no-default-features -- -D warnings
+    cargo clippy --locked --all-targets --features sensitive-logs -- -D warnings
+    RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items
+    cargo test --locked --no-fail-fast
+    cargo fmt --all --check --manifest-path tools/remote-sim/Cargo.toml
+    cargo clippy --locked --all-targets --manifest-path tools/remote-sim/Cargo.toml -- -D warnings
+    RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items --manifest-path tools/remote-sim/Cargo.toml
+    cargo test --locked --manifest-path tools/remote-sim/Cargo.toml --no-fail-fast
+    cargo llvm-cov --locked --all-features --summary-only --ignore-filename-regex '(test_support|test_util|tests)\.rs' --fail-under-lines 89
     cargo deny check
+    cargo deny --manifest-path tools/remote-sim/Cargo.toml check
+    cargo audit
+    cargo audit --file tools/remote-sim/Cargo.lock
     ```
     - All checks must pass.
 7. Create a PR against the **main** branch.

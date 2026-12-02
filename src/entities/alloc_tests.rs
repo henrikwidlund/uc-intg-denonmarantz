@@ -2,37 +2,33 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Allocations of the entity update path. Every burst of events of the receiver builds the
-//! attributes of all entities. dhat counts the allocations of all threads, so run these tests
-//! alone: `cargo test --locked --features dhat-heap dhat_ -- --ignored --test-threads=1`.
-//! Add `--nocapture` to see the measured values.
+//! attributes of all entities. The counter counts only the allocations of the current thread, so
+//! these tests run with the other tests. The measured code runs on the test thread.
+//! Run `cargo test --locked alloc_ -- --nocapture` to see the measured values.
+//! The limits are a little above the measured counts. The margin covers changes in std or in the
+//! libraries.
 
 use super::{EntityKind, SensorKind, View, attributes};
 use crate::config_store::DeviceConfig;
 use denon_marantz::State;
 use denon_marantz::proto::telnet::Message;
 use serde_json::Map;
-use std::sync::{Mutex, PoisonError};
 
 /// Runs of the measured code in each test.
 const RUNS: u64 = 100;
 
-/// Only one dhat profiler can run at a time.
-static LOCK: Mutex<()> = Mutex::new(());
-
 /// Runs `warm_up` once, then `f` [`RUNS`] times. Returns the mean allocations and bytes of one run
 /// of `f`, rounded up.
 fn measure(warm_up: impl FnOnce(), mut f: impl FnMut()) -> (u64, u64) {
-    let _lock = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let _profiler = dhat::Profiler::builder().testing().build();
     warm_up();
-    let before = dhat::HeapStats::get();
-    for _ in 0..RUNS {
-        f();
-    }
-    let after = dhat::HeapStats::get();
+    let info = allocation_counter::measure(|| {
+        for _ in 0..RUNS {
+            f();
+        }
+    });
     (
-        (after.total_blocks - before.total_blocks).div_ceil(RUNS),
-        (after.total_bytes - before.total_bytes).div_ceil(RUNS),
+        info.count_total.div_ceil(RUNS),
+        info.bytes_total.div_ceil(RUNS),
     )
 }
 
@@ -122,8 +118,7 @@ fn build_some(state: &State, cfg: &DeviceConfig, keep: impl Fn(EntityKind) -> bo
 }
 
 #[test]
-#[ignore = "counts the allocations of all threads: run it alone"]
-fn dhat_update_path() {
+fn alloc_update_path() {
     let (state, cfg) = (state(), cfg());
     let mut keys = 0;
     // The warm-up builds the tables that are built once.
@@ -139,12 +134,11 @@ fn dhat_update_path() {
         "entities {}, attributes {keys}, per update: {blocks} allocations, {bytes} bytes",
         EntityKind::all(&cfg).count(),
     );
-    assert!(blocks <= 750, "{blocks} allocations");
+    assert!(blocks <= 760, "{blocks} allocations");
 }
 
 #[test]
-#[ignore = "counts the allocations of all threads: run it alone"]
-fn dhat_state_copy() {
+fn alloc_state_copy() {
     let state = state();
     let (blocks, bytes) = measure(
         || {},
@@ -157,8 +151,7 @@ fn dhat_state_copy() {
 }
 
 #[test]
-#[ignore = "counts the allocations of all threads: run it alone"]
-fn dhat_volume_update() {
+fn alloc_volume_update() {
     let (state, cfg) = (state(), cfg());
     let keep = |kind| {
         matches!(
@@ -176,5 +169,5 @@ fn dhat_volume_update() {
         },
     );
     println!("per volume update: {blocks} allocations, {bytes} bytes");
-    assert!(blocks <= 64, "{blocks} allocations");
+    assert!(blocks <= 66, "{blocks} allocations");
 }

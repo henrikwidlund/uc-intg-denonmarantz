@@ -12,13 +12,10 @@ publish = false
 default = ["mdns-sd"]
 # mDNS service publishing. The Remote needs it to find the driver.
 # Pure Rust, works on all platforms and in cross builds.
-mdns-sd = ["dep:mdns-sd"]
+mdns-sd = ["dep:mdns-sd", "dep:hostname"]
 # Trace logs with the full telnet and HEOS lines. They can hold titles and account names: only
 # for tests, never in a release.
 sensitive-logs = ["denon-marantz/sensitive-logs"]
-# Allocation tests. They run alone:
-# `cargo test --locked --features dhat-heap dhat_ -- --ignored --test-threads=1`.
-dhat-heap = ["dep:dhat"]
 
 [dependencies]
 uc_api = { git = "https://github.com/unfoldedcircle/api-model-rs", rev = "336beb1" }
@@ -33,7 +30,7 @@ tokio = { version = "1.54", features = ["macros", "net", "sync", "time"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 
 # mDNS publishing
-hostname = "0.4"
+hostname = { version = "0.4", optional = true }
 
 # JSON (de)serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -54,8 +51,6 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["e
 tracing-log = { version = "0.2", default-features = false, features = ["log-tracer", "std"] }
 log = "0.4"
 mdns-sd = { version = "0.22", optional = true }
-# Only for tests. A feature cannot turn on a dev-dependency.
-dhat = { version = "0.3", optional = true }
 
 [build-dependencies]
 built = { version = "0.9", features = ["cargo-lock"] }
@@ -76,7 +71,7 @@ unimplemented = "warn"
 unreachable = "warn"
 exit = "warn"
 unwrap_used = "warn"
-# Conflicts with the `unreachable_pub` lint.
+# `pub(crate)` in private modules is allowed. `macro_rules!` macros need it for `use` re-exports.
 redundant_pub_crate = "allow"
 # `mul_add` is slow on CPUs without FMA.
 suboptimal_flops = "allow"
@@ -111,3 +106,7 @@ panic = "abort"
 [dev-dependencies]
 # The fake receiver of the tests, and paused time.
 tokio = { version = "1.54", features = ["io-util", "net", "rt", "test-util"] }
+# Counts the allocations of the current thread in the allocation tests.
+allocation-counter = "0.8"
+# Property tests of the parsers of untrusted input.
+proptest = { version = "1.12", default-features = false, features = ["std"] }

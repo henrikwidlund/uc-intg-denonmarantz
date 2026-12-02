@@ -2051,6 +2051,7 @@ const fn setup_error(e: &AvrError) -> IntegrationSetupError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
     fn addresses() {
@@ -4585,6 +4586,50 @@ mod tests {
             let elapsed = start.elapsed();
             assert!(elapsed < Duration::from_millis(1200), "{elapsed:?}");
             task.abort();
+        }
+    }
+
+    /// Text of white space around an address.
+    const PAD: &str = "[ \\t\\r\\n]{0,2}";
+
+    proptest! {
+        #[test]
+        fn parse_address_never_panics(value in proptest::option::of("\\PC{0,40}")) {
+            if let Ok(Some(address)) = parse_address(value.as_deref()) {
+                prop_assert!(!address.is_empty());
+                prop_assert!(!address.contains(char::is_whitespace));
+            }
+        }
+
+        #[test]
+        fn ipv4_address_round_trips(ip in any::<std::net::Ipv4Addr>(), before in PAD, after in PAD) {
+            let text = format!("{before}{ip}{after}");
+            prop_assert_eq!(Ok(Some(ip.to_string())), parse_address(Some(&text)));
+        }
+
+        #[test]
+        fn ipv6_address_round_trips(
+            ip in any::<std::net::Ipv6Addr>(),
+            brackets in any::<bool>(),
+            before in PAD,
+            after in PAD,
+        ) {
+            let text = if brackets {
+                format!("{before}[{ip}]{after}")
+            } else {
+                format!("{before}{ip}{after}")
+            };
+            prop_assert_eq!(Ok(Some(ip.to_string())), parse_address(Some(&text)));
+        }
+
+        #[test]
+        fn host_name_round_trips(
+            host in "[a-z0-9]([a-z0-9-]{0,20}[a-z0-9])?(\\.[a-z0-9]{1,10}){0,3}",
+            before in PAD,
+            after in PAD,
+        ) {
+            let text = format!("{before}{host}{after}");
+            prop_assert_eq!(Ok(Some(host)), parse_address(Some(&text)));
         }
     }
 }
