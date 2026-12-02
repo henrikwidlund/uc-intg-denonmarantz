@@ -155,7 +155,14 @@ Install the new version the same way: _Install custom_ with the new file.
 After an update, add the media player and remote entities again to get new features, UI pages and simple
 commands. The Remote keeps the lists that it got when the entity was added.
 
+The same applies when the driver finds other values on the receiver, for example after a new probe (a firmware
+update or _Check again which settings the receiver has_). The driver log then says that the receiver values
+changed.
+
 ## Setup options
+
+After a change of the options, add the media player and remote entities again to get the new features, UI pages
+and simple commands.
 
 For each receiver, when you add it or choose _Configure selected device_:
 
@@ -284,7 +291,8 @@ docker run -d --network host -v uc-intg-denonmarantz:/data henrikwidlund/uc-intg
   Remote on TCP port 8015 (covers). See [Requirements](#requirements).
 - **Tuner entities are missing or there are too many**: set "Receiver has an AM/FM tuner" in the setup. See
   [Which entities a receiver gets](#which-entities-a-receiver-gets).
-- **New UI pages or simple commands are missing after an update**: add the remote entity again.
+- **New UI pages or simple commands are missing after an update, or after the driver log says that the receiver
+  values changed**: add the remote entity again.
 - **Entities are unavailable after a change to HTTP only**: they need telnet. Remove them in the web
   configurator of the Remote.
 - **A button does nothing**: a receiver ignores a command that it does not have, so a button can do nothing on

@@ -624,6 +624,11 @@ impl Handler<DeviceEvent> for Controller {
                 };
                 info!("[{}] saving what the receiver reported", device.cfg.name);
                 if new_entities {
+                    info!(
+                        "[{}] the receiver values changed: if the media player or remote entity was \
+                         added before, add it again to get the new features, commands and UI pages",
+                        device.cfg.name
+                    );
                     // The receiver can have fewer entities now.
                     self.purge_entities();
                 }
