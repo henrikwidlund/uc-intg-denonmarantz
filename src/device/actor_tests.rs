@@ -3905,7 +3905,9 @@ async fn a_refresh_waits_for_the_end_of_a_probe_on_the_same_connection() {
 async fn the_tries_of_a_probe_share_one_time_limit() {
     // The receiver does not answer the power query of the probe: the try ends at its time limit.
     // The first try gets all the time, so no time is left for more tries. Only the probe asks
-    // `VSVST ?`, once per try.
+    // `VSVST ?`, once per try. On a slow test machine the first try can reach the limit before it
+    // asks `VSVST ?`. The logic of the tries is tested with paused time in
+    // `discovery::tests::the_tries_of_a_probe_share_the_time_limit`.
     let telnet = probe_telnet(without_stretch_and_codec).await;
     let _held = telnet.hold_after("VSVST ?", "ZM?");
     let limit = Duration::from_secs(1);
@@ -3921,7 +3923,7 @@ async fn the_tries_of_a_probe_share_one_time_limit() {
     .expect("probe");
     assert!(!probe.complete);
     assert!(start.elapsed() >= limit, "{:?}", start.elapsed());
-    assert_eq!(1, telnet.count("VSVST ?"), "{:?}", telnet.received());
+    assert!(telnet.count("VSVST ?") <= 1, "{:?}", telnet.received());
 }
 
 /// The state of the probe of the actor.
