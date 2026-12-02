@@ -109,7 +109,10 @@ impl From<strum::ParseError> for ServiceError {
 
 impl From<denon_marantz::Error> for ServiceError {
     fn from(e: denon_marantz::Error) -> Self {
-        if e.is_not_connected() {
+        if e.is_invalid_config() {
+            // The driver built a config that the library refuses: a fault of the driver.
+            Self::InternalServerError(e.to_string())
+        } else if e.is_not_connected() {
             Self::NotConnected
         } else if e.is_not_sent() {
             // The connection could not be opened, also after the tries of the library.
@@ -138,7 +141,9 @@ impl From<denon_marantz::heos::Error> for ServiceError {
         use denon_marantz::heos::Error;
         match e {
             Error::Timeout { .. } => Self::Timeout,
-            Error::InvalidCommand(_) | Error::InvalidConfig(_) => Self::BadRequest(e.to_string()),
+            Error::InvalidCommand(_) => Self::BadRequest(e.to_string()),
+            // The driver built a config that the library refuses: a fault of the driver.
+            Error::InvalidConfig(_) => Self::InternalServerError(e.to_string()),
             // For example an item that cannot pause. The device gives the reason.
             Error::Failed { .. } => Self::Blocked(e.to_string()),
             // Nothing was sent: the item does not allow it, or the state is not read yet.
@@ -155,6 +160,34 @@ mod tests {
     use super::*;
     use denon_marantz::Error;
     use std::time::Duration;
+
+    #[test]
+    fn a_refused_config_is_a_driver_fault() {
+        let avr = ServiceError::from(Error::InvalidConfig(
+            denon_marantz::ConfigRule::TelnetZeroTime,
+        ));
+        assert!(
+            matches!(avr, ServiceError::InternalServerError(_)),
+            "{avr:?}"
+        );
+        assert!(!avr.is_refusal());
+        // A bad HEOS config, as the receiver connect returns it.
+        let heos_in_avr = ServiceError::from(Error::InvalidConfig(
+            denon_marantz::ConfigRule::Heos(denon_marantz::heos::ConfigRule::ZeroTime),
+        ));
+        assert!(
+            matches!(heos_in_avr, ServiceError::InternalServerError(_)),
+            "{heos_in_avr:?}"
+        );
+        let heos = ServiceError::from(denon_marantz::heos::Error::InvalidConfig(
+            denon_marantz::heos::ConfigRule::ZeroTime,
+        ));
+        assert!(
+            matches!(heos, ServiceError::InternalServerError(_)),
+            "{heos:?}"
+        );
+        assert!(!heos.is_refusal());
+    }
 
     #[test]
     fn a_query_over_http_is_not_a_missing_feature() {

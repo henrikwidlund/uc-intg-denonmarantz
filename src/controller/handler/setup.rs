@@ -3647,10 +3647,9 @@ mod tests {
                     telnet_port,
                     denon_marantz::Avr::builder(FAKE_HOST),
                 )
-                .http_config(denon_marantz::HttpConfig {
-                    request_timeout: Duration::from_secs(20),
-                    ..crate::test_support::quick_http()
-                })
+                .http_config(crate::test_support::quick_http_with_timeout(
+                    Duration::from_secs(20),
+                ))
             });
             crate::device::discovery::TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
             let name = "probe-no-values";

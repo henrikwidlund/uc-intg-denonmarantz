@@ -673,14 +673,20 @@ impl Fake {
 
 /// Short timeouts and no pacing, so that the tests are quick.
 pub fn quick_http() -> HttpConfig {
-    HttpConfig {
-        connect_timeout: Duration::from_millis(500),
-        request_timeout: Duration::from_millis(500),
-        pacing: Pacing::Fixed {
-            interval: Duration::ZERO,
-        },
-        ..HttpConfig::default()
-    }
+    let mut config = HttpConfig::default();
+    config.connect_timeout = Duration::from_millis(500);
+    config.request_timeout = Duration::from_millis(500);
+    config.pacing = Pacing::Fixed {
+        interval: Duration::ZERO,
+    };
+    config
+}
+
+/// [`quick_http`] with the request timeout `timeout`.
+pub fn quick_http_with_timeout(timeout: Duration) -> HttpConfig {
+    let mut config = quick_http();
+    config.request_timeout = timeout;
+    config
 }
 
 /// The lines of the fake telnet port for a line of the client.
@@ -976,18 +982,16 @@ pub fn test_builder(
     telnet_port: u16,
     builder: denon_marantz::AvrBuilder,
 ) -> denon_marantz::AvrBuilder {
-    let telnet_config = TelnetConfig {
-        port: telnet_port,
-        connect_timeout: Duration::from_millis(500),
-        reconnect_min: Duration::from_millis(100),
-        reconnect_max: Duration::from_millis(300),
-        command_interval: Duration::from_millis(5),
-        query_interval: Duration::from_millis(5),
-        query_quiet: Duration::from_millis(5),
-        // The fakes answer at once. A query that a fake leaves out does not slow the test.
-        answer_quiet: Duration::from_millis(300),
-        ..TelnetConfig::default()
-    };
+    let mut telnet_config = TelnetConfig::default();
+    telnet_config.port = telnet_port;
+    telnet_config.connect_timeout = Duration::from_millis(500);
+    telnet_config.reconnect_min = Duration::from_millis(100);
+    telnet_config.reconnect_max = Duration::from_millis(300);
+    telnet_config.command_interval = Duration::from_millis(5);
+    telnet_config.query_interval = Duration::from_millis(5);
+    telnet_config.query_quiet = Duration::from_millis(5);
+    // The fakes answer at once. A query that a fake leaves out does not slow the test.
+    telnet_config.answer_quiet = Duration::from_millis(300);
     builder
         .http_config(quick_http())
         .web_interface_config(quick_http())
@@ -1141,18 +1145,18 @@ impl FakeHeos {
     }
 
     /// Settings of the HEOS client for this port, with short times.
-    pub const fn config(&self) -> denon_marantz::heos::HeosConfig {
-        denon_marantz::heos::HeosConfig {
-            port: self.port,
-            connect_timeout: Duration::from_millis(500),
-            write_timeout: Duration::from_millis(500),
-            command_timeout: Duration::from_millis(500),
-            slow_command_limit: Duration::from_millis(1000),
-            keep_alive: Duration::from_secs(10),
-            reconnect_min: Duration::from_millis(50),
-            reconnect_max: Duration::from_millis(200),
-            now_playing_delay: Duration::from_millis(10),
-        }
+    pub fn config(&self) -> denon_marantz::heos::HeosConfig {
+        let mut config = denon_marantz::heos::HeosConfig::default();
+        config.port = self.port;
+        config.connect_timeout = Duration::from_millis(500);
+        config.write_timeout = Duration::from_millis(500);
+        config.command_timeout = Duration::from_millis(500);
+        config.slow_command_limit = Duration::from_millis(1000);
+        config.keep_alive = Duration::from_secs(10);
+        config.reconnect_min = Duration::from_millis(50);
+        config.reconnect_max = Duration::from_millis(200);
+        config.now_playing_delay = Duration::from_millis(10);
+        config
     }
 
     /// The command lines that the client sent, without `heos://`.

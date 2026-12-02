@@ -23,7 +23,8 @@ use crate::entities::sensor::EMPTY;
 use crate::entities::{EntityKind, SelectKind, SensorKind, SwitchKind};
 use crate::errors::ServiceError;
 use crate::test_support::{
-    Fake, FakeHeos, FakeTelnet, FakeWeb, HEOS_VERSION, HeosItem, Hold, quick_http, test_builder,
+    Fake, FakeHeos, FakeTelnet, FakeWeb, HEOS_VERSION, HeosItem, Hold, quick_http,
+    quick_http_with_timeout, test_builder,
 };
 use actix::{Actor, Addr, Context, Handler};
 use denon_marantz::proto::telnet::answer_prefix;
@@ -167,10 +168,7 @@ async fn rig_with_telnet(
 ) -> Rig {
     let (http_port, telnet_port) = (http.port(), telnet.port);
     let setup: TestBuilder = Rc::new(move |_, builder| {
-        test_builder(http_port, telnet_port, builder).http_config(denon_marantz::HttpConfig {
-            request_timeout: timeout,
-            ..quick_http()
-        })
+        test_builder(http_port, telnet_port, builder).http_config(quick_http_with_timeout(timeout))
     });
     TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -1614,10 +1612,7 @@ async fn forward(mut socket: tokio::net::TcpStream, target: u16) {
 /// the time limit of the connect ends it first.
 fn stalling_builder(port: u16) {
     let setup: TestBuilder = Rc::new(move |_, builder| {
-        test_builder(port, 1, builder).http_config(denon_marantz::HttpConfig {
-            request_timeout: Duration::from_secs(5),
-            ..quick_http()
-        })
+        test_builder(port, 1, builder).http_config(quick_http_with_timeout(Duration::from_secs(5)))
     });
     TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
 }
@@ -2217,11 +2212,9 @@ async fn heos_without_the_player_is_used_when_the_player_comes() {
 async fn a_heos_command_without_an_answer_does_not_hold_up_the_receiver_commands() {
     let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
     // The HEOS client waits longer than the driver.
-    let patient = denon_marantz::heos::HeosConfig {
-        command_timeout: Duration::from_secs(20),
-        slow_command_limit: Duration::from_secs(20),
-        ..heos.config()
-    };
+    let mut patient = heos.config();
+    patient.command_timeout = Duration::from_secs(20);
+    patient.slow_command_limit = Duration::from_secs(20);
     TEST_HEOS.with(|slot| slot.set(Some(patient)));
     let rig = rig(answers_all, QUICK).await;
     until("the first read", 5, || rig.telnet.count("SLP?") >= 1).await;
@@ -2286,12 +2279,10 @@ async fn a_failed_first_heos_connect_is_tried_again() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("address").port();
     drop(listener);
-    let config = denon_marantz::heos::HeosConfig {
-        port,
-        ..FakeHeos::start("127.0.0.1", HeosItem::song())
-            .await
-            .config()
-    };
+    let mut config = FakeHeos::start("127.0.0.1", HeosItem::song())
+        .await
+        .config();
+    config.port = port;
     TEST_HEOS.with(|slot| slot.set(Some(config)));
     let rig = rig(answers_all, QUICK).await;
     until("connected", 5, || {
@@ -2692,11 +2683,10 @@ async fn avr_on(fake: &Fake, port: u16, retry: Duration) -> denon_marantz::Avr {
         port,
         ..(*fake.avr().await.info()).clone()
     };
+    let mut http = denon_marantz::HttpConfig::default();
+    http.connect_retry = retry;
     denon_marantz::Avr::builder("127.0.0.1")
-        .http_config(denon_marantz::HttpConfig {
-            connect_retry: retry,
-            ..denon_marantz::HttpConfig::default()
-        })
+        .http_config(http)
         .known(info)
         .connect()
         .await
@@ -3345,10 +3335,7 @@ async fn http_actor_with_poll(
     let http = Fake::start(true).await;
     let (http_port, web_port) = (http.port(), web.port());
     let setup: TestBuilder = Rc::new(move |_, builder| {
-        let config = denon_marantz::HttpConfig {
-            request_timeout: timeout,
-            ..quick_http()
-        };
+        let config = quick_http_with_timeout(timeout);
         test_builder(http_port, 1, builder)
             .web_interface_port(web_port)
             .http_config(config)

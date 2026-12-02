@@ -548,11 +548,7 @@ fn builder(host: &str, known: Option<Known>, signal_secs: u16, absent: QuerySet)
     #[cfg(test)]
     TEST_SIGNAL_CHECKS.with(|s| s.borrow_mut().push(telnet.signal_check));
     let mut builder = Avr::builder(host)
-        .http_config(HttpConfig {
-            connect_timeout: CONNECT_TIMEOUT,
-            connect_retry: CONNECT_RETRY,
-            ..HttpConfig::default()
-        })
+        .http_config(http_config())
         .telnet_config(telnet)
         .absent(absent);
     if let Some(known) = known {
@@ -568,17 +564,24 @@ fn builder(host: &str, known: Option<Known>, signal_secs: u16, absent: QuerySet)
     builder
 }
 
+/// The HTTP settings of a connection.
+fn http_config() -> HttpConfig {
+    let mut config = HttpConfig::default();
+    config.connect_timeout = CONNECT_TIMEOUT;
+    config.connect_retry = CONNECT_RETRY;
+    config
+}
+
 /// The telnet settings with the signal check of the library every `signal_secs` (see
 /// `DeviceConfig::signal_secs`). 0 turns the check off. Less than `MIN_SIGNAL_SECS` counts as
 /// `MIN_SIGNAL_SECS`: the library does not accept it. A link without data is checked after
 /// `TELNET_KEEP_ALIVE` and counts as lost after twice that time.
 fn telnet_config(signal_secs: u16) -> TelnetConfig {
     let secs = signal_secs.max(config_store::MIN_SIGNAL_SECS);
-    TelnetConfig {
-        keep_alive: TELNET_KEEP_ALIVE,
-        signal_check: (signal_secs > 0).then(|| Duration::from_secs(u64::from(secs))),
-        ..TelnetConfig::default()
-    }
+    let mut config = TelnetConfig::default();
+    config.keep_alive = TELNET_KEEP_ALIVE;
+    config.signal_check = (signal_secs > 0).then(|| Duration::from_secs(u64::from(secs)));
+    config
 }
 
 /// A function that sets up the builder of the tests on this thread. It gets the host.
@@ -1528,6 +1531,15 @@ mod telnet_config_tests {
         assert_eq!(TELNET_KEEP_ALIVE, config.keep_alive);
         // The library does not accept a power-on hold above the keep-alive time.
         assert!(config.power_on_hold <= config.keep_alive);
+    }
+
+    #[test]
+    fn the_settings_pass_the_check_of_the_library() {
+        for secs in [0, 1, MIN_SIGNAL_SECS, 7, u16::MAX] {
+            let config = telnet_config(secs);
+            assert!(config.check().is_ok(), "{secs}: {:?}", config.check());
+        }
+        assert!(http_config().check().is_ok());
     }
 }
 
