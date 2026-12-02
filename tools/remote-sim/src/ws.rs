@@ -392,6 +392,24 @@ impl Client {
         }
     }
 
+    /// The next setup page, or `None` at the end of the setup. Fails if the setup ends with a
+    /// state that is not `OK`.
+    pub async fn next_page_or_done(&mut self, secs: u64) -> Result<Option<Value>, Fail> {
+        loop {
+            let event = self.next_setup(secs).await?;
+            if let Some(input) = event["require_user_action"]["input"].as_object() {
+                return Ok(Some(Value::Object(input.clone())));
+            }
+            if is_stop(&event) {
+                return if event["state"] == "OK" {
+                    Ok(None)
+                } else {
+                    Err(Fail::new(format!("setup failed: {event}")))
+                };
+            }
+        }
+    }
+
     /// The end of the setup. Fails if the state is not `OK`.
     pub async fn setup_done(&mut self, secs: u64) -> Result<(), Fail> {
         loop {

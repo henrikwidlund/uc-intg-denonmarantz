@@ -1,3 +1,39 @@
 doc-valid-idents = ["AVR", "Denon", "Marantz", "WebSocket", ".."]
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
+# Reads of a receiver connection must wait while a telnet probe runs on it: use
+# `discovery::GatedAvr`.
+disallowed-methods = [
+    { path = "denon_marantz::Avr::telnet_ask", reason = "read through discovery::GatedAvr" },
+    { path = "denon_marantz::Avr::telnet_ask_wait", reason = "read through discovery::GatedAvr" },
+    { path = "denon_marantz::Avr::telnet_refresh", reason = "read through discovery::GatedAvr" },
+    { path = "denon_marantz::Avr::telnet_refresh_wait", reason = "read through discovery::GatedAvr" },
+    { path = "denon_marantz::Avr::telnet_refresh_group", reason = "read through discovery::GatedAvr" },
+    { path = "denon_marantz::Avr::telnet_refresh_now_playing", reason = "read through discovery::GatedAvr" },
+    { path = "denon_marantz::Avr::telnet_probe", reason = "probe through discovery::GatedAvr" },
+    { path = "denon_marantz::Avr::update", reason = "read through discovery::GatedAvr" },
+    { path = "denon_marantz::Avr::refresh", reason = "read through discovery::GatedAvr" },
+    { path = "denon_marantz::Avr::refresh_signal_pages", reason = "read through discovery::GatedAvr" },
+    { path = "denon_marantz::Avr::update_settings_availability", reason = "read through discovery::GatedAvr" },
+    { path = "denon_marantz::Avr::update_detailed_availability", reason = "read through discovery::GatedAvr" },
+    { path = "denon_marantz::Avr::update_signal_and_settings", reason = "read through discovery::GatedAvr" },
+    { path = "denon_marantz::Avr::update_speaker_details", reason = "read through discovery::GatedAvr" },
+    { path = "denon_marantz::Avr::update_source_details", reason = "read through discovery::GatedAvr" },
+    { path = "denon_marantz::Avr::update_video_details", reason = "read through discovery::GatedAvr" },
+    { path = "denon_marantz::Avr::update_general_settings", reason = "read through discovery::GatedAvr" },
+    { path = "denon_marantz::Avr::update_system_settings", reason = "read through discovery::GatedAvr" },
+    { path = "denon_marantz::Avr::update_now_playing", reason = "read through discovery::GatedAvr" },
+    { path = "denon_marantz::Avr::telnet_sync", reason = "read through discovery::GatedAvr" },
+    { path = "denon_marantz::Avr::refresh_now_playing", reason = "read through discovery::GatedAvr" },
+    { path = "denon_marantz::Avr::refresh_signal", reason = "read through discovery::GatedAvr" },
+    { path = "denon_marantz::SoundControl::request_balance", reason = "read through discovery::GatedAvr" },
+    { path = "denon_marantz::SoundControl::request_lfe_external_input", reason = "read through discovery::GatedAvr" },
+    { path = "denon_marantz::TunerControl::request_presets", reason = "read through discovery::GatedAvr" },
+    { path = "denon_marantz::TunerControl::request", reason = "read through discovery::GatedAvr" },
+    { path = "denon_marantz::Avr::verify", reason = "read through discovery::GatedAvr" },
+    { path = "denon_marantz::TunerControl::request_dab", reason = "read through discovery::GatedAvr" },
+    { path = "denon_marantz::TunerControl::request_hd", reason = "read through discovery::GatedAvr" },
+    { path = "denon_marantz::Avr::set_absent", reason = "set through discovery::GatedAvr::set_absent, with the gate" },
+    { path = "denon_marantz::Avr::start", reason = "start through discovery::start" },
+    { path = "denon_marantz::Avr::start_with", reason = "start through discovery::start" },
+]

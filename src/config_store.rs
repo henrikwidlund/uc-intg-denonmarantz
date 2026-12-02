@@ -11,8 +11,8 @@
 
 use denon_marantz::proto::PresetForm;
 use denon_marantz::{
-    Brand, HttpReads, MacAddress, MissingSources, Query, ReceiverIds, ReceiverType, SpecFeature,
-    SpecGeneration,
+    Brand, FirmwareIds, HttpReads, MacAddress, MissingSources, Probe, Query, QuerySet, ReceiverIds,
+    ReceiverType, SpecFeature, SpecGeneration,
 };
 use log::{error, info};
 use serde::de::DeserializeOwned;
@@ -176,14 +176,10 @@ pub struct DeviceConfig {
     /// The names of the network favorites. The first is favorite 1, empty if it has no name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub network_favorite_names: Vec<String>,
-    /// What the library found at the last full connect. With it, the next connect sends no
-    /// request. A value from another library version that does not load is `None`.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "none_if_unknown"
-    )]
-    pub info: Option<denon_marantz::Info>,
+    /// The receiver values and the result of the last telnet probe (`info` and `probe` in the
+    /// file).
+    #[serde(flatten)]
+    pub values: ReceiverValues,
     /// The HTTP sources that the receiver does not have: a web page that answered 404, or a value
     /// that `Deviceinfo.xml` does not list or that a read dropped. The entities leave out their
     /// values, and the next connect does not ask them. Cleared when `info` changes and at a new
@@ -194,6 +190,130 @@ pub struct DeviceConfig {
         deserialize_with = "default_if_unknown"
     )]
     pub missing: MissingSources,
+}
+
+/// The receiver values of the last full connect and the result of the last telnet probe. The
+/// absent values of the receiver values (`Info::absent`) are always the ones of the probe, so
+/// that they hide the same values in every path.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredValues")]
+pub struct ReceiverValues {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    info: Option<denon_marantz::Info>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    probe: Option<ProbeResult>,
+}
+
+/// [`ReceiverValues`] as in the file.
+#[derive(Deserialize)]
+struct StoredValues {
+    /// What the library found at the last full connect. With it, the next connect sends no
+    /// request. A value from another library version that does not load is `None`.
+    #[serde(default, deserialize_with = "none_if_unknown")]
+    info: Option<denon_marantz::Info>,
+    /// The result of the last telnet probe. `None` without a stored probe, for example a skipped
+    /// or failed one. A value that does not load is `None`.
+    #[serde(default, deserialize_with = "none_if_unknown")]
+    probe: Option<ProbeResult>,
+}
+
+impl From<StoredValues> for ReceiverValues {
+    fn from(stored: StoredValues) -> Self {
+        let mut values = Self {
+            info: None,
+            probe: stored.probe,
+        };
+        if let Some(info) = stored.info {
+            values.set_info(info);
+        }
+        values
+    }
+}
+
+impl ReceiverValues {
+    /// Store the receiver values, with the absent values of the probe.
+    fn set_info(&mut self, mut info: denon_marantz::Info) {
+        info.absent = self.absent();
+        self.info = Some(info);
+    }
+
+    /// Store the result of a probe, and its absent values in the receiver values.
+    fn set_probe(&mut self, probe: ProbeResult) {
+        if let Some(info) = &mut self.info {
+            info.absent = probe.absent;
+        }
+        self.probe = Some(probe);
+    }
+
+    /// Returns true if `probe` is newer than the stored probe: it has a higher
+    /// [`ProbeResult::number`], or no probe is stored. This one rule decides which probe a
+    /// configuration keeps when two come together.
+    fn is_newer(&self, probe: &ProbeResult) -> bool {
+        self.probe.as_ref().is_none_or(|p| probe.number > p.number)
+    }
+
+    /// The values that a telnet probe found missing. Empty without a probe.
+    fn absent(&self) -> QuerySet {
+        self.probe.as_ref().map_or_default(|probe| probe.absent)
+    }
+}
+
+/// What a telnet probe found out, see `Avr::telnet_probe`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProbeResult {
+    /// Counts the stored results of the receiver: each new result gets the number of the stored
+    /// one plus one, see `DeviceConfig::add_probe`. Adding the HEOS version also adds one, see
+    /// `DeviceConfig::add_heos_version`. A higher number is a newer result.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub number: u64,
+    /// The firmware at the probe. A change starts a new probe.
+    pub firmware: FirmwareIds,
+    /// The values that the receiver does not have, from all probes (`Probe::absent_after`). They
+    /// are hidden.
+    #[serde(skip_serializing_if = "is_empty_set")]
+    pub absent: QuerySet,
+    /// The values without an answer that may still be there, for example values of a zone that
+    /// was off. Only logged.
+    #[serde(skip_serializing_if = "is_empty_set")]
+    pub unknown: QuerySet,
+    /// The receiver handled all queries before the time limit.
+    pub complete: bool,
+}
+
+impl ProbeResult {
+    /// The result of `probe`. `stored` holds the absent values of the earlier probes.
+    pub fn new(probe: &Probe, stored: QuerySet) -> Self {
+        Self {
+            number: 0,
+            firmware: probe.firmware.clone(),
+            absent: probe.absent_after(stored),
+            unknown: probe.unknown,
+            complete: probe.complete,
+        }
+    }
+
+    /// Returns true if the receiver has other firmware than at the probe. Unknown counts as
+    /// the same.
+    fn firmware_changed(&self, now: &FirmwareIds) -> bool {
+        self.firmware.differs_from(now) == Some(true)
+    }
+
+    /// Returns true if the probe has no HEOS version, `now` has one, and the other firmware id is
+    /// not known to differ.
+    fn lacks_heos_version(&self, now: &FirmwareIds) -> bool {
+        self.firmware.heos.is_none() && now.heos.is_some() && !self.firmware_changed(now)
+    }
+
+    /// Take the HEOS version of `now` if [`Self::lacks_heos_version`]. Returns true if it was
+    /// taken. HEOS is often not ready at the probe.
+    fn add_heos_version(&mut self, now: &FirmwareIds) -> bool {
+        if !self.lacks_heos_version(now) {
+            return false;
+        }
+        self.firmware.heos.clone_from(&now.heos);
+        true
+    }
 }
 
 /// What the id of a receiver is.
@@ -416,8 +536,7 @@ impl DeviceConfig {
     pub fn reads_value(&self, query: Query, before_read: BeforeRead) -> bool {
         self.use_telnet
             || self
-                .info
-                .as_ref()
+                .info()
                 .map_or(before_read == BeforeRead::Shown, |info| {
                     info.http_reads_without(query, self.missing)
                         .intersects(self.poll_reads())
@@ -485,7 +604,7 @@ impl DeviceConfig {
     /// read, from `CommApiVers` and the brand setting. `Unknown` if no spec is known for
     /// `CommApiVers`, or before it is read.
     pub fn generation(&self) -> SpecGeneration {
-        if let Some(info) = &self.info {
+        if let Some(info) = self.info() {
             return info.spec_generation();
         }
         let version = self.comm_api_version.map(|CommApiVersion(v)| v);
@@ -520,35 +639,141 @@ impl DeviceConfig {
     /// The receiver has this quick select slot, counted from 1 (see `Info::has_quick_select`).
     /// True for all slots before the receiver is read.
     pub fn has_quick_select(&self, slot: u8) -> bool {
-        self.info
-            .as_ref()
-            .is_none_or(|info| info.has_quick_select(slot))
+        self.info().is_none_or(|info| info.has_quick_select(slot))
     }
 
     /// The receiver may accept the command text (see `Info::offers_line`). True before the
     /// receiver is read.
     pub fn offers_line(&self, line: &str) -> bool {
-        self.info.as_ref().is_none_or(|info| info.offers_line(line))
+        self.info().is_none_or(|info| info.offers_line(line))
+    }
+
+    /// What the library found at the last full connect, with the absent values of the probe.
+    pub const fn info(&self) -> Option<&denon_marantz::Info> {
+        self.values.info.as_ref()
+    }
+
+    /// The result of the last telnet probe.
+    pub const fn probe(&self) -> Option<&ProbeResult> {
+        self.values.probe.as_ref()
+    }
+
+    /// The values that a telnet probe found missing. Empty without a probe.
+    pub fn absent(&self) -> QuerySet {
+        self.values.absent()
+    }
+
+    /// Store the receiver values. Their absent values (`Info::absent`) are replaced with the ones
+    /// of the probe.
+    pub fn set_info(&mut self, info: denon_marantz::Info) {
+        self.values.set_info(info);
+    }
+
+    /// This configuration with the receiver values `info`, see [`Self::set_info`].
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_info(mut self, info: denon_marantz::Info) -> Self {
+        self.set_info(info);
+        self
+    }
+
+    /// This configuration with the probe result `probe` and its absent values, or without a
+    /// probe and without absent values.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_probe(mut self, probe: Option<ProbeResult>) -> Self {
+        if let Some(probe) = probe {
+            self.set_probe(probe);
+        } else {
+            self.values.probe = None;
+            if let Some(info) = &mut self.values.info {
+                info.absent = QuerySet::EMPTY;
+            }
+        }
+        self
+    }
+
+    /// Change the stored receiver values. Their absent values stay the ones of the probe.
+    #[cfg(test)]
+    pub fn edit_info(&mut self, edit: impl FnOnce(&mut denon_marantz::Info)) {
+        if let Some(mut info) = self.values.info.take() {
+            edit(&mut info);
+            self.values.set_info(info);
+        }
+    }
+
+    /// Store the HEOS version of `now` in the probe, see [`ProbeResult::add_heos_version`]. The
+    /// probe then counts as a new result. Returns true if it was stored. Only the device actor
+    /// calls it.
+    pub fn add_heos_version(&mut self, now: &FirmwareIds) -> bool {
+        self.values.probe.as_mut().is_some_and(|probe| {
+            let added = probe.add_heos_version(now);
+            probe.number = probe.number.saturating_add(u64::from(added));
+            added
+        })
+    }
+
+    /// Why a new telnet probe is due, or `None` if it is not: no probe is stored, the last probe
+    /// was not complete, or the firmware is not the one of the last probe (`now`). A missing HEOS
+    /// version of the last probe is no reason: see [`Self::add_heos_version`]. Only with telnet.
+    /// This one rule decides all probes that the driver starts by itself.
+    pub fn probe_due(&self, now: &FirmwareIds) -> Option<&'static str> {
+        if !self.use_telnet {
+            return None;
+        }
+        match &self.values.probe {
+            None => Some("no probe stored"),
+            Some(probe) if !probe.complete => Some("the last probe was not complete"),
+            Some(probe) if probe.firmware_changed(now) => Some("the firmware changed"),
+            Some(_) => None,
+        }
+    }
+
+    /// Store the result of a probe, and its absent values in the receiver values. Returns true if
+    /// the absent values changed: then the receiver can have other entities. Its number stays:
+    /// use [`Self::add_probe`] or [`Self::keep_newer_probe`].
+    fn set_probe(&mut self, probe: ProbeResult) -> bool {
+        let changed = self.absent() != probe.absent;
+        self.values.set_probe(probe);
+        changed
+    }
+
+    /// Store a new result of a probe, with the next [`ProbeResult::number`]. See
+    /// [`Self::set_probe`]. Only the device actor calls it.
+    pub fn add_probe(&mut self, mut probe: ProbeResult) -> bool {
+        probe.number = self.probe().map_or(0, |p| p.number).saturating_add(1);
+        self.set_probe(probe)
+    }
+
+    /// Take the probe of `other` if it is newer than the stored one (a higher
+    /// [`ProbeResult::number`]). Returns true if the absent values changed.
+    pub fn keep_newer_probe(&mut self, other: &Self) -> bool {
+        other
+            .probe()
+            .filter(|probe| self.values.is_newer(probe))
+            .is_some_and(|probe| self.set_probe(probe.clone()))
     }
 
     /// The receiver may have the value, see `Info::offers`. That includes the check that the brand
     /// has a query for it, for example `PSMDAX ?` is Marantz only. Before the receiver is read,
     /// only this brand check is made, with the brand setting.
     pub fn offers_query(&self, query: Query) -> bool {
-        self.info.as_ref().map_or_else(
+        self.info().map_or_else(
             || query.text(self.setting_brand()).is_some(),
             |info| info.offers(query),
         )
     }
 
-    /// Take what a device actor found on the receiver: the address and the host name, the receiver
-    /// kind, the ids, the receiver values, the missing sources, the form of the tuner presets and
+    /// Take what a device actor found on the receiver: the address and the host name, the
+    /// receiver kind, the ids, the receiver values, a newer probe result with its absent values
+    /// (see [`Self::keep_newer_probe`]), the missing sources, the form of the tuner presets and
     /// the names of the presets and favorites. The other fields are settings and keep their
-    /// values. `None` if nothing changed, else whether the receiver kind, the receiver values or,
-    /// in HTTP mode, the missing sources changed: then the receiver can have other entities.
+    /// values. `None` if nothing changed, else whether the receiver kind, the receiver values, the
+    /// absent values or, in HTTP mode, the missing sources changed: then the receiver can have
+    /// other entities.
     ///
-    /// Without `current`, `found` was sent before the newest setup: only the names and the form of
-    /// the tuner presets are taken, since a setup does not set them.
+    /// Without `current`, `found` was sent before the newest setup: only the names, the form of
+    /// the tuner presets and a newer probe result are taken, since a setup does not set them.
     pub fn take_found(&mut self, found: Self, current: bool) -> Option<bool> {
         let new_form = found.tuner_presets_lettered.is_some()
             && self.tuner_presets_lettered != found.tuner_presets_lettered;
@@ -556,7 +781,13 @@ impl DeviceConfig {
             && self.tuner_preset_names != found.tuner_preset_names;
         let new_favorites = !found.network_favorite_names.is_empty()
             && self.network_favorite_names != found.network_favorite_names;
+        let new_probe = found
+            .values
+            .probe
+            .as_ref()
+            .is_some_and(|probe| self.values.is_newer(probe));
         if !current {
+            let new_absent = new_probe && self.keep_newer_probe(&found);
             if new_form {
                 self.tuner_presets_lettered = found.tuner_presets_lettered;
             }
@@ -566,7 +797,7 @@ impl DeviceConfig {
             if new_favorites {
                 self.network_favorite_names = found.network_favorite_names;
             }
-            return (new_form || new_presets || new_favorites).then_some(false);
+            return (new_form || new_presets || new_favorites || new_probe).then_some(new_absent);
         }
         let kind = found.kind();
         let new_kind = kind != self.kind();
@@ -574,13 +805,24 @@ impl DeviceConfig {
             serial_number: found.serial.as_deref(),
             mac_address: found.mac.as_deref(),
         });
-        let new_info = found.info.is_some() && self.info != found.info;
+        let ReceiverValues { info, probe } = found.values;
+        // The absent values of the receiver values are the ones of the probe that is kept.
+        let absent = probe
+            .as_ref()
+            .filter(|_| new_probe)
+            .map_or_else(|| self.absent(), |probe| probe.absent);
+        let info = info.map(|mut info| {
+            info.absent = absent;
+            info
+        });
+        let new_info = info.is_some() && self.values.info != info;
         let new_missing = self.missing != found.missing;
         if self.address == found.address
             && self.host == found.host
             && !new_kind
             && !new_ids
             && !new_info
+            && !new_probe
             && !new_missing
             && !new_form
             && !new_presets
@@ -594,8 +836,11 @@ impl DeviceConfig {
         if new_favorites {
             self.network_favorite_names = found.network_favorite_names;
         }
-        if new_info {
-            self.info = found.info;
+        let new_absent = probe
+            .filter(|_| new_probe)
+            .is_some_and(|probe| self.set_probe(probe));
+        if let Some(info) = info.filter(|_| new_info) {
+            self.set_info(info);
         }
         if new_form {
             self.tuner_presets_lettered = found.tuner_presets_lettered;
@@ -605,7 +850,7 @@ impl DeviceConfig {
         self.host = found.host;
         self.set_kind(kind);
         // With telnet, the missing sources do not change the entities.
-        Some(new_kind || new_info || (new_missing && !self.use_telnet))
+        Some(new_kind || new_info || new_absent || (new_missing && !self.use_telnet))
     }
 
     pub const fn kind(&self) -> ReceiverKind {
@@ -696,6 +941,19 @@ const fn default_volume_step() -> f32 {
 
 const fn default_timeout() -> u32 {
     2000
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // The signature that serde needs.
+const fn is_empty_set(set: &QuerySet) -> bool {
+    set.is_empty()
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes a reference"
+)]
+const fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // The signature that serde needs.
@@ -803,7 +1061,7 @@ impl ConfigStore {
     pub fn load_devices(&self) -> Vec<DeviceConfig> {
         self.writer.flush();
         let path = self.dir.join(CONFIG_FILE);
-        match read_json(&path) {
+        match read_json::<Vec<DeviceConfig>>(&path) {
             Ok(Some(devices)) => devices,
             Ok(None) => Vec::new(),
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
@@ -1049,9 +1307,7 @@ fn write_file(
 #[cfg(test)]
 pub(crate) fn read_with_quick_selects(cfg: DeviceConfig, count: Option<u8>) -> DeviceConfig {
     let mut cfg = read_with_version(cfg, "0301");
-    if let Some(info) = &mut cfg.info {
-        info.quick_select_count = count;
-    }
+    cfg.edit_info(|info| info.quick_select_count = count);
     cfg
 }
 
@@ -1077,7 +1333,7 @@ pub(crate) fn read_with_version(cfg: DeviceConfig, version: &str) -> DeviceConfi
         friendly_name: String::new(),
         comm_api_version: Some(version.to_owned()),
         mac_address: None,
-        absent: denon_marantz::QuerySet::default(),
+        absent: QuerySet::EMPTY,
         firmware: None,
         dirac_live: false,
         tuner: TunerInfo::Unknown,
@@ -1090,9 +1346,9 @@ pub(crate) fn read_with_version(cfg: DeviceConfig, version: &str) -> DeviceConfi
     };
     DeviceConfig {
         comm_api_version: CommApiVersion::parse(version),
-        info: Some(info),
         ..cfg
     }
+    .with_info(info)
 }
 
 #[cfg(test)]
@@ -1127,8 +1383,8 @@ mod tests {
             tuner: None,
             tuner_preset_names: Vec::new(),
             network_favorite_names: Vec::new(),
-            info: None,
             missing: MissingSources::default(),
+            values: ReceiverValues::default(),
         }
     }
 
@@ -1138,7 +1394,7 @@ mod tests {
     #[test]
     fn a_config_that_is_not_read_offers_only_the_queries_of_its_brand() {
         let marantz = device();
-        assert!(marantz.info.is_none() && !marantz.is_denon);
+        assert!(marantz.info().is_none() && !marantz.is_denon);
         assert!(
             !marantz.offers_query(Query::RoomSize),
             "PSRSZ ? is Denon only"
@@ -1155,6 +1411,181 @@ mod tests {
         assert!(denon.offers_query(Query::RoomSize));
         assert!(!denon.offers_query(Query::Mdax));
         assert!(denon.offers_query(Query::DialogLevel));
+    }
+
+    /// A probe that found the vertical stretch missing, with the firmware `firmware`.
+    fn stretch_probe(firmware: &str) -> ProbeResult {
+        ProbeResult {
+            number: 0,
+            firmware: FirmwareIds {
+                heos: None,
+                description: Some(firmware.into()),
+            },
+            absent: QuerySet::EMPTY.with(Query::VerticalStretch),
+            unknown: QuerySet::EMPTY.with(Query::ChannelVolume),
+            complete: true,
+        }
+    }
+
+    #[test]
+    fn a_configuration_without_a_probe_loads_and_is_saved_without_it() {
+        let d: DeviceConfig =
+            serde_json::from_str(PYTHON_CONFIG.trim_matches(['[', ']'])).expect("json");
+        assert_eq!(None, d.probe());
+        assert!(d.absent().is_empty());
+        let text = serde_json::to_string(&d).expect("json");
+        assert!(!text.contains("probe"), "{text}");
+    }
+
+    #[test]
+    fn the_probe_is_saved_and_loaded() {
+        let mut cfg = read_with_version(device(), "0301");
+        cfg.set_probe(stretch_probe("1.0"));
+        let text = serde_json::to_string(&cfg).expect("json");
+        assert!(text.contains(r#""absent":["VSVST ?"]"#), "{text}");
+        let loaded: DeviceConfig = serde_json::from_str(&text).expect("json");
+        assert_eq!(cfg, loaded);
+        // A probe that does not load is dropped, the rest of the configuration loads.
+        let broken = text.replace(r#""complete":true"#, r#""complete":"yes""#);
+        let loaded: DeviceConfig = serde_json::from_str(&broken).expect("json");
+        assert_eq!(None, loaded.probe());
+    }
+
+    #[test]
+    fn absent_values_are_not_offered() {
+        let mut cfg = read_with_version(device(), "0301");
+        assert!(cfg.offers_query(Query::VerticalStretch));
+        assert!(cfg.offers_line("VSVST ON"));
+        assert!(cfg.set_probe(stretch_probe("1.0")));
+        assert!(!cfg.offers_query(Query::VerticalStretch));
+        assert!(!cfg.offers_line("VSVST ON"));
+        // The same absent values again: no change of the entities.
+        assert!(!cfg.set_probe(stretch_probe("2.0")));
+        // New receiver values keep the absent values of the probe.
+        let info = read_with_version(device(), "0301")
+            .info()
+            .cloned()
+            .expect("info");
+        cfg.set_info(info);
+        assert!(!cfg.offers_query(Query::VerticalStretch));
+    }
+
+    #[test]
+    fn the_absent_values_of_the_probe_win_over_the_stored_receiver_values() {
+        let mut cfg = read_with_version(device(), "0301");
+        cfg.set_probe(stretch_probe("1.0"));
+        // A file changed by hand: the receiver values have no absent values.
+        let mut device = serde_json::to_value(&cfg).expect("json");
+        device["info"]["absent"] = serde_json::json!([]);
+        assert_ne!(device["info"]["absent"], device["probe"]["absent"]);
+        let dir = std::env::temp_dir().join(format!("probe-sync-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("dir");
+        let text = serde_json::json!([device]).to_string();
+        fs::write(dir.join(CONFIG_FILE), &text).expect("write");
+        let loaded = ConfigStore::new(&dir).load_devices();
+        fs::remove_dir_all(&dir).expect("remove");
+        assert!(!loaded[0].offers_query(Query::VerticalStretch));
+        let backup = serde_json::json!({ "version": BACKUP_VERSION, "devices": [device] });
+        let restored = parse_backup(&backup.to_string()).expect("restore");
+        assert!(!restored[0].offers_query(Query::VerticalStretch));
+    }
+
+    #[test]
+    fn a_new_probe_of_a_connect_is_taken() {
+        let mut cfg = read_with_version(device(), "0301");
+        let mut found = cfg.clone();
+        assert!(found.add_probe(stretch_probe("1.0")));
+        // New absent values can hide entities.
+        assert_eq!(Some(true), cfg.take_found(found.clone(), true));
+        assert_eq!(found, cfg);
+        assert_eq!(None, cfg.take_found(found.clone(), true));
+        // A new firmware with the same absent values changes no entity.
+        found.add_probe(stretch_probe("2.0"));
+        assert_eq!(Some(false), cfg.take_found(found.clone(), true));
+        assert_eq!(found.probe(), cfg.probe());
+        // Without a probe in the found values, the stored one stays.
+        let without = found.clone().with_probe(None);
+        assert_eq!(None, cfg.take_found(without, true));
+        assert!(cfg.probe().is_some());
+        // An older probe does not replace a newer one.
+        let older = found.clone();
+        found.add_probe(stretch_probe("3.0"));
+        assert_eq!(Some(false), cfg.take_found(found.clone(), true));
+        assert_eq!(None, cfg.take_found(older, true));
+        assert_eq!(found.probe(), cfg.probe());
+    }
+
+    #[test]
+    fn a_newer_probe_is_taken_from_before_the_newest_setup() {
+        let mut cfg = read_with_version(device(), "0301");
+        let before = cfg.clone();
+        let mut found = cfg.clone();
+        found.address = "h3".into();
+        assert!(found.add_probe(stretch_probe("1.0")));
+        // The new absent values can hide entities. The address stays.
+        assert_eq!(Some(true), cfg.take_found(found.clone(), false));
+        assert_eq!(found.probe(), cfg.probe());
+        assert_eq!(before.address, cfg.address);
+        assert_eq!(None, cfg.take_found(found, false));
+    }
+
+    #[test]
+    fn a_configuration_keeps_its_newer_probe() {
+        let mut probed = read_with_version(device(), "0301");
+        probed.add_probe(stretch_probe("1.0"));
+        // A setup or option change without a probe, or with an older one.
+        let mut cfg = read_with_version(device(), "0301");
+        assert!(cfg.keep_newer_probe(&probed));
+        assert_eq!(probed.probe(), cfg.probe());
+        let mut older = probed.clone();
+        probed.add_probe(stretch_probe("2.0"));
+        assert!(!older.keep_newer_probe(&older.clone()));
+        assert!(!probed.keep_newer_probe(&older));
+        assert_eq!(Some(2), probed.probe().map(|p| p.number));
+        assert!(!older.keep_newer_probe(&probed));
+        assert_eq!(probed.probe(), older.probe());
+    }
+
+    #[test]
+    fn a_probe_without_the_heos_version_is_not_due() {
+        let now = FirmwareIds {
+            heos: Some("3.1".into()),
+            description: Some("1.0".into()),
+        };
+        let mut cfg = DeviceConfig {
+            use_telnet: true,
+            ..device()
+        };
+        cfg.add_probe(stretch_probe("1.0"));
+        // The version is added without a probe.
+        assert_eq!(None, cfg.probe_due(&now));
+        assert!(cfg.add_heos_version(&now));
+        assert_eq!(Some(2), cfg.probe().map(|p| p.number));
+        assert_eq!(None, cfg.probe_due(&now));
+        // Another HEOS version is a firmware change.
+        let newer = FirmwareIds {
+            heos: Some("3.2".into()),
+            ..now.clone()
+        };
+        assert_eq!(Some("the firmware changed"), cfg.probe_due(&newer));
+    }
+
+    #[test]
+    fn the_heos_version_is_added_to_a_probe_without_it() {
+        let ids = |heos: Option<&str>, description: Option<&str>| FirmwareIds {
+            heos: heos.map(str::to_owned),
+            description: description.map(str::to_owned),
+        };
+        let mut probe = stretch_probe("1.0");
+        assert!(!probe.firmware_changed(&ids(None, Some("1.0"))));
+        assert!(probe.firmware_changed(&ids(None, Some("2.0"))));
+        // Another description: not taken.
+        assert!(!probe.add_heos_version(&ids(Some("3.1"), Some("2.0"))));
+        assert!(probe.add_heos_version(&ids(Some("3.1"), Some("1.0"))));
+        assert_eq!(Some("3.1"), probe.firmware.heos.as_deref());
+        // Once stored, the version is compared.
+        assert!(!probe.add_heos_version(&ids(Some("3.2"), Some("1.0"))));
+        assert!(probe.firmware_changed(&ids(Some("3.2"), Some("1.0"))));
     }
 
     #[test]
@@ -1543,10 +1974,7 @@ mod tests {
         assert_eq!(None, cfg.take_found(found.clone(), true));
         assert_eq!(Some(true), cfg.tuner_presets_lettered);
         // New receiver values can change the entities.
-        let read = DeviceConfig {
-            info: read_with_version(found.clone(), "0301").info,
-            ..found
-        };
+        let read = read_with_version(found, "0301");
         assert_eq!(Some(true), cfg.take_found(read.clone(), true));
         // Missing sources are taken, also when they are cleared, and can change the entities.
         let missing = DeviceConfig {
@@ -1625,7 +2053,7 @@ mod tests {
         let d: DeviceConfig =
             serde_json::from_str(r#"{"id":"A","name":"C","address":"h","info":{"host":"h"}}"#)
                 .expect("json");
-        assert_eq!(None, d.info);
+        assert_eq!(None, d.info());
     }
 
     #[test]

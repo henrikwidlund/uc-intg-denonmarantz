@@ -10,8 +10,81 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::AbortHandle;
+
+/// Holds answers of a fake back until the test releases them. A test waits for events, not for a
+/// time: [`Hold::until_waiting`] ends when an answer waits.
+#[derive(Clone, Default)]
+pub struct Hold(Arc<HoldState>);
+
+#[derive(Default)]
+struct HoldState {
+    held: AtomicBool,
+    released: Notify,
+    /// The answers that wait now.
+    waiting: AtomicUsize,
+    arrived: Notify,
+}
+
+impl Hold {
+    /// A hold that holds answers back.
+    pub fn held() -> Self {
+        let hold = Self::default();
+        hold.hold();
+        hold
+    }
+
+    /// Returns true while the hold holds answers back.
+    pub fn is_held(&self) -> bool {
+        self.0.held.load(Ordering::SeqCst)
+    }
+
+    /// Hold the next answers back.
+    pub fn hold(&self) {
+        self.0.held.store(true, Ordering::SeqCst);
+    }
+
+    /// Let the waiting answers and the next ones go.
+    pub fn release(&self) {
+        self.0.held.store(false, Ordering::SeqCst);
+        self.0.released.notify_waiters();
+    }
+
+    /// Wait until an answer waits. Fails after 10 seconds.
+    pub async fn until_waiting(&self) {
+        let wait = async {
+            loop {
+                let arrived = self.0.arrived.notified();
+                tokio::pin!(arrived);
+                arrived.as_mut().enable();
+                if self.0.waiting.load(Ordering::SeqCst) > 0 {
+                    return;
+                }
+                arrived.await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .expect("no answer waits at the hold");
+    }
+
+    /// Wait while the hold holds answers back.
+    async fn pass(&self) {
+        loop {
+            let released = self.0.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            if !self.0.held.load(Ordering::SeqCst) {
+                return;
+            }
+            self.0.waiting.fetch_add(1, Ordering::SeqCst);
+            self.0.arrived.notify_waiters();
+            released.await;
+            self.0.waiting.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
 
 const DESCRIPTION: &[u8] = include_bytes!("test_data/description.xml");
 const INFO: &[u8] =
@@ -211,6 +284,8 @@ impl Fake {
             read_delay_ms: AtomicU64::new(0),
             command_delay_ms: AtomicU64::new(0),
             audyssey_answers: AtomicUsize::new(0),
+            reads: Hold::default(),
+            audyssey: Hold::default(),
             main_source: Mutex::new("MPLAY"),
             surround: Mutex::new("DOLBY  ATMOS"),
         });
@@ -269,6 +344,18 @@ impl Fake {
     /// How often the receiver got an `AppCommand` request: the reads of the state.
     pub fn app_commands(&self) -> usize {
         self.app_commands.load(Ordering::SeqCst)
+    }
+
+    /// The hold of the answers to the reads of the state (`AppCommand`). A held read waits for
+    /// [`Hold::release`], or until the client gives up.
+    pub fn reads(&self) -> &Hold {
+        &self.pages.reads
+    }
+
+    /// The hold of the answers to `AppCommand0300`. The start waits for them, the reads after a
+    /// telnet reconnect do not.
+    pub fn audyssey(&self) -> &Hold {
+        &self.pages.audyssey
     }
 
     /// The receiver waits this long before it answers a read of the state, like a slow start.
@@ -331,6 +418,7 @@ impl Fake {
             .connect()
             .await
             .expect("connect to the fake receiver");
+        #[expect(clippy::disallowed_methods, reason = "no probe runs in the test")]
         avr.update().await.expect("read the fake receiver");
         avr
     }
@@ -363,6 +451,10 @@ struct Pages {
     command_delay_ms: AtomicU64,
     /// How often an `AppCommand0300` request was answered.
     audyssey_answers: AtomicUsize,
+    /// Holds the answers to the reads of the state back, see [`Fake::reads`].
+    reads: Hold,
+    /// Holds the answers to `AppCommand0300` back, see [`Fake::audyssey`].
+    audyssey: Hold,
     /// The main-zone source in the answer to a read of the state.
     main_source: Mutex<&'static str>,
     /// The main-zone sound mode in the answer to a read of the state.
@@ -416,6 +508,7 @@ async fn serve(
             }
             ("POST", "/goform/AppCommand.xml") => {
                 app_commands.fetch_add(1, Ordering::SeqCst);
+                pages.reads.pass().await;
                 let delay = pages.read_delay_ms.load(Ordering::SeqCst);
                 if delay > 0 {
                     tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -429,6 +522,7 @@ async fn serve(
             // It answers late, like a busy receiver: after the telnet answers of the start.
             ("POST", "/goform/AppCommand0300.xml") => {
                 audyssey_reads.fetch_add(1, Ordering::SeqCst);
+                pages.audyssey.pass().await;
                 tokio::time::sleep(Duration::from_millis(400)).await;
                 pages.audyssey_answers.fetch_add(1, Ordering::SeqCst);
                 Some(APPCOMMAND0300.to_vec())
@@ -602,8 +696,15 @@ enum Control {
 pub struct FakeTelnet {
     pub port: u16,
     received: Arc<Mutex<Vec<String>>>,
+    /// The newest connection. `send` and `close` act on it.
     control: Arc<Mutex<Option<mpsc::UnboundedSender<Control>>>>,
+    /// The older connections. They stay open: a receiver allows several connections.
+    older: Arc<Mutex<Vec<mpsc::UnboundedSender<Control>>>>,
     connections: Arc<AtomicUsize>,
+    /// The connections that are open now.
+    open: Arc<AtomicUsize>,
+    /// The lines whose answers wait, see [`FakeTelnet::hold_after`].
+    holds: Holds,
     /// New connections are closed at once.
     gone: Arc<AtomicBool>,
     /// The tasks that accept connections. They end when the receiver leaves.
@@ -624,12 +725,16 @@ impl FakeTelnet {
         let (port, listeners) = bind_loopback(port, "bind the fake telnet port").await;
         let received = Arc::new(Mutex::new(Vec::new()));
         let control = Arc::new(Mutex::new(None));
+        let older = Arc::new(Mutex::new(Vec::new()));
         let connections = Arc::new(AtomicUsize::new(0));
+        let open = Arc::new(AtomicUsize::new(0));
         let gone = Arc::new(AtomicBool::new(false));
+        let holds: Holds = Arc::default();
         let answers: Answers = Arc::new(answers);
         let mut accepts = Vec::with_capacity(listeners.len());
         for listener in listeners {
             let (seen, slot, count) = (received.clone(), control.clone(), connections.clone());
+            let (kept, open, held) = (older.clone(), open.clone(), holds.clone());
             let (closed, answers) = (gone.clone(), answers.clone());
             let task = tokio::spawn(async move {
                 while let Ok((socket, _)) = listener.accept().await {
@@ -638,8 +743,24 @@ impl FakeTelnet {
                     }
                     count.fetch_add(1, Ordering::SeqCst);
                     let (tx, rx) = mpsc::unbounded_channel();
-                    *slot.lock().expect("lock") = Some(tx);
-                    tokio::spawn(serve_telnet(socket, answers.clone(), seen.clone(), rx));
+                    let own = tx.clone();
+                    let old = slot.lock().expect("lock").replace(tx);
+                    if let Some(old) = old {
+                        kept.lock().expect("lock").push(old);
+                    }
+                    open.fetch_add(1, Ordering::SeqCst);
+                    let link = Link {
+                        answers: answers.clone(),
+                        received: seen.clone(),
+                        holds: held.clone(),
+                        own,
+                    };
+                    let serve = serve_telnet(socket, link, rx);
+                    let open = open.clone();
+                    tokio::spawn(async move {
+                        serve.await;
+                        open.fetch_sub(1, Ordering::SeqCst);
+                    });
                 }
             });
             accepts.push(task.abort_handle());
@@ -648,10 +769,25 @@ impl FakeTelnet {
             port,
             received,
             control,
+            older,
             connections,
+            open,
+            holds,
             gone,
             accepts,
         }
+    }
+
+    /// Hold the answers to `line` back once the client sent `after`, on all connections, until
+    /// the returned hold is released. The line counts as received at once.
+    pub fn hold_after(&self, after: &'static str, line: &'static str) -> Hold {
+        let hold = Hold::held();
+        self.holds.lock().expect("lock").push(TelnetHold {
+            after,
+            line,
+            hold: hold.clone(),
+        });
+        hold
     }
 
     /// Close the connection and the port.
@@ -659,6 +795,9 @@ impl FakeTelnet {
         self.gone.store(true, Ordering::SeqCst);
         for task in &self.accepts {
             task.abort();
+        }
+        for old in self.older.lock().expect("lock").drain(..) {
+            let _ = old.send(Control::Close);
         }
         self.close();
     }
@@ -673,9 +812,19 @@ impl FakeTelnet {
         self.received().iter().filter(|l| *l == line).count()
     }
 
+    /// Close new connections at once while `on`.
+    pub fn refuse(&self, on: bool) {
+        self.gone.store(on, Ordering::SeqCst);
+    }
+
     /// The number of connections that the client opened.
     pub fn connections(&self) -> usize {
         self.connections.load(Ordering::SeqCst)
+    }
+
+    /// The number of connections that are open now.
+    pub fn open_connections(&self) -> usize {
+        self.open.load(Ordering::SeqCst)
     }
 
     /// Send a line to the client, like an event of the receiver.
@@ -695,12 +844,36 @@ impl FakeTelnet {
     }
 }
 
-async fn serve_telnet(
-    socket: TcpStream,
+/// Answers that wait, see [`FakeTelnet::hold_after`].
+struct TelnetHold {
+    after: &'static str,
+    line: &'static str,
+    hold: Hold,
+}
+
+/// The answers that wait.
+type Holds = Arc<Mutex<Vec<TelnetHold>>>;
+
+/// What one telnet connection of the fake uses.
+struct Link {
     answers: Answers,
     received: Arc<Mutex<Vec<String>>>,
+    holds: Holds,
+    /// The control of this connection: held answers go out through it.
+    own: mpsc::UnboundedSender<Control>,
+}
+
+async fn serve_telnet(
+    socket: TcpStream,
+    fake: Link,
     mut control: mpsc::UnboundedReceiver<Control>,
 ) {
+    let Link {
+        answers,
+        received,
+        holds,
+        own,
+    } = fake;
     let (mut reader, mut writer) = socket.into_split();
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 1024];
@@ -716,6 +889,24 @@ async fn serve_telnet(
                     let line = String::from_utf8_lossy(&buffer[..end]).trim().to_owned();
                     buffer.drain(..=end);
                     if line.is_empty() {
+                        continue;
+                    }
+                    let hold = holds
+                        .lock()
+                        .expect("lock")
+                        .iter()
+                        .find(|h| h.line == line && received.lock().expect("lock").iter().any(|l| l == h.after))
+                        .map(|h| h.hold.clone())
+                        .filter(Hold::is_held);
+                    if let Some(hold) = hold {
+                        let (lines, own) = (answers(&line), own.clone());
+                        tokio::spawn(async move {
+                            hold.pass().await;
+                            for answer in lines {
+                                let _ = own.send(Control::Send(format!("{answer}\r")));
+                            }
+                        });
+                        received.lock().expect("lock").push(line);
                         continue;
                     }
                     for answer in answers(&line) {
@@ -820,6 +1011,8 @@ impl HeosItem {
 
 /// The player id of the fake HEOS player.
 pub const HEOS_PID: i64 = 7;
+/// The version of the HEOS player of the fake.
+pub const HEOS_VERSION: &str = "3.1";
 
 /// A fake HEOS port of a receiver. Its one player has the address `ip`. It answers the reads with
 /// `item`, answers commands with success and records the command lines.
@@ -832,6 +1025,8 @@ pub struct FakeHeos {
     hang: Arc<AtomicBool>,
     /// The address of the player.
     ip: Arc<Mutex<&'static str>>,
+    /// Holds the answer to `player/get_players` back, see [`FakeHeos::players`].
+    players: Hold,
 }
 
 impl FakeHeos {
@@ -850,18 +1045,20 @@ impl FakeHeos {
         let events = tokio::sync::broadcast::Sender::new(16);
         let hang = Arc::new(AtomicBool::new(false));
         let ip = Arc::new(Mutex::new(ip));
+        let players = Hold::default();
         let (state, seen, sender) = (item.clone(), received.clone(), events.clone());
-        let (silent, address) = (hang.clone(), ip.clone());
+        let (silent, address, list) = (hang.clone(), ip.clone(), players.clone());
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
-                tokio::spawn(serve_heos(
-                    socket,
-                    address.clone(),
-                    state.clone(),
-                    seen.clone(),
-                    sender.clone(),
-                    silent.clone(),
-                ));
+                let fake = HeosLink {
+                    ip: address.clone(),
+                    item: state.clone(),
+                    received: seen.clone(),
+                    events: sender.clone(),
+                    hang: silent.clone(),
+                    players: list.clone(),
+                };
+                tokio::spawn(serve_heos(socket, fake));
             }
         });
         Self {
@@ -871,7 +1068,14 @@ impl FakeHeos {
             events,
             hang,
             ip,
+            players,
         }
+    }
+
+    /// The hold of the answer to `player/get_players`. The client finds the player, and with it
+    /// the HEOS version, only after the release.
+    pub const fn players(&self) -> &Hold {
+        &self.players
     }
 
     /// Give the player another address, and tell the client that the players changed.
@@ -932,15 +1136,26 @@ impl FakeHeos {
     }
 }
 
-async fn serve_heos(
-    socket: TcpStream,
+/// What one connection of the fake HEOS port uses.
+struct HeosLink {
     ip: Arc<Mutex<&'static str>>,
     item: Arc<Mutex<HeosItem>>,
     received: Arc<Mutex<Vec<String>>>,
     events: tokio::sync::broadcast::Sender<String>,
     hang: Arc<AtomicBool>,
-) {
+    players: Hold,
+}
+
+async fn serve_heos(socket: TcpStream, fake: HeosLink) {
     use tokio::io::AsyncBufReadExt;
+    let HeosLink {
+        ip,
+        item,
+        received,
+        events,
+        hang,
+        players,
+    } = fake;
     let (reader, mut writer) = socket.into_split();
     let mut lines = tokio::io::BufReader::new(reader).lines();
     let mut registered: Option<tokio::sync::broadcast::Receiver<String>> = None;
@@ -964,6 +1179,9 @@ async fn serve_heos(
                 if name == "player/set_play_state" && hang.load(Ordering::SeqCst) {
                     continue;
                 }
+                if name == "player/get_players" {
+                    players.pass().await;
+                }
                 answer
             }
             Some(line) = event => line,
@@ -984,7 +1202,7 @@ fn heos_answer(name: &str, args: &str, ip: &str, item: &HeosItem) -> String {
     };
     match name {
         "player/get_players" => format!(
-            r#"{{{}, "payload": [{{"name": "AVR", "pid": {HEOS_PID}, "model": "Denon AVR", "ip": "{ip}", "network": "wired"}}]}}"#,
+            r#"{{{}, "payload": [{{"name": "AVR", "pid": {HEOS_PID}, "model": "Denon AVR", "version": "{HEOS_VERSION}", "ip": "{ip}", "network": "wired"}}]}}"#,
             head("")
         ),
         "player/get_play_state" => format!(

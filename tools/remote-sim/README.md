@@ -229,7 +229,9 @@ Reading and saving the settings:
   skipped while the sleep timer counts down.
 - If a value changes while the settings are read (two different answers to one query, for example `PSBAS 50`
   and `PSBAS 52`), the read is refused: the check is skipped, or the set back fails, and the text names the
-  lines.
+  lines. If only the sound mode changes while the settings are saved (it follows the input signal), its
+  lines are left out, the other settings are saved and set back, and the result names the left out lines.
+  The reads of the set back refuse such a change.
 
 Lines that are never sent (the note on the terminal names them):
 
@@ -338,6 +340,15 @@ Volume during the set back:
 
 ## Checks
 
+- `setup` adds the receiver with a new setup. With telnet, the setup ends with the probe of the values that the
+  receiver has. If the main zone is off, the driver shows a page; the check asks you to turn the receiver on
+  (Enter probes again, s + Enter skips the probe). Without a terminal it skips the probe. The check fails if a
+  skip changed the probe in `config.json`. Without a skip, it fails if the driver log shows that the probe failed,
+  if `config.json` has no probe within 10 s after the setup, or if the probe is not complete. On a receiver with
+  HEOS and a probe of the setup without the HEOS version (HEOS was not ready in time), the check subscribes all
+  entities, so that the driver connects, and waits up to 60 s until the driver has added the HEOS version in
+  `config.json`. A probe without a firmware id only gets a note. The report shows the absent and unknown
+  values. It waits up to 330 s for the end of the setup.
 - `values` compares the selects, sensors, switches and numbers with the second connection, also the HDR input and
   output sensors. An HDR sensor without a value on the second connection is compared only on a receiver with
   HEOS, which gives the signal on telnet; the other values that come from a web page are not compared without a
@@ -522,6 +533,12 @@ Volume during the set back:
   option is not known, no dimmer command is sent.
 - `configure_options` (after `http_mode`) changes "Show all sources", sets it back and checks the source list
   without a restart of the driver.
+- `probe_again` (with telnet only) ticks "Check again which settings the receiver has" on the configure page.
+  The probe only reads values; nothing is turned on. If the main zone is off, the check asks you to turn the
+  receiver on, as in `setup` (Enter probes again, s + Enter skips the probe). Without a terminal it skips the
+  probe. The check fails as in `setup`: a skip must keep the probe that `config.json` had before. Without a
+  skip, `config.json` must get a probe with a higher `number` than before within 10 s after the setup. It waits
+  up to 330 s for the end of the setup.
 - `ws_keepalive` and `ws_close` use another WebSocket connection to the driver. `ws_keepalive` sends a ping every
   second for 5 s and needs each pong within 1 s. `ws_close` closes with code 4001 and reason `bye`, needs the
   same code and reason back, and the driver log must show within 3 s that the session ended.

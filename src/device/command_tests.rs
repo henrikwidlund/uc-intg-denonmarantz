@@ -43,7 +43,7 @@ fn cfg() -> DeviceConfig {
         tuner: None,
         tuner_preset_names: Vec::new(),
         network_favorite_names: Vec::new(),
-        info: None,
+        values: crate::config_store::ReceiverValues::default(),
         missing: denon_marantz::MissingSources::default(),
     }
 }
@@ -63,7 +63,7 @@ async fn send(
     params: Option<&Map<String, Value>>,
 ) -> (Result<(), ServiceError>, Vec<String>) {
     let fake = Fake::start(power_on).await;
-    let avr = fake.avr().await;
+    let avr = crate::device::discovery::GatedAvr::from(fake.avr().await);
     let msg = Command::new(kind, cmd_id.into(), params.cloned());
     let result = run(&avr, None, &cfg(), &Expected::default(), &msg).await;
     (result, fake.commands())
@@ -78,7 +78,7 @@ async fn sent(kind: EntityKind, cmd_id: &str, params: Option<&Map<String, Value>
 /// Run a remote sequence to the end on a receiver that is on. Returns the commands of the run.
 async fn sent_by_run(p: Value) -> Vec<String> {
     let fake = Fake::start(true).await;
-    let avr = fake.avr().await;
+    let avr = crate::device::discovery::GatedAvr::from(fake.avr().await);
     let run = remote::command("send_cmd_sequence", Some(&params(&p))).expect("run");
     let lock = tokio::sync::Mutex::new(());
     let (_stop_tx, stop) = watch::channel(());
@@ -94,7 +94,7 @@ async fn sent_by_run(p: Value) -> Vec<String> {
 #[tokio::test]
 async fn stop_without_heos_is_sent_on_marantz() {
     let fake = Fake::start_marantz().await;
-    let avr = fake.avr().await;
+    let avr = crate::device::discovery::GatedAvr::from(fake.avr().await);
     let marantz = DeviceConfig {
         is_denon: false,
         ..cfg()
@@ -339,7 +339,7 @@ async fn steps_after_wait(
     end: impl FnOnce(watch::Sender<()>) -> Option<watch::Sender<()>>,
 ) -> (Option<u64>, Vec<String>) {
     let fake = Fake::start(true).await;
-    let avr = fake.avr().await;
+    let avr = crate::device::discovery::GatedAvr::from(fake.avr().await);
     let run = cursor_up_run(0);
     let lock = tokio::sync::Mutex::new(());
     let (stop_tx, stop) = watch::channel(());
@@ -386,7 +386,7 @@ async fn a_stop_before_the_subscribe_does_not_stop_the_run() {
     stop_tx.send_replace(());
     let stop = stop_tx.subscribe();
     let fake = Fake::start(true).await;
-    let avr = fake.avr().await;
+    let avr = crate::device::discovery::GatedAvr::from(fake.avr().await);
     let run = cursor_up_run(0);
     let lock = tokio::sync::Mutex::new(());
     let (cfg, expected) = (cfg(), Expected::default());
@@ -402,7 +402,7 @@ async fn a_stop_before_the_subscribe_does_not_stop_the_run() {
 #[tokio::test]
 async fn a_stop_during_the_delay_ends_the_run_at_once() {
     let fake = Fake::start(true).await;
-    let avr = fake.avr().await;
+    let avr = crate::device::discovery::GatedAvr::from(fake.avr().await);
     let run = cursor_up_run(5000);
     let lock = tokio::sync::Mutex::new(());
     let (stop_tx, stop) = watch::channel(());

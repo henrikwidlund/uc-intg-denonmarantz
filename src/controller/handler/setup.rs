@@ -5,13 +5,13 @@
 //! Driver setup flow: discovery, options and reconfiguration.
 
 use crate::config_store::{
-    DEFAULT_SIGNAL_SECS, DeviceConfig, DriverSettings, Feature, MIN_SIGNAL_SECS, SaveWait,
-    backup_json, is_ip, parse_backup,
+    DEFAULT_SIGNAL_SECS, DeviceConfig, DriverSettings, Feature, MIN_SIGNAL_SECS, ProbeResult,
+    SaveWait, backup_json, is_ip, parse_backup,
 };
 use crate::controller::devices::{ConnectTrigger, sorted_configs};
 use crate::controller::handler::AbortDriverSetup;
 use crate::controller::{Controller, operation_mode};
-use crate::device::discovery;
+use crate::device::{ProbeAnswer, ProbeNow, StoreProbe, discovery};
 use crate::errors::ServiceError;
 use crate::logging;
 use actix::{ActorFutureExt, AsyncContext, Context, Handler, Message, WrapFuture};
@@ -128,9 +128,9 @@ impl Found {
 }
 
 /// Options of a receiver in the setup pages.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
-struct Options {
+pub struct Options {
     show_all_inputs: bool,
     is_denon: bool,
     use_telnet: bool,
@@ -306,6 +306,23 @@ pub enum SetupState {
     DeviceOptions { found: Found },
     /// Options of a configured device.
     Configure { key: String },
+    /// The main zone was off at the probe of the receiver: turn it on, or skip the probe.
+    TurnOn { probed: Probed },
+}
+
+/// A change of the setup that waits for the probe of the receiver.
+pub enum Probed {
+    /// See [`DeviceChange::Add`].
+    Add {
+        cfg: Box<DeviceConfig>,
+        update: bool,
+    },
+    /// See [`DeviceChange::Configure`].
+    Configure {
+        key: String,
+        address: Option<Entered>,
+        options: Options,
+    },
 }
 
 /// Error of the input of a setup page.
@@ -338,23 +355,28 @@ enum DeviceChange {
     /// Remove the device with this key.
     Remove(String),
     /// Set the options of the device with this key. `None` keeps the address and the host name.
+    /// A `probe` from the own connection of the setup goes to the device actor, see
+    /// [`StoreProbe`].
     Configure {
         key: String,
         address: Option<Entered>,
         options: Options,
+        probe: Option<ProbeResult>,
     },
     /// Add a receiver. `update`: the receiver was configured when the setup read it.
-    /// `replace`: remove all other devices.
+    /// `replace`: remove all other devices. A `probe` from the own connection of the setup goes to
+    /// the device actor after the change, also to a new one, see [`StoreProbe`].
     Add {
         cfg: Box<DeviceConfig>,
         update: bool,
         replace: bool,
+        probe: Option<ProbeResult>,
     },
 }
 
 /// An address of a setup page.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Entered {
+pub struct Entered {
     /// See `DeviceConfig::address`.
     address: String,
     /// See `DeviceConfig::host`.
@@ -387,7 +409,7 @@ impl Entered {
                 let result = discovery::identify(ip, None).await;
                 tried = i + 1;
                 match result {
-                    Ok(avr) if ids.same(avr.info()) != Some(false) => return Some(i),
+                    Ok(avr) if ids.same(&avr.info()) != Some(false) => return Some(i),
                     Ok(_) => debug!("[{host}] another receiver answers at {ip}"),
                     Err(e) => {
                         debug!("[{host}] address {ip} failed: {e}");
@@ -493,10 +515,12 @@ fn set_options(cfg: &mut DeviceConfig, address: Option<&Entered>, options: Optio
 }
 
 /// Copy from the configured device `old` the fields that the setup does not read from the
-/// receiver: the id, the fields that the driver does not use, and the names and the form of the
-/// tuner presets that the receiver reported. [`take_unused`] takes the same fields.
+/// receiver: the id, the fields that the driver does not use, the names and the form of the
+/// tuner presets that the receiver reported, and a newer probe result (see
+/// `DeviceConfig::keep_newer_probe`). [`take_unused`] takes the same fields.
 fn keep_unused(cfg: &mut DeviceConfig, old: &DeviceConfig) {
     keep_unused_values(cfg, old);
+    cfg.keep_newer_probe(old);
     cfg.id.clone_from(&old.id);
     cfg.tuner_preset_names.clone_from(&old.tuner_preset_names);
     cfg.network_favorite_names
@@ -506,6 +530,7 @@ fn keep_unused(cfg: &mut DeviceConfig, old: &DeviceConfig) {
 /// The same as [`keep_unused`], but moves the id and the names out of `old`.
 fn take_unused(cfg: &mut DeviceConfig, old: DeviceConfig) {
     keep_unused_values(cfg, &old);
+    cfg.keep_newer_probe(&old);
     cfg.id = old.id;
     cfg.tuner_preset_names = old.tuner_preset_names;
     cfg.network_favorite_names = old.network_favorite_names;
@@ -540,7 +565,7 @@ impl Handler<SetupDriverMsg> for Controller {
         if let Some(session) = self.sessions.get_mut(msg.ws_id.as_str()) {
             session.reconfiguring = msg.data.reconfigure;
         }
-        self.end_setup_flow();
+        self.end_setup_flow(ctx);
         self.setup_owner = Some(msg.ws_id.as_str().into());
         let flow = self.setup_flow;
         let ws_id = msg.ws_id;
@@ -654,7 +679,7 @@ impl Controller {
             self.finish_setup(ws_id, Some(IntegrationSetupError::Timeout), ctx);
             return;
         }
-        self.end_setup_flow();
+        self.end_setup_flow(ctx);
         if self
             .sm_consume(ws_id, &operation_mode::Input::AbortSetup, ctx)
             .is_err()
@@ -671,8 +696,13 @@ impl Controller {
         }
     }
 
-    /// Forget the active setup flow. Tasks of the old flow are ignored.
-    fn end_setup_flow(&mut self) {
+    /// Forget the active setup flow. Tasks of the old flow are ignored. Its probe task ends: a
+    /// probe on the own connection of the setup closes it, and the actor drops a probe ask that
+    /// did not start.
+    fn end_setup_flow(&mut self, ctx: &mut Context<Self>) {
+        if let Some(handle) = self.setup_probe.take() {
+            ctx.cancel_future(handle);
+        }
         self.setup = None;
         self.setup_owner = None;
         self.setup_replace = false;
@@ -741,57 +771,84 @@ impl Controller {
                     SetupState::DeviceOptions { found }
                 })?;
             }
-            SetupState::Configure { key } => {
-                let address = match parse_address(values.get("address").map(String::as_str)) {
-                    Ok(a) => a,
-                    Err(e) => {
-                        return Err(InputError::Invalid(
-                            Box::new(SetupState::Configure { key }),
-                            e,
-                        ));
-                    }
-                };
-                let Some(device) = self.devices.get(key.as_str()) else {
-                    return Err(InputError::Failed(IntegrationSetupError::NotFound));
-                };
-                let options = match Options::of(&device.cfg).read(values) {
-                    Ok(o) => o,
-                    Err(e) => {
-                        return Err(InputError::Invalid(
-                            Box::new(SetupState::Configure { key }),
-                            e,
-                        ));
-                    }
-                };
-                // The address that the page showed keeps the address and the host name.
-                let address = address.filter(|a| a != device.cfg.shown_address());
-                match address {
-                    Some(host) if !is_ip(&host) => {
-                        let ids = StoredIds::of(&device.cfg);
-                        let resolve = Entered::resolve(host, ids, ENTERED_TIMEOUT);
-                        ctx.spawn(resolve.into_actor(self).map(move |entered, act, ctx| {
-                            if act.is_setup_flow(flow, &ws_id) {
-                                let change = DeviceChange::Configure {
-                                    key,
-                                    address: Some(entered),
-                                    options,
-                                };
-                                act.apply_after_save(ws_id, change, ctx);
-                            }
-                        }));
-                    }
-                    address => {
-                        let change = DeviceChange::Configure {
-                            key,
-                            address: address.map(Entered::ip),
-                            options,
-                        };
-                        self.apply_after_save(ws_id, change, ctx);
-                    }
-                }
+            SetupState::TurnOn { probed } => {
+                let skip = parse_bool(values, "skip", false);
+                self.turn_on_input(ws_id, probed, skip, ctx);
             }
+            SetupState::Configure { key } => self.configure_input(ws_id, key, values, ctx)?,
         }
         Ok(())
+    }
+
+    /// Handle the options page of a configured receiver. With "probe again" and telnet, the
+    /// receiver is probed before the options are saved.
+    fn configure_input(
+        &mut self,
+        ws_id: String,
+        key: String,
+        values: &HashMap<String, String>,
+        ctx: &mut Context<Self>,
+    ) -> Result<(), InputError> {
+        let flow = self.setup_flow;
+        let address = match parse_address(values.get("address").map(String::as_str)) {
+            Ok(a) => a,
+            Err(e) => {
+                return Err(InputError::Invalid(
+                    Box::new(SetupState::Configure { key }),
+                    e,
+                ));
+            }
+        };
+        let Some(device) = self.devices.get(key.as_str()) else {
+            return Err(InputError::Failed(IntegrationSetupError::NotFound));
+        };
+        let options = match Options::of(&device.cfg).read(values) {
+            Ok(o) => o,
+            Err(e) => {
+                return Err(InputError::Invalid(
+                    Box::new(SetupState::Configure { key }),
+                    e,
+                ));
+            }
+        };
+        let probe = options.use_telnet && parse_bool(values, "probe_again", false);
+        // The address that the page showed keeps the address and the host name.
+        let address = address.filter(|a| a != device.cfg.shown_address());
+        match address {
+            Some(host) if !is_ip(&host) => {
+                let ids = StoredIds::of(&device.cfg);
+                let resolve = Entered::resolve(host, ids, ENTERED_TIMEOUT);
+                ctx.spawn(resolve.into_actor(self).map(move |entered, act, ctx| {
+                    if act.is_setup_flow(flow, &ws_id) {
+                        act.configure(ws_id, key, Some(entered), options, probe, ctx);
+                    }
+                }));
+            }
+            address => self.configure(ws_id, key, address.map(Entered::ip), options, probe, ctx),
+        }
+        Ok(())
+    }
+
+    /// Save the options of a configured receiver, after a probe if `probe`.
+    fn configure(
+        &mut self,
+        ws_id: String,
+        key: String,
+        address: Option<Entered>,
+        options: Options,
+        probe: bool,
+        ctx: &mut Context<Self>,
+    ) {
+        let probed = Probed::Configure {
+            key,
+            address,
+            options,
+        };
+        if probe {
+            self.probe_and_save(ws_id, probed, ctx);
+        } else {
+            self.save_probed(ws_id, probed, None, ctx);
+        }
     }
 
     /// First setup: restore a backup or continue with the discovery.
@@ -954,22 +1011,166 @@ impl Controller {
                         tuner_presets_lettered: None,
                         tuner_preset_names: Vec::new(),
                         network_favorite_names: Vec::new(),
-                        info: Some(identified.info),
                         // A new setup asks all sources again.
                         missing: denon_marantz::MissingSources::default(),
+                        values: crate::config_store::ReceiverValues::default(),
                     };
                     let update = old.is_some();
+                    // The probe adds to the absent values of the earlier probes. Without a new
+                    // probe they stay.
                     if let Some(old) = old {
                         keep_unused(&mut cfg, old);
                     }
-                    let change = DeviceChange::Add {
+                    cfg.set_info(identified.info);
+                    let use_telnet = cfg.use_telnet;
+                    let probed = Probed::Add {
                         cfg: Box::new(cfg),
                         update,
-                        replace: act.setup_replace,
                     };
-                    act.apply_after_save(ws_id, change, ctx);
+                    if use_telnet {
+                        act.probe_and_save(ws_id, probed, ctx);
+                    } else {
+                        act.save_probed(ws_id, probed, None, ctx);
+                    }
                 }),
         );
+    }
+
+    /// Find out which values the receiver does not have, then save the change. A configured
+    /// receiver is always probed through its actor first, as some receivers allow only one telnet
+    /// connection. The actor decides, stores the result itself, and answers
+    /// [`ProbeAnswer::NoLink`] only when it has no telnet connection and none comes: only then the
+    /// setup opens its own, with the stored receiver values, and the result goes to the actor with
+    /// the change. Without receiver values the change is saved without a probe. If the main zone
+    /// is off, ask the user to turn the receiver on. The driver never turns it on. Another error
+    /// saves the change without a new probe: the actor probes later, see
+    /// `DeviceConfig::probe_due`. The end of the setup flow ends the probe task, see
+    /// [`Self::end_setup_flow`].
+    fn probe_and_save(&mut self, ws_id: String, probed: Probed, ctx: &mut Context<Self>) {
+        let (cfg, host) = match &probed {
+            Probed::Add { cfg, .. } => (&**cfg, cfg.address.clone()),
+            Probed::Configure { key, address, .. } => {
+                let Some(device) = self.devices.get(key.as_str()) else {
+                    self.finish_setup_later(ws_id, Some(IntegrationSetupError::NotFound), ctx);
+                    return;
+                };
+                let host = address
+                    .as_ref()
+                    .map_or_else(|| device.cfg.address.clone(), |a| a.address.clone());
+                (&device.cfg, host)
+            }
+        };
+        let actor = self.devices.get(cfg.key()).map(|d| d.addr.clone());
+        let info = cfg.info().cloned();
+        info!("[{ws_id}] probing {}", cfg.name);
+        let name = cfg.name.clone();
+        let stored = cfg.absent();
+        let flow = self.setup_flow;
+        // `own`: the probe used the own connection of the setup. `None`: no probe, as the own
+        // connection needs the receiver values.
+        let probe = async move {
+            if let Some(actor) = actor {
+                let (reply, answer) = tokio::sync::oneshot::channel();
+                actor.do_send(ProbeNow(reply));
+                match answer.await {
+                    Ok(ProbeAnswer::Probed(result)) => return Some((result, false)),
+                    Ok(ProbeAnswer::NoLink) => {}
+                    // The actor stopped, or it ended the probe: for example the connection closed.
+                    Err(_) => return Some((Err(AvrError::NotConnected), false)),
+                }
+            }
+            let info = info?;
+            Some((discovery::probe(&host, info, stored, &name).await, true))
+        };
+        let handle = ctx.spawn(probe.into_actor(self).map(move |probe, act, ctx| {
+            act.setup_probe = None;
+            if !act.is_setup_flow(flow, &ws_id) {
+                return;
+            }
+            let Some((result, own)) = probe else {
+                info!("[{ws_id}] no receiver values, saving without a probe");
+                act.save_probed(ws_id, probed, None, ctx);
+                return;
+            };
+            match result {
+                Ok(probe) => {
+                    if !own {
+                        info!("[{ws_id}] probe stored by the device actor");
+                    }
+                    act.save_probed(ws_id, probed, own.then_some(probe), ctx);
+                }
+                Err(AvrError::MainZoneOff) => {
+                    info!("[{ws_id}] main zone off, asking to turn it on");
+                    let page = act.turn_on_page(&probed);
+                    act.setup = Some(SetupState::TurnOn { probed });
+                    act.request_input(&ws_id, page, ctx);
+                }
+                Err(e) => {
+                    warn!("[{ws_id}] probe failed, saving without it: {e}");
+                    act.save_probed(ws_id, probed, None, ctx);
+                }
+            }
+        }));
+        self.setup_probe = Some(handle);
+    }
+
+    /// Handle the page that asks to turn the receiver on: probe again, or save without a new
+    /// probe if the user chose to `skip` it.
+    fn turn_on_input(&self, ws_id: String, probed: Probed, skip: bool, ctx: &mut Context<Self>) {
+        let flow = self.setup_flow;
+        ctx.run_later(ACK_DELAY, move |act, ctx| {
+            if !act.is_setup_flow(flow, &ws_id) {
+                return;
+            }
+            if skip {
+                info!("[{ws_id}] probe skipped");
+                act.save_probed(ws_id, probed, None, ctx);
+            } else {
+                act.probe_and_save(ws_id, probed, ctx);
+            }
+        });
+    }
+
+    /// Save the change of the setup, with the result of a probe on the own connection of the
+    /// setup. The device actor stores the result after the change, see [`DeviceChange`].
+    fn save_probed(
+        &mut self,
+        ws_id: String,
+        probed: Probed,
+        probe: Option<ProbeResult>,
+        ctx: &mut Context<Self>,
+    ) {
+        let change = match probed {
+            Probed::Add { cfg, update } => DeviceChange::Add {
+                cfg,
+                update,
+                replace: self.setup_replace,
+                probe,
+            },
+            Probed::Configure {
+                key,
+                address,
+                options,
+            } => DeviceChange::Configure {
+                key,
+                address,
+                options,
+                probe,
+            },
+        };
+        self.apply_after_save(ws_id, change, ctx);
+    }
+
+    /// The page that asks to turn the receiver of `probed` on.
+    fn turn_on_page(&self, probed: &Probed) -> Value {
+        let name = match probed {
+            Probed::Add { cfg, .. } => cfg.name.as_str(),
+            Probed::Configure { key, .. } => self
+                .devices
+                .get(key.as_str())
+                .map_or("The receiver", |d| d.cfg.name.as_str()),
+        };
+        turn_on_page(name)
     }
 
     /// Check the action of the configuration mode page and the chosen device.
@@ -1142,6 +1343,7 @@ impl Controller {
         change: &DeviceChange,
     ) -> Result<(SaveWait, u64), IntegrationSetupError> {
         let configured;
+        let merged: Option<DeviceConfig>;
         let mut devices: Vec<&DeviceConfig> = match change {
             DeviceChange::Restore(devices) => devices.iter().collect(),
             DeviceChange::Remove(key) => self
@@ -1154,6 +1356,7 @@ impl Controller {
                 key,
                 address,
                 options,
+                ..
             } => {
                 let device = self
                     .devices
@@ -1167,7 +1370,12 @@ impl Controller {
                     .map(|(k, d)| if **k == **key { &configured } else { &d.cfg })
                     .collect()
             }
-            DeviceChange::Add { cfg, replace, .. } => {
+            DeviceChange::Add {
+                cfg,
+                replace,
+                update,
+                ..
+            } => {
                 let mut devices: Vec<&DeviceConfig> = if *replace {
                     Vec::with_capacity(1)
                 } else {
@@ -1177,7 +1385,17 @@ impl Controller {
                         .map(|(_, d)| &d.cfg)
                         .collect()
                 };
-                devices.push(cfg);
+                // The actor can have stored a newer probe since the setup read the device.
+                merged = self
+                    .devices
+                    .get(cfg.key())
+                    .filter(|d| *update && d.cfg.probe() != cfg.probe())
+                    .map(|d| {
+                        let mut merged = DeviceConfig::clone(cfg);
+                        merged.keep_newer_probe(&d.cfg);
+                        merged
+                    });
+                devices.push(merged.as_ref().unwrap_or(cfg));
                 devices
             }
         };
@@ -1218,11 +1436,15 @@ impl Controller {
                 key,
                 address,
                 options,
+                probe,
             } => {
                 // A device that was removed during the write is not added again.
                 if let Some(device) = self.devices.get_mut(key.as_str()) {
                     set_options(&mut device.cfg, address.as_ref(), options);
                     device.send_config();
+                    if let Some(probe) = probe {
+                        device.addr.do_send(StoreProbe(probe));
+                    }
                     Ok(())
                 } else {
                     Err(IntegrationSetupError::NotFound)
@@ -1232,6 +1454,7 @@ impl Controller {
                 cfg,
                 update,
                 replace,
+                probe,
             } => {
                 // A device that was removed during the write is not added again.
                 if update && !self.devices.contains_key(cfg.key()) {
@@ -1240,6 +1463,8 @@ impl Controller {
                     if replace {
                         self.remove_other_devices(cfg.key());
                     }
+                    // A new device gets its actor here: the probe goes to it after its start.
+                    let key = probe.as_ref().map(|_| cfg.key().to_owned());
                     if let Some(device) = self.devices.get_mut(cfg.key()) {
                         let old = std::mem::replace(&mut device.cfg, *cfg);
                         if update {
@@ -1248,6 +1473,11 @@ impl Controller {
                         device.send_config();
                     } else {
                         self.add_device(*cfg, ctx);
+                    }
+                    if let (Some(probe), Some(key)) = (probe, key)
+                        && let Some(device) = self.devices.get(key.as_str())
+                    {
+                        device.addr.do_send(StoreProbe(probe));
                     }
                     Ok(())
                 }
@@ -1315,6 +1545,7 @@ impl Controller {
     }
 
     /// Replace all devices with the devices of a backup. Memory only: the caller writes the file.
+    /// The backup wins, also for the probe results: the new actors start from it.
     fn restore_devices(&mut self, devices: Vec<DeviceConfig>, ctx: &Context<Self>) {
         let keys: Vec<Arc<str>> = self.devices.keys().cloned().collect();
         for key in &keys {
@@ -1346,6 +1577,7 @@ impl Controller {
                 .devices
                 .get(key.as_str())
                 .map(|d| configure_page(&d.cfg)),
+            Some(SetupState::TurnOn { probed }) => Some(self.turn_on_page(probed)),
             None => None,
         };
         match page {
@@ -1390,7 +1622,7 @@ impl Controller {
         error: Option<IntegrationSetupError>,
         ctx: &mut Context<Self>,
     ) {
-        self.end_setup_flow();
+        self.end_setup_flow(ctx);
         let input = if error.is_none() {
             operation_mode::Input::Successful
         } else {
@@ -1596,9 +1828,36 @@ fn configure_page(cfg: &DeviceConfig) -> Value {
         "field": { "text": { "value": cfg.shown_address() } }
     })];
     settings.extend(Options::of(cfg).fields());
+    // Before the note at the end.
+    settings.insert(
+        settings.len() - 1,
+        json!({
+            "id": "probe_again",
+            "label": { "en": "Check again which settings the receiver has (needs Telnet and the receiver on)" },
+            "field": { "checkbox": { "value": false } }
+        }),
+    );
     json!({
         "title": { "en": "Configure your AVR" },
         "settings": settings
+    })
+}
+
+fn turn_on_page(name: &str) -> Value {
+    json!({
+        "title": { "en": "Turn on the receiver" },
+        "settings": [
+            {
+                "id": "info",
+                "label": { "en": "" },
+                "field": { "label": { "value": { "en": format!("The main zone of {name} is off. The setup asks the receiver which settings it has, and the main zone must be on for this. The integration does not turn the receiver on.\n\nTurn the receiver on, then click _Next_.\n\nOr skip this check. If a check is due, the integration makes it later by itself when the main zone is on.") } } }
+            },
+            {
+                "id": "skip",
+                "label": { "en": "Skip the check" },
+                "field": { "checkbox": { "value": false } }
+            }
+        ]
     })
 }
 
@@ -1725,7 +1984,7 @@ async fn detect_opt(host: &str, ask_tuner: bool) -> Option<Detected> {
     Some(Detected {
         dirac: avr.info().dirac_live,
         tuner,
-        signal_check: signal_check(avr.info()),
+        signal_check: signal_check(&avr.info()),
     })
 }
 
@@ -1987,7 +2246,8 @@ mod tests {
             let cfg: DeviceConfig =
                 serde_json::from_str(r#"{"id":"A","name":"N","address":"h"}"#).expect("json");
             let mut info = crate::config_store::read_with_version(cfg, "0301")
-                .info
+                .info()
+                .cloned()
                 .expect("info");
             info.comm_api_version = version.map(str::to_owned);
             signal_check(&info)
@@ -2850,6 +3110,7 @@ mod tests {
                     use_telnet: false,
                     ..super::options()
                 },
+                probe: None,
             }
         }
 
@@ -3056,6 +3317,7 @@ mod tests {
                         cfg: Box::new(python_device()),
                         update: false,
                         replace: true,
+                        probe: None,
                     },
                     during: |act, ctx| {
                         act.abort_setup("a", false, ctx);
@@ -3125,6 +3387,7 @@ mod tests {
                         cfg: Box::new(cfg),
                         update: true,
                         replace: false,
+                        probe: None,
                     },
                     during: |act, _| {
                         let device = act.devices.get_mut("SERIAL0000001").expect("device");
@@ -3211,6 +3474,458 @@ mod tests {
                 assert!(std::time::Instant::now() < end, "no answer to the address");
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
+        }
+
+        /// A fake receiver at [`FAKE_HOST`] with a telnet port. The main zone is on while `on`
+        /// is true. The receiver has no vertical stretch.
+        async fn fake_receiver_with_telnet(
+            on: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        ) -> (crate::test_support::Fake, crate::test_support::FakeTelnet) {
+            use std::sync::atomic::Ordering;
+            fake_receiver_answering(move |line| {
+                let on = on.load(Ordering::SeqCst);
+                match line {
+                    "ZM?" if on => vec!["ZMON".into()],
+                    "ZM?" => vec!["ZMOFF".into()],
+                    "PW?" if on => vec!["PWON".into()],
+                    "PW?" => vec!["PWSTANDBY".into()],
+                    "VSVST ?" => Vec::new(),
+                    line if line.ends_with('?') => {
+                        vec![denon_marantz::proto::telnet::answer_prefix(line).to_owned()]
+                    }
+                    _ => Vec::new(),
+                }
+            })
+            .await
+        }
+
+        /// A fake receiver at [`FAKE_HOST`] whose telnet port gives `answers` for a line.
+        async fn fake_receiver_answering(
+            answers: impl Fn(&str) -> Vec<String> + Send + Sync + 'static,
+        ) -> (crate::test_support::Fake, crate::test_support::FakeTelnet) {
+            let http = crate::test_support::Fake::start(true).await;
+            let telnet = crate::test_support::FakeTelnet::start(answers).await;
+            let (port, telnet_port) = (http.port(), telnet.port);
+            let setup: crate::device::discovery::TestBuilder = std::rc::Rc::new(move |_, _| {
+                crate::test_support::test_builder(
+                    port,
+                    telnet_port,
+                    denon_marantz::Avr::builder(FAKE_HOST),
+                )
+            });
+            crate::device::discovery::TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
+            crate::device::discovery::TEST_DISCOVERY
+                .with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+            (http, telnet)
+        }
+
+        /// Choose the fake receiver with telnet.
+        async fn choose_with_telnet(controller: &Addr<Controller>) {
+            controller
+                .send(values(
+                    "a",
+                    &[("choice", FAKE_HOST), ("connection_mode", "use_telnet")],
+                ))
+                .await
+                .expect("send")
+                .expect("ok");
+        }
+
+        /// Whether the saved configuration has a probe that found the vertical stretch missing.
+        /// `None` without a probe.
+        fn saved_absent(name: &str) -> Option<bool> {
+            config_file(name)[0].get("probe").map(|probe| {
+                probe["absent"]
+                    .as_array()
+                    .is_some_and(|absent| absent.contains(&json!("VSVST ?")))
+            })
+        }
+
+        /// Wait until the saved configuration has a probe with the number `number`. The device
+        /// actor stores the probe of the own connection of the setup after the change.
+        async fn until_saved_probe(controller: &Addr<Controller>, name: &str, number: u64) {
+            let end = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                controller.send(FlushStore).await.expect("send");
+                let saved = config_file(name)[0]["probe"]["number"].as_u64();
+                if saved == Some(number) {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < end,
+                    "saved probe number {saved:?}, not {number}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        #[actix::test]
+        async fn the_setup_probes_the_receiver() {
+            let on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let (_http, _telnet) = fake_receiver_with_telnet(on).await;
+            let controller = controller("probe-on", None);
+            let events = connect(&controller, "a").await;
+            setup_fake(&controller, &events, false).await;
+            choose_with_telnet(&controller).await;
+            wait_state(&events, "OK").await;
+            // The new device actor numbers the probe of the own connection: it is the first.
+            until_saved_probe(&controller, "probe-on", 1).await;
+            assert_eq!(Some(true), saved_absent("probe-on"));
+        }
+
+        #[actix::test]
+        async fn the_own_probe_of_the_setup_has_the_heos_version() {
+            use crate::controller::test_util::DeviceAddr;
+            use crate::test_support::{FakeHeos, HEOS_VERSION, HeosItem};
+            let heos = FakeHeos::start(FAKE_HOST, HeosItem::song()).await;
+            crate::device::heos::TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
+            let on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let (_http, _telnet) = fake_receiver_with_telnet(on).await;
+            let name = "probe-heos";
+            let controller = controller(name, None);
+            let events = connect(&controller, "a").await;
+            setup_fake(&controller, &events, false).await;
+            choose_with_telnet(&controller).await;
+            wait_state(&events, "OK").await;
+            until_saved_probe(&controller, name, 1).await;
+            assert_eq!(
+                Some(HEOS_VERSION),
+                config_file(name)[0]["probe"]["firmware"]["heos"].as_str()
+            );
+            // The device actor connects and does not probe again.
+            let key: &'static str = config_file(name)[0]["id"]
+                .as_str()
+                .expect("id")
+                .to_owned()
+                .leak();
+            let actor = controller
+                .send(DeviceAddr(key))
+                .await
+                .expect("send")
+                .expect("actor");
+            subscribe(&controller, "a", &[format!("media_player.{key}")]).await;
+            let end = std::time::Instant::now() + Duration::from_secs(10);
+            let status = loop {
+                let status = actor
+                    .send(crate::device::GetProbeStatus)
+                    .await
+                    .expect("send");
+                if status.synced {
+                    break status;
+                }
+                assert!(std::time::Instant::now() < end, "no start: {status:?}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            assert!(!status.due && status.started == 0, "{status:?}");
+            assert_eq!(Some(1), config_file(name)[0]["probe"]["number"].as_u64());
+        }
+
+        #[actix::test]
+        async fn the_setup_asks_the_device_actor_also_without_receiver_values() {
+            use crate::controller::test_util::DeviceAddr;
+            let on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let (http, telnet) = fake_receiver_with_telnet(on).await;
+            // The configuration of the fake receiver without receiver values and probe.
+            let first = "probe-no-values-first";
+            let made = controller(first, None);
+            let made_events = connect(&made, "a").await;
+            setup_fake(&made, &made_events, false).await;
+            choose_with_telnet(&made).await;
+            wait_state(&made_events, "OK").await;
+            until_saved_probe(&made, first, 1).await;
+            let mut devices = config_file(first);
+            let device = devices[0].as_object_mut().expect("device");
+            device.remove("info");
+            device.remove("probe");
+            let key: &'static str = device["id"].as_str().expect("id").to_owned().leak();
+            // The held reads of the connect of the actor do not time out.
+            let (port, telnet_port) = (http.port(), telnet.port);
+            let setup: crate::device::discovery::TestBuilder = std::rc::Rc::new(move |_, _| {
+                crate::test_support::test_builder(
+                    port,
+                    telnet_port,
+                    denon_marantz::Avr::builder(FAKE_HOST),
+                )
+                .http_config(denon_marantz::HttpConfig {
+                    request_timeout: Duration::from_secs(20),
+                    ..crate::test_support::quick_http()
+                })
+            });
+            crate::device::discovery::TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
+            let name = "probe-no-values";
+            let controller = controller(name, Some(&devices.to_string()));
+            let events = connect(&controller, "a").await;
+            let actor = controller
+                .send(DeviceAddr(key))
+                .await
+                .expect("send")
+                .expect("actor");
+            // The connect of the actor waits.
+            http.reads().hold();
+            subscribe(&controller, "a", &[format!("media_player.{key}")]).await;
+            http.reads().until_waiting().await;
+            controller
+                .send(start_setup("a", true))
+                .await
+                .expect("send")
+                .expect("setup started");
+            pause().await;
+            controller
+                .send(values("a", &[("choice", key), ("action", "configure")]))
+                .await
+                .expect("send")
+                .expect("ok");
+            wait_page(&events, "probe_again").await;
+            controller
+                .send(values("a", &[("probe_again", "true")]))
+                .await
+                .expect("send")
+                .expect("ok");
+            // The setup asks the actor, which waits for its connect.
+            let end = std::time::Instant::now() + Duration::from_secs(10);
+            while !actor
+                .send(crate::device::GetProbeStatus)
+                .await
+                .expect("send")
+                .asked
+            {
+                assert!(std::time::Instant::now() < end, "the setup does not ask");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            http.reads().release();
+            wait_state(&events, "OK").await;
+            until_saved_probe(&controller, name, 1).await;
+            assert_eq!(Some(true), saved_absent(name));
+        }
+
+        #[actix::test]
+        async fn the_device_actor_numbers_a_probe_of_the_own_connection_of_the_setup() {
+            let on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let (_http, _telnet) = fake_receiver_with_telnet(on).await;
+            let name = "probe-number";
+            let controller = controller(name, None);
+            let events = connect(&controller, "a").await;
+            setup_fake(&controller, &events, false).await;
+            choose_with_telnet(&controller).await;
+            wait_state(&events, "OK").await;
+            until_saved_probe(&controller, name, 1).await;
+            // The actor has no connection without a Remote: the setup probes on its own one.
+            let key = config_file(name)[0]["id"].as_str().expect("id").to_owned();
+            controller
+                .send(start_setup("a", true))
+                .await
+                .expect("send")
+                .expect("setup started");
+            pause().await;
+            controller
+                .send(values("a", &[("choice", &key), ("action", "configure")]))
+                .await
+                .expect("send")
+                .expect("ok");
+            wait_page(&events, "probe_again").await;
+            controller
+                .send(values("a", &[("probe_again", "true")]))
+                .await
+                .expect("send")
+                .expect("ok");
+            wait_state(&events, "OK").await;
+            until_saved_probe(&controller, name, 2).await;
+            assert_eq!(Some(true), saved_absent(name));
+        }
+
+        #[actix::test]
+        async fn the_setup_asks_to_turn_the_receiver_on_and_can_skip_the_probe() {
+            let on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (_http, telnet) = fake_receiver_with_telnet(on).await;
+            let controller = controller("probe-skip", None);
+            let events = connect(&controller, "a").await;
+            setup_fake(&controller, &events, false).await;
+            choose_with_telnet(&controller).await;
+            wait_page(&events, "skip").await;
+            controller
+                .send(values("a", &[("skip", "true")]))
+                .await
+                .expect("send")
+                .expect("ok");
+            wait_state(&events, "OK").await;
+            assert_eq!(None, saved_absent("probe-skip"));
+            // The driver does not turn the receiver on.
+            assert!(telnet.received().iter().all(|line| line.ends_with('?')));
+        }
+
+        #[actix::test]
+        async fn the_setup_probes_again_when_the_receiver_is_on() {
+            use std::sync::atomic::Ordering;
+            let on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (_http, _telnet) = fake_receiver_with_telnet(on.clone()).await;
+            let controller = controller("probe-later", None);
+            let events = connect(&controller, "a").await;
+            setup_fake(&controller, &events, false).await;
+            choose_with_telnet(&controller).await;
+            wait_page(&events, "skip").await;
+            // Still off: the page comes again.
+            events.clear();
+            controller
+                .send(values("a", &[("skip", "false")]))
+                .await
+                .expect("send")
+                .expect("ok");
+            wait_page(&events, "skip").await;
+            on.store(true, Ordering::SeqCst);
+            controller
+                .send(values("a", &[("skip", "false")]))
+                .await
+                .expect("send")
+                .expect("ok");
+            wait_state(&events, "OK").await;
+            until_saved_probe(&controller, "probe-later", 1).await;
+            assert_eq!(Some(true), saved_absent("probe-later"));
+        }
+
+        #[actix::test]
+        async fn the_configure_page_can_probe_again() {
+            use std::sync::atomic::Ordering;
+            let on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (_http, _telnet) = fake_receiver_with_telnet(on.clone()).await;
+            let name = "probe-configure";
+            let controller = controller(name, None);
+            let events = connect(&controller, "a").await;
+            setup_fake(&controller, &events, false).await;
+            choose_with_telnet(&controller).await;
+            wait_page(&events, "skip").await;
+            controller
+                .send(values("a", &[("skip", "true")]))
+                .await
+                .expect("send")
+                .expect("ok");
+            wait_state(&events, "OK").await;
+            assert_eq!(None, saved_absent(name));
+            on.store(true, Ordering::SeqCst);
+            let key = config_file(name)[0]["id"].as_str().expect("id").to_owned();
+            controller
+                .send(start_setup("a", true))
+                .await
+                .expect("send")
+                .expect("setup started");
+            pause().await;
+            controller
+                .send(values("a", &[("choice", &key), ("action", "configure")]))
+                .await
+                .expect("send")
+                .expect("ok");
+            wait_page(&events, "probe_again").await;
+            controller
+                .send(values("a", &[("probe_again", "true")]))
+                .await
+                .expect("send")
+                .expect("ok");
+            wait_state(&events, "OK").await;
+            until_saved_probe(&controller, name, 1).await;
+            assert_eq!(Some(true), saved_absent(name));
+        }
+
+        #[actix::test]
+        async fn a_probe_that_cannot_connect_saves_the_receiver_without_it() {
+            let on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let (_http, telnet) = fake_receiver_with_telnet(on).await;
+            // The receiver refuses the telnet connection of the probe.
+            telnet.leave();
+            let name = "probe-refused";
+            let controller = controller(name, None);
+            let events = connect(&controller, "a").await;
+            setup_fake(&controller, &events, false).await;
+            choose_with_telnet(&controller).await;
+            wait_state(&events, "OK").await;
+            assert_eq!(None, saved_absent(name));
+            assert_eq!(Some(1), config_file(name).as_array().map(Vec::len));
+        }
+
+        #[actix::test]
+        async fn an_aborted_setup_closes_the_connection_of_its_probe() {
+            let started = std::sync::Arc::new(tokio::sync::Notify::new());
+            let start = started.clone();
+            let (_http, telnet) = fake_receiver_answering(move |line| match line {
+                "VSVST ?" => {
+                    start.notify_one();
+                    Vec::new()
+                }
+                "ZM?" => vec!["ZMON".into()],
+                line if line.ends_with('?') => {
+                    vec![denon_marantz::proto::telnet::answer_prefix(line).to_owned()]
+                }
+                _ => Vec::new(),
+            })
+            .await;
+            // Only the probe asks `VSVST ?`, once per try. Its power query after it gets no
+            // answer: the first try ends only with the probe task.
+            let _power = telnet.hold_after("VSVST ?", "ZM?");
+            let controller = controller("probe-abort", None);
+            let events = connect(&controller, "a").await;
+            setup_fake(&controller, &events, false).await;
+            choose_with_telnet(&controller).await;
+            tokio::time::timeout(Duration::from_secs(10), started.notified())
+                .await
+                .expect("the probe does not run");
+            controller
+                .send(crate::controller::handler::AbortDriverSetup {
+                    ws_id: "a".into(),
+                    timeout: false,
+                })
+                .await
+                .expect("send");
+            let end = std::time::Instant::now() + Duration::from_secs(20);
+            while telnet.open_connections() > 0 {
+                assert!(
+                    std::time::Instant::now() < end,
+                    "the probe connection stays open"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // The first try ended with the probe task: no more tries.
+            assert_eq!(1, telnet.count("VSVST ?"));
+        }
+
+        #[actix::test]
+        async fn a_skipped_probe_of_the_configure_page_keeps_the_stored_one() {
+            use std::sync::atomic::Ordering;
+            let on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let (_http, _telnet) = fake_receiver_with_telnet(on.clone()).await;
+            let name = "probe-configure-skip";
+            let controller = controller(name, None);
+            let events = connect(&controller, "a").await;
+            setup_fake(&controller, &events, false).await;
+            choose_with_telnet(&controller).await;
+            wait_state(&events, "OK").await;
+            until_saved_probe(&controller, name, 1).await;
+            assert_eq!(Some(true), saved_absent(name));
+            on.store(false, Ordering::SeqCst);
+            let key = config_file(name)[0]["id"].as_str().expect("id").to_owned();
+            controller
+                .send(start_setup("a", true))
+                .await
+                .expect("send")
+                .expect("setup started");
+            pause().await;
+            controller
+                .send(values("a", &[("choice", &key), ("action", "configure")]))
+                .await
+                .expect("send")
+                .expect("ok");
+            wait_page(&events, "probe_again").await;
+            controller
+                .send(values("a", &[("probe_again", "true")]))
+                .await
+                .expect("send")
+                .expect("ok");
+            wait_page(&events, "skip").await;
+            controller
+                .send(values("a", &[("skip", "true")]))
+                .await
+                .expect("send")
+                .expect("ok");
+            wait_state(&events, "OK").await;
+            until_saved_probe(&controller, name, 1).await;
+            assert_eq!(Some(true), saved_absent(name));
         }
 
         #[actix::test]

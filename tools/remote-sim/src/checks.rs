@@ -895,9 +895,90 @@ pub async fn setup_first(ctx: &mut Ctx) -> Check {
     let dirac = field_value(&page, "is_dirac_supported").unwrap_or_default();
     let choice = device_choice(&page, &address)
         .ok_or_else(|| Fail::new(format!("no device {address} on the device page: {page}")))?;
+    let start = ctx.driver.line_end().await;
     ctx.client.answer(json!({ "choice": choice })).await?;
-    ctx.client.setup_done(20).await?;
-    Ok(format!("Dirac in the setup: {dirac}"))
+    let skipped = probe_pages(ctx).await?;
+    let probe = if skipped {
+        saved_first_probe(&read_config(ctx).await?)
+    } else {
+        // A failed probe saves no probe: no wait for it.
+        let log = ctx.driver.log_from(start).await;
+        ensure!(
+            !log.contains(PROBE_FAILED_LINE),
+            "the probe failed, see the driver log"
+        );
+        let probe = first_probe(ctx).await?;
+        heos_probe(ctx, probe).await?
+    };
+    let log = ctx.driver.log_from(start).await;
+    // A new setup has no probe before.
+    let probe_note = probe_note(&probe, &Value::Null, skipped, &log)?;
+    Ok(format!("Dirac in the setup: {dirac}; {probe_note}"))
+}
+
+/// Longest wait for the end of the setup after the receiver was chosen, and for the probe of the
+/// driver in `python_config`. The probe asks each value of the receiver on telnet: about 20 s, at
+/// most 300 s for all its tries.
+const PROBE_WAIT_SECS: u64 = 330;
+
+/// Answer the pages of the setup probe until the setup ends. The driver shows a page while the
+/// main zone is off: the owner turns the receiver on, or the probe is skipped. Returns true if
+/// it was skipped.
+async fn probe_pages(ctx: &mut Ctx) -> Result<bool, Fail> {
+    let mut skipped = false;
+    while let Some(page) = ctx.client.next_page_or_done(PROBE_WAIT_SECS).await? {
+        ensure!(
+            field_ids(&page).contains(&"skip".to_owned()),
+            "unexpected setup page: {page}"
+        );
+        let answer = ask(
+            ctx,
+            Ask::Action {
+                done: "the main zone is on, probe again",
+                skip: "skip the probe of the setup",
+            },
+            "The setup probe needs the main zone on. Turn the receiver on.",
+        )
+        .await?;
+        skipped = answer != Answer::Done;
+        ctx.client
+            .answer(json!({ "skip": skipped.to_string() }))
+            .await?;
+    }
+    Ok(skipped)
+}
+
+/// Driver log line of a setup probe that failed. The setup then saves without a new probe.
+const PROBE_FAILED_LINE: &str = "probe failed, saving without it";
+
+/// The note on the probe that a setup step saved in `config.json`. `before` is the probe in
+/// `config.json` before the step, and `log` the driver log of the step. Fails if a skip changed
+/// the probe. Without a skip, fails if the log shows that the probe failed, or if the saved probe
+/// is missing or not complete. A probe without a firmware id only gets a note.
+fn probe_note(probe: &Value, before: &Value, skipped: bool, log: &str) -> Result<String, Fail> {
+    if skipped {
+        ensure!(
+            probe == before,
+            "the probe changed after the skip: {probe}, before: {before}"
+        );
+        return Ok("probe skipped".into());
+    }
+    ensure!(
+        !log.contains(PROBE_FAILED_LINE),
+        "the probe failed, see the driver log"
+    );
+    ensure!(!probe.is_null(), "the setup saved no probe");
+    ensure!(probe["complete"] == true, "probe not complete: {probe}");
+    let firmware = &probe["firmware"];
+    let id = if firmware["heos"].is_null() && firmware["description"].is_null() {
+        "; note: no firmware id"
+    } else {
+        ""
+    };
+    Ok(format!(
+        "probe: absent {}, unknown {}{id}",
+        probe["absent"], probe["unknown"]
+    ))
 }
 
 /// The id of the receiver on the device page of the setup: the item with `address` as id, else the
@@ -2756,9 +2837,25 @@ async fn owner_back(
     (result, rise)
 }
 
-/// Prefer a plain mode that is not the current one.
+/// True if the driver can select the sound mode `name`: the library has a code for it, or it is a
+/// group name with a select code, like the driver's `sound_mode_choice`. The category does not
+/// change the code.
+fn sound_mode_has_code(name: &str) -> bool {
+    let entry = denon_marantz::SoundModeEntry {
+        category: denon_marantz::proto::SoundModeCategory::Movie,
+        index: 0,
+        name: name.to_owned(),
+    };
+    entry.code().is_some()
+        || denon_marantz::proto::SoundModeGroup::ALL
+            .iter()
+            .any(|g| g.select_code().is_some() && g.code().eq_ignore_ascii_case(name))
+}
+
+/// Prefer a plain mode that is not the current one. Only modes with a code, see
+/// [`sound_mode_has_code`].
 fn pick_sound_mode(list: &[String], current: &str) -> Option<String> {
-    let different = |m: &&String| !m.eq_ignore_ascii_case(current);
+    let different = |m: &&String| !m.eq_ignore_ascii_case(current) && sound_mode_has_code(m);
     ["stereo", "movie", "music"]
         .iter()
         .find_map(|p| {
@@ -2803,6 +2900,11 @@ pub async fn sound_mode(ctx: &mut Ctx) -> Check {
     if !list.iter().any(|m| m.eq_ignore_ascii_case(&old)) {
         return Err(Fail::skip(format!(
             "the sound mode {old} is not in the list, it could not be set back"
+        )));
+    }
+    if !sound_mode_has_code(&old) {
+        return Err(Fail::skip(format!(
+            "the library has no code for the sound mode {old}, it could not be set back"
         )));
     }
     let new = pick_sound_mode(&list, &old).ok_or_else(|| Fail::skip("no other sound mode"))?;
@@ -3137,21 +3239,9 @@ async fn configure_with(
     address: &str,
     values: SetupValues,
 ) -> Result<Vec<&'static str>, Fail> {
-    let key = ctx.key.clone();
-    ctx.client
-        .request_ok(
-            "setup_driver",
-            json!({ "reconfigure": true, "setup_data": {} }),
-        )
-        .await?;
-    ctx.client.next_page(10).await?;
-    ctx.client
-        .answer(json!({ "choice": key, "action": "configure" }))
-        .await?;
-    let page = ctx.client.next_page(10).await?;
+    let page = configure_page(ctx).await?;
     let ids = field_ids(&page);
     let has = |id: &str| ids.iter().any(|f| f == id);
-    ensure!(has("connection_mode"), "configure page: {page}");
     // The Remote sends all values as text.
     let mut answer = json!({ "address": address });
     if let Some(telnet) = values.telnet {
@@ -3178,6 +3268,147 @@ async fn configure_with(
     ctx.client.answer(answer).await?;
     ctx.client.setup_done(20).await?;
     Ok(missing)
+}
+
+/// Start the setup again and open the page of _Configure selected device_ for the receiver.
+async fn configure_page(ctx: &mut Ctx) -> Result<Value, Fail> {
+    let key = ctx.key.clone();
+    ctx.client
+        .request_ok(
+            "setup_driver",
+            json!({ "reconfigure": true, "setup_data": {} }),
+        )
+        .await?;
+    ctx.client.next_page(10).await?;
+    ctx.client
+        .answer(json!({ "choice": key, "action": "configure" }))
+        .await?;
+    let page = ctx.client.next_page(10).await?;
+    ensure!(
+        field_ids(&page).contains(&"connection_mode".to_owned()),
+        "configure page: {page}"
+    );
+    Ok(page)
+}
+
+/// Tick "Check again which settings the receiver has" on the configure page, with telnet. The
+/// probe only reads. If the main zone is off, the driver shows a page: the check asks you to turn
+/// the receiver on, or skips the probe (see [`probe_pages`]). A skip must keep the stored probe.
+/// Else `config.json` must have a complete probe, see [`probe_note`].
+pub async fn probe_again(ctx: &mut Ctx) -> Check {
+    let config = read_config(ctx).await?;
+    if config_device(ctx, &config)?["use_telnet"] == false {
+        return Err(Fail::skip("HTTP mode: the driver does not probe"));
+    }
+    let before = config_device(ctx, &config)?["probe"].clone();
+    let address = ctx.opt.address.clone();
+    let start = ctx.driver.line_end().await;
+    let page = configure_page(ctx).await?;
+    ensure!(
+        field_ids(&page).contains(&"probe_again".to_owned()),
+        "no probe_again on the configure page: {page}"
+    );
+    // The Remote sends all values as text.
+    ctx.client
+        .answer(json!({ "address": address, "probe_again": "true" }))
+        .await?;
+    let skipped = probe_pages(ctx).await?;
+    let probe = if skipped {
+        config_device(ctx, &read_config(ctx).await?)?["probe"].clone()
+    } else {
+        // A failed probe saves no new one: no wait for it.
+        let log = ctx.driver.log_from(start).await;
+        ensure!(
+            !log.contains(PROBE_FAILED_LINE),
+            "the probe failed, see the driver log"
+        );
+        newer_probe(ctx, &before).await?
+    };
+    let log = ctx.driver.log_from(start).await;
+    probe_note(&probe, &before, skipped, &log)
+}
+
+/// The probe of the first device in `config.json` once it is there: the device actor saves the
+/// probe of the setup after the setup ends. Fails if it does not come in [`NEWER_PROBE_SECS`].
+async fn first_probe(ctx: &mut Ctx) -> Result<Value, Fail> {
+    let deadline = Instant::now() + Duration::from_secs(NEWER_PROBE_SECS);
+    loop {
+        let config = read_config(ctx).await?;
+        let probe = saved_first_probe(&config);
+        if !probe.is_null() {
+            return Ok(probe);
+        }
+        ensure!(Instant::now() < deadline, "no probe saved: {config}");
+        sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// On a receiver with HEOS, the probe of the first device in `config.json` once it has the HEOS
+/// version, else `probe`. A probe of the setup without the HEOS version (HEOS was not ready in
+/// time) gets the version from the driver when HEOS is ready, without a new probe. The Remote
+/// subscribes all entities first, so that the driver connects to the receiver. Fails if it does
+/// not come in [`HEOS_VERSION_SECS`].
+async fn heos_probe(ctx: &mut Ctx, probe: Value) -> Result<Value, Fail> {
+    let config = read_config(ctx).await?;
+    let has_heos = config
+        .as_array()
+        .and_then(|devices| devices.first())
+        .and_then(|device| {
+            serde_json::from_value::<denon_marantz::Info>(device["info"].clone()).ok()
+        })
+        .is_some_and(|info| info.has_heos());
+    if !has_heos || !probe["firmware"]["heos"].is_null() {
+        return Ok(probe);
+    }
+    // The driver connects to the receiver only for a Remote that uses its entities.
+    subscribe_all(ctx).await?;
+    ctx.client.send_event("connect").await?;
+    let deadline = Instant::now() + Duration::from_secs(HEOS_VERSION_SECS);
+    loop {
+        let config = read_config(ctx).await?;
+        let probe = saved_first_probe(&config);
+        if !probe["firmware"]["heos"].is_null() {
+            return Ok(probe);
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "no probe with the HEOS version saved: {probe}"
+        );
+        sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Longest wait of [`heos_probe`]: the driver connects, then HEOS gets ready.
+const HEOS_VERSION_SECS: u64 = 60;
+
+/// The probe of the first device in `config`, or null.
+fn saved_first_probe(config: &Value) -> Value {
+    config
+        .as_array()
+        .and_then(|devices| devices.first())
+        .map_or(Value::Null, |device| device["probe"].clone())
+}
+
+/// How long [`newer_probe`] and [`first_probe`] wait for the saved probe.
+const NEWER_PROBE_SECS: u64 = 10;
+
+/// The probe in `config.json` once its number is higher than the one of `before`: the probe can
+/// be saved after the setup ends. Fails if it does not come in [`NEWER_PROBE_SECS`].
+async fn newer_probe(ctx: &mut Ctx, before: &Value) -> Result<Value, Fail> {
+    let number = |probe: &Value| probe["number"].as_u64().unwrap_or(0);
+    let deadline = Instant::now() + Duration::from_secs(NEWER_PROBE_SECS);
+    loop {
+        let config = read_config(ctx).await?;
+        let probe = &config_device(ctx, &config)?["probe"];
+        if !probe.is_null() && number(probe) > number(before) {
+            return Ok(probe.clone());
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "no newer probe saved: {probe}, before: {before}"
+        );
+        sleep(Duration::from_millis(200)).await;
+    }
 }
 
 /// A Remote that reads the entities again after a mode change.
@@ -4795,6 +5026,17 @@ pub async fn python_config(ctx: &mut Ctx) -> Check {
             "id_kind {} written for a serial number key",
             saved["id_kind"]
         );
+        // A Python configuration has no probe: until the driver stores its own, it offers the
+        // entities of values that the receiver does not have.
+        let end = Instant::now() + Duration::from_secs(PROBE_WAIT_SECS);
+        loop {
+            let config = read_config(ctx).await?;
+            if !config_device(ctx, &config)?["probe"].is_null() {
+                break;
+            }
+            ensure!(Instant::now() < end, "the driver saved no probe");
+            sleep(Duration::from_secs(1)).await;
+        }
         // After the read, the entities follow what the receiver lists.
         let end = Instant::now() + Duration::from_secs(10);
         let tuner = |id: &&String| tuner_differs && id.contains(".tuner_");
@@ -5660,8 +5902,8 @@ pub async fn settings_restore(ctx: &mut Ctx) -> Check {
     let receiver = receiver_volume(ctx).await?;
     let start = start_volume(receiver, driver_volume(ctx).await?).map_err(Fail::skip)?;
     let avr = oracle.avr();
-    let queries = &restore::Queries::for_commands(avr.info(), []);
-    let mut saved = restore::read(avr, &queries.whole()).await?;
+    let queries = &restore::Queries::for_commands(&avr.info(), []);
+    let mut saved = restore::read_for_save(avr, &queries.whole()).await?;
     restore::ensure_source(saved.lines())?;
     if let Some(line) = saved.lines().iter().find(|l| restore::sleep_counts(l)) {
         return Err(Fail::skip(format!(
@@ -5787,11 +6029,16 @@ pub async fn settings_restore(ctx: &mut Ctx) -> Check {
             )
         };
         Ok(format!(
-            "{} settings read, {sleep} -> {other} -> {sleep}, all set back{sound_note}",
-            saved.lines().len()
+            "{} settings read, {sleep} -> {other} -> {sleep}, all set back{sound_note}{}",
+            saved.lines().len(),
+            saved.sound_note()
         ))
     }
-    .await;
+    .await
+    .map_err(|mut e| {
+        e.msg.push_str(&saved.sound_note());
+        e
+    });
     add_failure(add_cap(check, &volume), rise_result(rise))
 }
 
@@ -5848,10 +6095,10 @@ pub async fn simple_commands(ctx: &mut Ctx) -> Check {
     restore::ensure_nothing_left()?;
     let commands = CommandTable::read(ctx).await?;
     let queries = restore::Queries::for_commands(
-        oracle.avr().info(),
+        &oracle.avr().info(),
         commands.candidates().map(|(_, text)| text),
     );
-    let mut saved = restore::read(oracle.avr(), &queries.whole()).await?;
+    let mut saved = restore::read_for_save(oracle.avr(), &queries.whole()).await?;
     restore::ensure_source(saved.lines())?;
     saved.keep_sendable();
     let start_source = restore::saved_source(saved.lines()).and_then(Source::from_name);
@@ -5928,7 +6175,8 @@ pub async fn simple_commands(ctx: &mut Ctx) -> Check {
         Err(e) => add_failure(
             result,
             Err(Fail::new(format!(
-                "{e}. The settings stay in {}",
+                "{e}{}. The settings stay in {}",
+                saved.sound_note(),
                 restore::FILE.display()
             ))),
         ),
@@ -6007,6 +6255,7 @@ async fn set_back_result(
         let _ = write!(late_note, ". The set back stopped: {why}");
     }
     late_note.push_str(&answer_note);
+    late_note.push_str(&saved.sound_note());
     match (result, missed.is_empty()) {
         (Ok(note), true) => Ok(format!(
             "{note}, {} settings set back{late_note}",
@@ -7656,6 +7905,23 @@ mod tests {
     use denon_marantz::{Brand, DeviceFeatures, Info};
 
     #[test]
+    fn only_sound_modes_with_a_code_are_picked() {
+        assert!(sound_mode_has_code("Stereo"));
+        assert!(sound_mode_has_code("DOLBY DIGITAL"));
+        assert!(sound_mode_has_code("MCH STEREO"));
+        assert!(sound_mode_has_code("MOVIE"));
+        assert!(!sound_mode_has_code("All Zone Stereo"));
+        assert!(!sound_mode_has_code("Foo"));
+        let list = ["All Zone Stereo", "Foo", "Multi Ch Stereo"].map(String::from);
+        assert_eq!(
+            Some("Multi Ch Stereo".to_owned()),
+            pick_sound_mode(&list, "Stereo")
+        );
+        let none = ["All Zone Stereo", "Foo"].map(String::from);
+        assert_eq!(None, pick_sound_mode(&none, "Stereo"));
+    }
+
+    #[test]
     fn the_remote_position_stops_at_the_length() {
         assert_eq!(not_past_length(210, Some(200)), 200);
         assert_eq!(not_past_length(150, Some(200)), 150);
@@ -8085,6 +8351,36 @@ mod tests {
     /// Info of a Denon receiver, see [`restore::test_info`].
     fn info(version: &str, features: Option<DeviceFeatures>) -> Info {
         restore::test_info(Brand::Denon, version, features)
+    }
+
+    #[test]
+    fn a_probe_must_be_saved_and_complete_unless_it_was_skipped() {
+        let probe = json!({
+            "firmware": { "heos": null, "description": "1.0" },
+            "absent": ["VSVST ?"],
+            "complete": true
+        });
+        let failed = format!("WARN [1] {PROBE_FAILED_LINE}: timeout");
+        let incomplete = json!({ "firmware": { "heos": "3.1" }, "complete": false });
+        // Before: none for a new setup, a stored one on the configure page.
+        for before in [Value::Null, incomplete.clone()] {
+            let Ok(note) = probe_note(&probe, &before, false, "") else {
+                panic!("no note")
+            };
+            assert!(note.contains(r#"["VSVST ?"]"#), "{note}");
+            assert!(probe_note(&before, &before, true, "").is_ok());
+            assert!(probe_note(&Value::Null, &before, false, "").is_err());
+            assert!(probe_note(&probe, &before, false, &failed).is_err());
+            assert!(probe_note(&incomplete, &before, false, "").is_err());
+            // A missing firmware id is only a note.
+            let no_firmware = json!({ "firmware": {}, "complete": true });
+            let Ok(note) = probe_note(&no_firmware, &before, false, "") else {
+                panic!("no note")
+            };
+            assert!(note.contains("no firmware id"), "{note}");
+            // A skip keeps the probe from before.
+            assert!(probe_note(&probe, &before, true, "").is_err());
+        }
     }
 
     #[test]

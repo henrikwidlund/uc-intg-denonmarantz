@@ -6,21 +6,24 @@
 //! sends events or closes the connection.
 
 use super::actor::{
-    CommandLockFree, CurrentAvr, HoldCommandLock, RELOAD_DELAY, Refreshing, Resend,
-    read_differently, send_again, send_command,
+    CommandLockFree, CurrentAvr, GetProbeStatus, HoldCommandLock, LoseProbe, ProbeStatus,
+    RELOAD_DELAY, Refreshing, RelinkSyncedNow, Resend, SkipLinkEvents, read_differently,
+    send_again, send_command,
 };
 use super::commands;
 use super::discovery::{
-    self, Known, TEST_BUILDER, TEST_DISCOVERY, TEST_SIGNAL_CHECKS, TestBuilder,
+    self, GatedAvr, Known, TEST_BUILDER, TEST_DISCOVERY, TEST_SIGNAL_CHECKS, TestBuilder,
 };
 use super::heos::TEST_HEOS;
-use super::{Command, Connect, DenonActor, DeviceEvent, DeviceStatus, Disconnect, UpdateConfig};
+use super::{
+    Command, Connect, DenonActor, DeviceEvent, DeviceStatus, Disconnect, StoreProbe, UpdateConfig,
+};
 use crate::config_store::{self, CommApiVersion, DEFAULT_SIGNAL_SECS, DeviceConfig};
 use crate::entities::sensor::EMPTY;
 use crate::entities::{EntityKind, SelectKind, SensorKind, SwitchKind};
 use crate::errors::ServiceError;
 use crate::test_support::{
-    Fake, FakeHeos, FakeTelnet, FakeWeb, HeosItem, quick_http, test_builder,
+    Fake, FakeHeos, FakeTelnet, FakeWeb, HEOS_VERSION, HeosItem, Hold, quick_http, test_builder,
 };
 use actix::{Actor, Addr, Context, Handler};
 use denon_marantz::proto::telnet::answer_prefix;
@@ -86,9 +89,18 @@ fn cfg() -> DeviceConfig {
         tuner: None,
         tuner_preset_names: Vec::new(),
         network_favorite_names: Vec::new(),
-        info: None,
         missing: denon_marantz::MissingSources::default(),
+        values: config_store::ReceiverValues::default(),
     }
+    // A complete probe with the HEOS version of the fake: no probe is due.
+    .with_probe(Some(config_store::ProbeResult {
+        firmware: denon_marantz::FirmwareIds {
+            heos: Some(HEOS_VERSION.into()),
+            description: None,
+        },
+        complete: true,
+        ..Default::default()
+    }))
 }
 
 /// An actor that is connected to a fake receiver. `answers` gives the lines of the telnet port for
@@ -127,7 +139,32 @@ async fn rig_on_timeout(
     retry: Duration,
     timeout: Duration,
 ) -> Rig {
+    rig_of(http, cfg, answers, timeout, |actor| {
+        actor.with_retry_delay(retry)
+    })
+    .await
+}
+
+/// As [`rig_on_timeout`], with the actor that `actor` makes of the new one.
+async fn rig_of(
+    http: Fake,
+    cfg: impl FnOnce(u16) -> DeviceConfig,
+    answers: impl Fn(&str) -> Vec<String> + Send + Sync + 'static,
+    timeout: Duration,
+    actor: impl FnOnce(DenonActor) -> DenonActor,
+) -> Rig {
     let telnet = FakeTelnet::start(answers).await;
+    rig_with_telnet(http, telnet, cfg, timeout, actor).await
+}
+
+/// As [`rig_of`], with this fake telnet port. A test can set it up before the connect.
+async fn rig_with_telnet(
+    http: Fake,
+    telnet: FakeTelnet,
+    cfg: impl FnOnce(u16) -> DeviceConfig,
+    timeout: Duration,
+    actor: impl FnOnce(DenonActor) -> DenonActor,
+) -> Rig {
     let (http_port, telnet_port) = (http.port(), telnet.port);
     let setup: TestBuilder = Rc::new(move |_, builder| {
         test_builder(http_port, telnet_port, builder).http_config(denon_marantz::HttpConfig {
@@ -138,12 +175,11 @@ async fn rig_on_timeout(
     TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
     let events = Arc::new(Mutex::new(Vec::new()));
     let collector = Collector(events.clone()).start();
-    let actor = DenonActor::new(
+    let actor = actor(DenonActor::new(
         "SERIAL0000001".into(),
         cfg(http_port),
         collector.recipient(),
-    )
-    .with_retry_delay(retry)
+    ))
     .start();
     actor.send(Connect).await.expect("connect");
     Rig {
@@ -1069,7 +1105,7 @@ async fn a_receiver_with_a_new_address_is_found_by_its_serial_number() {
         .into_iter()
         .find(|c| c.address == NEW)
         .expect("saved");
-    assert!(first.info.is_some_and(|i| i.host == NEW));
+    assert!(first.info().is_some_and(|i| i.host == NEW));
     // The old address was a host name: it is kept.
     assert_eq!(Some(OLD), first.host.as_deref());
 }
@@ -1690,6 +1726,7 @@ async fn a_changed_receiver_type_is_looked_up_again() {
         receiver_type: Some(receiver_type),
         brand: Brand::Denon,
         signal_secs: 0,
+        absent: denon_marantz::QuerySet::EMPTY,
     };
 
     let avr = discovery::identify("127.0.0.1", Some(known(ReceiverType::AvrX)))
@@ -1721,6 +1758,7 @@ async fn an_error_answer_does_not_make_a_newer_receiver_the_oldest_type() {
         receiver_type: Some(receiver_type),
         brand: Brand::Denon,
         signal_secs: 0,
+        absent: denon_marantz::QuerySet::EMPTY,
     };
 
     let error = discovery::identify("127.0.0.1", Some(known(ReceiverType::AvrX)))
@@ -2281,7 +2319,7 @@ fn stored_info(events: &Mutex<Vec<DeviceEvent>>) -> Option<Info> {
         .iter()
         .rev()
         .find_map(|event| match event {
-            DeviceEvent::Config { cfg, .. } => cfg.info.clone(),
+            DeviceEvent::Config { cfg, .. } => cfg.info().cloned(),
             _ => None,
         })
 }
@@ -2301,12 +2339,11 @@ async fn the_sound_mode_category_sensor_needs_the_receiver_to_list_it() {
     use crate::entities::sensor;
     use denon_marantz::{DeviceFeature, DeviceFeatures};
     let info = fake_info().await;
-    let with = |features| DeviceConfig {
-        info: Some(Info {
+    let with = |features| {
+        cfg().with_info(Info {
             features,
             ..info.clone()
-        }),
-        ..cfg()
+        })
     };
     let kind = SensorKind::SoundModeCategory;
     let listed = DeviceFeatures::default().with(DeviceFeature::SoundModeGenre);
@@ -2340,7 +2377,7 @@ async fn a_connect_stores_the_receiver_values_and_the_next_one_uses_them() {
         .iter()
         .rev()
         .find_map(|event| match event {
-            DeviceEvent::Config { cfg, .. } if cfg.info.is_some() => Some(cfg.clone()),
+            DeviceEvent::Config { cfg, .. } if cfg.info().is_some() => Some(cfg.clone()),
             _ => None,
         });
     let stored = stored.expect("config");
@@ -2367,10 +2404,7 @@ async fn changed_receiver_values_are_stored_without_a_new_connect() {
     let mut info = fake_info().await;
     let name = info.friendly_name.clone();
     info.friendly_name = "Old name".into();
-    let cfg = |port| DeviceConfig {
-        info: Some(Info { port, ..info }),
-        ..cfg()
-    };
+    let cfg = |port| cfg().with_info(Info { port, ..info });
     let rig = rig_with(cfg, answers_all, QUICK).await;
     until("the new values", 5, || {
         stored_info(&rig.events).is_some_and(|i| i.friendly_name == name)
@@ -2385,10 +2419,7 @@ async fn changed_receiver_values_are_stored_before_the_start_ends() {
     let mut info = fake_info().await;
     let name = info.friendly_name.clone();
     info.friendly_name = "Old name".into();
-    let cfg = |port| DeviceConfig {
-        info: Some(Info { port, ..info }),
-        ..cfg()
-    };
+    let cfg = |port| cfg().with_info(Info { port, ..info });
     let rig = rig_with(cfg, answers_all, QUICK).await;
     until("the new values", 5, || {
         stored_info(&rig.events).is_some_and(|i| i.friendly_name == name)
@@ -2404,16 +2435,16 @@ async fn changed_receiver_values_of_a_connect_before_a_new_configuration_are_not
     info.friendly_name = "Old name".into();
     let http = Fake::start(true).await;
     let stored = DeviceConfig {
-        info: Some(Info {
-            port: http.port(),
-            ..info
-        }),
         missing: denon_marantz::MissingSources {
             video_page: true,
             ..denon_marantz::MissingSources::default()
         },
         ..cfg()
-    };
+    }
+    .with_info(Info {
+        port: http.port(),
+        ..info
+    });
     let first = stored.clone();
     let rig = rig_on(http, move |_| first, answers_all, QUICK).await;
     // A new name does not connect again. The connect that runs has the old version.
@@ -2432,10 +2463,9 @@ async fn changed_receiver_values_of_a_connect_before_a_new_configuration_are_not
     assert_eq!(1, status_count(&rig.events, DeviceStatus::Connected));
     let saved = configs(&rig.events);
     assert!(
-        saved.iter().all(|c| c.missing.video_page
-            && c.info
-                .as_ref()
-                .is_some_and(|i| i.friendly_name == "Old name")),
+        saved.iter().all(
+            |c| c.missing.video_page && c.info().is_some_and(|i| i.friendly_name == "Old name")
+        ),
         "{saved:?}"
     );
 }
@@ -2445,10 +2475,12 @@ async fn another_receiver_at_the_stored_address_is_looked_up() {
     const OTHER_MAC: &str = "AABBCCDDEEFF";
     let mut info = fake_info().await;
     info.mac_address = Some(OTHER_MAC.into());
-    let cfg = |port| DeviceConfig {
-        mac: Some(OTHER_MAC.into()),
-        info: Some(Info { port, ..info }),
-        ..cfg()
+    let cfg = |port| {
+        DeviceConfig {
+            mac: Some(OTHER_MAC.into()),
+            ..cfg()
+        }
+        .with_info(Info { port, ..info })
     };
     TEST_DISCOVERY.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
     let rig = rig_with(cfg, answers_all, QUICK).await;
@@ -2468,10 +2500,7 @@ async fn a_failed_connect_with_the_stored_values_looks_the_receiver_up_at_once()
     let mut info = fake_info().await;
     // A port where nothing answers.
     info.port = 9;
-    let cfg = |_| DeviceConfig {
-        info: Some(info),
-        ..cfg()
-    };
+    let cfg = |_| cfg().with_info(info);
     let rig = rig_with(cfg, answers_all, Duration::from_secs(60)).await;
     until("the connection", 10, || {
         status_count(&rig.events, DeviceStatus::Connected) == 1
@@ -2635,7 +2664,7 @@ fn open(socket: tokio::net::TcpSocket, target: u16) {
 async fn avr_on(fake: &Fake, port: u16, retry: Duration) -> denon_marantz::Avr {
     let info = Info {
         port,
-        ..fake.avr().await.info().clone()
+        ..(*fake.avr().await.info()).clone()
     };
     denon_marantz::Avr::builder("127.0.0.1")
         .http_config(denon_marantz::HttpConfig {
@@ -2654,13 +2683,13 @@ async fn a_command_before_the_start_ends_is_sent_once_the_network_is_up() {
     let (socket, port) = closed_port();
     let (cfg, expected) = (cfg(), commands::Expected::default());
     let msg = media_command("volume_down");
-    let at_once = avr_on(&fake, port, Duration::ZERO).await;
+    let at_once = GatedAvr::from(avr_on(&fake, port, Duration::ZERO).await);
     let failed = send_command(&at_once, None, &cfg, &expected, &msg, None, "AVR").await;
     assert!(
         matches!(failed, Err(ServiceError::ServiceUnavailable(_))),
         "{failed:?}"
     );
-    let avr = avr_on(&fake, port, Duration::from_secs(3)).await;
+    let avr = GatedAvr::from(avr_on(&fake, port, Duration::from_secs(3)).await);
     let (_attempts, attempt) = tokio::sync::watch::channel(1_u64);
     let send = send_command(&avr, None, &cfg, &expected, &msg, Some(attempt), "AVR");
     let opened = async {
@@ -2680,7 +2709,7 @@ async fn a_command_before_the_start_ends_is_sent_once_the_network_is_up() {
 async fn a_command_is_not_sent_after_a_new_wakeup() {
     let fake = Fake::start(true).await;
     let (socket, port) = closed_port();
-    let avr = avr_on(&fake, port, Duration::from_secs(3)).await;
+    let avr = GatedAvr::from(avr_on(&fake, port, Duration::from_secs(3)).await);
     let (cfg, expected) = (cfg(), commands::Expected::default());
     let msg = media_command("volume_down");
     let (attempts, attempt) = tokio::sync::watch::channel(1_u64);
@@ -3135,14 +3164,14 @@ async fn a_failed_mute_toggle_does_not_change_the_next_one() {
     let (_socket, port) = closed_port();
     let (cfg, expected) = (cfg(), commands::Expected::default());
     let msg = media_command("mute_toggle");
-    let unreachable = avr_on(&fake, port, Duration::ZERO).await;
+    let unreachable = GatedAvr::from(avr_on(&fake, port, Duration::ZERO).await);
     let failed = send_command(&unreachable, None, &cfg, &expected, &msg, None, "AVR").await;
     assert!(
         matches!(failed, Err(ServiceError::ServiceUnavailable(_))),
         "{failed:?}"
     );
     // The receiver has not shown its mute: the toggle mutes.
-    let avr = avr_on(&fake, fake.port(), Duration::ZERO).await;
+    let avr = GatedAvr::from(avr_on(&fake, fake.port(), Duration::ZERO).await);
     send_command(&avr, None, &cfg, &expected, &msg, None, "AVR")
         .await
         .expect("mute toggle");
@@ -3154,7 +3183,7 @@ async fn a_failed_mute_does_not_change_the_next_toggle() {
     let fake = Fake::start(true).await;
     let (_socket, port) = closed_port();
     let (cfg, expected) = (cfg(), commands::Expected::default());
-    let unreachable = avr_on(&fake, port, Duration::ZERO).await;
+    let unreachable = GatedAvr::from(avr_on(&fake, port, Duration::ZERO).await);
     let mute = media_command("mute");
     let failed = send_command(&unreachable, None, &cfg, &expected, &mute, None, "AVR").await;
     assert!(
@@ -3162,7 +3191,7 @@ async fn a_failed_mute_does_not_change_the_next_toggle() {
         "{failed:?}"
     );
     // The receiver has not shown its mute: the toggle mutes.
-    let avr = avr_on(&fake, fake.port(), Duration::ZERO).await;
+    let avr = GatedAvr::from(avr_on(&fake, fake.port(), Duration::ZERO).await);
     let toggle = media_command("mute_toggle");
     send_command(&avr, None, &cfg, &expected, &toggle, None, "AVR")
         .await
@@ -3175,10 +3204,12 @@ async fn another_receiver_is_looked_up_on_each_try_until_it_is_found() {
     const OTHER_MAC: &str = "AABBCCDDEEFF";
     let mut info = fake_info().await;
     info.mac_address = Some(OTHER_MAC.into());
-    let cfg = |port| DeviceConfig {
-        mac: Some(OTHER_MAC.into()),
-        info: Some(Info { port, ..info }),
-        ..cfg()
+    let cfg = |port| {
+        DeviceConfig {
+            mac: Some(OTHER_MAC.into()),
+            ..cfg()
+        }
+        .with_info(Info { port, ..info })
     };
     TEST_DISCOVERY.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
     let rig = rig_with(cfg, answers_all, QUICK).await;
@@ -3191,19 +3222,18 @@ async fn another_receiver_is_looked_up_on_each_try_until_it_is_found() {
 async fn changed_values_update_the_receiver_kind_without_a_new_connect() {
     let info = fake_info().await;
     let count = info.quick_select_count;
-    let cfg = |port| DeviceConfig {
-        info: Some(Info {
+    let cfg = |port| {
+        cfg().with_info(Info {
             port,
             quick_select_count: Some(99),
             ..info
-        }),
-        ..cfg()
+        })
     };
     let rig = rig_with(cfg, answers_all, QUICK).await;
     let updated = || {
         rig.events.lock().expect("lock").iter().any(|event| {
             matches!(event, DeviceEvent::Config { cfg, .. }
-                if cfg.info.as_ref().is_some_and(|i| i.quick_select_count == count))
+                if cfg.info().is_some_and(|i| i.quick_select_count == count))
         })
     };
     until("the new receiver kind", 5, updated).await;
@@ -3516,10 +3546,12 @@ async fn a_connect_with_stored_values_gives_the_signal_time_to_the_library() {
     let info = fake_info().await;
     for (secs, check) in [(7, Some(Duration::from_secs(7))), (0, None)] {
         let info = info.clone();
-        let (checks, reads) = signal_checks_of(|port| DeviceConfig {
-            signal_poll_secs: Some(secs),
-            info: Some(Info { port, ..info }),
-            ..cfg()
+        let (checks, reads) = signal_checks_of(|port| {
+            DeviceConfig {
+                signal_poll_secs: Some(secs),
+                ..cfg()
+            }
+            .with_info(Info { port, ..info })
         })
         .await;
         assert_eq!(0, reads, "looked up");
@@ -3686,12 +3718,12 @@ async fn new_receiver_values_clear_the_missing_sources() {
     };
     let (_actor, events, _http) = http_actor_with_web(cfg, &web).await;
     until("the receiver values", 10, || {
-        configs(&events).iter().any(|c| c.info.is_some())
+        configs(&events).iter().any(|c| c.info().is_some())
     })
     .await;
     let first = configs(&events)
         .into_iter()
-        .find(|c| c.info.is_some())
+        .find(|c| c.info().is_some())
         .expect("saved");
     assert!(!first.missing.tone_control, "{:?}", first.missing);
 }
@@ -3716,4 +3748,1335 @@ async fn a_new_setup_asks_the_missing_pages_again() {
         web.requests(VIDEO_PAGE) > asked
     })
     .await;
+}
+
+/// A receiver that answers every query, with the main zone on, but not the queries of the
+/// vertical stretch and the digital codec: it does not have them.
+fn without_stretch_and_codec(line: &str) -> Vec<String> {
+    match line {
+        "ZM?" => vec!["ZMON".into()],
+        "VSVST ?" | "DC?" => Vec::new(),
+        _ => answers_all(line),
+    }
+}
+
+/// Use the fake telnet port with `answers` for all connections on this thread.
+async fn probe_telnet(answers: impl Fn(&str) -> Vec<String> + Send + Sync + 'static) -> FakeTelnet {
+    let telnet = FakeTelnet::start(answers).await;
+    let port = telnet.port;
+    let setup: TestBuilder = Rc::new(move |_, builder| test_builder(1, port, builder));
+    TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
+    telnet
+}
+
+/// Receiver values without the device information: the library offers what the spec has.
+fn probe_info() -> Info {
+    config_store::read_with_version(cfg(), "0301")
+        .info()
+        .cloned()
+        .expect("info")
+}
+
+#[actix::test]
+async fn the_probe_finds_the_values_that_the_receiver_does_not_have() {
+    use denon_marantz::Query;
+    let telnet = probe_telnet(without_stretch_and_codec).await;
+    let stored = denon_marantz::QuerySet::EMPTY.with(Query::Mute);
+    let probe = discovery::probe("127.0.0.1", probe_info(), stored, "AVR")
+        .await
+        .expect("probe");
+    assert!(probe.complete);
+    assert!(probe.absent.contains(Query::VerticalStretch));
+    assert!(probe.absent.contains(Query::DigitalCodec));
+    // An answered value leaves the stored set.
+    assert!(!probe.absent.contains(Query::Mute));
+    // Only queries that read are sent.
+    assert!(telnet.received().iter().all(|line| line.ends_with('?')));
+}
+
+#[actix::test]
+async fn the_probe_does_not_run_while_the_main_zone_is_off() {
+    let _telnet = probe_telnet(|line| match line {
+        "ZM?" => vec!["ZMOFF".into()],
+        "PW?" => vec!["PWSTANDBY".into()],
+        _ => answers_all(line),
+    })
+    .await;
+    let error = discovery::probe(
+        "127.0.0.1",
+        probe_info(),
+        denon_marantz::QuerySet::EMPTY,
+        "AVR",
+    )
+    .await
+    .expect_err("main zone off");
+    assert!(
+        matches!(error, denon_marantz::Error::MainZoneOff),
+        "{error}"
+    );
+}
+
+/// A telnet connection to the fake receiver at the port of [`probe_telnet`], with a gate of its
+/// own.
+async fn probe_connection() -> GatedAvr {
+    let avr = discovery::connect_known(
+        "127.0.0.1",
+        probe_info(),
+        denon_marantz::MissingSources::default(),
+        0,
+        denon_marantz::QuerySet::EMPTY,
+    )
+    .await
+    .expect("connect");
+    avr.telnet_connect().await.expect("telnet");
+    GatedAvr::from(avr)
+}
+
+#[actix::test]
+async fn the_reads_of_a_connection_leave_out_what_its_probe_found_missing() {
+    use denon_marantz::{Ask, Query};
+    let telnet = probe_telnet(without_stretch_and_codec).await;
+    let avr = probe_connection().await;
+    let stored = denon_marantz::QuerySet::EMPTY;
+    let probe = avr.probe(stored, "AVR", discovery::PROBE_LIMIT).await;
+    assert!(
+        probe
+            .expect("probe")
+            .absent
+            .contains(Query::VerticalStretch)
+    );
+    // The connection has the absent values of the probe.
+    assert!(avr.avr().info().absent.contains(Query::VerticalStretch));
+    let (stretch, power) = (telnet.count("VSVST ?"), telnet.count("ZM?"));
+    // The library does not filter these asks: the reads leave them out.
+    let asks = [
+        Ask::Query(Query::VerticalStretch),
+        Ask::Raw("VSVST ?"),
+        Ask::Raw("ZM?"),
+    ];
+    avr.ask(asks.to_vec()).await.expect("ask");
+    until("the power query", 5, || telnet.count("ZM?") > power).await;
+    assert_eq!(stretch, telnet.count("VSVST ?"), "{:?}", telnet.received());
+}
+
+#[actix::test]
+async fn a_refresh_waits_for_the_end_of_a_probe_on_the_same_connection() {
+    use denon_marantz::Query;
+    use std::cell::Cell;
+    let telnet = probe_telnet(without_stretch_and_codec).await;
+    // One connection, as on a receiver that allows only one.
+    let avr = probe_connection().await;
+    let done = Cell::new(false);
+    let probe = async {
+        let stored = denon_marantz::QuerySet::EMPTY;
+        let result = avr.probe(stored, "AVR", discovery::PROBE_LIMIT).await;
+        done.set(true);
+        result
+    };
+    let refresh = async {
+        // `join` starts the probe first: the refreshes come while it runs.
+        for _ in 0..3 {
+            let _ = avr.telnet_refresh().await;
+            assert!(done.get(), "a refresh ended during the probe");
+        }
+    };
+    let (probe, ()) = tokio::join!(probe, refresh);
+    let probe = probe.expect("probe");
+    assert!(probe.complete);
+    assert!(probe.absent.contains(Query::VerticalStretch));
+    assert_eq!(1, telnet.connections());
+}
+
+#[actix::test]
+async fn the_tries_of_a_probe_share_one_time_limit() {
+    // The receiver does not answer the power query of the probe: the try ends at its time limit.
+    // The first try gets all the time, so no time is left for more tries. Only the probe asks
+    // `VSVST ?`, once per try.
+    let telnet = probe_telnet(without_stretch_and_codec).await;
+    let _held = telnet.hold_after("VSVST ?", "ZM?");
+    let limit = Duration::from_secs(1);
+    let start = Instant::now();
+    let probe = discovery::probe_within(
+        "127.0.0.1",
+        probe_info(),
+        denon_marantz::QuerySet::EMPTY,
+        "AVR",
+        limit,
+    )
+    .await
+    .expect("probe");
+    assert!(!probe.complete);
+    assert!(start.elapsed() >= limit, "{:?}", start.elapsed());
+    assert_eq!(1, telnet.count("VSVST ?"), "{:?}", telnet.received());
+}
+
+/// The state of the probe of the actor.
+async fn probe_status(rig: &Rig) -> ProbeStatus {
+    rig.actor.send(GetProbeStatus).await.expect("send")
+}
+
+/// Wait until the answers of the start (or of the reads after a telnet reconnect) are in and no
+/// probe runs.
+async fn until_probe_idle(rig: &Rig) -> ProbeStatus {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = probe_status(rig).await;
+        if status.synced && !status.running {
+            return status;
+        }
+        assert!(Instant::now() < end, "the probe does not end: {status:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Check while reads of the start (or of a telnet reconnect) wait at `hold`: the answers are not
+/// in, and no probe runs. `started` probes were started. Then release the reads.
+async fn release_without_probe(rig: &Rig, hold: &Hold, started: u64) {
+    hold.until_waiting().await;
+    let status = probe_status(rig).await;
+    assert!(
+        !status.synced && !status.running && status.started == started,
+        "{status:?}"
+    );
+    hold.release();
+}
+
+/// Wait until a probe runs.
+async fn until_probe_runs(rig: &Rig) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !probe_status(rig).await.running {
+        assert!(Instant::now() < end, "no probe runs");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Answers of [`without_stretch_and_codec`] that hold back the answer to the power query of the
+/// first probe: that probe waits until its time limit, or until the test sends `ZMON`. `held`
+/// counts the held answers.
+fn holding_the_first_probe(held: Arc<AtomicUsize>) -> impl Fn(&str) -> Vec<String> {
+    use std::sync::atomic::AtomicBool;
+    let probing = AtomicBool::new(false);
+    move |line| {
+        // Only the probe asks this; its power query comes after it.
+        if line == "VSVST ?" {
+            probing.store(true, Ordering::SeqCst);
+        }
+        if line == "ZM?"
+            && probing.load(Ordering::SeqCst)
+            && held.fetch_add(1, Ordering::SeqCst) == 0
+        {
+            return Vec::new();
+        }
+        without_stretch_and_codec(line)
+    }
+}
+
+/// A configuration with the values of the fake receiver at `port` and no probe.
+fn unprobed_cfg(info: &Info, port: u16) -> DeviceConfig {
+    cfg()
+        .with_info(Info {
+            port,
+            ..info.clone()
+        })
+        .with_probe(None)
+}
+
+/// A rig for [`unprobed_cfg`] whose first probe waits, see [`holding_the_first_probe`]. The
+/// probes have the time limit `limit`.
+async fn held_probe_rig(limit: Duration) -> (Rig, Arc<AtomicUsize>) {
+    let info = fake_info().await;
+    let held = Arc::new(AtomicUsize::new(0));
+    let rig = rig_of(
+        Fake::start(true).await,
+        |port| unprobed_cfg(&info, port),
+        holding_the_first_probe(held.clone()),
+        quick_http().request_timeout,
+        |actor| actor.with_retry_delay(QUICK).with_probe_limit(limit),
+    )
+    .await;
+    until_probe_runs(&rig).await;
+    (rig, held)
+}
+
+#[actix::test]
+async fn a_probe_that_loses_telnet_is_made_again_after_the_reads_of_the_reconnect() {
+    use denon_marantz::Query;
+    let (rig, held) = held_probe_rig(discovery::PROBE_LIMIT).await;
+    until("the held answer", 5, || held.load(Ordering::SeqCst) > 0).await;
+    // The reads of the reconnect wait.
+    rig.http.reads().hold();
+    rig.telnet.close();
+    until("a new telnet connection", 5, || {
+        rig.telnet.connections() >= 2
+    })
+    .await;
+    // The new probe waits for the reads of the reconnect.
+    assert!(probe_status(&rig).await.due);
+    release_without_probe(&rig, rig.http.reads(), 1).await;
+    until("the probe", 10, || {
+        stored_probe(&rig.events)
+            .is_some_and(|p| p.complete && p.absent.contains(Query::VerticalStretch))
+    })
+    .await;
+    assert_eq!(2, rig.telnet.connections());
+}
+
+#[actix::test]
+async fn a_probe_that_loses_telnet_before_the_reads_of_the_reconnect_waits_for_them() {
+    let (rig, held) = held_probe_rig(discovery::PROBE_LIMIT).await;
+    until("the held answer", 5, || held.load(Ordering::SeqCst) > 0).await;
+    // Telnet still counts as up: no new probe before the reads of the reconnect.
+    let hold = rig.http.reads();
+    hold.hold();
+    rig.actor.send(LoseProbe).await.expect("send");
+    let status = probe_status(&rig).await;
+    assert!(!status.running && !status.synced, "{status:?}");
+    assert_eq!(1, status.started);
+    rig.actor.send(RelinkSyncedNow).await.expect("send");
+    let status = probe_status(&rig).await;
+    assert!(status.running, "{status:?}");
+    assert_eq!(2, status.started);
+    hold.release();
+}
+
+#[actix::test]
+async fn a_probe_that_loses_telnet_before_the_link_event_waits_for_the_reconnect() {
+    let (rig, held) = held_probe_rig(discovery::PROBE_LIMIT).await;
+    until("the held answer", 5, || held.load(Ordering::SeqCst) > 0).await;
+    // Telnet goes down and stays down. The actor does not see the link event yet.
+    rig.actor.send(SkipLinkEvents).await.expect("send");
+    rig.telnet.refuse(true);
+    rig.telnet.close();
+    let end = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        let status = probe_status(&rig).await;
+        if !status.running {
+            break status;
+        }
+        assert!(Instant::now() < end, "the probe does not end");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(!status.refreshing && !status.synced, "{status:?}");
+    assert_eq!(1, status.started);
+}
+
+#[actix::test]
+async fn a_probe_that_loses_telnet_without_a_link_event_starts_the_reads_of_the_reconnect() {
+    let (rig, held) = held_probe_rig(discovery::PROBE_LIMIT).await;
+    until("the held answer", 5, || held.load(Ordering::SeqCst) > 0).await;
+    rig.http.reads().hold();
+    // Telnet still counts as up, and no link event comes.
+    rig.actor.send(LoseProbe).await.expect("send");
+    release_without_probe(&rig, rig.http.reads(), 1).await;
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = probe_status(&rig).await;
+        if status.started == 2 {
+            assert_eq!(1, status.relinks);
+            break;
+        }
+        assert!(Instant::now() < end, "no new probe: {status:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[actix::test]
+async fn a_probe_that_loses_telnet_after_the_reads_of_the_reconnect_starts_again_at_once() {
+    let (rig, held) = held_probe_rig(discovery::PROBE_LIMIT).await;
+    until("the held answer", 5, || held.load(Ordering::SeqCst) > 0).await;
+    // The reads of the reconnect are in before the probe ends.
+    rig.actor.send(RelinkSyncedNow).await.expect("send");
+    assert_eq!(1, probe_status(&rig).await.started);
+    rig.actor.send(LoseProbe).await.expect("send");
+    let status = probe_status(&rig).await;
+    assert!(status.running && status.synced, "{status:?}");
+    assert_eq!(2, status.started);
+}
+
+#[actix::test]
+async fn a_setup_probe_that_loses_telnet_lets_the_next_probe_wait_for_the_reads_of_the_reconnect() {
+    use denon_marantz::Query;
+    let (rig, held) = held_probe_rig(discovery::PROBE_LIMIT).await;
+    until("the held answer", 5, || held.load(Ordering::SeqCst) > 0).await;
+    // The setup probe ends the probe of the actor; its power query is not answered either.
+    let power = rig.telnet.hold_after("VSVST ?", "ZM?");
+    let probe = setup_probe(&rig);
+    let lose = async {
+        // Only the probes ask this: the setup probe waits for its power query.
+        until("the setup probe", 5, || rig.telnet.count("VSVST ?") >= 2).await;
+        // The reads of the reconnect wait.
+        rig.http.reads().hold();
+        rig.telnet.close();
+    };
+    let (probe, ()) = tokio::join!(probe, lose);
+    let probe = probed(probe);
+    assert!(
+        matches!(probe, Err(denon_marantz::Error::NotConnected)),
+        "{probe:?}"
+    );
+    // The next probe gets its answers.
+    power.release();
+    // No probe before the reads of the reconnect, also while telnet still counts as up.
+    release_without_probe(&rig, rig.http.reads(), 2).await;
+    until("the probe", 10, || {
+        stored_probe(&rig.events)
+            .is_some_and(|p| p.complete && p.absent.contains(Query::VerticalStretch))
+    })
+    .await;
+}
+
+#[actix::test]
+async fn a_probe_that_is_not_complete_is_not_made_again_in_the_same_connection() {
+    let (rig, _held) = held_probe_rig(Duration::from_millis(500)).await;
+    until("the probe", 5, || stored_probe(&rig.events).is_some()).await;
+    assert!(!stored_probe(&rig.events).expect("probe").complete);
+    // A telnet reconnect is the same connection of the actor.
+    rig.telnet.close();
+    until("a new telnet connection", 5, || {
+        rig.telnet.connections() >= 2
+    })
+    .await;
+    let status = until_probe_idle(&rig).await;
+    assert!(status.due && status.finished, "{status:?}");
+    assert_eq!(1, status.started);
+}
+
+#[actix::test]
+async fn a_setup_probe_ends_a_probe_of_the_actor() {
+    use denon_marantz::Query;
+    let (rig, held) = held_probe_rig(discovery::PROBE_LIMIT).await;
+    until("the held answer", 5, || held.load(Ordering::SeqCst) > 0).await;
+    let probe = probed(setup_probe(&rig).await).expect("probe");
+    assert!(probe.complete && probe.absent.contains(Query::VerticalStretch));
+    // The actor stores the result and does not probe again in this connection.
+    let status = until_probe_idle(&rig).await;
+    assert!(status.finished && !status.due, "{status:?}");
+    assert_eq!(2, status.started);
+    assert_eq!(
+        Some(probe.absent),
+        stored_probe(&rig.events).map(|p| p.absent)
+    );
+}
+
+#[actix::test]
+async fn the_probe_of_a_setup_that_is_gone_is_stored() {
+    use denon_marantz::Query;
+    let info = fake_info().await;
+    // The power query of the probes waits.
+    let telnet = FakeTelnet::start(without_stretch_and_codec).await;
+    let hold = telnet.hold_after("VSVST ?", "ZM?");
+    let rig = rig_with_telnet(
+        Fake::start(true).await,
+        telnet,
+        |port| unprobed_cfg(&info, port),
+        quick_http().request_timeout,
+        |actor| actor.with_retry_delay(QUICK),
+    )
+    .await;
+    until_probe_runs(&rig).await;
+    // The setup ends while its probe runs.
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    rig.actor.do_send(super::ProbeNow(reply));
+    let end = Instant::now() + Duration::from_secs(5);
+    while probe_status(&rig).await.started < 2 {
+        assert!(Instant::now() < end, "the setup probe does not start");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(answer);
+    hold.release();
+    until("the probe", 10, || {
+        stored_probe(&rig.events)
+            .is_some_and(|p| p.complete && p.absent.contains(Query::VerticalStretch))
+    })
+    .await;
+    // The actor stored the result of the setup probe: no probe of its own after it.
+    let status = until_probe_idle(&rig).await;
+    assert!(status.finished && !status.due, "{status:?}");
+    assert_eq!(2, status.started);
+}
+
+#[actix::test]
+async fn a_configuration_without_the_probe_of_the_actor_keeps_it() {
+    let info = fake_info().await;
+    let rig = rig_with(
+        |port| unprobed_cfg(&info, port),
+        without_stretch_and_codec,
+        QUICK,
+    )
+    .await;
+    until("the probe", 10, || stored_probe(&rig.events).is_some()).await;
+    until_probe_idle(&rig).await;
+    // An option change of a controller that did not get the probe yet. The other values are the
+    // ones of the actor: no reconnect.
+    let current = configs(&rig.events).pop().expect("configuration");
+    let changed = DeviceConfig {
+        show_all_inputs: !current.show_all_inputs,
+        ..current.with_probe(None)
+    };
+    rig.actor.send(UpdateConfig(changed)).await.expect("send");
+    // Without the probe, one would be due.
+    let status = probe_status(&rig).await;
+    assert!(!status.due && !status.running, "{status:?}");
+}
+
+#[actix::test]
+async fn an_option_change_keeps_the_result_of_a_running_probe() {
+    use denon_marantz::Query;
+    let info = fake_info().await;
+    let (rig, held) = held_probe_rig(discovery::PROBE_LIMIT).await;
+    until("the held answer", 5, || held.load(Ordering::SeqCst) > 0).await;
+    // The configuration of the actor with another option: no reconnect.
+    let current = configs(&rig.events)
+        .pop()
+        .unwrap_or_else(|| unprobed_cfg(&info, rig.http.port()));
+    let changed = DeviceConfig {
+        show_all_inputs: !current.show_all_inputs,
+        ..current
+    };
+    rig.actor.send(UpdateConfig(changed)).await.expect("send");
+    // The same probe runs on.
+    let status = probe_status(&rig).await;
+    assert!(status.running && status.started == 1, "{status:?}");
+    // The answer to the power query of the probe.
+    rig.telnet.send("ZMON");
+    until("the probe", 10, || {
+        stored_probe(&rig.events)
+            .is_some_and(|p| p.complete && p.absent.contains(Query::VerticalStretch))
+    })
+    .await;
+}
+
+#[actix::test]
+async fn closing_the_connection_ends_the_probe_and_frees_the_reads() {
+    use denon_marantz::Query;
+    let (rig, held) = held_probe_rig(discovery::PROBE_LIMIT).await;
+    until("the held answer", 5, || held.load(Ordering::SeqCst) > 0).await;
+    rig.actor.send(Disconnect).await.expect("disconnect");
+    assert!(!probe_status(&rig).await.running);
+    let connected = status_count(&rig.events, DeviceStatus::Connected);
+    rig.actor.send(Connect).await.expect("connect");
+    until("the new connection", 5, || {
+        status_count(&rig.events, DeviceStatus::Connected) > connected
+    })
+    .await;
+    // The reads and the new probe do not wait for the ended one.
+    until("the probe", 10, || {
+        stored_probe(&rig.events)
+            .is_some_and(|p| p.complete && p.absent.contains(Query::VerticalStretch))
+    })
+    .await;
+}
+
+#[actix::test]
+async fn a_newer_probe_of_the_configuration_ends_the_wait_for_the_main_zone() {
+    let info = fake_info().await;
+    let rig = rig_on(
+        Fake::start(false).await,
+        |port| unprobed_cfg(&info, port),
+        |line| match line {
+            "ZM?" => vec!["ZMOFF".into()],
+            "PW?" => vec!["PWSTANDBY".into()],
+            _ => without_stretch_and_codec(line),
+        },
+        QUICK,
+    )
+    .await;
+    let status = until_probe_idle(&rig).await;
+    assert!(status.due, "{status:?}");
+    // A complete probe of the firmware of the receiver, in the configuration of the actor.
+    let probe = config_store::ProbeResult {
+        firmware: denon_marantz::FirmwareIds {
+            heos: None,
+            description: info.firmware.clone(),
+        },
+        complete: true,
+        ..Default::default()
+    };
+    let stored = configs(&rig.events)
+        .pop()
+        .unwrap_or_else(|| unprobed_cfg(&info, rig.http.port()))
+        .with_probe(Some(probe));
+    rig.actor.send(UpdateConfig(stored)).await.expect("send");
+    assert!(!probe_status(&rig).await.due);
+    // The new source comes after the power change: its read shows that the actor took both.
+    let codecs = rig.telnet.count("DC?");
+    rig.telnet.send("ZMON");
+    rig.telnet.send("SICD");
+    until("the read after the new source", 5, || {
+        rig.telnet.count("DC?") > codecs
+    })
+    .await;
+    let status = until_probe_idle(&rig).await;
+    assert!(!status.due, "{status:?}");
+    assert_eq!(0, rig.telnet.count("VSVST ?"));
+}
+
+#[actix::test]
+async fn a_setup_probe_waits_for_the_telnet_connection_of_the_actor() {
+    use denon_marantz::Query;
+    let rig = rig(without_stretch_and_codec, QUICK).await;
+    until_probe_idle(&rig).await;
+    let reads = rig.http.app_commands();
+    rig.telnet.refuse(true);
+    rig.telnet.close();
+    // While telnet is down, the state is read over HTTP.
+    until("a read over HTTP", 5, || rig.http.app_commands() > reads).await;
+    let probe = setup_probe(&rig);
+    let open = async {
+        // The actor takes this message after the ask: the ask waits.
+        assert!(probe_status(&rig).await.asked);
+        rig.telnet.refuse(false);
+    };
+    let (probe, ()) = tokio::join!(probe, open);
+    let probe = probed(probe).expect("probe");
+    assert!(probe.absent.contains(Query::VerticalStretch));
+}
+
+#[actix::test]
+async fn a_probe_of_the_own_connection_of_the_setup_ends_a_running_probe_of_the_actor() {
+    let info = fake_info().await;
+    let (rig, held) = held_probe_rig(discovery::PROBE_LIMIT).await;
+    until("the held answer", 5, || held.load(Ordering::SeqCst) > 0).await;
+    let configs_before = configs(&rig.events).len();
+    // A complete probe of the firmware of the receiver.
+    let probe = config_store::ProbeResult {
+        firmware: denon_marantz::FirmwareIds {
+            heos: None,
+            description: info.firmware.clone(),
+        },
+        complete: true,
+        ..Default::default()
+    };
+    rig.actor.send(StoreProbe(probe)).await.expect("send");
+    let status = probe_status(&rig).await;
+    assert!(!status.due && !status.running, "{status:?}");
+    assert_eq!(1, status.started);
+    // The actor numbers the result and sends it to the controller.
+    assert!(configs(&rig.events).len() > configs_before);
+    assert_eq!(Some(1), stored_probe(&rig.events).map(|p| p.number));
+}
+
+/// Send a new `MultEQ` and wait for the read of the dynamic EQ that comes after a pause.
+async fn multeq(rig: &Rig, value: &str) {
+    let before = rig.telnet.count("PSDYNEQ ?");
+    rig.telnet.send(&format!("PSMULTEQ:{value}"));
+    until("the read after the new MultEQ", 5, || {
+        rig.telnet.count("PSDYNEQ ?") > before
+    })
+    .await;
+}
+
+#[actix::test]
+async fn values_that_a_probe_found_missing_are_not_asked_again_in_the_connection() {
+    use denon_marantz::Query;
+    let info = fake_info().await;
+    let rig = rig_with(
+        |port| unprobed_cfg(&info, port),
+        without_stretch_and_codec,
+        QUICK,
+    )
+    .await;
+    until("the probe", 10, || {
+        stored_probe(&rig.events).is_some_and(|p| p.absent.contains(Query::DigitalCodec))
+    })
+    .await;
+    until_probe_idle(&rig).await;
+    // A new MultEQ reads the dynamic EQ after a pause. The reads that waited for the probe are
+    // done by then.
+    multeq(&rig, "AUDYSSEY").await;
+    let asked = rig.telnet.count("DC?");
+    // A new source asks the digital codec: not after the probe found it missing.
+    rig.telnet.send("SICD");
+    multeq(&rig, "BYP.LR").await;
+    assert_eq!(asked, rig.telnet.count("DC?"));
+    // The reads after a telnet reconnect.
+    let sleeps = rig.telnet.count("SLP?");
+    rig.telnet.close();
+    until("the reads after the reconnect", 5, || {
+        rig.telnet.count("SLP?") > sleeps
+    })
+    .await;
+    until_probe_idle(&rig).await;
+    assert_eq!(
+        asked,
+        rig.telnet.count("DC?"),
+        "{:?}",
+        rig.telnet.received()
+    );
+}
+
+#[actix::test]
+async fn a_stored_probe_without_the_heos_version_gets_it_without_a_probe() {
+    let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+    TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
+    let info = fake_info().await;
+    // Another connection made the stored probe.
+    let rig = rig_with(
+        |port| probed_cfg(&info, port, "1.0", "1.0"),
+        without_stretch_and_codec,
+        QUICK,
+    )
+    .await;
+    until("the HEOS version", 10, || {
+        stored_probe(&rig.events).is_some_and(|p| p.firmware.heos.as_deref() == Some(HEOS_VERSION))
+    })
+    .await;
+    let status = until_probe_idle(&rig).await;
+    assert!(!status.due, "{status:?}");
+    assert_eq!(0, status.started);
+    assert_eq!(0, rig.telnet.count("VSVST ?"));
+}
+
+#[actix::test]
+async fn the_connection_of_a_probe_adds_the_heos_version_later() {
+    let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+    TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
+    // HEOS is ready only after the probe.
+    heos.players().hold();
+    let info = fake_info().await;
+    let rig = rig_with(
+        |port| unprobed_cfg(&info, port),
+        without_stretch_and_codec,
+        QUICK,
+    )
+    .await;
+    until("the probe", 10, || stored_probe(&rig.events).is_some()).await;
+    let probe = stored_probe(&rig.events).expect("probe");
+    assert_eq!(None, probe.firmware.heos);
+    heos.players().release();
+    until("the HEOS version", 10, || {
+        stored_probe(&rig.events).is_some_and(|p| p.firmware.heos.as_deref() == Some(HEOS_VERSION))
+    })
+    .await;
+    let added = stored_probe(&rig.events).expect("probe");
+    assert_eq!(probe.number + 1, added.number);
+    let status = until_probe_idle(&rig).await;
+    assert!(!status.due, "{status:?}");
+    assert_eq!(1, status.started);
+}
+
+#[actix::test]
+async fn a_probe_of_the_setup_gets_the_heos_version_of_the_connection() {
+    let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+    TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
+    // HEOS is ready only after the probes.
+    heos.players().hold();
+    let info = fake_info().await;
+    let rig = rig_with(
+        |port| unprobed_cfg(&info, port),
+        without_stretch_and_codec,
+        QUICK,
+    )
+    .await;
+    until("the probe", 10, || stored_probe(&rig.events).is_some()).await;
+    // The setup probed on its own connection.
+    let probe = config_store::ProbeResult {
+        firmware: denon_marantz::FirmwareIds {
+            heos: None,
+            description: info.firmware.clone(),
+        },
+        complete: true,
+        ..Default::default()
+    };
+    rig.actor.send(StoreProbe(probe)).await.expect("send");
+    let stored = stored_probe(&rig.events).expect("probe");
+    heos.players().release();
+    // HEOS is ready: the version goes to the probe of the setup, as a new result.
+    until("the HEOS version", 10, || {
+        stored_probe(&rig.events).is_some_and(|p| {
+            p.firmware.heos.as_deref() == Some(HEOS_VERSION) && p.number == stored.number + 1
+        })
+    })
+    .await;
+    let status = until_probe_idle(&rig).await;
+    assert!(!status.due, "{status:?}");
+    assert_eq!(1, status.started);
+}
+
+#[actix::test]
+async fn a_probe_of_the_setup_first_in_a_connection_ends_the_probes_of_the_actor_in_it() {
+    let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+    TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
+    heos.players().hold();
+    let info = fake_info().await;
+    let http = Fake::start(true).await;
+    // The start waits: no probe of the actor before the probe of the setup.
+    http.audyssey().hold();
+    let rig = rig_on(
+        http,
+        |port| unprobed_cfg(&info, port),
+        without_stretch_and_codec,
+        QUICK,
+    )
+    .await;
+    rig.http.audyssey().until_waiting().await;
+    let probe = config_store::ProbeResult {
+        firmware: denon_marantz::FirmwareIds {
+            heos: None,
+            description: info.firmware.clone(),
+        },
+        complete: true,
+        ..Default::default()
+    };
+    rig.actor.send(StoreProbe(probe)).await.expect("send");
+    rig.http.audyssey().release();
+    heos.players().release();
+    // HEOS is ready: its version goes to the stored probe, without a probe.
+    until("the HEOS version", 10, || {
+        stored_probe(&rig.events).is_some_and(|p| p.firmware.heos.as_deref() == Some(HEOS_VERSION))
+    })
+    .await;
+    let status = until_probe_idle(&rig).await;
+    assert!(!status.due, "{status:?}");
+    assert_eq!(0, status.started);
+}
+
+#[actix::test]
+async fn a_probe_stored_during_the_connect_goes_to_the_new_connection() {
+    use denon_marantz::Query;
+    let info = fake_info().await;
+    let http = Fake::start(true).await;
+    // The connect waits.
+    http.reads().hold();
+    let rig = rig_on(
+        http,
+        |port| unprobed_cfg(&info, port),
+        without_stretch_and_codec,
+        QUICK,
+    )
+    .await;
+    rig.http.reads().until_waiting().await;
+    let probe = config_store::ProbeResult {
+        firmware: denon_marantz::FirmwareIds {
+            heos: None,
+            description: info.firmware.clone(),
+        },
+        absent: denon_marantz::QuerySet::EMPTY.with(Query::VerticalStretch),
+        complete: true,
+        ..Default::default()
+    };
+    rig.actor.send(StoreProbe(probe)).await.expect("send");
+    rig.http.reads().release();
+    until_probe_idle(&rig).await;
+    let avr = rig
+        .actor
+        .send(CurrentAvr)
+        .await
+        .expect("send")
+        .and_then(|avr| avr.upgrade())
+        .expect("connection");
+    assert!(avr.info().absent.contains(Query::VerticalStretch));
+}
+
+#[actix::test]
+async fn a_setup_probe_during_the_wait_of_a_disconnect_gets_no_link() {
+    let rig = rig(without_stretch_and_codec, QUICK).await;
+    until_probe_idle(&rig).await;
+    rig.actor
+        .send(HoldCommandLock(Duration::from_secs(4)))
+        .await
+        .expect("hold");
+    rig.actor.send(Disconnect).await.expect("disconnect");
+    // The connection stays during the wait, but it is not wanted: the ask waits for its end.
+    let answer = setup_probe(&rig).await;
+    assert!(
+        matches!(answer, super::ProbeAnswer::NoLink),
+        "{:?}",
+        probed(answer)
+    );
+    assert_eq!(0, probe_status(&rig).await.started);
+}
+
+#[actix::test]
+async fn a_connect_during_the_wait_of_a_disconnect_starts_a_waiting_setup_probe() {
+    let rig = rig(without_stretch_and_codec, QUICK).await;
+    until_probe_idle(&rig).await;
+    rig.actor
+        .send(HoldCommandLock(Duration::from_secs(4)))
+        .await
+        .expect("hold");
+    rig.actor.send(Disconnect).await.expect("disconnect");
+    let probe = setup_probe(&rig);
+    let keep = async {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !probe_status(&rig).await.asked {
+            assert!(Instant::now() < end, "the setup probe does not wait");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The connection is kept: the waiting ask starts at once.
+        rig.actor.send(Connect).await.expect("connect");
+    };
+    let start = Instant::now();
+    let (answer, ()) = tokio::join!(probe, keep);
+    probed(answer).expect("probe");
+    // Well before the end of the wait of the ask.
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[actix::test]
+async fn another_heos_version_probes_the_receiver_again() {
+    use denon_marantz::Query;
+    let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+    TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
+    let info = fake_info().await;
+    let rig = rig_with(
+        |port| {
+            let cfg = probed_cfg(&info, port, "1.0", "1.0");
+            let probe = cfg.probe().cloned().map(|mut probe| {
+                probe.complete = true;
+                probe.firmware.heos = Some("0.1".into());
+                probe
+            });
+            cfg.with_probe(probe)
+        },
+        without_stretch_and_codec,
+        QUICK,
+    )
+    .await;
+    until("the new probe", 10, || {
+        stored_probe(&rig.events).is_some_and(|p| {
+            p.absent.contains(Query::VerticalStretch)
+                && p.firmware.heos.as_deref() == Some(HEOS_VERSION)
+        })
+    })
+    .await;
+}
+
+/// The probe that the actor sent last to the controller.
+fn stored_probe(events: &Mutex<Vec<DeviceEvent>>) -> Option<config_store::ProbeResult> {
+    events
+        .lock()
+        .expect("lock")
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            DeviceEvent::Config { cfg, .. } => cfg.probe().cloned(),
+            _ => None,
+        })
+}
+
+/// A configuration with the values of the fake receiver at `port`, firmware `now`, and a probe
+/// of firmware `then`.
+fn probed_cfg(info: &Info, port: u16, now: &str, then: &str) -> DeviceConfig {
+    cfg()
+        .with_info(Info {
+            port,
+            firmware: Some(now.into()),
+            ..info.clone()
+        })
+        .with_probe(Some(config_store::ProbeResult {
+            firmware: denon_marantz::FirmwareIds {
+                heos: None,
+                description: Some(then.into()),
+            },
+            complete: true,
+            ..Default::default()
+        }))
+}
+
+#[actix::test]
+async fn a_firmware_change_probes_the_receiver_again() {
+    use denon_marantz::Query;
+    let info = fake_info().await;
+    let rig = rig_with(
+        |port| probed_cfg(&info, port, "2.0", "1.0"),
+        without_stretch_and_codec,
+        QUICK,
+    )
+    .await;
+    until("the new probe", 10, || {
+        stored_probe(&rig.events).is_some_and(|p| p.absent.contains(Query::VerticalStretch))
+    })
+    .await;
+    let probe = stored_probe(&rig.events).expect("probe");
+    assert_eq!(Some("2.0"), probe.firmware.description.as_deref());
+    // The probe runs on the connection of the actor.
+    assert_eq!(1, rig.telnet.connections());
+    // The absent values go to the receiver values, which hide their entities.
+    let info = stored_info(&rig.events).expect("info");
+    assert!(info.absent.contains(Query::DigitalCodec));
+}
+
+#[actix::test]
+async fn the_same_firmware_does_not_probe_again() {
+    let info = fake_info().await;
+    let rig = rig_with(
+        |port| probed_cfg(&info, port, "1.0", "1.0"),
+        without_stretch_and_codec,
+        QUICK,
+    )
+    .await;
+    let status = until_probe_idle(&rig).await;
+    assert!(!status.due, "{status:?}");
+    // A probe would store the values that the receiver does not answer.
+    assert!(stored_probe(&rig.events).is_none_or(|p| p.absent.is_empty()));
+    assert_eq!(0, rig.telnet.count("VSVST ?"));
+}
+
+#[actix::test]
+async fn a_new_probe_waits_until_the_main_zone_is_on() {
+    use denon_marantz::Query;
+    use std::sync::atomic::AtomicBool;
+    let info = fake_info().await;
+    let on = Arc::new(AtomicBool::new(false));
+    let power = on.clone();
+    let rig = rig_on(
+        Fake::start(false).await,
+        |port| probed_cfg(&info, port, "2.0", "1.0"),
+        move |line| match line {
+            "ZM?" if power.load(Ordering::SeqCst) => vec!["ZMON".into()],
+            "ZM?" => vec!["ZMOFF".into()],
+            "PW?" if !power.load(Ordering::SeqCst) => vec!["PWSTANDBY".into()],
+            _ => without_stretch_and_codec(line),
+        },
+        QUICK,
+    )
+    .await;
+    let status = until_probe_idle(&rig).await;
+    assert!(status.due && !status.finished, "{status:?}");
+    assert_eq!(0, status.started);
+    assert!(stored_probe(&rig.events).is_none_or(|p| p.absent.is_empty()));
+    assert_eq!(0, rig.telnet.count("VSVST ?"));
+    // Only the connection of the actor: the driver does not turn the receiver on.
+    assert_eq!(1, rig.telnet.connections());
+    assert!(
+        !rig.telnet
+            .received()
+            .iter()
+            .any(|l| l == "ZMON" || l == "PWON")
+    );
+    on.store(true, Ordering::SeqCst);
+    rig.telnet.send("ZMON");
+    until("the new probe", 10, || {
+        stored_probe(&rig.events).is_some_and(|p| p.absent.contains(Query::VerticalStretch))
+    })
+    .await;
+}
+
+#[actix::test]
+async fn a_receiver_without_a_stored_probe_is_probed_once() {
+    use denon_marantz::Query;
+    let info = fake_info().await;
+    let rig = rig_with(
+        |port| cfg().with_info(Info { port, ..info }).with_probe(None),
+        without_stretch_and_codec,
+        QUICK,
+    )
+    .await;
+    until("the probe", 10, || {
+        stored_probe(&rig.events)
+            .is_some_and(|p| p.complete && p.absent.contains(Query::DigitalCodec))
+    })
+    .await;
+    until_probe_idle(&rig).await;
+    // The reads that waited for the probe are done before the read after a new MultEQ.
+    multeq(&rig, "AUDYSSEY").await;
+    let asked = rig.telnet.count("DC?");
+    assert!(asked > 0);
+    // The next connect uses the stored probe: no new probe, and the start does not ask the
+    // absent value.
+    rig.actor.send(Disconnect).await.expect("disconnect");
+    let connected = status_count(&rig.events, DeviceStatus::Connected);
+    rig.actor.send(Connect).await.expect("connect");
+    until("the new connection", 5, || {
+        status_count(&rig.events, DeviceStatus::Connected) > connected
+    })
+    .await;
+    let status = until_probe_idle(&rig).await;
+    assert!(!status.due, "{status:?}");
+    // The reads of the start are done before the read after a new MultEQ.
+    multeq(&rig, "BYP.LR").await;
+    assert_eq!(asked, rig.telnet.count("DC?"));
+    assert_eq!(1, rig.telnet.count("VSVST ?"));
+}
+
+#[actix::test]
+async fn the_reads_of_a_telnet_reconnect_during_the_start_do_not_start_a_probe() {
+    use denon_marantz::Query;
+    let info = fake_info().await;
+    let http = Fake::start(true).await;
+    // The start waits for these answers; the reads of a telnet reconnect do not.
+    http.audyssey().hold();
+    let rig = rig_on_timeout(
+        http,
+        |port| unprobed_cfg(&info, port),
+        without_stretch_and_codec,
+        QUICK,
+        Duration::from_secs(8),
+    )
+    .await;
+    rig.http.audyssey().until_waiting().await;
+    rig.telnet.close();
+    let end = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        let status = probe_status(&rig).await;
+        if status.relinks > 0 {
+            break status;
+        }
+        assert!(
+            Instant::now() < end,
+            "no reads after the reconnect: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(
+        !status.synced && !status.running && status.started == 0,
+        "{status:?}"
+    );
+    rig.http.audyssey().release();
+    until("the probe", 10, || {
+        stored_probe(&rig.events)
+            .is_some_and(|p| p.complete && p.absent.contains(Query::VerticalStretch))
+    })
+    .await;
+}
+
+#[actix::test]
+async fn a_probe_waits_for_the_answers_of_the_start() {
+    use denon_marantz::Query;
+    let info = fake_info().await;
+    let http = Fake::start(true).await;
+    // The start waits for these answers after the connect.
+    http.audyssey().hold();
+    let rig = rig_on_timeout(
+        http,
+        |port| cfg().with_info(Info { port, ..info }).with_probe(None),
+        without_stretch_and_codec,
+        QUICK,
+        Duration::from_secs(8),
+    )
+    .await;
+    until("the connection", 5, || {
+        status_count(&rig.events, DeviceStatus::Connected) > 0
+    })
+    .await;
+    release_without_probe(&rig, rig.http.audyssey(), 0).await;
+    until("the probe", 15, || {
+        stored_probe(&rig.events)
+            .is_some_and(|p| p.complete && p.absent.contains(Query::VerticalStretch))
+    })
+    .await;
+}
+
+#[actix::test]
+async fn a_stored_probe_that_was_not_complete_is_made_again_at_the_connect() {
+    use denon_marantz::Query;
+    let info = fake_info().await;
+    let rig = rig_with(
+        |port| {
+            let cfg = probed_cfg(&info, port, "1.0", "1.0");
+            let probe = cfg.probe().cloned().map(|probe| config_store::ProbeResult {
+                complete: false,
+                ..probe
+            });
+            cfg.with_probe(probe)
+        },
+        without_stretch_and_codec,
+        QUICK,
+    )
+    .await;
+    until("the new probe", 10, || {
+        stored_probe(&rig.events)
+            .is_some_and(|p| p.complete && p.absent.contains(Query::VerticalStretch))
+    })
+    .await;
+}
+
+#[actix::test]
+async fn the_setup_probe_of_a_configured_receiver_uses_the_connection_of_the_actor() {
+    use denon_marantz::Query;
+    let rig = rig(without_stretch_and_codec, QUICK).await;
+    let probe = probed(setup_probe(&rig).await).expect("probe");
+    assert!(probe.absent.contains(Query::VerticalStretch));
+    assert_eq!(1, rig.telnet.connections());
+}
+
+/// Ask the actor for a probe of the setup.
+async fn setup_probe(rig: &Rig) -> super::ProbeAnswer {
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    rig.actor.do_send(super::ProbeNow(reply));
+    answer.await.expect("answer")
+}
+
+/// The result of a probe on the connection of the actor. Fails for
+/// [`super::ProbeAnswer::NoLink`].
+fn probed(answer: super::ProbeAnswer) -> Result<config_store::ProbeResult, denon_marantz::Error> {
+    match answer {
+        super::ProbeAnswer::Probed(result) => result,
+        super::ProbeAnswer::NoLink => panic!("no connection of the actor"),
+    }
+}
+
+#[actix::test]
+async fn a_setup_ask_that_is_gone_before_its_probe_starts_is_dropped() {
+    let rig = rig(without_stretch_and_codec, QUICK).await;
+    until_probe_idle(&rig).await;
+    let started = probe_status(&rig).await.started;
+    // Telnet is down: the asks wait. Then the state is read over HTTP.
+    let reads = rig.http.app_commands();
+    rig.telnet.refuse(true);
+    rig.telnet.close();
+    until("a read over HTTP", 5, || rig.http.app_commands() > reads).await;
+    let (stale, gone) = tokio::sync::oneshot::channel();
+    rig.actor.do_send(super::ProbeNow(stale));
+    assert!(probe_status(&rig).await.asked);
+    drop(gone);
+    // A newer setup asks too: the stale ask does not end its probe.
+    let newer = setup_probe(&rig);
+    let open = async {
+        // The actor takes this message after the newer ask: it waits.
+        assert!(probe_status(&rig).await.asked);
+        rig.telnet.refuse(false);
+    };
+    let (newer, ()) = tokio::join!(newer, open);
+    assert!(probed(newer).expect("probe").complete);
+    assert_eq!(started + 1, probe_status(&rig).await.started);
+    // A stale ask alone starts nothing.
+    rig.telnet.refuse(true);
+    rig.telnet.close();
+    let (stale, gone) = tokio::sync::oneshot::channel();
+    rig.actor.do_send(super::ProbeNow(stale));
+    drop(gone);
+    rig.telnet.refuse(false);
+    let status = until_probe_idle(&rig).await;
+    assert!(!status.asked, "{status:?}");
+    assert_eq!(started + 1, status.started);
+}
+
+#[actix::test]
+async fn a_setup_probe_waits_for_the_answers_of_the_start() {
+    let info = fake_info().await;
+    let http = Fake::start(true).await;
+    // The start waits for these answers after the connect.
+    http.audyssey().hold();
+    let rig = rig_on_timeout(
+        http,
+        |port| cfg().with_info(Info { port, ..info }),
+        without_stretch_and_codec,
+        QUICK,
+        Duration::from_secs(8),
+    )
+    .await;
+    until("the connection", 5, || {
+        status_count(&rig.events, DeviceStatus::Connected) > 0
+    })
+    .await;
+    let probe = setup_probe(&rig);
+    let check = async {
+        // The actor takes this message after the ask.
+        assert!(probe_status(&rig).await.asked);
+        release_without_probe(&rig, rig.http.audyssey(), 0).await;
+    };
+    let (probe, ()) = tokio::join!(probe, check);
+    assert!(probed(probe).expect("probe").complete);
+}
+
+#[actix::test]
+async fn a_setup_probe_waits_for_a_running_connect() {
+    let http = Fake::start(true).await;
+    let rig = rig_on_timeout(http, |_| cfg(), answers_all, QUICK, Duration::from_secs(8)).await;
+    until("the stored values", 5, || {
+        stored_info(&rig.events).is_some()
+    })
+    .await;
+    rig.actor.send(Disconnect).await.expect("disconnect");
+    // The reads of the next connect wait.
+    rig.http.reads().hold();
+    let connected = status_count(&rig.events, DeviceStatus::Connected);
+    rig.actor.send(Connect).await.expect("connect");
+    rig.http.reads().until_waiting().await;
+    let probe = setup_probe(&rig);
+    let check = async {
+        // The actor takes this message after the ask: the connect runs and the ask waits.
+        let status = probe_status(&rig).await;
+        assert!(status.asked && status.started == 0, "{status:?}");
+        assert_eq!(
+            connected,
+            status_count(&rig.events, DeviceStatus::Connected)
+        );
+        rig.http.reads().release();
+    };
+    let (probe, ()) = tokio::join!(probe, check);
+    assert!(probed(probe).expect("probe").complete);
+}
+
+/// A rig whose connect failed: the actor waits for the next try. The reads wait at the hold of
+/// the fake until the request timeout. A probe of the setup waits `wait` for the telnet
+/// connection.
+async fn failed_connect_rig(wait: Duration) -> Rig {
+    let rig = rig_of(
+        Fake::start(true).await,
+        |_| cfg(),
+        answers_all,
+        Duration::from_millis(500),
+        |actor| actor.with_retry_delay(QUICK).with_probe_link_wait(wait),
+    )
+    .await;
+    until("the stored values", 5, || {
+        stored_info(&rig.events).is_some()
+    })
+    .await;
+    rig.actor.send(Disconnect).await.expect("disconnect");
+    let disconnected = status_count(&rig.events, DeviceStatus::Disconnected);
+    rig.http.reads().hold();
+    rig.actor.send(Connect).await.expect("connect");
+    until("the failed connect", 10, || {
+        status_count(&rig.events, DeviceStatus::Disconnected) > disconnected
+    })
+    .await;
+    rig
+}
+
+#[actix::test]
+async fn a_setup_probe_waits_for_the_next_try_of_a_failed_connect() {
+    let rig = failed_connect_rig(Duration::from_secs(15)).await;
+    rig.http.reads().release();
+    let probe = probed(setup_probe(&rig).await);
+    assert!(probe.expect("probe").complete);
+}
+
+#[actix::test]
+async fn a_setup_probe_that_waits_too_long_for_the_connection_is_not_connected() {
+    let wait = Duration::from_millis(300);
+    let rig = failed_connect_rig(wait).await;
+    let start = Instant::now();
+    let probe = probed(setup_probe(&rig).await);
+    assert!(
+        matches!(probe, Err(denon_marantz::Error::NotConnected)),
+        "{probe:?}"
+    );
+    assert!(start.elapsed() >= wait, "{:?}", start.elapsed());
+}
+
+#[actix::test]
+async fn a_setup_probe_gets_no_link_only_without_a_telnet_connection_of_the_actor() {
+    let rig = rig(without_stretch_and_codec, QUICK).await;
+    until_probe_idle(&rig).await;
+    rig.actor.send(Disconnect).await.expect("disconnect");
+    assert!(matches!(
+        setup_probe(&rig).await,
+        super::ProbeAnswer::NoLink
+    ));
+    // In HTTP mode the actor has no telnet connection.
+    let http = rig_with(
+        |_| DeviceConfig {
+            use_telnet: false,
+            ..cfg()
+        },
+        without_stretch_and_codec,
+        QUICK,
+    )
+    .await;
+    until("the connection", 5, || {
+        status_count(&http.events, DeviceStatus::Connected) > 0
+    })
+    .await;
+    assert!(matches!(
+        setup_probe(&http).await,
+        super::ProbeAnswer::NoLink
+    ));
 }

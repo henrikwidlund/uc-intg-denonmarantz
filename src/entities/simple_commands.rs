@@ -226,7 +226,7 @@ mod tests {
             tuner: None,
             tuner_preset_names: Vec::new(),
             network_favorite_names: Vec::new(),
-            info: None,
+            values: crate::config_store::ReceiverValues::default(),
             missing: denon_marantz::MissingSources::default(),
         }
     }
@@ -236,9 +236,9 @@ mod tests {
         use denon_marantz::{DeviceFeature, DeviceFeatures};
         let with = |features| {
             let mut c = crate::config_store::read_with_version(cfg(true, true), "0301");
-            if let Some(info) = &mut c.info {
+            c.edit_info(|info| {
                 info.features = features;
-            }
+            });
             c
         };
         let lfe = DeviceFeatures::default().with(DeviceFeature::Lfe);
@@ -253,10 +253,12 @@ mod tests {
         use denon_marantz::QuerySet;
         use denon_marantz::proto::telnet::Query;
         let without = |query| {
-            let mut c = crate::config_store::read_with_version(cfg(true, true), "0301");
-            if let Some(info) = &mut c.info {
-                info.absent = QuerySet::default().with(query);
-            }
+            let c = crate::config_store::read_with_version(cfg(true, true), "0301").with_probe(
+                Some(crate::config_store::ProbeResult {
+                    absent: QuerySet::default().with(query),
+                    ..Default::default()
+                }),
+            );
             supported(&c)
         };
         // Without `PSSWR` the library sends `CVSW` once the receiver has reported it.
@@ -276,12 +278,14 @@ mod tests {
             assert!(no_switch_query.contains(&name), "{name}");
         }
         let no_form = {
-            let mut c = crate::config_store::read_with_version(cfg(true, true), "0301");
-            if let Some(info) = &mut c.info {
-                info.absent = QuerySet::default()
-                    .with(Query::Subwoofer)
-                    .with(Query::ChannelVolume);
-            }
+            let c = crate::config_store::read_with_version(cfg(true, true), "0301").with_probe(
+                Some(crate::config_store::ProbeResult {
+                    absent: QuerySet::default()
+                        .with(Query::Subwoofer)
+                        .with(Query::ChannelVolume),
+                    ..Default::default()
+                }),
+            );
             supported(&c)
         };
         for name in ["SUBWOOFER_ON", "SUBWOOFER_OFF", "SUBWOOFER_TOGGLE"] {

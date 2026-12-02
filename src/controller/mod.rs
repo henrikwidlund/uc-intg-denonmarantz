@@ -153,6 +153,8 @@ pub struct Controller {
     setup_owner: Option<Arc<str>>,
     /// Id of the setup flow. Changes on each start and end, so that old setup tasks are ignored.
     setup_flow: u32,
+    /// The probe task of the active setup flow, see `Controller::probe_and_save`.
+    setup_probe: Option<SpawnHandle>,
     /// A first setup or a reset: the receiver that the setup adds replaces the configured ones.
     /// Nothing is removed if the setup does not end with a receiver.
     setup_replace: bool,
@@ -179,6 +181,7 @@ impl Controller {
             setup: None,
             setup_owner: None,
             setup_flow: 0,
+            setup_probe: None,
             setup_replace: false,
             store,
             driver_settings,

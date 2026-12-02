@@ -64,7 +64,7 @@ fn cfg() -> DeviceConfig {
         tuner: None,
         tuner_preset_names: Vec::new(),
         network_favorite_names: Vec::new(),
-        info: None,
+        values: crate::config_store::ReceiverValues::default(),
         missing: denon_marantz::MissingSources::default(),
     }
 }

@@ -308,6 +308,9 @@ pub struct Saved<'q> {
     lines: Vec<String>,
     /// The queries that had no answer when the read reached [`ANSWER_LIMIT`].
     late: Vec<&'static str>,
+    /// The sound mode lines that changed during the read and were left out, see
+    /// [`read_for_save`].
+    sound_left_out: Vec<String>,
 }
 
 impl<'q> Saved<'q> {
@@ -318,6 +321,21 @@ impl<'q> Saved<'q> {
             queries,
             lines,
             late: Vec::new(),
+            sound_left_out: Vec::new(),
+        }
+    }
+
+    /// A note for the result text that names the sound mode lines that were left out, see
+    /// [`read_for_save`]. Empty if none was left out.
+    pub fn sound_note(&self) -> String {
+        if self.sound_left_out.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ". Sound mode not saved, it changed during the read (it follows the input \
+                 signal): {:?}",
+                self.sound_left_out
+            )
         }
     }
 
@@ -358,6 +376,21 @@ impl<'q> Saved<'q> {
 /// [`changed_values`]: then it is not known which line is the value. Fails if the connection ends
 /// during the read.
 pub async fn read<'q>(avr: &Avr, part: &Part<'q>) -> Result<Saved<'q>, Fail> {
+    read_with(avr, part, false).await
+}
+
+/// Like [`read`], for the lines to save. If only the sound mode changed (it follows the input
+/// signal), its lines are left out and the other lines are kept, see [`Saved::sound_note`].
+pub async fn read_for_save<'q>(avr: &Avr, part: &Part<'q>) -> Result<Saved<'q>, Fail> {
+    read_with(avr, part, true).await
+}
+
+/// [`read`], or [`read_for_save`] if `leave_out_sound` is true.
+async fn read_with<'q>(
+    avr: &Avr,
+    part: &Part<'q>,
+    leave_out_sound: bool,
+) -> Result<Saved<'q>, Fail> {
     let queries = part.queries;
     if part.asked.is_empty() {
         return Ok(Saved::new(queries, Vec::new()));
@@ -399,8 +432,33 @@ pub async fn read<'q>(avr: &Avr, part: &Part<'q>) -> Result<Saved<'q>, Fail> {
         eprintln!("      {}", no_answer(&late));
     }
     lines.sort_by_cached_key(|line| queries.position(line));
-    let changed = changed_values(queries, &lines);
-    if !changed.is_empty() {
+    let sound_left_out = leave_out_changed_sound(queries, &mut lines, leave_out_sound)?;
+    Ok(Saved {
+        queries,
+        lines,
+        late,
+        sound_left_out,
+    })
+}
+
+/// Fails with a skip if a value changed during the read, see [`changed_values`]. If only the sound
+/// mode changed and `leave_out_sound` is true, its lines are removed from `lines` and returned: the
+/// receiver keeps one sound mode for each kind of input signal, so a new signal changes it.
+fn leave_out_changed_sound(
+    queries: &Queries,
+    lines: &mut Vec<String>,
+    leave_out_sound: bool,
+) -> Result<Vec<String>, Fail> {
+    let sound = |line: &str| sets(Query::SoundMode, line);
+    let changed = changed_values(queries, lines);
+    if changed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !leave_out_sound
+        || !changed
+            .iter()
+            .all(|(first, then)| sound(first) && sound(then))
+    {
         let pairs: Vec<String> = changed
             .iter()
             .map(|(first, then)| format!("{first:?} then {then:?}"))
@@ -410,11 +468,7 @@ pub async fn read<'q>(avr: &Avr, part: &Part<'q>) -> Result<Saved<'q>, Fail> {
             pairs.join(", ")
         )));
     }
-    Ok(Saved {
-        queries,
-        lines,
-        late,
-    })
+    Ok(lines.extract_if(.., |line| sound(line)).collect())
 }
 
 /// Adds the line of `event` to `lines` if it is a main zone answer to a query of `part` that sets
@@ -1807,7 +1861,7 @@ pub async fn after_early_stop(opt: &Options) -> Option<String> {
             ));
         }
     };
-    let queries = Queries::for_lines(oracle.avr().info(), text.lines().map(str::trim_end));
+    let queries = Queries::for_lines(&oracle.avr().info(), text.lines().map(str::trim_end));
     let (saved, left_out) = load(&queries, &text);
     let lost = not_offered(&queries, &left_out);
     let result = async {
@@ -2596,6 +2650,39 @@ mod tests {
         // Two source codes are handled by `saved_source` and `taken`.
         assert!(changed_values(&lines(&["SITV", "SIBD", "MSSTEREO"])).is_empty());
         assert!(changed_values(&[]).is_empty());
+    }
+
+    #[test]
+    fn only_a_changed_sound_mode_is_left_out_of_the_read() {
+        let lines = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let mut read = lines(&["SITV", "MSSTEREO", "MSDOLBY ATMOS", "PSBAS 50"]);
+        let left_out = super::leave_out_changed_sound(&HEAD_QUERIES, &mut read, true)
+            .unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!(lines(&["MSSTEREO", "MSDOLBY ATMOS"]), left_out);
+        assert_eq!(lines(&["SITV", "PSBAS 50"]), read);
+        // The reads of the set back refuse a changed sound mode and keep all lines.
+        let mut read = lines(&["SITV", "MSSTEREO", "MSDOLBY ATMOS", "PSBAS 50"]);
+        let Err(e) = super::leave_out_changed_sound(&HEAD_QUERIES, &mut read, false) else {
+            panic!("not refused");
+        };
+        assert!(
+            e.msg.contains(r#""MSSTEREO" then "MSDOLBY ATMOS""#),
+            "{}",
+            e.msg
+        );
+        assert_eq!(4, read.len());
+        // Another changed value refuses the read.
+        let mut read = lines(&["SITV", "MSSTEREO", "MSDOLBY ATMOS", "PSBAS 50", "PSBAS 52"]);
+        let Err(e) = super::leave_out_changed_sound(&HEAD_QUERIES, &mut read, true) else {
+            panic!("not refused");
+        };
+        assert!(e.msg.contains(r#""PSBAS 50" then "PSBAS 52""#), "{}", e.msg);
+        // Without a change, nothing is left out.
+        let mut read = lines(&["SITV", "MSSTEREO"]);
+        let left_out = super::leave_out_changed_sound(&HEAD_QUERIES, &mut read, true)
+            .unwrap_or_else(|e| panic!("{}", e.msg));
+        assert!(left_out.is_empty());
+        assert_eq!(2, read.len());
     }
 
     #[test]

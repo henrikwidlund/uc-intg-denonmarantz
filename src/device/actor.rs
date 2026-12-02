@@ -3,10 +3,13 @@
 
 //! Actor for one receiver: connection, state updates and commands.
 
-use crate::config_store::DeviceConfig;
+use crate::config_store::{DeviceConfig, ProbeResult};
 use crate::device::commands::{self, Expected};
 use crate::device::{
-    Command, Connect, DeviceEvent, DeviceStatus, Disconnect, Stop, UpdateConfig, discovery, heos,
+    Command, Connect, DeviceEvent, DeviceStatus, Disconnect, ProbeAnswer, ProbeNow, Stop,
+    StoreProbe, UpdateConfig,
+    discovery::{self, GatedAvr},
+    heos,
 };
 use crate::entities::{
     self, EntityKind, SelectKind, SensorKind, View, media_player, remote, select,
@@ -25,7 +28,7 @@ use log::{debug, info, warn};
 use serde_json::Map;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, oneshot, watch};
 use tokio::time::{sleep_until, timeout, timeout_at};
 use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 
@@ -85,10 +88,96 @@ struct SendAgain {
 
 /// Where a command goes now.
 struct Target {
-    avr: Option<Arc<Avr>>,
+    avr: Option<GatedAvr>,
     heos: Option<heos::Link>,
     /// Set when the command runs before the start ends, see [`send_command`].
     attempt: Option<watch::Receiver<u64>>,
+}
+
+/// The result of a probe on the connection of the actor.
+type ProbeReply = Result<ProbeResult, AvrError>;
+
+/// The longest wait of a [`ProbeNow`] for the telnet connection of the actor and the reads of
+/// its start.
+const PROBE_LINK_WAIT: Duration = Duration::from_secs(15);
+
+/// A [`ProbeNow`] that waits, see [`DenonActor::setup_step`].
+struct SetupAsk {
+    id: u64,
+    reply: oneshot::Sender<ProbeAnswer>,
+    /// Ends the wait after `probe_link_wait`.
+    timer: SpawnHandle,
+}
+
+/// What happened that can start, keep or end a telnet probe, see [`DenonActor::on_probe`].
+enum ProbeEvent {
+    /// A new connection is up.
+    Connected,
+    /// The answers of the start are in.
+    Synced,
+    /// The reads after a telnet reconnect are in.
+    RelinkSynced,
+    /// The telnet link went up (`true`) or down.
+    Link(bool),
+    /// HEOS is ready. It gives the HEOS version of the firmware.
+    HeosReady,
+    /// The main-zone power changed.
+    Power,
+    /// The configuration changed.
+    Config,
+    /// The setup asks for a probe, see [`ProbeNow`]. The result is stored, and goes to the
+    /// sender too.
+    Asked(oneshot::Sender<ProbeAnswer>),
+    /// The wait of the setup ask with this id is over.
+    AskTimeout(u64),
+    /// The connection is closed.
+    Closed,
+    /// The probe with this id ended.
+    Done(u64, ProbeReply),
+}
+
+/// The telnet probe of the actor, see [`DenonActor::on_probe`].
+#[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag changes with other events"
+)]
+struct ProbeState {
+    /// Why a probe is due (see `DeviceConfig::probe_due`). `None` if no probe is due.
+    due: Option<&'static str>,
+    running: Option<RunningProbe>,
+    /// The id of the last probe that was started.
+    last_id: u64,
+    /// No more probe of the actor in this connection: a probe result was stored in it, or a probe
+    /// of the actor failed with another error than `MainZoneOff` or `NotConnected`.
+    finished: bool,
+    /// The main-zone power changed while the probe ran.
+    power_changed: bool,
+    /// The answers of the start, or the reads after a telnet reconnect, are in. All probes wait
+    /// for them, so that the entities get their values first.
+    synced: bool,
+    /// The probe of the setup that waits for the connection.
+    asked: Option<SetupAsk>,
+    /// The id of the last setup ask.
+    last_ask: u64,
+    /// The answers of the start of this connection are in. The reads after a telnet reconnect
+    /// do not replace them.
+    start_synced: bool,
+    /// How often the reads after a telnet reconnect were in.
+    relinks: u64,
+    /// Ignore the telnet link events. For tests.
+    #[cfg(test)]
+    skip_links: bool,
+}
+
+/// A running probe.
+struct RunningProbe {
+    id: u64,
+    handle: SpawnHandle,
+    /// [`ProbeState::relinks`] at the start of the probe.
+    relinks: u64,
+    /// Where the result goes for the setup. `None` for a probe of the actor.
+    reply: Option<oneshot::Sender<ProbeAnswer>>,
 }
 
 /// A running connect that a command waits for, see [`DenonActor::running_connect`].
@@ -356,6 +445,14 @@ pub struct DenonActor {
     /// Stops the start task of the library. Dropping `Started` does not stop it, and it holds
     /// the `Avr`.
     start_stopper: Option<StartStopper>,
+    /// Holds the reads of the driver off while a probe runs on the connection, see
+    /// [`Self::gated`].
+    gate: discovery::ReadGate,
+    probe: ProbeState,
+    /// The time limit of a probe of the actor or of the setup.
+    probe_limit: Duration,
+    /// See [`PROBE_LINK_WAIT`].
+    probe_link_wait: Duration,
 }
 
 impl DenonActor {
@@ -363,6 +460,20 @@ impl DenonActor {
     #[cfg(test)]
     pub const fn with_retry_delay(mut self, delay: Duration) -> Self {
         self.page_retry_delay = delay;
+        self
+    }
+
+    /// Set the longest wait of a probe of the setup for the telnet connection. For tests.
+    #[cfg(test)]
+    pub const fn with_probe_link_wait(mut self, wait: Duration) -> Self {
+        self.probe_link_wait = wait;
+        self
+    }
+
+    /// Set the time limit of a probe. For tests.
+    #[cfg(test)]
+    pub const fn with_probe_limit(mut self, limit: Duration) -> Self {
+        self.probe_limit = limit;
         self
     }
 
@@ -382,6 +493,8 @@ impl DenonActor {
 
     /// `key` is shared with the controller, which uses it to tell this actor from an older one.
     pub fn new(key: Arc<str>, cfg: DeviceConfig, controller: Recipient<DeviceEvent>) -> Self {
+        let gate = discovery::ReadGate::new();
+        gate.set_absent(cfg.absent());
         Self {
             key,
             cfg,
@@ -433,6 +546,10 @@ impl DenonActor {
             expected: Arc::default(),
             timers: Timers::default(),
             start_stopper: None,
+            gate,
+            probe: ProbeState::default(),
+            probe_limit: discovery::PROBE_LIMIT,
+            probe_link_wait: PROBE_LINK_WAIT,
         }
     }
 
@@ -560,18 +677,19 @@ impl DenonActor {
         self.reload_due = true;
         ctx.run_later(RELOAD_DELAY, |act, _| {
             act.reload_due = false;
-            let Some(avr) = act.avr.clone().filter(|_| act.telnet_up) else {
+            let Some(avr) = act.gated().filter(|_| act.telnet_up) else {
                 act.reload_queries.clear();
                 return;
             };
+            let info = avr.avr().info();
             let asks: Vec<Ask<'static>> = act
                 .reload_queries
                 .drain(..)
-                .filter(|&query| avr.info().offers(query))
+                .filter(|&query| info.offers(query))
                 .map(Ask::from)
                 .collect();
             actix::spawn(async move {
-                if let Err(e) = avr.telnet_ask(&asks).await {
+                if let Err(e) = avr.ask(asks).await {
                     debug!("values not read: {e}");
                 }
             });
@@ -643,7 +761,20 @@ impl DenonActor {
     /// Use a new configuration.
     fn set_config(&mut self, cfg: DeviceConfig) {
         self.cfg = cfg;
+        self.absent_changed();
         self.emit();
+    }
+
+    /// Give the absent values of the stored probe to the reads of the driver (see
+    /// `discovery::ReadGate`) and to the connection, see `GatedAvr::set_absent`. Call it after
+    /// each change of the stored probe. The connection does not ask the receiver again: a refresh
+    /// during a later probe makes that probe incomplete.
+    fn absent_changed(&self) {
+        let absent = self.cfg.absent();
+        match self.gated() {
+            Some(avr) => avr.set_absent(absent),
+            None => self.gate.set_absent(absent),
+        }
     }
 
     fn connect(&mut self, ctx: &mut Context<Self>) {
@@ -665,7 +796,7 @@ impl DenonActor {
         let version = self.cfg_version;
         let start = Instant::now();
         let known = (!self.look_up && !self.cfg.address.is_empty())
-            .then(|| self.cfg.info.clone())
+            .then(|| self.cfg.info().cloned())
             .flatten();
 
         let addr = ctx.address();
@@ -748,7 +879,7 @@ impl DenonActor {
         let mut changed = self.update_address(address, version);
         // After `update_address`: `took` is a time of the new address.
         self.connect_times.add(took);
-        changed |= self.update_receiver_info(avr.info(), version);
+        changed |= self.update_receiver_info(&avr.info(), version);
         // One save for the address and the values.
         if changed {
             self.send_config();
@@ -764,7 +895,7 @@ impl DenonActor {
         self.timers.pages = Some(
             ctx.spawn(
                 discovery::after_start(
-                    avr.clone(),
+                    GatedAvr::new(avr.clone(), self.gate.clone()),
                     started,
                     self.cfg.use_telnet,
                     self.cfg.name.clone(),
@@ -807,9 +938,281 @@ impl DenonActor {
         }
 
         self.avr = Some(avr);
+        // A probe can have been stored during the connect.
+        self.absent_changed();
         self.set_status(DeviceStatus::Connected);
         self.emit();
         self.watch_heos(ctx);
+        self.on_probe(ProbeEvent::Connected, ctx);
+    }
+
+    /// The connection of the actor, with its reads behind the gate of the probe.
+    fn gated(&self) -> Option<GatedAvr> {
+        let avr = self.avr.clone()?;
+        Some(GatedAvr::new(avr, self.gate.clone()))
+    }
+
+    /// Take `event` and start, keep or end the telnet probe. The only place that decides on
+    /// probes. A probe runs on the telnet connection of the actor (some receivers allow only one),
+    /// and the reads of the driver wait for its end, see `discovery::ReadGate`. Commands of the
+    /// user are sent. The driver never turns the receiver on.
+    ///
+    /// The actor probes by itself when a probe is due (see `DeviceConfig::probe_due`), the
+    /// answers of the start and of the reads after a telnet reconnect are in, telnet is up, the
+    /// main zone is on, and `finished` is not set: no probe result was stored in this connection,
+    /// and no probe of the actor failed with another error than `MainZoneOff` or `NotConnected`.
+    /// A probe of the setup ([`ProbeEvent::Asked`]) does not need the main zone check of the actor
+    /// and ends a probe of the actor, see [`Self::setup_step`].
+    fn on_probe(&mut self, event: ProbeEvent, ctx: &mut Context<Self>) {
+        match event {
+            ProbeEvent::Connected => {
+                self.probe.synced = false;
+                self.probe.start_synced = false;
+                self.probe.finished = false;
+                self.update_probe_due();
+            }
+            ProbeEvent::Synced => {
+                self.probe.start_synced = true;
+                // Telnet came up during the start: the reads of the reconnect still run.
+                self.probe.synced = !self.refreshing;
+                self.update_probe_due();
+            }
+            ProbeEvent::RelinkSynced => {
+                self.probe.relinks += 1;
+                self.probe.synced = self.probe.start_synced;
+                self.update_probe_due();
+            }
+            // After a reconnect, the probe waits for the reads of the reconnect.
+            ProbeEvent::Link(up) => self.probe.synced &= !up,
+            ProbeEvent::HeosReady => self.update_probe_due(),
+            ProbeEvent::Power => self.probe.power_changed |= self.probe.running.is_some(),
+            ProbeEvent::Config => {
+                self.update_probe_due();
+                // A newer probe was stored, or telnet is off.
+                if self.probe.due.is_none()
+                    && self
+                        .probe
+                        .running
+                        .as_ref()
+                        .is_some_and(|p| p.reply.is_none())
+                {
+                    debug!("[{}] probe not due any more, stopped", self.cfg.name);
+                    self.stop_probe(ctx);
+                }
+            }
+            ProbeEvent::Asked(reply) => {
+                // An older ask that still waits is from an older setup.
+                self.end_ask(ProbeAnswer::Probed(Err(AvrError::NotConnected)), ctx);
+                self.probe.last_ask += 1;
+                let id = self.probe.last_ask;
+                let timer = ctx.run_later(self.probe_link_wait, move |act, ctx| {
+                    act.on_probe(ProbeEvent::AskTimeout(id), ctx);
+                });
+                self.probe.asked = Some(SetupAsk { id, reply, timer });
+            }
+            ProbeEvent::AskTimeout(id) => {
+                if self.probe.asked.as_ref().is_some_and(|ask| ask.id == id) {
+                    debug!(
+                        "[{}] no telnet connection for the setup probe",
+                        self.cfg.name
+                    );
+                    self.end_ask(ProbeAnswer::Probed(Err(AvrError::NotConnected)), ctx);
+                }
+            }
+            ProbeEvent::Closed => {
+                self.stop_probe(ctx);
+                self.probe.synced = false;
+                self.probe.due = None;
+            }
+            ProbeEvent::Done(id, result) => {
+                if self.probe.running.as_ref().is_none_or(|p| p.id != id) {
+                    return;
+                }
+                let Some(running) = self.probe.running.take() else {
+                    return;
+                };
+                // A lost connection: the next probe waits for the reads of the reconnect, unless
+                // they were in since the start of this probe. Telnet can be up again before the
+                // link events are handled, and the watch of the library can merge a loss and a
+                // reconnect into one value: then the reads start here. Else the next link event
+                // starts them.
+                if matches!(result, Err(AvrError::NotConnected))
+                    && running.relinks == self.probe.relinks
+                {
+                    self.probe.synced = false;
+                    if self.telnet_connected_now() {
+                        self.relink_refresh(ctx);
+                    }
+                }
+                if !self.probe_done(result, running.reply) {
+                    self.setup_step(ctx);
+                    return;
+                }
+            }
+        }
+        self.setup_step(ctx);
+        self.start_probe(ctx);
+    }
+
+    /// Start the probe of a waiting setup ask, answer it, or let it wait. The only place that
+    /// decides on probes of the setup, for all states of the actor:
+    /// - the setup is gone: the ask is dropped;
+    /// - HTTP mode, or no connection and none wanted: [`ProbeAnswer::NoLink`], the setup may open
+    ///   its own connection;
+    /// - a wanted connection with telnet up and the reads of its start done (as for a probe of
+    ///   the actor): the probe starts and ends a running probe of the actor;
+    /// - else (telnet down, the start reads run, a connect runs, a reconnect is planned, or a
+    ///   [`Disconnect`] waits): wait for the next event, at most `probe_link_wait`.
+    fn setup_step(&mut self, ctx: &mut Context<Self>) {
+        let Some(ask) = self.probe.asked.take() else {
+            return;
+        };
+        if ask.reply.is_closed() {
+            debug!("[{}] setup probe no longer asked", self.cfg.name);
+            ctx.cancel_future(ask.timer);
+            return;
+        }
+        let ready = self.telnet_up && self.probe.synced;
+        let answer = if !self.cfg.use_telnet || (self.avr.is_none() && !self.want) {
+            ProbeAnswer::NoLink
+        } else if self.avr.is_some() && ready && self.want {
+            ctx.cancel_future(ask.timer);
+            self.stop_probe(ctx);
+            self.spawn_probe(Some(ask.reply), ctx);
+            return;
+        } else {
+            self.probe.asked = Some(ask);
+            return;
+        };
+        ctx.cancel_future(ask.timer);
+        let _ = ask.reply.send(answer);
+    }
+
+    /// Answer the waiting setup ask, if there is one.
+    fn end_ask(&mut self, answer: ProbeAnswer, ctx: &mut Context<Self>) {
+        if let Some(ask) = self.probe.asked.take() {
+            ctx.cancel_future(ask.timer);
+            let _ = ask.reply.send(answer);
+        }
+    }
+
+    /// Set why a probe is due. Without a due probe, store the HEOS version of the connection in a
+    /// stored probe without one: no telnet probe is needed for it.
+    fn update_probe_due(&mut self) {
+        let Some(avr) = &self.avr else {
+            self.probe.due = None;
+            return;
+        };
+        let now = avr.firmware();
+        let due = self.cfg.probe_due(&now);
+        if let Some(reason) = due
+            && self.probe.due != due
+        {
+            info!("[{}] probe due: {reason}", self.cfg.name);
+        }
+        self.probe.due = due;
+        if due.is_none() && self.cfg.add_heos_version(&now) {
+            debug!("[{}] HEOS version stored for the probe", self.cfg.name);
+            self.send_config();
+        }
+    }
+
+    /// Start a probe of the actor if one is due and can run now, see [`Self::on_probe`].
+    fn start_probe(&mut self, ctx: &mut Context<Self>) {
+        let p = &self.probe;
+        if p.due.is_none() || p.running.is_some() || p.finished || !p.synced || !self.telnet_up {
+            return;
+        }
+        let Some(avr) = &self.avr else { return };
+        let main = denon_marantz::Zone::Main;
+        if avr.state().borrow().zone(main).power != Some(denon_marantz::proto::Power::On) {
+            debug!("[{}] probe waits for the main zone", self.cfg.name);
+            return;
+        }
+        self.spawn_probe(None, ctx);
+    }
+
+    /// Run a probe on the connection of the actor, with the absent values of the stored probe.
+    /// The result comes as [`ProbeEvent::Done`].
+    fn spawn_probe(
+        &mut self,
+        reply: Option<oneshot::Sender<ProbeAnswer>>,
+        ctx: &mut Context<Self>,
+    ) {
+        let Some(avr) = self.gated() else { return };
+        let stored = self.cfg.absent();
+        self.probe.last_id += 1;
+        let id = self.probe.last_id;
+        self.probe.power_changed = false;
+        let (name, limit) = (self.cfg.name.clone(), self.probe_limit);
+        let probe = async move { avr.probe(stored, &name, limit).await };
+        let handle = ctx.spawn(probe.into_actor(self).map(move |result, act, ctx| {
+            act.on_probe(ProbeEvent::Done(id, result), ctx);
+        }));
+        self.probe.running = Some(RunningProbe {
+            id,
+            handle,
+            relinks: self.probe.relinks,
+            reply,
+        });
+    }
+
+    /// End the running probe. Its end frees the reads of the driver. The setup gets an error.
+    fn stop_probe(&mut self, ctx: &mut Context<Self>) {
+        if let Some(running) = self.probe.running.take() {
+            ctx.cancel_future(running.handle);
+        }
+    }
+
+    /// Take the result of a probe. The actor stores each result: it is the only owner of a probe
+    /// on its connection. The result of a probe of the setup also goes to `reply`. Returns false
+    /// if no new probe may start now.
+    fn probe_done(
+        &mut self,
+        result: ProbeReply,
+        reply: Option<oneshot::Sender<ProbeAnswer>>,
+    ) -> bool {
+        if let Some(reply) = reply {
+            if let Ok(probe) = &result {
+                self.store_probe(probe.clone());
+            }
+            // An error means that the setup is gone.
+            let _ = reply.send(ProbeAnswer::Probed(result));
+            return true;
+        }
+        match result {
+            Ok(probe) => self.store_probe(probe),
+            // The probe starts again after the reads of the reconnect, see `ProbeEvent::Done`.
+            Err(AvrError::NotConnected) => {
+                debug!("[{}] telnet lost during the probe", self.cfg.name);
+            }
+            Err(AvrError::MainZoneOff) => {
+                debug!("[{}] main zone off at the probe", self.cfg.name);
+                // Without a power change during the probe, it waits for the next one.
+                return self.probe.power_changed;
+            }
+            Err(e) => {
+                self.probe.finished = true;
+                warn!("[{}] probe failed: {e}", self.cfg.name);
+            }
+        }
+        true
+    }
+
+    /// Store the result of a probe and send it to the controller. A probe that is not complete is
+    /// due again at the next connect.
+    fn store_probe(&mut self, probe: ProbeResult) {
+        self.probe.finished = true;
+        self.add_probe(probe);
+        self.update_probe_due();
+    }
+
+    /// Store `probe` as a new result (see `DeviceConfig::add_probe`) and send it to the
+    /// controller. The only place that numbers probe results.
+    fn add_probe(&mut self, probe: ProbeResult) {
+        self.cfg.add_probe(probe);
+        self.absent_changed();
+        self.send_config();
     }
 
     /// Follow the HEOS player of the receiver, if it has one (`CommApiVers` 0301 or higher). The
@@ -961,18 +1364,18 @@ impl DenonActor {
     /// main zone is on and plays the tuner or network audio. The names are not asked while they are
     /// not used.
     fn ask_names(&mut self) {
-        let Some(avr) = self.avr.clone().filter(|_| self.telnet_up) else {
+        let Some(avr) = self.gated().filter(|_| self.telnet_up) else {
             return;
         };
         let reads = discovery::ExtraReads::new(&self.cfg);
-        let Some(names) = discovery::Names::in_use(reads, &avr.state().borrow()) else {
+        let Some(names) = discovery::Names::in_use(reads, &avr.avr().state().borrow()) else {
             return;
         };
         if self.names_asked & names.bit() != 0 {
             return;
         }
         self.names_asked |= names.bit();
-        actix::spawn(async move { names.read(&avr).await });
+        actix::spawn(async move { avr.read_names(names).await });
     }
 
     /// Save the names when no answer came for `NAMES_SAVE_DELAY`. The answers of all 56 presets
@@ -1041,9 +1444,14 @@ impl DenonActor {
         }
         let new_ids = self.cfg.add_ids(info.ids());
         // Values with a type that is not proven are not stored: the next connect would keep them.
-        let new_info = info.type_proof.is_proven() && self.cfg.info.as_ref() != Some(info);
+        // The absent values do not count: the stored ones are the ones of the probe.
+        let new_info = info.type_proof.is_proven()
+            && self
+                .cfg
+                .info()
+                .is_none_or(|stored| !same_but_absent(stored, info));
         if new_info {
-            self.cfg.info = Some(info.clone());
+            self.cfg.set_info(info.clone());
             // New values can come with other sources. At a connect, only a look-up connect
             // gives new values, also with a new address: it did not use the missing sources and
             // asks them again. `note_missing` stores the ones that are missing.
@@ -1106,7 +1514,7 @@ impl DenonActor {
             || self
                 .avr
                 .as_ref()
-                .is_some_and(|avr| read_differently(avr.info(), &info));
+                .is_some_and(|avr| read_differently(&avr.info(), &info));
         info!(
             "[{}] receiver values changed: {} on port {}, {:?}",
             self.cfg.name,
@@ -1152,49 +1560,48 @@ impl DenonActor {
         if !self.needs_poll() || self.polling {
             return;
         }
-        let Some(avr) = self.avr.clone() else { return };
+        let Some(avr) = self.gated() else { return };
         self.polling = true;
         let generation = self.generation;
-        let handle = ctx.spawn(async move { avr.update().await }.into_actor(self).map(
-            move |result, act, ctx| {
-                // A result of an older connection must not clear the flag of the new one.
-                if act.generation != generation {
+        let read = async move { avr.update().await };
+        let handle = ctx.spawn(read.into_actor(self).map(move |result, act, ctx| {
+            // A result of an older connection must not clear the flag of the new one.
+            if act.generation != generation {
+                return;
+            }
+            act.polling = false;
+            act.timers.poll_read = None;
+            act.note_missing();
+            let ok = result.is_ok();
+            if let Err(e) = &result {
+                debug!("[{}] read over HTTP failed: {e}", act.cfg.name);
+            }
+            // Changes of the values come as events. The entities show the link too.
+            let flipped = act.http_ok != ok;
+            act.http_ok = ok;
+            if ok {
+                act.poll_failures = 0;
+                act.http_checked = true;
+            } else {
+                act.poll_failures += 1;
+                // The receiver can have a new address. Connect again: this searches for its
+                // serial number.
+                if act.poll_failures >= POLL_FAILURES_BEFORE_RECONNECT && act.want {
+                    act.poll_failures = 0;
+                    info!(
+                        "[{}] the receiver does not answer, searching it again",
+                        act.cfg.name
+                    );
+                    act.lost_connection(ctx);
+                    act.attempts = 0;
+                    act.connect(ctx);
                     return;
                 }
-                act.polling = false;
-                act.timers.poll_read = None;
-                act.note_missing();
-                let ok = result.is_ok();
-                if let Err(e) = &result {
-                    debug!("[{}] read over HTTP failed: {e}", act.cfg.name);
-                }
-                // Changes of the values come as events. The entities show the link too.
-                let flipped = act.http_ok != ok;
-                act.http_ok = ok;
-                if ok {
-                    act.poll_failures = 0;
-                    act.http_checked = true;
-                } else {
-                    act.poll_failures += 1;
-                    // The receiver can have a new address. Connect again: this searches for its
-                    // serial number.
-                    if act.poll_failures >= POLL_FAILURES_BEFORE_RECONNECT && act.want {
-                        act.poll_failures = 0;
-                        info!(
-                            "[{}] the receiver does not answer, searching it again",
-                            act.cfg.name
-                        );
-                        act.lost_connection(ctx);
-                        act.attempts = 0;
-                        act.connect(ctx);
-                        return;
-                    }
-                }
-                if flipped {
-                    act.schedule_emit(ctx);
-                }
-            },
-        ));
+            }
+            if flipped {
+                act.schedule_emit(ctx);
+            }
+        }));
         self.timers.poll_read = Some(handle);
     }
 
@@ -1225,7 +1632,7 @@ impl DenonActor {
         {
             return;
         }
-        let Some(avr) = self.avr.clone() else { return };
+        let Some(avr) = self.gated() else { return };
         self.signal_polling = true;
         let generation = self.generation;
         let pages = self.cfg.signal_secs() > 0;
@@ -1316,6 +1723,8 @@ impl DenonActor {
             self.last = avr.snapshot();
             actix::spawn(async move { avr.telnet_disconnect().await });
         }
+        // After the connection is gone: a waiting setup ask sees the actor without it.
+        self.on_probe(ProbeEvent::Closed, ctx);
     }
 
     /// Cancel the timers and reads of the receiver connection. It does not reset the flags of the
@@ -1426,7 +1835,7 @@ impl DenonActor {
             }
             .into_actor(self)
             .then(move |(stop, stopped), act, _| {
-                let avr = act.avr.clone();
+                let avr = act.gated();
                 let heos = act.heos.clone();
                 let name = act.cfg.name.clone();
                 let stale = act.stale(attempt.as_ref(), disconnects);
@@ -1495,7 +1904,7 @@ impl DenonActor {
             self.avr.clone()
         };
         Target {
-            avr,
+            avr: avr.map(|avr| GatedAvr::new(avr, self.gate.clone())),
             heos: self.heos.clone(),
             // Before the start ends, the network of the Remote can still be down after wake-up.
             // The library tries the command again then, but not after standby or a new wake-up.
@@ -1538,6 +1947,42 @@ impl DenonActor {
         }
     }
 
+    /// Whether the telnet connection is up now, as the library sees it. `telnet_up` follows the
+    /// link events, which can come later.
+    fn telnet_connected_now(&self) -> bool {
+        self.avr
+            .as_ref()
+            .is_some_and(|avr| *avr.telnet_status().borrow() == TelnetStatus::Connected)
+    }
+
+    /// Read what only HTTP gives and the extra values after a telnet reconnect, if no such read
+    /// runs. Its end is [`ProbeEvent::RelinkSynced`].
+    fn relink_refresh(&mut self, ctx: &mut Context<Self>) {
+        if self.refreshing {
+            return;
+        }
+        let Some(avr) = self.gated() else { return };
+        self.refreshing = true;
+        let generation = self.generation;
+        let handle = ctx.spawn(
+            async move {
+                if let Err(e) = avr.update().await {
+                    debug!("read after reconnect failed: {e}");
+                }
+                discovery::read_extra_values(&avr).await;
+            }
+            .into_actor(self)
+            .map(move |(), act, ctx| {
+                if act.generation == generation {
+                    act.refreshing = false;
+                    act.timers.refresh = None;
+                    act.on_probe(ProbeEvent::RelinkSynced, ctx);
+                }
+            }),
+        );
+        self.timers.refresh = Some(handle);
+    }
+
     /// Keep the connection during the wait of a [`Disconnect`]. After a setup change in the wait,
     /// connects again with the new values.
     fn want_again(&mut self, ctx: &mut Context<Self>) {
@@ -1545,6 +1990,8 @@ impl DenonActor {
         if self.stale_config {
             self.reconnect_for_config(ctx);
         }
+        // A setup ask that waits for the end of the disconnect can start now.
+        self.setup_step(ctx);
     }
 
     /// Connect again after a setup change.
@@ -1578,9 +2025,15 @@ async fn connect_avr(
     let deadline = Instant::now() + discovery::NETWORK_RETRY_TIMEOUT;
     let mut stall = discovery::Stall::new(last);
     if let Some(info) = known {
-        let avr = discovery::connect_known(&cfg.address, info, cfg.missing, cfg.signal_secs())
-            .await
-            .map_err(Some)?;
+        let avr = discovery::connect_known(
+            &cfg.address,
+            info,
+            cfg.missing,
+            cfg.signal_secs(),
+            cfg.absent(),
+        )
+        .await
+        .map_err(Some)?;
         match start_avr(avr, None, cfg.use_telnet, deadline, &mut stall, &early).await {
             Ok(connected) => return Ok(connected),
             // The address or the values can be old.
@@ -1633,7 +2086,7 @@ async fn look_up(
     // The last good address first.
     if !cfg.address.is_empty() {
         match discovery::identify_retry(&cfg.address, known, deadline, stall).await {
-            Ok(avr) => match other_receiver(cfg, avr.info()) {
+            Ok(avr) => match other_receiver(cfg, &avr.info()) {
                 Some(e) => {
                     info!("[{}] {e}", cfg.name);
                     last_error = Some(e);
@@ -1664,7 +2117,7 @@ async fn look_up(
         let avr = discovery::identify_retry(&receiver.host, known, deadline, stall)
             .await
             .map_err(Some)?;
-        if let Some(e) = other_receiver(cfg, avr.info()) {
+        if let Some(e) = other_receiver(cfg, &avr.info()) {
             return Err(Some(e));
         }
         address = Some(receiver.host.clone());
@@ -1702,7 +2155,7 @@ async fn identify_by_name(
     info!("[{}] host name {host} resolved to {ips:?}", cfg.name);
     for ip in ips.into_iter().filter(|ip| *ip != cfg.address) {
         match discovery::identify_retry(&ip, known, deadline, stall).await {
-            Ok(avr) => match other_receiver(cfg, avr.info()) {
+            Ok(avr) => match other_receiver(cfg, &avr.info()) {
                 Some(e) => {
                     info!("[{}] {e}", cfg.name);
                     *last_error = Some(e);
@@ -1716,6 +2169,16 @@ async fn identify_by_name(
         }
     }
     None
+}
+
+/// The receiver values are the same, apart from the absent values of a probe.
+fn same_but_absent(stored: &Info, info: &Info) -> bool {
+    if stored.absent == info.absent {
+        return stored == info;
+    }
+    let mut info = info.clone();
+    info.absent = stored.absent;
+    *stored == info
 }
 
 /// The new values change how the receiver is read: the type, the port or the update method.
@@ -1936,6 +2399,9 @@ impl Handler<Changed> for DenonActor {
                     self.schedule_names_save(discovery::Names::NetworkFavorites, ctx);
                 }
                 Setting::Source | Setting::Power if is_main(change.zone) => {
+                    if change.setting == Setting::Power {
+                        self.on_probe(ProbeEvent::Power, ctx);
+                    }
                     // The library sends a change only when the value changed, or for the
                     // source, when its kind changed.
                     if let Some(avr) = &self.avr {
@@ -1980,6 +2446,7 @@ impl Handler<StartSynced> for DenonActor {
         self.note_missing();
         self.ask_names();
         self.schedule_emit(ctx);
+        self.on_probe(ProbeEvent::Synced, ctx);
     }
 }
 
@@ -2030,6 +2497,10 @@ impl Handler<LinkChanged> for DenonActor {
     type Result = ();
 
     fn handle(&mut self, msg: LinkChanged, ctx: &mut Self::Context) {
+        #[cfg(test)]
+        if self.probe.skip_links {
+            return;
+        }
         if msg.0 != self.generation || self.telnet_up == msg.1 {
             return;
         }
@@ -2039,34 +2510,15 @@ impl Handler<LinkChanged> for DenonActor {
             if msg.1 { "connected" } else { "disconnected" }
         );
         self.telnet_up = msg.1;
+        self.on_probe(ProbeEvent::Link(msg.1), ctx);
         if msg.1 {
             self.names_asked = 0;
             self.ask_names();
         }
         // After a reconnect, the library asks for its own groups again. The driver reads what only
         // HTTP gives and its extra values: asking for all groups again would repeat the queries.
-        if msg.1
-            && !self.refreshing
-            && let Some(avr) = self.avr.clone()
-        {
-            self.refreshing = true;
-            let generation = self.generation;
-            let handle = ctx.spawn(
-                async move {
-                    if let Err(e) = avr.update().await {
-                        debug!("read after reconnect failed: {e}");
-                    }
-                    discovery::read_extra_values(&avr).await;
-                }
-                .into_actor(self)
-                .map(move |(), act, _| {
-                    if act.generation == generation {
-                        act.refreshing = false;
-                        act.timers.refresh = None;
-                    }
-                }),
-            );
-            self.timers.refresh = Some(handle);
+        if msg.1 {
+            self.relink_refresh(ctx);
         }
         // While telnet is down, the state is read over HTTP. The signal waits for a read that
         // works: `http_ok` can be old.
@@ -2143,7 +2595,126 @@ impl Handler<HeosStatusChanged> for DenonActor {
                 None
             }
         };
+        let ready = link.is_some();
         self.set_heos(link, ctx);
+        // The HEOS version shows a firmware update.
+        if ready {
+            self.on_probe(ProbeEvent::HeosReady, ctx);
+        }
+    }
+}
+
+impl Handler<ProbeNow> for DenonActor {
+    type Result = ();
+
+    fn handle(&mut self, msg: ProbeNow, ctx: &mut Self::Context) {
+        self.on_probe(ProbeEvent::Asked(msg.0), ctx);
+    }
+}
+
+impl Handler<StoreProbe> for DenonActor {
+    type Result = ();
+
+    fn handle(&mut self, msg: StoreProbe, ctx: &mut Self::Context) {
+        info!("[{}] storing the probe of the setup", self.cfg.name);
+        // A stored result ends the probes of the actor in this connection.
+        self.probe.finished = true;
+        self.add_probe(msg.0);
+        self.on_probe(ProbeEvent::Config, ctx);
+    }
+}
+
+/// The state of the probe of an actor. For tests.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools, reason = "test status flags")]
+pub struct ProbeStatus {
+    /// How often the reads after a telnet reconnect were in.
+    pub relinks: u64,
+    /// The number of probes that were started.
+    pub started: u64,
+    pub due: bool,
+    pub running: bool,
+    pub finished: bool,
+    pub synced: bool,
+    /// A probe of the setup waits.
+    pub asked: bool,
+    /// The reads after a telnet reconnect run.
+    pub refreshing: bool,
+}
+
+/// Ask for the [`ProbeStatus`]. For tests.
+#[cfg(test)]
+#[derive(Message)]
+#[rtype(result = "ProbeStatus")]
+pub struct GetProbeStatus;
+
+#[cfg(test)]
+impl Handler<GetProbeStatus> for DenonActor {
+    type Result = MessageResult<GetProbeStatus>;
+
+    fn handle(&mut self, _: GetProbeStatus, _: &mut Self::Context) -> Self::Result {
+        let p = &self.probe;
+        MessageResult(ProbeStatus {
+            relinks: p.relinks,
+            started: p.last_id,
+            due: p.due.is_some(),
+            running: p.running.is_some(),
+            finished: p.finished,
+            synced: p.synced,
+            asked: p.asked.is_some(),
+            refreshing: self.refreshing,
+        })
+    }
+}
+
+/// End the running probe as if its telnet connection was lost. For tests.
+#[cfg(test)]
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct LoseProbe;
+
+#[cfg(test)]
+impl Handler<LoseProbe> for DenonActor {
+    type Result = ();
+
+    fn handle(&mut self, _: LoseProbe, ctx: &mut Self::Context) {
+        let Some(running) = &self.probe.running else {
+            return;
+        };
+        ctx.cancel_future(running.handle);
+        let id = running.id;
+        self.on_probe(ProbeEvent::Done(id, Err(AvrError::NotConnected)), ctx);
+    }
+}
+
+/// Ignore the telnet link events from now on, as if they were not handled yet. For tests.
+#[cfg(test)]
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct SkipLinkEvents;
+
+#[cfg(test)]
+impl Handler<SkipLinkEvents> for DenonActor {
+    type Result = ();
+
+    fn handle(&mut self, _: SkipLinkEvents, _: &mut Self::Context) {
+        self.probe.skip_links = true;
+    }
+}
+
+/// Take the event that the reads after a telnet reconnect are in. For tests.
+#[cfg(test)]
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct RelinkSyncedNow;
+
+#[cfg(test)]
+impl Handler<RelinkSyncedNow> for DenonActor {
+    type Result = ();
+
+    fn handle(&mut self, _: RelinkSyncedNow, ctx: &mut Self::Context) {
+        self.on_probe(ProbeEvent::RelinkSynced, ctx);
     }
 }
 
@@ -2288,6 +2859,9 @@ impl Handler<UpdateConfig> for DenonActor {
         if self.cfg.tuner_presets_lettered.is_some() {
             cfg.tuner_presets_lettered = self.cfg.tuner_presets_lettered;
         }
+        // The actor stores the probes of its connection: the controller can still have an older
+        // one.
+        cfg.keep_newer_probe(&self.cfg);
         let new_address = cfg.address != self.cfg.address;
         // A new setup clears the missing sources: the connection still has them.
         let reconnect = new_address
@@ -2300,6 +2874,7 @@ impl Handler<UpdateConfig> for DenonActor {
         }
         self.set_config(cfg);
         self.cfg_version += 1;
+        self.on_probe(ProbeEvent::Config, ctx);
         if reconnect && self.want {
             self.reconnect_for_config(ctx);
         } else if reconnect && self.avr.is_some() {
@@ -2324,7 +2899,7 @@ fn command_name(msg: &Command) -> &str {
 /// connection is closed. The library tries again while the connection cannot be built, but it does
 /// not know about standby. A stopped command answers OK: the user cannot do anything about it.
 pub(super) async fn send_command(
-    avr: &Avr,
+    avr: &GatedAvr,
     heos: Option<&heos::Link>,
     cfg: &DeviceConfig,
     expected: &Expected,
@@ -2787,7 +3362,7 @@ mod tests {
         };
         let start = Instant::now();
         let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
-        let (late_tx, late_rx) = tokio::sync::oneshot::channel();
+        let (late_tx, late_rx) = oneshot::channel();
         let finish = move |result, late| {
             let _ = late_tx.send(late);
             result
@@ -2949,7 +3524,7 @@ mod tests {
             tuner: None,
             tuner_preset_names: Vec::new(),
             network_favorite_names: Vec::new(),
-            info: None,
+            values: crate::config_store::ReceiverValues::default(),
             missing: MissingSources::default(),
         }
     }

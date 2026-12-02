@@ -373,7 +373,7 @@ fn quick_select_labels(v: &View<'_>) -> Vec<String> {
     let names = &v.state.device().quick_select_names;
     let kind = if v.cfg.is_denon { "Quick" } else { "Smart" };
     let max = usize::from(MAX_QUICK_SELECT);
-    let listed = v.cfg.info.as_ref().and_then(|info| info.quick_select_count);
+    let listed = v.cfg.info().and_then(|info| info.quick_select_count);
     let count = listed.map_or_else(
         || names.len().clamp(QUICK_SELECTS, max),
         |n| usize::from(n).min(max),

@@ -4,7 +4,8 @@
 //! Run entity commands on a receiver.
 
 use crate::config_store::DeviceConfig;
-use crate::device::{Command as EntityCommand, discovery, heos};
+use crate::device::discovery::{self, GatedAvr};
+use crate::device::{Command as EntityCommand, heos};
 use crate::entities::media_player::{self, Action};
 use crate::entities::{
     EntityKind, SelectKind, View, is_off, number, remote, select, simple_commands, switch,
@@ -57,7 +58,7 @@ impl Expected {
 /// waits for the delay or the lock. `Ok(Some(n))`: the run stopped after `n` steps. `Ok(None)`: all
 /// steps were sent.
 pub async fn run_steps(
-    avr: &Avr,
+    target: &GatedAvr,
     heos: Option<&heos::Link>,
     cfg: &DeviceConfig,
     expected: &Expected,
@@ -65,6 +66,7 @@ pub async fn run_steps(
     lock: &tokio::sync::Mutex<()>,
     mut stop: watch::Receiver<()>,
 ) -> Result<Option<u64>, ServiceError> {
+    let avr: &Avr = target.avr();
     let mut sent: u64 = 0;
     let mut values = RunValues::default();
     for action in &run.actions {
@@ -89,7 +91,7 @@ pub async fn run_steps(
                 avr.send(Zone::Main, command).await?;
                 values.note(MAIN_POWER, command);
             } else {
-                action_run(avr, heos, cfg, expected, action.clone(), None).await?;
+                action_run(target, heos, cfg, expected, action.clone(), None).await?;
             }
             sent += 1;
         }
@@ -225,17 +227,18 @@ fn action_without_state(cfg: &DeviceConfig, action: &Action) -> bool {
 
 /// Run an entity command. A HEOS action ends at the deadline of `msg` at the latest.
 pub async fn run(
-    avr: &Avr,
+    target: &GatedAvr,
     heos: Option<&heos::Link>,
     cfg: &DeviceConfig,
     expected: &Expected,
     msg: &EntityCommand,
 ) -> Result<(), ServiceError> {
+    let avr: &Avr = target.avr();
     let (cmd_id, params, deadline) = (msg.cmd_id.as_str(), msg.params.as_ref(), msg.deadline);
     match msg.kind {
         EntityKind::MediaPlayer => {
             let action = media_player::command(cmd_id, params)?;
-            action_run(avr, heos, cfg, expected, action, Some(deadline)).await
+            action_run(target, heos, cfg, expected, action, Some(deadline)).await
         }
         EntityKind::Remote => {
             let run = remote::command(cmd_id, params)?;
@@ -247,7 +250,7 @@ pub async fn run(
                         sleep(run.delay).await;
                     }
                     first = false;
-                    action_run(avr, heos, cfg, expected, action.clone(), Some(deadline)).await?;
+                    action_run(target, heos, cfg, expected, action.clone(), Some(deadline)).await?;
                 }
             }
             Ok(())
@@ -455,13 +458,14 @@ async fn simple_run(
 }
 
 async fn action_run(
-    avr: &Avr,
+    target: &GatedAvr,
     heos: Option<&heos::Link>,
     cfg: &DeviceConfig,
     expected: &Expected,
     action: Action,
     deadline: Option<tokio::time::Instant>,
 ) -> Result<(), ServiceError> {
+    let avr: &Avr = target.avr();
     let zone = avr.zone(Zone::Main)?;
     if let Some(result) = heos_transport(heos, avr, &action, deadline).await {
         return result;
@@ -528,11 +532,13 @@ async fn action_run(
         Action::Raw(text) => {
             send(avr, Command::Raw(&text)).await?;
             // The receiver does not send a new name by itself. The selects with names need telnet.
+            // The read waits while a probe runs: the command does not wait for it.
             if cfg.use_telnet
                 && let Some(names) =
                     discovery::Names::saved_by(discovery::ExtraReads::new(cfg), &text)
             {
-                names.read(avr).await;
+                let target = target.clone();
+                tokio::spawn(async move { target.read_names(names).await });
             }
         }
         Action::SelectSoundMode(name) => {

@@ -1,0 +1,4 @@
+# The sim reads the receiver directly: no disallowed-methods.
+doc-valid-idents = ["AVR", "Denon", "Marantz", "WebSocket", ".."]
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

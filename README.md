@@ -179,6 +179,39 @@ For each receiver, when you add it or choose _Configure selected device_:
 When the search gives more than one receiver to choose from, these options come on the page after the choice,
 with the defaults of the chosen receiver.
 
+With telnet, adding a receiver ends with a check of the values that the receiver has (the probe). The setup asks
+the receiver for each value, one query that only reads per value. It takes about 20 seconds, longer while the
+receiver sends many lines, and at most 5 minutes with up to 3 tries. Entities, simple commands and buttons of a
+value that the receiver does not answer are left out. Values that the receiver may not answer in its current state
+(for example a sound mode setting, or a value of a zone that is off) stay. The probe needs the main zone on. If it
+is off, the setup asks you to turn the receiver on, or to skip the check. The driver never turns the receiver on.
+A new probe keeps the results of the earlier ones for the values that it cannot check. There is no probe in HTTP
+mode.
+
+- _Check again which settings the receiver has_ (on the page of _Configure selected device_, off by default):
+  probes the receiver again when you save the options, with the same steps.
+- The driver also probes by itself when the main zone is on and it has read the values of the receiver after a
+  connect or a telnet reconnect: when no probe is stored (a receiver from an older version or from the Python
+  integration, a skipped or failed probe), when the last probe did not finish in time, or when the firmware of
+  the receiver changed (also another HEOS version). A stored probe without a HEOS version gets the version
+  when HEOS is ready, without a new probe. The driver does not probe by itself again in a connect after a
+  probe result was stored in it, or after a probe of the driver that failed for another reason than the main
+  zone or a lost telnet connection. A probe that lost the telnet connection is made again after the reconnect.
+- The probe uses the telnet connection of the driver, as some receivers allow only one. While it runs, the
+  driver does not read other values; commands from the Remote are still sent. A probe of the setup ends a
+  probe of the driver. The driver stores the result, also when the setup ends before the end of the probe.
+  After the probe, the reads of the driver leave out the values that the receiver does not have. While the
+  driver connects, waits for its next connect, or its telnet connection is down, the setup waits up to 15
+  seconds for the telnet connection; without it, the receiver is saved without the probe, and the driver makes
+  the check later if one is due. The setup opens its own connection only when the driver has no telnet
+  connection and none comes (for example in HTTP mode, or for a new receiver); the driver then stores that
+  result too. A probe on the own connection of the setup ends with the setup. On a receiver with HEOS, it
+  also opens HEOS and waits up to 5 seconds after the probe for it, so that the result has the HEOS version.
+  If the result has no HEOS version, the driver adds it when HEOS is ready. It needs the stored values of the
+  receiver: for a receiver without them (from the Python integration, before the driver connected to it), a new
+  check on the configure page saves the receiver without the probe. If the receiver refuses the connection, the
+  receiver is saved without the probe, and the driver makes the check later if one is due.
+
 For the driver, on the _Restore_ page of a new setup, or when you run the setup again (then choose
 _Save settings_):
 
@@ -366,8 +399,11 @@ command.
 - The driver adds what it finds on the receiver to `config.json`: the serial number, the MAC address, the
   receiver type, the HTTP read method, `CommApiVers` (the protocol generation), if the receiver has a tuner, the
   form and names of the tuner presets, the names of the network favorites, what the last full connect found
-  (`info`), and the HTTP sources that the receiver does not have (`missing`). The Python integration ignores
-  them.
+  (`info`), the HTTP sources that the receiver does not have (`missing`), and the result of the last probe
+  (`probe`: the firmware, the values that the receiver does not have in `absent`, the ones it did not answer
+  that may still be there in `unknown`, whether the probe finished in time in `complete`, and in `number` a
+  count that is higher for a newer result). The Python integration ignores them. A file without them loads, and
+  a `probe` that does not load counts as no probe.
 - The device id in the entity ids is the MAC address of the receiver. Receivers from about 2011 and older do not
   give it: they use the serial number. Receivers that are set up with the Python integration keep the serial
   number (`id_kind` in `config.json`).

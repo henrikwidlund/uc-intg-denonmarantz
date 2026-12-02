@@ -189,6 +189,7 @@ mod tests {
             }
         }
         fake.set_surround("AURO-3D");
+        #[expect(clippy::disallowed_methods, reason = "no probe runs in the test")]
         avr.update().await.expect("read the fake receiver");
         for entry in entries.iter().filter(|e| is_auro(e.name)) {
             let known = fake.commands().len();

@@ -14,9 +14,11 @@ pub mod heos;
 
 pub use actor::DenonActor;
 #[cfg(test)]
+pub use actor::GetProbeStatus;
+#[cfg(test)]
 pub use actor::Wants;
 
-use crate::config_store::DeviceConfig;
+use crate::config_store::{DeviceConfig, ProbeResult};
 use crate::entities::EntityKind;
 use crate::errors::ServiceError;
 use actix::Message;
@@ -78,6 +80,32 @@ pub struct Stop;
 #[derive(Debug, Message)]
 #[rtype(result = "()")]
 pub struct UpdateConfig(pub DeviceConfig);
+
+/// The answer to [`ProbeNow`].
+#[derive(Debug)]
+pub enum ProbeAnswer {
+    /// The actor probed on its connection, and stored the result. `Error::NotConnected` if the
+    /// telnet connection did not come in time or was lost, or if a newer probe ask came.
+    Probed(Result<ProbeResult, denon_marantz::Error>),
+    /// The actor has no telnet connection and none comes: the sender may open its own.
+    NoLink,
+}
+
+/// Probe the receiver on the telnet connection of the actor, for the setup. The answer goes to
+/// the sender in the message. The actor stores each result in its configuration and sends it to
+/// the controller, also when the sender is gone. A sender that is gone before the probe starts
+/// gets no probe. While a connect runs or comes, telnet is down, or the reads of the start run,
+/// the actor waits a short time, see `DenonActor::setup_step`.
+#[derive(Debug, Message)]
+#[rtype(result = "()")]
+pub struct ProbeNow(pub tokio::sync::oneshot::Sender<ProbeAnswer>);
+
+/// Store the result of a probe that the setup made on its own connection. The actor gives it the
+/// next number as for its own probes (see `DeviceConfig::add_probe`), stores it, and sends the
+/// configuration to the controller. The actor is the only place that numbers probe results.
+#[derive(Debug, Message)]
+#[rtype(result = "()")]
+pub struct StoreProbe(pub ProbeResult);
 
 /// Entity command.
 #[derive(Debug, Clone, Message)]

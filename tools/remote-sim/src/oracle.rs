@@ -128,9 +128,9 @@ impl Oracle {
         let avr = Arc::new(Avr::builder(host).connect().await?);
         avr.start_with(StartOptions::new()).await?;
         let oracle = Self { avr };
-        // The sound group and the Bluetooth level are not in the default groups. A receiver that
-        // is not on answers few queries: then they are asked without a wait.
-        let extra = extra_asks(oracle.avr.info());
+        // The sound and device groups and the Bluetooth level are not in the default groups. A
+        // receiver that is not on answers few queries: then they are asked without a wait.
+        let extra = extra_asks(&oracle.avr.info());
         if oracle.main_on() {
             print_late(&ask_wait(&oracle.avr, extra, ANSWER_LIMIT).await?);
         } else {
@@ -147,7 +147,7 @@ impl Oracle {
         let start = Instant::now();
         let wait = self
             .avr
-            .telnet_refresh_wait(extra_asks(self.avr.info()), ANSWER_LIMIT)
+            .telnet_refresh_wait(extra_asks(&self.avr.info()), ANSWER_LIMIT)
             .await?;
         print_late(&ask_again(&self.avr, wait, start, ANSWER_LIMIT).await?);
         Ok(())
@@ -267,17 +267,19 @@ fn print_late(asked: &Asked) {
     }
 }
 
-/// The queries that the second connection asks besides the default groups: the sound group and the
-/// Bluetooth level, if the receiver offers it (see [`Info::offers`]).
+/// The queries that the second connection asks besides the default groups: the sound group, the
+/// device group (for example the speaker preset and the dimmer), and the Bluetooth level, if the
+/// receiver offers it (see [`Info::offers`]).
 fn extra_asks(info: &Info) -> &'static [Ask<'static>] {
     const WITH_BLUETOOTH: &[Ask<'static>] = &[
         Ask::Group(QueryGroup::Sound),
+        Ask::Group(QueryGroup::Device),
         Ask::Query(Query::BluetoothLevel),
     ];
     if info.offers(Query::BluetoothLevel) {
         WITH_BLUETOOTH
     } else {
-        &WITH_BLUETOOTH[..1]
+        &WITH_BLUETOOTH[..2]
     }
 }
 
@@ -496,7 +498,7 @@ mod tests {
     use denon_marantz::{Brand, DeviceFeature, DeviceFeatures};
 
     #[test]
-    fn the_extra_asks_have_the_sound_group_and_an_offered_bluetooth_level() {
+    fn the_extra_asks_have_the_sound_and_device_groups_and_an_offered_bluetooth_level() {
         let features = DeviceFeatures::default();
         let infos = [
             crate::restore::test_info(Brand::Denon, "0301", Some(features)),
@@ -511,9 +513,10 @@ mod tests {
         for info in &infos {
             let asks = extra_asks(info);
             assert_eq!(asks[0], Ask::Group(QueryGroup::Sound));
+            assert_eq!(asks[1], Ask::Group(QueryGroup::Device));
             let bluetooth = info.offers(Query::BluetoothLevel);
             assert_eq!(asks.contains(&Ask::Query(Query::BluetoothLevel)), bluetooth);
-            assert_eq!(asks.len(), 1 + usize::from(bluetooth));
+            assert_eq!(asks.len(), 2 + usize::from(bluetooth));
         }
     }
 

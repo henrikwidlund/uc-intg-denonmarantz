@@ -3,16 +3,16 @@
 
 //! Find receivers on the network and connect to them.
 
-use crate::config_store::{self, DeviceConfig, Feature};
-use denon_marantz::proto::telnet::{PresetStore, preset_store};
+use crate::config_store::{self, DeviceConfig, Feature, ProbeResult};
+use denon_marantz::proto::telnet::{PresetStore, preset_store, query_for_text};
 use denon_marantz::proto::{NetworkAudioCommand, PlayingKind, Power};
 use denon_marantz::{
-    Ask, Avr, AvrBuilder, Brand, Command, DiscoveredReceiver, Error, HttpConfig, Info, InfoCheck,
-    MissingId, MissingSources, PageStatus, Query, ReceiverIds, ReceiverType, SpecFeature, StableId,
-    StartOptions, StartReport, Started, State, TelnetConfig, TelnetSync, TunerInfo, UpdateMethod,
-    Zone,
+    Ask, Avr, AvrBuilder, Brand, Command, DiscoveredReceiver, Error, HeosPlayerStatus, HttpConfig,
+    Info, InfoCheck, MissingId, MissingSources, PageStatus, Probe, Query, QuerySet, ReceiverIds,
+    ReceiverType, SettingsAvailabilityDetails, SpecFeature, StableId, StartOptions, StartReport,
+    Started, State, TelnetConfig, TelnetSync, TunerInfo, UpdateMethod, Zone,
 };
-use log::debug;
+use log::{debug, info};
 use std::borrow::Cow;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -117,6 +117,8 @@ pub struct Known {
     pub brand: Brand,
     /// See `DeviceConfig::signal_secs`.
     pub signal_secs: u16,
+    /// See `DeviceConfig::absent`.
+    pub absent: QuerySet,
 }
 
 impl Known {
@@ -134,6 +136,7 @@ impl Known {
                 Brand::Marantz
             },
             signal_secs: cfg.signal_secs(),
+            absent: cfg.absent(),
         }
     }
 }
@@ -186,27 +189,361 @@ pub async fn identify(host: &str, known: Option<Known>) -> Result<Avr, Error> {
 
 async fn identify_with(host: &str, known: Option<Known>) -> Result<Avr, Error> {
     let signal_secs = known.map_or(config_store::DEFAULT_SIGNAL_SECS, |k| k.signal_secs);
-    builder(host, known, signal_secs).connect().await
+    let absent = known.map_or_default(|k| k.absent);
+    builder(host, known, signal_secs, absent).connect().await
 }
 
 /// Connect with the values of an earlier connect. It sends no request: the start checks the
-/// values, see [`Started::info_check`]. The sources in `missing` are not asked.
+/// values, see [`Started::info_check`]. The sources in `missing` are not asked. The values in
+/// `absent` are not offered, see `Info::absent`.
 pub async fn connect_known(
     host: &str,
     info: Info,
     missing: MissingSources,
     signal_secs: u16,
+    absent: QuerySet,
 ) -> Result<Avr, Error> {
-    builder(host, None, signal_secs)
+    builder(host, None, signal_secs, absent)
         .known(info)
         .missing(missing)
         .connect()
         .await
 }
 
-/// The builder of a connection, with the signal check every `signal_secs`. A test can change it,
-/// so that the library talks to a fake receiver.
-fn builder(host: &str, known: Option<Known>, signal_secs: u16) -> AvrBuilder {
+/// Longest time of a telnet probe with all its tries. A receiver that sends many lines makes it
+/// slower.
+pub const PROBE_LIMIT: Duration = Duration::from_secs(300);
+/// The most tries of one probe, within [`PROBE_LIMIT`].
+const PROBE_TRIES: u8 = 3;
+
+/// Holds the reads of the driver on one receiver connection off while a probe runs on it: a
+/// refresh during a probe makes the probe incomplete. It also has the values that the stored
+/// probe found missing: the telnet reads leave them out, see [`GatedAvr::ask`]. The device actor
+/// has one for all its connections. Use it through [`GatedAvr`]. Only the device actor makes one.
+#[derive(Debug, Clone)]
+pub struct ReadGate(Arc<GateState>);
+
+#[derive(Debug)]
+struct GateState {
+    lock: tokio::sync::RwLock<()>,
+    /// The values that the stored probe found missing.
+    absent: tokio::sync::watch::Sender<QuerySet>,
+}
+
+impl ReadGate {
+    /// A gate for the connections of one device actor, without absent values.
+    pub(super) fn new() -> Self {
+        Self(Arc::new(GateState {
+            lock: tokio::sync::RwLock::default(),
+            absent: tokio::sync::watch::Sender::new(QuerySet::EMPTY),
+        }))
+    }
+
+    /// Set the values that the stored probe found missing. The reads that start later leave
+    /// them out.
+    pub(super) fn set_absent(&self, absent: QuerySet) {
+        self.0.absent.send_replace(absent);
+    }
+
+    /// The values that the stored probe found missing.
+    fn absent(&self) -> QuerySet {
+        *self.0.absent.borrow()
+    }
+
+    /// Run a read of the driver. It waits while a probe runs or waits to run. A read must not
+    /// start another read: it would wait for a probe that waits for it.
+    async fn read<T>(&self, read: impl Future<Output = T>) -> T {
+        let _open = self.0.lock.read().await;
+        read.await
+    }
+
+    /// Run a probe. It waits for the reads that run, and new reads wait for its end. `probe` must
+    /// not call [`Self::read`]: it would wait for itself.
+    async fn probe<T>(&self, probe: impl Future<Output = T>) -> T {
+        let _closed = self.0.lock.write().await;
+        probe.await
+    }
+}
+
+/// A receiver connection whose reads wait while a probe runs on it, see [`ReadGate`]. All reads
+/// of the driver on a connection go through here: clippy refuses the read methods of `Avr` in
+/// other places (`clippy.toml`). Commands use [`Self::avr`] and do not wait: a read after a
+/// command runs in a task of its own.
+#[derive(Debug, Clone)]
+pub struct GatedAvr {
+    avr: Arc<Avr>,
+    gate: ReadGate,
+}
+
+#[cfg(test)]
+impl From<Avr> for GatedAvr {
+    /// A connection with a gate of its own.
+    fn from(avr: Avr) -> Self {
+        Self::new(Arc::new(avr), ReadGate::new())
+    }
+}
+
+impl GatedAvr {
+    /// The connection `avr` with the gate of its device actor. Only the device actor makes one.
+    pub(super) const fn new(avr: Arc<Avr>, gate: ReadGate) -> Self {
+        Self { avr, gate }
+    }
+
+    /// Set the values that the stored probe found missing, for the gate and for the connection
+    /// (see `Avr::set_absent`). The lists and checks that the library makes later leave them
+    /// out. The connection does not ask the receiver again.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the one place that sets the gate and the connection together"
+    )]
+    pub(super) fn set_absent(&self, absent: QuerySet) {
+        self.gate.set_absent(absent);
+        self.avr.set_absent(absent);
+    }
+
+    /// The connection, for commands and the state.
+    pub const fn avr(&self) -> &Arc<Avr> {
+        &self.avr
+    }
+
+    /// See `Avr::telnet_ask`. The values that the stored probe found missing are left out, see
+    /// [`ReadGate`]: the library does not filter [`Ask::Query`] and [`Ask::Raw`]. The one place
+    /// that filters the telnet reads of the driver.
+    ///
+    /// [`Ask::Group`] is not allowed: the library chooses the queries of a group by the values of
+    /// the connection only. A debug build panics on it, a release build leaves it out.
+    #[expect(clippy::disallowed_methods, reason = "the read waits for the gate")]
+    pub async fn ask(&self, mut asks: Vec<Ask<'_>>) -> Result<(), Error> {
+        debug_assert!(
+            !asks.iter().any(|ask| matches!(ask, Ask::Group(_))),
+            "a group in a read of the driver: {asks:?}"
+        );
+        let ask = async {
+            // After the gate: a probe that ended before sets the absent values first.
+            leave_out_absent(&mut asks, self.gate.absent());
+            self.avr.telnet_ask(&asks).await
+        };
+        self.gate.read(ask).await
+    }
+
+    /// See `Avr::update`.
+    #[expect(clippy::disallowed_methods, reason = "the read waits for the gate")]
+    pub async fn update(&self) -> Result<(), Error> {
+        self.gate.read(self.avr.update()).await
+    }
+
+    /// See `Avr::update_settings_availability`.
+    #[expect(clippy::disallowed_methods, reason = "the read waits for the gate")]
+    pub async fn update_settings_availability(&self) -> Result<SettingsAvailabilityDetails, Error> {
+        self.gate
+            .read(self.avr.update_settings_availability())
+            .await
+    }
+
+    /// See `Avr::refresh_signal_pages`.
+    #[expect(clippy::disallowed_methods, reason = "the read waits for the gate")]
+    pub async fn refresh_signal_pages(&self) -> Result<(), Error> {
+        self.gate.read(self.avr.refresh_signal_pages()).await
+    }
+
+    /// See `Avr::update_signal_and_settings`.
+    #[expect(clippy::disallowed_methods, reason = "the read waits for the gate")]
+    pub async fn update_signal_and_settings(&self) -> Result<PageStatus, Error> {
+        self.gate.read(self.avr.update_signal_and_settings()).await
+    }
+
+    /// See `Avr::telnet_refresh`.
+    #[cfg(test)]
+    #[expect(clippy::disallowed_methods, reason = "the read waits for the gate")]
+    pub async fn telnet_refresh(&self) -> Result<(), Error> {
+        self.gate.read(self.avr.telnet_refresh()).await
+    }
+
+    /// Ask the receiver for the names. It does not wait for the answers.
+    #[expect(clippy::disallowed_methods, reason = "the read waits for the gate")]
+    pub async fn read_names(&self, names: Names) {
+        let read = async {
+            match names {
+                Names::TunerPresets => self.avr.tuner().request_presets().await,
+                Names::NetworkFavorites => {
+                    let list = Command::NetworkAudio(NetworkAudioCommand::PresetNames);
+                    self.avr.send(Zone::Main, list).await
+                }
+            }
+        };
+        if let Err(e) = self.gate.read(read).await {
+            debug!("{names:?} not read: {e}");
+        }
+    }
+
+    /// Probe on this connection, see [`probe`]. The reads of the driver wait for its end. The
+    /// time limit `limit` starts now: the wait for the reads that run counts. The firmware of the
+    /// result is the one of the connection. The device actor stores each result: its absent
+    /// values go to the gate before the reads go on.
+    ///
+    /// # Errors
+    ///
+    /// See [`probe`].
+    pub async fn probe(
+        &self,
+        stored: QuerySet,
+        name: &str,
+        limit: Duration,
+    ) -> Result<ProbeResult, Error> {
+        let end = tokio::time::Instant::now() + limit;
+        let probe = async {
+            let result = probe_on(&self.avr, stored, name, end).await;
+            if let Ok(probe) = &result {
+                self.set_absent(probe.absent);
+            }
+            result
+        };
+        self.gate.probe(probe).await
+    }
+}
+
+/// Remove from `asks` the values in `absent`, and every [`Ask::Group`] (see [`GatedAvr::ask`]).
+/// A text query counts by its value, see `query_for_text`.
+fn leave_out_absent(asks: &mut Vec<Ask<'_>>, absent: QuerySet) {
+    asks.retain(|&ask| match ask {
+        Ask::Query(query) => !absent.contains(query),
+        Ask::Raw(text) => query_for_text(text).is_none_or(|query| !absent.contains(query)),
+        Ask::Group(_) => false,
+        _ => true,
+    });
+}
+
+/// Find out which values the receiver does not have, see `Avr::telnet_probe`. `stored` has the
+/// absent values of the earlier probes.
+///
+/// The probe has its own telnet connection with the values `info`, without the signal check. Use
+/// it only when the driver has no telnet connection to the receiver: some receivers allow only
+/// one. A probe that is not complete, for example after its time limit, is made again, up to
+/// [`PROBE_TRIES`] times in [`PROBE_LIMIT`] in all. A lost connection is an error. On a receiver
+/// with HEOS, it also opens HEOS, see [`probe_within`].
+///
+/// # Errors
+///
+/// `Error::MainZoneOff` if the main zone is not on, and the errors of the telnet connect and of
+/// `Avr::telnet_probe`.
+pub async fn probe(
+    host: &str,
+    info: Info,
+    stored: QuerySet,
+    name: &str,
+) -> Result<ProbeResult, Error> {
+    probe_within(host, info, stored, name, PROBE_LIMIT).await
+}
+
+/// [`probe`] with the time limit `limit` for all tries. On a receiver with HEOS, it also opens
+/// HEOS and waits up to [`HEOS_PROBE_WAIT`] after the probe, so that the result has the HEOS
+/// version.
+pub(crate) async fn probe_within(
+    host: &str,
+    info: Info,
+    stored: QuerySet,
+    name: &str,
+    limit: Duration,
+) -> Result<ProbeResult, Error> {
+    let avr = builder(host, None, 0, stored).known(info).connect().await?;
+    avr.telnet_connect().await?;
+    // HEOS opens while the probe runs: the result gets the HEOS version. Without it, the device
+    // actor adds the version later, see `DeviceConfig::add_heos_version`.
+    let heos = heos_ready(&avr);
+    tokio::pin!(heos);
+    let mut ready = None;
+    // The own connection has no other reads: no gate.
+    let probe = probe_on(&avr, stored, name, tokio::time::Instant::now() + limit);
+    tokio::pin!(probe);
+    let result = loop {
+        tokio::select! {
+            result = &mut probe => break result,
+            heos = &mut heos, if ready.is_none() => ready = Some(heos),
+        }
+    };
+    let mut result = result?;
+    let ready = match ready {
+        Some(ready) => ready,
+        None => timeout(HEOS_PROBE_WAIT, heos).await.unwrap_or(false),
+    };
+    if ready {
+        result.firmware = avr.firmware();
+    } else {
+        debug!("[{name}] HEOS not ready at the end of the probe: no HEOS version");
+    }
+    Ok(result)
+}
+
+/// Longest wait for HEOS after the probe on the own connection, see [`probe_within`].
+const HEOS_PROBE_WAIT: Duration = Duration::from_secs(5);
+
+/// Open HEOS on `avr` and wait until it finds the player of the receiver. Returns false at
+/// once for a receiver without HEOS, and if HEOS does not open.
+async fn heos_ready(avr: &Avr) -> bool {
+    if !avr.info().has_heos() {
+        return false;
+    }
+    // Tests open HEOS only with a fake.
+    #[cfg(test)]
+    if super::heos::TEST_HEOS.with(std::cell::Cell::get).is_none() {
+        return false;
+    }
+    if let Err(e) = avr.heos_connect().await {
+        debug!("[{}] HEOS for the probe: {e}", avr.info().host);
+        return false;
+    }
+    avr.watch_heos_status()
+        .wait_for(|status| matches!(status, HeosPlayerStatus::Ready(_)))
+        .await
+        .is_ok()
+}
+
+/// Probe on the telnet connection of `avr` until `end`, see [`GatedAvr::probe`]. A connection
+/// with other reads must run it in the probe of its gate.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs in the probe of the gate, or on a connection without other reads"
+)]
+async fn probe_on(
+    avr: &Avr,
+    stored: QuerySet,
+    name: &str,
+    end: tokio::time::Instant,
+) -> Result<ProbeResult, Error> {
+    let probe = probe_tries(end, name, |rest| avr.telnet_probe(rest)).await?;
+    let result = ProbeResult::new(&probe, stored);
+    info!(
+        "[{name}] telnet probe: complete {}, {} answered, absent {:?}, unknown {:?}",
+        result.complete,
+        probe.answered.len(),
+        result.absent,
+        result.unknown
+    );
+    Ok(result)
+}
+
+/// Run `try_once` until its probe is complete, up to [`PROBE_TRIES`] times. The tries end at
+/// `end`: each one gets the time that is left.
+async fn probe_tries<F: Future<Output = Result<Probe, Error>>>(
+    end: tokio::time::Instant,
+    name: &str,
+    mut try_once: impl FnMut(Duration) -> F,
+) -> Result<Probe, Error> {
+    let mut tries = 1;
+    loop {
+        let rest = end.saturating_duration_since(tokio::time::Instant::now());
+        let probe = try_once(rest).await?;
+        if probe.complete || tries == PROBE_TRIES || tokio::time::Instant::now() >= end {
+            return Ok(probe);
+        }
+        debug!("[{name}] telnet probe not complete, probing again");
+        tries += 1;
+    }
+}
+
+/// The builder of a connection, with the signal check every `signal_secs` and the values in
+/// `absent` not offered. A test can change it, so that the library talks to a fake receiver.
+fn builder(host: &str, known: Option<Known>, signal_secs: u16, absent: QuerySet) -> AvrBuilder {
     let telnet = telnet_config(signal_secs);
     #[cfg(test)]
     TEST_SIGNAL_CHECKS.with(|s| s.borrow_mut().push(telnet.signal_check));
@@ -216,7 +553,8 @@ fn builder(host: &str, known: Option<Known>, signal_secs: u16) -> AvrBuilder {
             connect_retry: CONNECT_RETRY,
             ..HttpConfig::default()
         })
-        .telnet_config(telnet);
+        .telnet_config(telnet)
+        .absent(absent);
     if let Some(known) = known {
         builder = builder.brand(known.brand);
         if let Some(receiver_type) = known.receiver_type {
@@ -403,6 +741,10 @@ const TELNET_WAIT: Duration = Duration::from_secs(25);
 
 /// Start the receiver: read the zones, then telnet and the web pages follow in the background.
 /// In HTTP mode the settings that otherwise only telnet gives are not read: no entity shows them.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "new connection: no probe before its start ends"
+)]
 pub async fn start(avr: &Arc<Avr>, telnet: bool) -> Result<Started, Error> {
     let options = StartOptions::new()
         .telnet(telnet)
@@ -541,16 +883,17 @@ impl ExtraReads {
 }
 
 /// Queue the extra values and the values of older receivers that the receiver may have. It does
-/// not wait for the answers.
-pub async fn read_extra_values(avr: &Avr) {
-    let info = avr.info();
+/// not wait for the answers. It waits while a probe runs, and leaves out the values that the
+/// stored probe found missing, see [`GatedAvr::ask`].
+pub async fn read_extra_values(avr: &GatedAvr) {
+    let info = avr.avr().info();
     let asks: Vec<Ask<'_>> = EXTRA_QUERIES
         .into_iter()
         .chain(OLDER_QUERIES)
         .filter(|&query| info.offers(query))
         .map(Ask::from)
         .collect();
-    if let Err(e) = avr.telnet_ask(&asks).await {
+    if let Err(e) = avr.ask(asks).await {
         debug!("extra values not read: {e}");
     }
 }
@@ -558,8 +901,9 @@ pub async fn read_extra_values(avr: &Avr) {
 /// Pass other receiver values than the stored ones to `changed` as soon as the start has checked
 /// them. Then wait for the end of the start and, with telnet, for the answers of its telnet
 /// queries, and run [`read_missing_pages`]. Runs in the background: commands do not wait for it.
+/// The reads wait while a probe runs, see [`ReadGate`].
 pub async fn after_start(
-    avr: Arc<Avr>,
+    avr: GatedAvr,
     mut started: Started,
     telnet: bool,
     name: String,
@@ -597,7 +941,7 @@ pub async fn after_start(
 /// do not stay empty until the next connect. Call it when the answers of the start are in. It
 /// calls `synced` first.
 async fn read_missing_pages(
-    avr: Arc<Avr>,
+    avr: GatedAvr,
     mut missing: Missing,
     unanswered: Vec<Cow<'static, str>>,
     name: String,
@@ -611,7 +955,7 @@ async fn read_missing_pages(
         }
         sleep(delay).await;
         // Nobody else holds the receiver after a reconnect: stop.
-        if Arc::strong_count(&avr) <= 1 {
+        if Arc::strong_count(avr.avr()) <= 1 {
             return;
         }
         debug!("[{name}] reading web pages again, try {attempt}");
@@ -633,7 +977,7 @@ async fn read_missing_pages(
         return;
     }
     sleep(delay).await;
-    if Arc::strong_count(&avr) <= 1 {
+    if Arc::strong_count(avr.avr()) <= 1 {
         return;
     }
     debug!(
@@ -641,7 +985,7 @@ async fn read_missing_pages(
         unanswered.len()
     );
     let asks: Vec<Ask<'_>> = unanswered.iter().map(|query| Ask::Raw(query)).collect();
-    if let Err(e) = avr.telnet_ask(&asks).await {
+    if let Err(e) = avr.ask(asks).await {
         debug!("[{name}] telnet queries not asked again: {e}");
     }
 }
@@ -700,15 +1044,15 @@ impl Identified {
             id,
             id_kind,
             serial: info.serial_number.clone(),
-            mac: mac_address(info),
+            mac: mac_address(&info),
             name: info.display_name().to_owned(),
             model: info.model_name.clone().unwrap_or_default(),
             is_denon: info.brand != Brand::Marantz,
             is_dirac_supported: info.dirac_live,
             // Receivers that are not AVR-X have no sound mode list.
             support_sound_mode: info.receiver_type != ReceiverType::Avr,
-            kind: receiver_kind(info),
-            info: info.clone(),
+            kind: receiver_kind(&info),
+            info: (*info).clone(),
         })
     }
 }
@@ -755,20 +1099,6 @@ impl Names {
             PresetStore::Tuner => reads.tuner_presets.then_some(Self::TunerPresets),
             PresetStore::NetworkAudio => reads.favorites.then_some(Self::NetworkFavorites),
             _ => None,
-        }
-    }
-
-    /// Ask the receiver for the names. It does not wait for the answers.
-    pub async fn read(self, avr: &Avr) {
-        let result = match self {
-            Self::TunerPresets => avr.tuner().request_presets().await,
-            Self::NetworkFavorites => {
-                let names = Command::NetworkAudio(NetworkAudioCommand::PresetNames);
-                avr.send(Zone::Main, names).await
-            }
-        };
-        if let Err(e) = result {
-            debug!("{self:?} not read: {e}");
         }
     }
 
@@ -960,6 +1290,90 @@ mod page_tests {
         (web, avr, started)
     }
 
+    // Paused time: the sleeps end in order, at their exact time.
+    #[tokio::test(start_paused = true)]
+    async fn the_tries_of_a_probe_share_the_time_limit() {
+        let limit = Duration::from_millis(600);
+        let end = || tokio::time::Instant::now() + limit;
+        let step = Duration::from_millis(200);
+        let mut rests = Vec::new();
+        let probe = probe_tries(end(), "AVR", |rest| {
+            rests.push(rest);
+            async move {
+                // Each try that is not complete takes a third of the limit.
+                sleep(step).await;
+                Ok(Probe::default())
+            }
+        })
+        .await
+        .expect("probe");
+        assert!(!probe.complete);
+        assert_eq!(3, rests.len());
+        for (n, rest) in (0_u32..).zip(&rests) {
+            let most = limit.saturating_sub(step * n);
+            assert_eq!(most, *rest, "{rests:?}");
+        }
+        // A try that takes all the time is the last one.
+        let mut tries = 0;
+        let probe = probe_tries(end(), "AVR", |rest| {
+            tries += 1;
+            async move {
+                sleep(rest).await;
+                Ok(Probe::default())
+            }
+        })
+        .await
+        .expect("probe");
+        assert!(!probe.complete);
+        assert_eq!(1, tries);
+        // A complete try ends the probe.
+        let mut tries = 0;
+        let probe = probe_tries(end(), "AVR", |_| {
+            tries += 1;
+            let complete = tries == 2;
+            async move {
+                Ok(Probe {
+                    complete,
+                    ..Probe::default()
+                })
+            }
+        })
+        .await
+        .expect("probe");
+        assert!(probe.complete);
+        assert_eq!(2, tries);
+    }
+
+    #[test]
+    fn the_asks_leave_out_the_absent_values() {
+        let all = vec![
+            Ask::Query(Query::VerticalStretch),
+            Ask::Raw("VSVST ?"),
+            Ask::Query(Query::Zone2Power),
+            Ask::Raw("ZZZ ?"),
+            Ask::Raw("DC?"),
+            Ask::Raw("PW?"),
+            Ask::Group(denon_marantz::proto::telnet::QueryGroup::Core),
+        ];
+        let mut asks = all.clone();
+        leave_out_absent(&mut asks, QuerySet::EMPTY);
+        // A group is always left out.
+        assert_eq!(all[..all.len() - 1], asks);
+        let absent = QuerySet::EMPTY
+            .with(Query::VerticalStretch)
+            .with(Query::DigitalCodec);
+        let mut asks = all;
+        leave_out_absent(&mut asks, absent);
+        assert_eq!(
+            vec![
+                Ask::Query(Query::Zone2Power),
+                Ask::Raw("ZZZ ?"),
+                Ask::Raw("PW?"),
+            ],
+            asks
+        );
+    }
+
     #[tokio::test]
     async fn a_refused_page_is_asked_for_again_three_times() {
         let (web, avr, mut started) = started_with_web_status(500).await;
@@ -968,7 +1382,7 @@ mod page_tests {
         let missing = Missing::of(started.basic_synced().await);
         drop(started);
         read_missing_pages(
-            avr,
+            GatedAvr::new(avr, ReadGate::new()),
             missing,
             Vec::new(),
             "AVR".into(),
@@ -987,7 +1401,7 @@ mod page_tests {
         let missing = Missing::of(started.basic_synced().await);
         drop(started);
         read_missing_pages(
-            avr,
+            GatedAvr::new(avr, ReadGate::new()),
             missing,
             Vec::new(),
             "AVR".into(),
@@ -1005,7 +1419,7 @@ mod page_tests {
         let missing = Missing::of(started.basic_synced().await);
         drop(started);
         read_missing_pages(
-            avr,
+            GatedAvr::new(avr, ReadGate::new()),
             missing,
             Vec::new(),
             "AVR".into(),

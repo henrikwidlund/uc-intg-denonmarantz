@@ -392,7 +392,7 @@ pub(crate) mod tests {
             tuner: None,
             tuner_preset_names: Vec::new(),
             network_favorite_names: Vec::new(),
-            info: None,
+            values: crate::config_store::ReceiverValues::default(),
             missing: denon_marantz::MissingSources::default(),
         }
     }
@@ -423,9 +423,9 @@ pub(crate) mod tests {
         use denon_marantz::{DeviceFeature, DeviceFeatures};
         let with = |features| {
             let mut c = crate::config_store::read_with_version(cfg(true, true), "0301");
-            if let Some(info) = &mut c.info {
+            c.edit_info(|info| {
                 info.features = features;
-            }
+            });
             c
         };
         let has = |c: &DeviceConfig, kind| EntityKind::all(c).any(|k| k == kind);
@@ -502,10 +502,10 @@ pub(crate) mod tests {
         queries: Option<denon_marantz::ListedQueries>,
     ) -> DeviceConfig {
         let mut c = crate::config_store::read_with_version(cfg(false, true), "0301");
-        if let Some(info) = &mut c.info {
+        c.edit_info(|info| {
             info.update_method = update_method;
             info.queries = queries;
-        }
+        });
         c
     }
 
@@ -744,9 +744,9 @@ pub(crate) mod tests {
         // Telnet mode does not use the HTTP list.
         let telnet = |queries| {
             let mut c = crate::config_store::read_with_version(cfg(true, true), "0301");
-            if let Some(info) = &mut c.info {
+            c.edit_info(|info| {
                 info.queries = queries;
-            }
+            });
             c
         };
         assert_eq!(
