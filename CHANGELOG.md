@@ -58,6 +58,9 @@ so add the section before you push the tag.
 
 - When a receiver is added, the setup saves the Dirac option that the user chose. With more than one
   receiver to choose from, a page after the choice shows the options of the chosen receiver.
+- Without a sound mode list from the receiver, the media player and the sound mode select show
+  Neural, Multi In + Neural:X and Multi In + Virtual:X as DTS Surround. Unknown modes with Neural or
+  Virtual:X in the name are DTS Surround too, unless the name has Dolby.
 
 ### Development
 

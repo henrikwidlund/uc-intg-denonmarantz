@@ -3998,6 +3998,10 @@ mod tests {
             Some(Some("MSDOLBY DIGITAL".to_owned()))
         );
         assert_eq!(
+            text("MSNEURAL").map(Result::ok),
+            Some(Some("MSDTS SURROUND".to_owned()))
+        );
+        assert_eq!(
             text("MSAURO-3D").map(Result::ok),
             Some(Some("MSAURO3D".to_owned()))
         );

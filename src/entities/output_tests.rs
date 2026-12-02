@@ -749,6 +749,10 @@ fn without_a_receiver_list_the_sound_mode_select_marks_the_group() {
     for (reported, shown) in [
         ("MSSTEREO", "STEREO"),
         ("MSDOLBY ATMOS", "DOLBY DIGITAL"),
+        ("MSNEURAL", "DTS SURROUND"),
+        ("MSMULTI IN + VIRTUAL:X", "DTS SURROUND"),
+        // Not in the library table: the group comes from the name.
+        ("MSNEW VIRTUAL:X", "DTS SURROUND"),
         // As in the Python integration: Multi Ch In is part of the movie group.
         ("MSMULTI CH IN", "MOVIE"),
     ] {
