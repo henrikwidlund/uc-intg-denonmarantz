@@ -6,7 +6,7 @@
 
 use crate::Fail;
 use crate::restore::no_answer;
-use denon_marantz::proto::{DeviceState, DiracFilter, Power, Sleep, SourceInfo};
+use denon_marantz::proto::{DeviceState, DiracFilter, DiracSlot, Power, Sleep, SourceInfo};
 use denon_marantz::{
     Ask, AskWait, Avr, Feature, Info, Query, QueryGroup, Setting, SettingStatus, Source,
     StartOptions, State, Zone,
@@ -325,6 +325,19 @@ fn dirac_label(device: &DeviceState, filter: Option<DiracFilter>) -> Option<Stri
     })
 }
 
+/// The Dirac filter options as the driver shows them while `active` is the active filter, in slot
+/// order: each slot with a filter or not known yet, and the active slot, then `Off`. See
+/// [`dirac_label`].
+pub fn dirac_options(device: &DeviceState, active: Option<DiracFilter>) -> Vec<String> {
+    DIRAC_FILTERS
+        .iter()
+        .filter(|&&filter| {
+            active == Some(filter) || device.dirac_slot(filter).is_none_or(DiracSlot::has_filter)
+        })
+        .filter_map(|&filter| dirac_label(device, Some(filter)))
+        .collect()
+}
+
 fn label<T: Copy>(value: Option<T>, f: fn(T) -> &'static str) -> Option<String> {
     value.map(|v| f(v).to_owned())
 }
@@ -496,6 +509,45 @@ mod tests {
     use super::*;
     use denon_marantz::proto::telnet::Message;
     use denon_marantz::{Brand, DeviceFeature, DeviceFeatures};
+
+    #[test]
+    fn the_dirac_options_are_the_filled_slots_the_active_slot_and_off() {
+        let mut device = DeviceState::default();
+        assert_eq!(
+            dirac_options(&device, None),
+            ["Slot 1", "Slot 2", "Slot 3", "Off"],
+            "slots not known yet"
+        );
+        for slot in &mut device.dirac_slots {
+            slot.imported = Some(false);
+        }
+        assert_eq!(dirac_options(&device, Some(DiracFilter::Off)), ["Off"]);
+        device.dirac_slots[1].imported = Some(true);
+        device.dirac_slots[1].name = Some("Cinema".to_owned());
+        assert_eq!(dirac_options(&device, None), ["Cinema", "Off"]);
+        assert_eq!(
+            dirac_options(&device, Some(DiracFilter::Slot3)),
+            ["Cinema", "Slot 3", "Off"],
+            "the active slot is shown"
+        );
+        assert_eq!(
+            dirac_options(&device, Some(DiracFilter::Slot2)),
+            ["Cinema", "Off"],
+            "an active slot with a filter is shown once"
+        );
+        device.dirac_slots[0].imported = Some(true);
+        device.dirac_slots[0].name = Some("Cinema".to_owned());
+        assert_eq!(
+            dirac_options(&device, None),
+            ["Cinema (Slot 1)", "Cinema (Slot 2)", "Off"]
+        );
+        device.dirac_slots[0].imported = Some(false);
+        assert_eq!(
+            dirac_options(&device, None),
+            ["Cinema (Slot 2)", "Off"],
+            "a hidden slot with the same name"
+        );
+    }
 
     #[test]
     fn the_extra_asks_have_the_sound_and_device_groups_and_an_offered_bluetooth_level() {

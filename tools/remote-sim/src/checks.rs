@@ -5527,10 +5527,13 @@ struct Tally {
     unverifiable: usize,
     /// Unverifiable options that the select did not show.
     not_shown: usize,
+    /// All options with an outcome.
+    tried: usize,
 }
 
 impl Tally {
     fn add(&mut self, outcome: Outcome) {
+        self.tried += 1;
         match outcome {
             Outcome::Verified => self.verified += 1,
             Outcome::Refused(reason) => {
@@ -5580,14 +5583,32 @@ fn receiver_has(ctx: &Ctx, kind: &str) -> bool {
     })
 }
 
-/// Select every option of one select, then the first one again. Adds what went wrong to
-/// `problems`. `None` if the select has no options.
+/// The longest wait for the expected options in [`sweep_select`] and for a known Dirac filter in
+/// [`select_sweep`], in seconds.
+const OPTIONS_WAIT_SECS: u64 = 5;
+
+/// Select every option of one select, then the start option again. Adds what went wrong to
+/// `problems`, also a set back that leaves another option (see [`outcome_problem`]). `None` if the
+/// select has no options. With `expected`, it first waits up to [`OPTIONS_WAIT_SECS`] until the
+/// driver shows these options. Other options are a problem. If the options matched, no option tried
+/// while more than one is expected is a problem too.
 async fn sweep_select(
     ctx: &mut Ctx,
     kind: &str,
+    expected: Option<&Value>,
     problems: &mut Vec<String>,
 ) -> Result<Option<Tally>, Fail> {
     let select = ctx.select(kind);
+    let mut options_ok = true;
+    if let Some(expected) = expected
+        && let Err(e) = ctx
+            .client
+            .wait_attr(&select, "options", OPTIONS_WAIT_SECS, |v| v == expected)
+            .await
+    {
+        options_ok = false;
+        problems.push(format!("{kind}: expected the options {expected}: {e}"));
+    }
     let Some(options) = ctx
         .client
         .attr(&select, "options")
@@ -5633,17 +5654,30 @@ async fn sweep_select(
             Err(e) => problems.push(format!("{kind} -> {option}: {e}")),
         }
     }
-    if original != Value::Null
-        && original != json!("--")
-        && let Err(e) = sweep_one(ctx, kind, &original).await
+    if options_ok
+        && expected
+            .and_then(Value::as_array)
+            .is_some_and(|e| e.len() > 1)
+        && tally.tried == 0
     {
-        problems.push(format!("{kind} back to {original}: {e}"));
+        problems.push(format!("{kind}: no option was tried or all failed"));
+    }
+    // A problem of the set back counts only if the driver does not show the start option then: a
+    // receiver that ignored the sweep was never changed.
+    if original != Value::Null && original != json!("--") {
+        let what = format!("{kind} back to {original}");
+        match sweep_one(ctx, kind, &original).await {
+            Ok(outcome) => {
+                if ctx.client.attr(&select, "current_option") != Some(&original) {
+                    problems.extend(outcome_problem(&what, &outcome, kind == "dirac_filter"));
+                }
+            }
+            Err(e) => problems.push(format!("{what}: {e}")),
+        }
     }
     if let Some(status) = status {
         let refused = !tally.refused.is_empty();
-        if refused == status.can_send()
-            && tally.verified + tally.ignored + tally.unverifiable + tally.refused.len() > 0
-        {
+        if refused == status.can_send() && tally.tried > 0 {
             problems.push(format!(
                 "{kind}: the library says {status:?}, the driver {}",
                 if refused { "refused" } else { "did not refuse" }
@@ -5665,13 +5699,63 @@ pub async fn select_sweep(ctx: &mut Ctx) -> Check {
     }
     ensure_on(ctx).await?;
     let mut problems = Vec::new();
-    // The receiver ignores the Audyssey settings while a Dirac filter is selected.
     let dirac = ctx.select("dirac_filter");
+    let dirac_offered = ctx.client.attr(&dirac, "options").is_some();
+    let sweeps_dirac = dirac_offered && sweeps_kind(ctx, "dirac_filter");
+    // The Dirac filter and slots at the start, before the sweep makes the receiver busy: the
+    // receiver may just have been switched on. They are read again, then the driver must show a
+    // known filter (not `--`). See [`dirac_start`].
+    let mut read_ok = true;
+    let mut known = true;
+    if dirac_offered {
+        if let Some(oracle) = &ctx.oracle {
+            let asks = [
+                denon_marantz::Ask::Query(Query::DiracSlots),
+                denon_marantz::Ask::Query(Query::DiracFilter),
+            ];
+            let asked = oracle::ask_wait(oracle.avr(), &asks, oracle::ANSWER_LIMIT).await?;
+            if sweeps_dirac && !asked.unanswered.is_empty() {
+                let late: Vec<&str> = asked.unanswered.iter().map(AsRef::as_ref).collect();
+                let why = if asked.late {
+                    restore::no_answer(&late)
+                } else {
+                    format!("not answered: {}", late.join(", "))
+                };
+                problems.push(format!("dirac_filter: slots or filter not read: {why}"));
+                read_ok = false;
+            }
+        }
+        let is_known = |v: &Value| v.as_str().is_some_and(|shown| shown != "--");
+        if let Err(e) = ctx
+            .client
+            .wait_attr(&dirac, "current_option", OPTIONS_WAIT_SECS, is_known)
+            .await
+        {
+            if sweeps_dirac {
+                problems.push(format!("dirac_filter: start filter not known: {e}"));
+            }
+            known = false;
+        }
+    }
     let dirac_original = ctx
         .client
         .attr(&dirac, "current_option")
         .cloned()
         .unwrap_or(Value::Null);
+    let start = dirac_start(sweeps_dirac, read_ok, known, &dirac_original);
+    // The Dirac options at the start. Right after another setting, for example the speaker preset,
+    // the receiver can be busy and the driver can show fewer.
+    let dirac_options = ctx.oracle.as_ref().filter(|_| start.ready).map(|oracle| {
+        oracle.with_state(|state| {
+            let device = state.device();
+            let active = if start.set_off {
+                Some(DiracFilter::Off)
+            } else {
+                device.dirac_filter
+            };
+            json!(oracle::dirac_options(device, active))
+        })
+    });
     // The saved Dynamic EQ answer lines. `None` until they are read.
     let mut dynamic_eq: Option<restore::Saved<'static>> = None;
     // The options before the sweep, to set back a select that a rise stopped in the middle.
@@ -5689,8 +5773,10 @@ pub async fn select_sweep(ctx: &mut Ctx) -> Check {
         volume,
         "while the selects were changed",
         async |ctx: &mut Ctx| {
-            if dirac_original != json!("Off") && dirac_original != Value::Null {
-                sweep_one(ctx, "dirac_filter", &json!("Off")).await?;
+            // The receiver ignores the Audyssey settings while a Dirac filter is selected.
+            if start.set_off {
+                let outcome = sweep_one(ctx, "dirac_filter", &json!("Off")).await?;
+                problems.extend(outcome_problem("dirac_filter -> Off", &outcome, true));
             }
             // The reference level needs Dynamic EQ. It is set back at the end.
             if let Some(oracle) = &ctx.oracle {
@@ -5724,14 +5810,22 @@ pub async fn select_sweep(ctx: &mut Ctx) -> Check {
             // The driver leaves out the selects of features that the receiver does not list.
             let offered = entity_ids(ctx).await?;
             for kind in SWEEP_KINDS {
-                if !ctx.opt.kinds.is_empty() && !ctx.opt.kinds.iter().any(|k| k == kind) {
+                if !sweeps_kind(ctx, kind) {
                     continue;
                 }
                 if !offered.contains(&ctx.select(kind)) {
                     summary.push(format!("{kind}: not offered"));
                     continue;
                 }
-                if let Some(tally) = sweep_select(ctx, kind, &mut problems).await? {
+                if kind == "dirac_filter" && !start.ready {
+                    if !dirac_offered {
+                        problems.push(format!("{kind}: no options"));
+                    }
+                    summary.push(format!("{kind}: not swept"));
+                    continue;
+                }
+                let expected = dirac_options.as_ref().filter(|_| kind == "dirac_filter");
+                if let Some(tally) = sweep_select(ctx, kind, expected, &mut problems).await? {
                     verified += tally.verified;
                     summary.push(format!("{kind}: {}", tally.describe()));
                 }
@@ -5786,6 +5880,35 @@ pub async fn select_sweep(ctx: &mut Ctx) -> Check {
     Ok(format!("{verified} verified. {}", summary.join(" | ")))
 }
 
+/// `--kinds` is empty or has `kind`.
+fn sweeps_kind(ctx: &Ctx, kind: &str) -> bool {
+    ctx.opt.kinds.is_empty() || ctx.opt.kinds.iter().any(|k| k == kind)
+}
+
+/// What [`select_sweep`] does with the Dirac filter, see [`dirac_start`].
+#[derive(Debug, PartialEq, Eq)]
+struct DiracStart {
+    /// The Dirac filter is swept.
+    ready: bool,
+    /// The filter is set to `Off` before the other selects. The receiver ignores the Audyssey
+    /// settings while a Dirac filter is selected.
+    set_off: bool,
+}
+
+/// The Dirac part of [`select_sweep`]. `swept`: the select is offered and in `--kinds`. `read_ok`:
+/// the second connection read the slots and the filter. `known`: the driver showed a known
+/// filter. `shown`: the option that the driver shows at the start. The filter is swept only if
+/// all three are true. It is set to `Off` first only if the driver shows a filter: an unknown
+/// filter (`--`) could not be set back.
+fn dirac_start(swept: bool, read_ok: bool, known: bool, shown: &Value) -> DiracStart {
+    DiracStart {
+        ready: swept && read_ok && known,
+        set_off: shown
+            .as_str()
+            .is_some_and(|shown| shown != "Off" && shown != "--"),
+    }
+}
+
 /// The selects of [`select_sweep`], in the order of the sweep.
 const SWEEP_KINDS: [&str; 9] = [
     "dimmer",
@@ -5798,6 +5921,20 @@ const SWEEP_KINDS: [&str; 9] = [
     "digital_codec",
     "dirac_filter",
 ];
+
+/// The problem of a set that gave `outcome`, `what` names the set. Refused and ignored are
+/// problems, and with `not_shown` also an option that the select did not show and that has no
+/// value of the receiver to compare.
+fn outcome_problem(what: &str, outcome: &Outcome, not_shown: bool) -> Option<String> {
+    match outcome {
+        Outcome::Refused(reason) => Some(format!("{what}: refused: {reason}")),
+        Outcome::Ignored => Some(format!("{what}: ignored by the receiver")),
+        Outcome::Unverifiable(false) if not_shown => {
+            Some(format!("{what}: not shown by the select"))
+        }
+        Outcome::Verified | Outcome::Unverifiable(_) => None,
+    }
+}
 
 /// Set each select of `originals` back to its option before the sweep if the driver shows another
 /// one, after a rise stopped [`select_sweep`] in the middle. The Dirac filter is left to
@@ -5812,17 +5949,10 @@ async fn selects_back(ctx: &mut Ctx, originals: &[(&str, Value)], problems: &mut
         {
             continue;
         }
+        let what = format!("{kind} back to {original}");
         match sweep_one(ctx, kind, original).await {
-            Ok(Outcome::Refused(reason)) => {
-                problems.push(format!("{kind} back to {original}: refused: {reason}"));
-            }
-            Ok(Outcome::Ignored) => {
-                problems.push(format!(
-                    "{kind} back to {original}: ignored by the receiver"
-                ));
-            }
-            Ok(_) => {}
-            Err(e) => problems.push(format!("{kind} back to {original}: {e}")),
+            Ok(outcome) => problems.extend(outcome_problem(&what, &outcome, false)),
+            Err(e) => problems.push(format!("{what}: {e}")),
         }
     }
 }
@@ -5846,7 +5976,7 @@ fn dirac_back_needed(dirac: &Value, shown: Option<&Value>, sweep: Sweep) -> bool
 }
 
 /// Set the Dirac filter back to `dirac` if [`dirac_back_needed`], then Dynamic EQ to the saved
-/// answer lines. A refused or ignored Dirac filter counts as not set back.
+/// answer lines. A refused, ignored or not shown Dirac filter counts as not set back.
 async fn sweep_back(
     ctx: &mut Ctx,
     dirac: &Value,
@@ -5858,17 +5988,10 @@ async fn sweep_back(
         .client
         .attr(&ctx.select("dirac_filter"), "current_option");
     if dirac_back_needed(dirac, shown, sweep) {
+        let what = format!("dirac_filter back to {dirac}");
         match sweep_one(ctx, "dirac_filter", dirac).await {
-            Ok(Outcome::Refused(reason)) => {
-                problems.push(format!("dirac_filter back to {dirac}: refused: {reason}"));
-            }
-            Ok(Outcome::Ignored) => {
-                problems.push(format!(
-                    "dirac_filter back to {dirac}: ignored by the receiver"
-                ));
-            }
-            Ok(_) => {}
-            Err(e) => problems.push(format!("dirac_filter back to {dirac}: {e}")),
+            Ok(outcome) => problems.extend(outcome_problem(&what, &outcome, true)),
+            Err(e) => problems.push(format!("{what}: {e}")),
         }
     }
     if let (Some(oracle), Some(saved)) = (&ctx.oracle, dynamic_eq) {
@@ -8029,6 +8152,65 @@ mod tests {
 
     /// Target of the telnet module of the library.
     const TELNET: &str = "denon_marantz::telnet";
+
+    #[test]
+    fn a_set_gives_a_problem_when_refused_ignored_or_not_shown() {
+        let problem = |outcome, not_shown| outcome_problem("x", &outcome, not_shown);
+        assert_eq!(
+            problem(Outcome::Refused("no".to_owned()), false).as_deref(),
+            Some("x: refused: no")
+        );
+        assert_eq!(
+            problem(Outcome::Ignored, false).as_deref(),
+            Some("x: ignored by the receiver")
+        );
+        assert_eq!(
+            problem(Outcome::Unverifiable(false), true).as_deref(),
+            Some("x: not shown by the select")
+        );
+        assert_eq!(problem(Outcome::Unverifiable(false), false), None);
+        assert_eq!(problem(Outcome::Unverifiable(true), true), None);
+        assert_eq!(problem(Outcome::Verified, true), None);
+    }
+
+    #[test]
+    fn the_dirac_filter_is_swept_only_from_a_known_start() {
+        let slot = json!("Cinema");
+        let off = json!("Off");
+        let unknown = json!("--");
+        let start = |ready, set_off| DiracStart { ready, set_off };
+        // Arguments: swept, read_ok, known, shown.
+        assert_eq!(
+            dirac_start(true, true, true, &slot),
+            start(true, true),
+            "a slot"
+        );
+        assert_eq!(
+            dirac_start(true, true, true, &off),
+            start(true, false),
+            "Off"
+        );
+        assert_eq!(
+            dirac_start(true, true, false, &unknown),
+            start(false, false),
+            "not known"
+        );
+        assert_eq!(
+            dirac_start(false, true, true, &slot),
+            start(false, true),
+            "not in --kinds"
+        );
+        assert_eq!(
+            dirac_start(true, false, true, &slot),
+            start(false, true),
+            "slots not read"
+        );
+        assert_eq!(
+            dirac_start(false, true, true, &Value::Null),
+            start(false, false),
+            "not offered"
+        );
+    }
 
     /// Each text that the checks look for in driver lines is in a code line of the driver source.
     #[test]
