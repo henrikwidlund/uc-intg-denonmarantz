@@ -166,17 +166,27 @@ async fn the_bass_and_treble_numbers_send_levels() {
 }
 
 #[tokio::test]
-async fn the_extra_selects_send_their_commands() {
+async fn the_selects_send_their_commands() {
     let option = |text: &str| params(&json!({ "option": text }));
     let select = |kind| EntityKind::Select(kind);
     for (kind, text, expected) in [
         (SelectKind::MultiEq, "Reference", "PSMULTEQ:AUDYSSEY"),
         (SelectKind::BluetoothOutput, "Bluetooth Only", "BTTX%20BT"),
         (SelectKind::QuickSelect, "Quick Select 3", "MSQUICK3"),
+        // The fake has no sound mode list, so the group code is sent.
+        (SelectKind::SoundMode, "MCH STEREO", "MSMCH%20STEREO"),
+        (SelectKind::SoundMode, "mch stereo", "MSMCH%20STEREO"),
     ] {
         let commands = sent(select(kind), "select_option", Some(&option(text))).await;
         assert_eq!(vec![expected.to_owned()], commands, "{kind:?} {text}");
     }
+}
+
+#[tokio::test]
+async fn the_media_player_selects_a_sound_mode_group() {
+    let mode = params(&json!({ "mode": "MCH STEREO" }));
+    let commands = sent(EntityKind::MediaPlayer, "select_sound_mode", Some(&mode)).await;
+    assert_eq!(vec!["MSMCH%20STEREO"], commands);
 }
 
 #[tokio::test]

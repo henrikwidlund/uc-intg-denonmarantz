@@ -187,6 +187,15 @@ mod tests {
             "{heos:?}"
         );
         assert!(!heos.is_refusal());
+        // A bad HEOS config inside a receiver error.
+        let wrapped = ServiceError::from(Error::Heos(denon_marantz::heos::Error::InvalidConfig(
+            denon_marantz::heos::ConfigRule::ZeroTime,
+        )));
+        assert!(
+            matches!(wrapped, ServiceError::InternalServerError(_)),
+            "{wrapped:?}"
+        );
+        assert!(!wrapped.is_refusal());
     }
 
     #[test]

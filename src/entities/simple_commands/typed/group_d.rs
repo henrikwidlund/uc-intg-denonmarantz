@@ -5,8 +5,8 @@
 
 use super::Run;
 use denon_marantz::proto::{
-    Channel, SurroundBackMode, SurroundLevelCompensation, Trigger, TunerBand, TunerMode,
-    VideoProcessingMode, Zone,
+    Channel, SoundModeGroup, SurroundBackMode, SurroundLevelCompensation, Trigger, TunerBand,
+    TunerMode, VideoProcessingMode, Zone,
 };
 
 pub const TABLE: &[(&str, Run)] = &[
@@ -67,22 +67,31 @@ pub const TABLE: &[(&str, Run)] = &[
         .sound()
         .set_surround_level(SurroundLevelCompensation::Off)),
     call!("SURROUND_MODE_AURO2DSURR", |avr| async move {
-        avr.zone(Zone::Main)?.select_sound_mode("AURO2DSURR").await
+        avr.zone(Zone::Main)?
+            .select_sound_mode_group(SoundModeGroup::Auro2dSurround)
+            .await
     }),
     call!("SURROUND_MODE_AURO3D", |avr| async move {
-        avr.zone(Zone::Main)?.select_sound_mode("AURO3D").await
+        avr.zone(Zone::Main)?
+            .select_sound_mode_group(SoundModeGroup::Auro3d)
+            .await
     }),
     call!("SURROUND_MODE_AUTO", |avr| async move {
-        avr.zone(Zone::Main)?.select_sound_mode("AUTO").await
+        avr.zone(Zone::Main)?
+            .select_sound_mode_group(SoundModeGroup::Auto)
+            .await
     }),
     call!("SURROUND_MODE_DIRECT", |avr| async move {
-        avr.zone(Zone::Main)?.select_sound_mode("DIRECT").await
+        avr.zone(Zone::Main)?
+            .select_sound_mode_group(SoundModeGroup::Direct)
+            .await
     }),
     call!("SURROUND_MODE_DOLBY_DIGITAL", |avr| async move {
         avr.zone(Zone::Main)?
-            .select_sound_mode("DOLBY DIGITAL")
+            .select_sound_mode_group(SoundModeGroup::DolbyDigital)
             .await
     }),
+    // Not a group: the name is sent as it is.
     call!("SURROUND_MODE_DOLBY_SURROUND", |avr| async move {
         avr.zone(Zone::Main)?
             .select_sound_mode("DOLBY SURROUND")
@@ -90,18 +99,25 @@ pub const TABLE: &[(&str, Run)] = &[
     }),
     call!("SURROUND_MODE_DTS_SURROUND", |avr| async move {
         avr.zone(Zone::Main)?
-            .select_sound_mode("DTS SURROUND")
+            .select_sound_mode_group(SoundModeGroup::DtsSurround)
             .await
     }),
     call!("SURROUND_MODE_MCH_STEREO", |avr| async move {
-        avr.zone(Zone::Main)?.select_sound_mode("MCH STEREO").await
+        avr.zone(Zone::Main)?
+            .select_sound_mode_group(SoundModeGroup::McHStereo)
+            .await
     }),
     call!("SURROUND_MODE_MONO", |avr| async move {
-        avr.zone(Zone::Main)?.select_sound_mode("MONO MOVIE").await
+        avr.zone(Zone::Main)?
+            .select_sound_mode_group(SoundModeGroup::MonoMovie)
+            .await
     }),
     call!("SURROUND_MODE_MULTI_CH_IN", |avr| async move {
-        avr.zone(Zone::Main)?.select_sound_mode("MULTI CH IN").await
+        avr.zone(Zone::Main)?
+            .select_sound_mode_group(SoundModeGroup::MultiChIn)
+            .await
     }),
+    // Not a group: the name is sent as it is.
     call!("SURROUND_MODE_NEURAL_X", |avr| async move {
         avr.zone(Zone::Main)?.select_sound_mode("NEURAL:X").await
     }),
@@ -112,10 +128,14 @@ pub const TABLE: &[(&str, Run)] = &[
         avr.zone(Zone::Main)?.sound_mode_previous().await
     }),
     call!("SURROUND_MODE_PURE_DIRECT", |avr| async move {
-        avr.zone(Zone::Main)?.select_sound_mode("PURE DIRECT").await
+        avr.zone(Zone::Main)?
+            .select_sound_mode_group(SoundModeGroup::PureDirect)
+            .await
     }),
     call!("SURROUND_MODE_STEREO", |avr| async move {
-        avr.zone(Zone::Main)?.select_sound_mode("STEREO").await
+        avr.zone(Zone::Main)?
+            .select_sound_mode_group(SoundModeGroup::Stereo)
+            .await
     }),
     call!("SURROUND_RIGHT_DOWN", |avr| avr
         .sound()

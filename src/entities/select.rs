@@ -544,8 +544,8 @@ pub fn source_label(v: &View<'_>, source: &Source) -> String {
 
 enum SoundModeChoice<'a> {
     Entry(&'a SoundModeEntry),
-    /// The select code of a group.
-    Group(&'static str),
+    /// A group with a select code.
+    Group(SoundModeGroup),
 }
 
 /// A name from the receiver list first, then the name of a group with a select code. The Remote
@@ -555,11 +555,7 @@ fn sound_mode_choice<'a>(modes: &'a [SoundModeEntry], option: &str) -> Option<So
         .iter()
         .find(|e| e.name == option)
         .map(SoundModeChoice::Entry)
-        .or_else(|| {
-            SoundModeGroup::from_select_code(option)
-                .and_then(SoundModeGroup::select_code)
-                .map(SoundModeChoice::Group)
-        })
+        .or_else(|| SoundModeGroup::from_select_code(option).map(SoundModeChoice::Group))
 }
 
 fn find<T: Copy>(all: &[T], label: fn(T) -> &'static str, option: &str) -> Option<T> {
@@ -581,7 +577,7 @@ pub async fn select_option(
             let modes = v.state.device().sound_modes.as_slice();
             match sound_mode_choice(modes, option).ok_or_else(invalid)? {
                 SoundModeChoice::Entry(entry) => main.select_sound_mode_entry(entry).await?,
-                SoundModeChoice::Group(code) => main.select_sound_mode(code).await?,
+                SoundModeChoice::Group(group) => main.select_sound_mode_group(group).await?,
             }
         }
         SelectKind::InputSource => {
@@ -842,11 +838,11 @@ mod tests {
         // A group name from the list sent before the receiver list.
         assert!(matches!(
             sound_mode_choice(&modes, "MCH STEREO"),
-            Some(SoundModeChoice::Group("MCH STEREO"))
+            Some(SoundModeChoice::Group(SoundModeGroup::McHStereo))
         ));
         assert!(matches!(
             sound_mode_choice(&[], "stereo"),
-            Some(SoundModeChoice::Group("STEREO"))
+            Some(SoundModeChoice::Group(SoundModeGroup::Stereo))
         ));
         assert!(sound_mode_choice(&modes, "Nonsense").is_none());
         // A group without a select code.
