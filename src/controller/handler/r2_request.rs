@@ -11,7 +11,7 @@ use crate::errors::ServiceError;
 use crate::util::{DeserializeMsgData, return_fut_err, return_fut_ok};
 use crate::{APP_VERSION, built_info};
 use actix::{Handler, ResponseFuture};
-use log::debug;
+use log::{debug, warn};
 use serde::Deserialize;
 use strum::EnumMessage;
 use uc_api::intg::ws::AvailableEntitiesFilter;
@@ -67,20 +67,17 @@ impl Handler<R2RequestMsg> for Controller {
     #[allow(clippy::too_many_lines)]
     fn handle(&mut self, msg: R2RequestMsg, ctx: &mut Self::Context) -> Self::Result {
         debug!("R2RequestMsg: {:?}", msg.request);
-        // A Remote that sends a request is not in standby. The core can send a command before
-        // `exit_standby`: the receivers it uses connect now, and the Remote gets the states that
-        // changed during standby.
-        let Some(session) = self.sessions.get_mut(&msg.ws_id) else {
+        // A Remote that sends a request is awake: not in standby and not after `disconnect`. The
+        // core can send a command before `exit_standby`: the receivers it uses connect now, and
+        // the Remote gets the states that changed during standby.
+        let Some(woke) = self.wake(&msg.ws_id) else {
+            // The connection adds its session before it reads, so this is a driver fault, or a
+            // request that waited for a full controller mailbox while the connection closed.
+            warn!("[{}] Request without a session", msg.ws_id);
             return_fut_err!(ServiceError::NotFound("No session found".into()));
         };
-        let woke = !session.awake();
-        let was_standby = session.standby;
-        session.standby = false;
-        session.paused = false;
         if woke {
             self.update_connections(ConnectTrigger::Wake);
-        }
-        if was_standby {
             self.send_missed_states(&msg.ws_id);
         }
 

@@ -77,8 +77,8 @@ fn option_filter(debug: bool) -> EnvFilter {
         .parse_lossy(if debug { DEBUG_FILTER } else { DEFAULT_FILTER })
 }
 
-/// The filter of `RUST_LOG`. Bad parts are left out. Without a valid part only errors are
-/// logged.
+/// The filter of `RUST_LOG`. Bad parts are left out, and each one gives a message on stderr.
+/// Without a valid part only errors are logged.
 fn env_filter_of(rust_log: &str) -> EnvFilter {
     EnvFilter::builder()
         .with_regex(false)
@@ -310,27 +310,51 @@ mod tests {
         assert!(lines[0].contains("] telnet connected"));
     }
 
+    /// Log records keep their target, and the debug option shows driver debug lines but not actix
+    /// debug lines.
     #[test]
     fn log_records_keep_their_target() {
-        let (sub, capture) = subscriber(option_filter(false), false);
-        tracing::subscriber::with_default(sub, || {
+        let emit = || {
             let tracer = LogTracer::new();
-            for (level, text) in [(log::Level::Info, "shown"), (log::Level::Debug, "hidden")] {
+            for (level, target, text) in [
+                (log::Level::Info, "actix_server::builder", "actix info"),
+                (log::Level::Debug, "actix_server::builder", "actix detail"),
+                (
+                    log::Level::Debug,
+                    "uc_intg_denonmarantz::controller",
+                    "driver detail",
+                ),
+            ] {
                 tracer.log(
                     &log::Record::builder()
                         .level(level)
-                        .target("actix_server::builder")
-                        .module_path_static(Some("actix_server::builder"))
+                        .target(target)
+                        .module_path_static(Some(target))
                         .args(format_args!("{text}"))
                         .build(),
                 );
             }
-        });
-        let lines = capture.lines();
-        assert_eq!(1, lines.len(), "{lines:?}");
+        };
+        let (sub, normal) = subscriber(option_filter(false), false);
+        tracing::subscriber::with_default(sub, emit);
+        let (sub, debug) = subscriber(option_filter(true), false);
+        tracing::subscriber::with_default(sub, emit);
+        let rests = |c: &Capture| -> Vec<String> {
+            c.lines()
+                .iter()
+                .map(|l| split_time(l).1.to_owned())
+                .collect()
+        };
         assert_eq!(
-            "INFO  actix_server::builder] shown",
-            split_time(&lines[0]).1
+            vec!["INFO  actix_server::builder] actix info"],
+            rests(&normal)
+        );
+        assert_eq!(
+            vec![
+                "INFO  actix_server::builder] actix info",
+                "DEBUG uc_intg_denonmarantz::controller] driver detail",
+            ],
+            rests(&debug)
         );
     }
 

@@ -202,7 +202,8 @@ sequenceDiagram
 - The actor collects changes for 50 ms (`EMIT_DELAY`). Then it builds the attributes of the
   entities that the changes can touch, from the library `State` (`View`, `build_changes`).
 - The controller merges the attributes into its cache and sends only the changed ones as
-  `entity_change`. A Remote in standby gets the missed entities at `exit_standby`.
+  `entity_change`. A Remote in standby gets the missed entities at `exit_standby`, at `connect`
+  or with its next request.
 - Entity states go out in this order: media players, then remotes, then the other entities.
 - New names, receiver values and probe results come as `DeviceEvent::Config`. The controller
   saves them in `config.json`. If the receiver can have other entities, it removes the ones that

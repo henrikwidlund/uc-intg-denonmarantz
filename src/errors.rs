@@ -69,6 +69,22 @@ impl From<MailboxError> for ServiceError {
 }
 
 impl ServiceError {
+    /// True if the request or the receiver state does not allow it. This is not a fault of the
+    /// driver, so it is logged at info.
+    pub const fn is_refusal(&self) -> bool {
+        // No `_` arm: a new variant must be added to one of the two arms.
+        match self {
+            Self::NotSupported(_) | Self::BadRequest(_) | Self::NotFound(_) | Self::Blocked(_) => {
+                true
+            }
+            Self::InternalServerError(_)
+            | Self::SerializationError(_)
+            | Self::NotConnected
+            | Self::ServiceUnavailable(_)
+            | Self::Timeout => false,
+        }
+    }
+
     /// Error for a message to a receiver actor that was not handled.
     pub fn from_device_mailbox(e: MailboxError) -> Self {
         match e {
@@ -171,6 +187,28 @@ mod tests {
             matches!(&e, ServiceError::Blocked(text) if text.contains("Dynamic EQ")),
             "{e:?}"
         );
+    }
+
+    #[test]
+    fn refusals_are_not_driver_faults() {
+        let text = || String::from("x");
+        for e in [
+            ServiceError::NotSupported(text()),
+            ServiceError::BadRequest(text()),
+            ServiceError::NotFound(text()),
+            ServiceError::Blocked(text()),
+        ] {
+            assert!(e.is_refusal(), "{e:?}");
+        }
+        for e in [
+            ServiceError::InternalServerError(text()),
+            ServiceError::SerializationError(text()),
+            ServiceError::NotConnected,
+            ServiceError::ServiceUnavailable(text()),
+            ServiceError::Timeout,
+        ] {
+            assert!(!e.is_refusal(), "{e:?}");
+        }
     }
 
     #[test]

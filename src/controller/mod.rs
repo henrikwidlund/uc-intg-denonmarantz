@@ -241,6 +241,16 @@ impl Controller {
         Ok(())
     }
 
+    /// Mark the Remote awake: not in standby and not after `disconnect`.
+    /// Returns `None` if there is no session, else whether it was not awake before.
+    fn wake(&mut self, ws_id: &str) -> Option<bool> {
+        let session = self.sessions.get_mut(ws_id)?;
+        let woke = !session.awake();
+        session.standby = false;
+        session.paused = false;
+        Some(woke)
+    }
+
     /// Send a `device_state` event to a Remote.
     fn send_device_state(&self, ws_id: &str) {
         debug!("[{ws_id}] sending device_state");

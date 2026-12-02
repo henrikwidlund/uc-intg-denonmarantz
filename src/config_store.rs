@@ -1027,14 +1027,18 @@ pub struct DriverSettings {
     pub debug_log: bool,
 }
 
-/// Load the driver settings. A missing or broken file gives the defaults.
+/// Load the driver settings. A missing file gives the defaults.
 ///
-/// It is a free function, because the logger needs the settings before the store exists.
-pub fn load_settings(dir: &Path) -> DriverSettings {
-    read_json(&dir.join(SETTINGS_FILE))
-        .ok()
-        .flatten()
-        .unwrap_or_default()
+/// It is a free function, because the logger needs the settings before the store exists. So the
+/// caller logs the error of a file that cannot be read or parsed, and uses the defaults. The next
+/// save writes a new file over it, if it can.
+pub fn load_settings(dir: &Path) -> io::Result<DriverSettings> {
+    let path = dir.join(SETTINGS_FILE);
+    let e = match read_json(&path) {
+        Ok(settings) => return Ok(settings.unwrap_or_default()),
+        Err(e) => e,
+    };
+    Err(io::Error::new(e.kind(), read_error_text(&path, &e)))
 }
 
 /// Reads and writes the configuration files.
@@ -1069,38 +1073,25 @@ impl ConfigStore {
 
     /// Load the configured devices. A missing file gives an empty list.
     ///
-    /// A broken file is moved to `config.json.bad-<unix time>`, so the next save does not
-    /// overwrite it.
+    /// A file that cannot be read or parsed is moved to `config.json.bad-<unix time>`, so the next
+    /// save does not overwrite it.
     pub fn load_devices(&self) -> Vec<DeviceConfig> {
         self.writer.flush();
         let path = self.dir.join(CONFIG_FILE);
-        match read_json::<Vec<DeviceConfig>>(&path) {
-            Ok(Some(devices)) => devices,
-            Ok(None) => Vec::new(),
-            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                let secs = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs());
-                let bad = self.dir.join(format!("{CONFIG_FILE}.bad-{secs}"));
-                match fs::rename(&path, &bad) {
-                    Ok(()) => error!(
-                        "Invalid {}: {e}. The file was moved to {}",
-                        path.display(),
-                        bad.display()
-                    ),
-                    Err(re) => error!(
-                        "Invalid {}: {e}. Could not move the file to {}: {re}",
-                        path.display(),
-                        bad.display()
-                    ),
-                }
-                Vec::new()
-            }
-            Err(e) => {
-                error!("Error reading {}: {e}", path.display());
-                Vec::new()
-            }
+        let e = match read_json(&path) {
+            Ok(devices) => return devices.unwrap_or_default(),
+            Err(e) => e,
+        };
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let bad = self.dir.join(format!("{CONFIG_FILE}.bad-{secs}"));
+        let msg = read_error_text(&path, &e);
+        match fs::rename(&path, &bad) {
+            Ok(()) => error!("{msg}. The file was moved to {}", bad.display()),
+            Err(re) => error!("{msg}. Could not move the file to {}: {re}", bad.display()),
         }
+        Vec::new()
     }
 
     /// Queue the save of the configured devices. The write runs on the writer thread: the caller
@@ -1276,6 +1267,25 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// Text of a failed read. A parse error gives only its class and position, because serde
+/// messages can quote values of the file.
+fn read_error_text(path: &Path, e: &io::Error) -> String {
+    e.get_ref()
+        .and_then(|i| i.downcast_ref::<serde_json::Error>())
+        .map_or_else(
+            || format!("Error reading {}: {e}", path.display()),
+            |j| {
+                format!(
+                    "Invalid {}: {:?} error at line {} column {}",
+                    path.display(),
+                    j.classify(),
+                    j.line(),
+                    j.column()
+                )
+            },
+        )
 }
 
 fn write_file(
@@ -2150,17 +2160,24 @@ mod tests {
             std::process::id()
         ));
         fs::create_dir_all(&dir).expect("dir");
-        assert_eq!(DriverSettings::default(), load_settings(&dir));
+        let _ = fs::remove_file(dir.join(SETTINGS_FILE));
+        // A missing file gives the defaults without an error.
+        assert_eq!(
+            DriverSettings::default(),
+            load_settings(&dir).expect("missing")
+        );
 
         let store = ConfigStore::new(&dir);
         let settings = DriverSettings { debug_log: true };
         store.save_settings(settings).expect("save");
         store.writer.flush();
-        assert_eq!(settings, load_settings(&dir));
+        assert_eq!(settings, load_settings(&dir).expect("load"));
 
-        // A broken file gives the defaults.
+        // A broken file gives an error with the file name.
         fs::write(dir.join(SETTINGS_FILE), b"{").expect("write");
-        assert_eq!(DriverSettings::default(), load_settings(&dir));
+        let e = load_settings(&dir).expect_err("broken");
+        assert_eq!(io::ErrorKind::InvalidData, e.kind());
+        assert!(e.to_string().contains(SETTINGS_FILE), "{e}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2285,6 +2302,60 @@ mod tests {
             b"{broken".as_slice(),
             fs::read(bad[0].path()).expect("read")
         );
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// A read error other than a missing file also moves the file, here a directory.
+    #[test]
+    fn unreadable_config_is_moved() {
+        let dir = std::env::temp_dir().join(format!(
+            "uc-intg-denonmarantz-test-unreadable-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(CONFIG_FILE)).expect("dir");
+        let store = ConfigStore::new(&dir);
+        assert_eq!(Vec::<DeviceConfig>::new(), store.load_devices());
+        assert!(!dir.join(CONFIG_FILE).exists());
+
+        let bad: Vec<_> = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("config.json.bad-")
+            })
+            .collect();
+        assert_eq!(1, bad.len());
+        assert!(bad[0].path().is_dir());
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// A parse error of the configuration does not quote the values of the file.
+    #[test]
+    fn config_error_text_has_no_values() {
+        let dir = std::env::temp_dir().join(format!(
+            "uc-intg-denonmarantz-test-quoted-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join(CONFIG_FILE);
+        let text = br#"[{"id":"x","name":"x","address":"x","use_telnet":"secret-marker"}]"#;
+        fs::write(&path, text).expect("write");
+
+        let e = read_json::<Vec<DeviceConfig>>(&path).expect_err("wrong type");
+        assert!(e.to_string().contains("secret-marker"), "serde quotes it");
+        let msg = read_error_text(&path, &e);
+        assert!(!msg.contains("secret-marker"), "{msg}");
+        assert!(msg.contains(CONFIG_FILE) && msg.contains("line 1"), "{msg}");
+
+        let store = ConfigStore::new(&dir);
+        assert_eq!(Vec::<DeviceConfig>::new(), store.load_devices());
+        assert!(!path.exists());
 
         fs::remove_dir_all(&dir).expect("cleanup");
     }

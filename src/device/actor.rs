@@ -1735,19 +1735,32 @@ impl DenonActor {
     /// Cancel the timers and reads of the receiver connection. It does not reset the flags of the
     /// reads: call `close` first.
     fn cancel_timers(&mut self, ctx: &mut Context<Self>) {
-        let t = std::mem::take(&mut self.timers);
+        // No `..`: a new timer field must be handled here.
+        let Timers {
+            connect,
+            reconnect,
+            poll,
+            poll_read,
+            signal,
+            signal_read,
+            refresh,
+            pages,
+            telnet,
+            heos,
+            names,
+        } = std::mem::take(&mut self.timers);
         for handle in [
-            t.connect,
-            t.reconnect,
-            t.poll,
-            t.poll_read,
-            t.signal,
-            t.signal_read,
-            t.refresh,
-            t.pages,
-            t.telnet,
-            t.heos,
-            t.names,
+            connect,
+            reconnect,
+            poll,
+            poll_read,
+            signal,
+            signal_read,
+            refresh,
+            pages,
+            telnet,
+            heos,
+            names,
         ]
         .into_iter()
         .flatten()
@@ -3086,6 +3099,12 @@ fn sent(
             info!("[{name}] {cmd_name} ignored{after}: {reason}");
             Ok(())
         }
+        // The request or the receiver state does not allow it. This is not a fault of the driver,
+        // so it is logged at info.
+        Err(e) if e.is_refusal() => {
+            info!("[{name}] {cmd_name} not run{after}: {e}");
+            Err(e)
+        }
         Err(e) => {
             warn!("[{name}] {cmd_name} failed{after}: {e}");
             Err(e)
@@ -3692,6 +3711,26 @@ mod tests {
     fn other_settings_are_not_read_again() {
         for setting in [Setting::Volume, Setting::Dimmer, Setting::NowPlaying] {
             assert_eq!(setting.quiet_changes(None), [], "{setting:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_blocked_command_is_answered_ok() {
+        let text = || String::from("x");
+        for late in [false, true] {
+            assert_eq!(
+                Ok(()),
+                sent(Err(ServiceError::Blocked(text())), "A", "c", late)
+            );
+            assert_eq!(Ok(()), sent(Ok(()), "A", "c", late));
+            let errors: [fn() -> ServiceError; 3] = [
+                || ServiceError::NotSupported("x".into()),
+                || ServiceError::Timeout,
+                || ServiceError::ServiceUnavailable("x".into()),
+            ];
+            for e in errors {
+                assert_eq!(Err(e()), sent(Err(e()), "A", "c", late));
+            }
         }
     }
 }

@@ -108,3 +108,23 @@ pub async fn ws_index(
 
     Ok(resp)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Authentication;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn authentication_has_driver_version() {
+        let metadata = serde_json::from_value(json!({ "name": { "en": "Denon/Marantz AVR" } }))
+            .expect("metadata");
+        let text = Authentication::new(&metadata).0;
+        let msg: Value = serde_json::from_str(&text).expect("json");
+        assert_eq!("resp", msg["kind"]);
+        assert_eq!(0, msg["req_id"]);
+        assert_eq!(200, msg["code"]);
+        assert_eq!("authentication", msg["msg"]);
+        assert_eq!("Denon/Marantz AVR", msg["msg_data"]["name"]);
+        assert_eq!(crate::APP_VERSION, msg["msg_data"]["version"]["driver"]);
+    }
+}

@@ -8,7 +8,7 @@ use crate::controller::devices::ConnectTrigger;
 use crate::controller::handler::AbortDriverSetup;
 use crate::controller::{Controller, R2EventMsg};
 use actix::{AsyncContext, Handler};
-use log::error;
+use log::warn;
 use uc_api::intg::ws::R2Event;
 
 impl Handler<R2EventMsg> for Controller {
@@ -16,16 +16,18 @@ impl Handler<R2EventMsg> for Controller {
 
     fn handle(&mut self, msg: R2EventMsg, ctx: &mut Self::Context) -> Self::Result {
         let Some(session) = self.sessions.get_mut(&msg.ws_id) else {
-            error!("Session not found: {}", msg.ws_id);
+            warn!("[{}] Event without a session", msg.ws_id);
             return;
         };
 
         match msg.event {
-            R2Event::Connect => {
-                session.paused = false;
+            // A Remote that sends `connect` or `exit_standby` is awake.
+            R2Event::Connect | R2Event::ExitStandby => {
+                self.wake(&msg.ws_id);
                 self.update_connections(ConnectTrigger::Wake);
                 // The Remote might be out of sync.
                 self.send_device_state(&msg.ws_id);
+                self.send_missed_states(&msg.ws_id);
             }
             // The receivers stay connected while another awake Remote uses them.
             R2Event::Disconnect => {
@@ -35,13 +37,6 @@ impl Handler<R2EventMsg> for Controller {
             R2Event::EnterStandby => {
                 session.standby = true;
                 self.update_connections(ConnectTrigger::Sleep);
-            }
-            R2Event::ExitStandby => {
-                session.standby = false;
-                session.paused = false;
-                self.update_connections(ConnectTrigger::Wake);
-                self.send_device_state(&msg.ws_id);
-                self.send_missed_states(&msg.ws_id);
             }
             R2Event::AbortDriverSetup => {
                 ctx.notify(AbortDriverSetup {

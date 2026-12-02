@@ -81,6 +81,46 @@ async fn standby_ends_the_connection_wish_and_wake_starts_it_again() {
     assert!(actor.send(Wants).await.expect("send").want);
 }
 
+/// `connect` in standby wakes the Remote as `exit_standby` does.
+#[actix::test]
+async fn connect_after_standby_wakes_the_remote() {
+    use_closed_port();
+    let controller = controller("session-connect-standby", Some(LOOPBACK_CONFIG));
+    let remote = connect(&controller, "a").await;
+    let id = format!("media_player.{LOOPBACK_KEY}");
+    request(
+        &controller,
+        "a",
+        R2Request::SubscribeEvents,
+        Some(json!({ "entity_ids": [&id] })),
+    )
+    .await
+    .expect("subscribe");
+    event(&controller, R2Event::EnterStandby).await;
+    controller.do_send(title_change(device_key(&controller).await, "probe"));
+    settle(&controller, &[&remote]).await;
+    let actor = actor(&controller).await;
+    assert!(!actor.send(Wants).await.expect("send").want);
+    remote.clear();
+
+    event(&controller, R2Event::Connect).await;
+    settle(&controller, &[&remote]).await;
+    assert_eq!(
+        vec![json!({ "state": "CONNECTED" })],
+        remote.filter("device_state")
+    );
+    let state = remote
+        .position(|m| m["msg"] == "device_state")
+        .expect("device state");
+    let change = remote
+        .position(|m| {
+            m["msg"] == "entity_change" && m["msg_data"]["attributes"]["media_title"] == "probe"
+        })
+        .expect("missed state");
+    assert!(state < change, "device state {state}, change {change}");
+    assert!(actor.send(Wants).await.expect("send").want);
+}
+
 #[actix::test]
 async fn a_subscribe_with_ids_limits_the_entity_states() {
     use_closed_port();

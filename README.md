@@ -151,7 +151,8 @@ Run the setup again to add, remove or configure a receiver, make a backup, or re
 
 ### Update
 
-Install the new version the same way: _Install custom_ with the new file.
+Install the new version the same way: _Install custom_ with the new file. Or use the
+[Integration Manager](https://github.com/JackJPowell/uc-intg-manager) by JackJPowell.
 
 After an update, add the media player and remote entities again to get new features, UI pages and simple
 commands. The Remote keeps the lists that it got when the entity was added.
@@ -260,7 +261,8 @@ The lines of `UC_API_MSG_TRACING` are debug lines. They show only with the debug
 Files in the configuration folder:
 
 - `config.json`: the receivers.
-- `settings.json`: the settings of the driver: the debug log.
+- `settings.json`: the settings of the driver: the debug log. A `settings.json` that cannot be read gives the
+  default settings; the next save writes a new file over it, if it can.
 - `config.json.bad-<time>`: a `config.json` that could not be read is kept with this name (`<time>` is the Unix
   time in seconds).
 
