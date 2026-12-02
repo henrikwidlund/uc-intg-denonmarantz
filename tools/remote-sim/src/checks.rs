@@ -3,6 +3,8 @@
 
 //! The checks of the steps in `crate::STEPS`.
 
+use crate::driver::LogMark;
+use crate::driver::log::{LogLine, LogText};
 use crate::guard::{self, NotDone, Switched};
 use crate::oracle::{self, Oracle, driver_name, label_suffix};
 use crate::restore;
@@ -905,7 +907,7 @@ pub async fn setup_first(ctx: &mut Ctx) -> Check {
         // A failed probe saves no probe: no wait for it.
         let log = ctx.driver.log_from(start).await;
         ensure!(
-            !log.contains(PROBE_FAILED_LINE),
+            !log.driver_has(PROBE_FAILED_LINE),
             "the probe failed, see the driver log"
         );
         let probe = first_probe(ctx).await?;
@@ -949,14 +951,14 @@ async fn probe_pages(ctx: &mut Ctx) -> Result<bool, Fail> {
     Ok(skipped)
 }
 
-/// Driver log line of a setup probe that failed. The setup then saves without a new probe.
+/// Part of a driver line of a setup probe that failed. The setup then saves without a new probe.
 const PROBE_FAILED_LINE: &str = "probe failed, saving without it";
 
 /// The note on the probe that a setup step saved in `config.json`. `before` is the probe in
 /// `config.json` before the step, and `log` the driver log of the step. Fails if a skip changed
-/// the probe. Without a skip, fails if the log shows that the probe failed, or if the saved probe
-/// is missing or not complete. A probe without a firmware id only gets a note.
-fn probe_note(probe: &Value, before: &Value, skipped: bool, log: &str) -> Result<String, Fail> {
+/// the probe. Without a skip, fails if a driver line shows that the probe failed, or if the saved
+/// probe is missing or not complete. A probe without a firmware id only gets a note.
+fn probe_note(probe: &Value, before: &Value, skipped: bool, log: &LogText) -> Result<String, Fail> {
     if skipped {
         ensure!(
             probe == before,
@@ -965,7 +967,7 @@ fn probe_note(probe: &Value, before: &Value, skipped: bool, log: &str) -> Result
         return Ok("probe skipped".into());
     }
     ensure!(
-        !log.contains(PROBE_FAILED_LINE),
+        !log.driver_has(PROBE_FAILED_LINE),
         "the probe failed, see the driver log"
     );
     ensure!(!probe.is_null(), "the setup saved no probe");
@@ -1273,8 +1275,8 @@ pub async fn remote_ui(ctx: &mut Ctx) -> Check {
 
 // ---------------------------------------------------------------- wake and sleep
 
-/// Part of a driver log line for a full connect.
-const CONNECTED_IN: &str = "connected in";
+/// Part of a driver line for a full connect.
+const CONNECTED_LINE: &str = "] connected in ";
 
 pub async fn standby(ctx: &mut Ctx) -> Check {
     ensure_on(ctx).await?;
@@ -1293,7 +1295,7 @@ pub async fn standby(ctx: &mut Ctx) -> Check {
     let mark = ctx.driver.log_size().await;
     ctx.client.send_event("exit_standby").await?;
     let start = Instant::now();
-    while !ctx.driver.log_from(mark).await.contains(CONNECTED_IN) {
+    while !ctx.driver.log_from(mark).await.driver_has(CONNECTED_LINE) {
         ensure!(
             start.elapsed() < Duration::from_secs(8),
             "no new connection after exit_standby"
@@ -1332,88 +1334,143 @@ const QUICK_GAPS_MS: [(u64, u64); 6] =
     [(0, 0), (20, 20), (100, 0), (100, 5), (100, 20), (400, 400)];
 
 /// The status names of the driver.
-const STATUSES: [&str; 4] = ["Disconnected", "Connecting", "Connected", "Error"];
+const STATUSES: [&str; 3] = ["Disconnected", "Connecting", "Connected"];
 
-/// The new status of a status line of the driver log, for example `Connected`.
-fn new_status(line: &str) -> Option<&str> {
-    if !line.contains("] status ") {
+/// Part of a driver status line. The new status follows after ` -> `.
+const STATUS_LINE: &str = "] status ";
+
+/// The new status of a status line of the driver, for example `Connected`.
+fn new_status<'a>(line: &LogLine<'a>) -> Option<&'a str> {
+    if !line.is_driver() || !line.message.contains(STATUS_LINE) {
         return None;
     }
-    let (_, status) = line.rsplit_once(" -> ")?;
+    let (_, status) = line.message.rsplit_once(" -> ")?;
     let status = status.trim();
     STATUSES.contains(&status).then_some(status)
 }
 
-/// The status of the last status line of the driver log.
-fn last_status(log: &str) -> Option<&str> {
-    log.lines().rev().find_map(new_status)
+/// The status of the last status line of the driver.
+fn last_status(log: &LogText) -> Option<&str> {
+    log.entries().filter_map(|l| new_status(&l)).last()
 }
 
-/// The number of status lines of the driver log that change to `status`.
-fn status_count(log: &str, status: &str) -> usize {
-    log.lines()
+/// The number of status lines of the driver that change to `status`.
+fn status_count(log: &LogText, status: &str) -> usize {
+    log.entries()
         .filter(|l| new_status(l) == Some(status))
         .count()
 }
 
-/// Parts of driver log lines for a failed connect of a receiver.
+/// Parts of driver lines for a failed connect of a receiver.
 const FAILED_LINES: [&str; 2] = ["] connect failed: ", "] not found on the network"];
 
-/// Part of a driver log line for a connect that a disconnect stopped.
+/// Part of a driver line for a connect that a disconnect stopped.
 const CANCEL_LINE: &str = "] connect canceled";
 
-/// The number of failed receiver connects in the driver log.
-fn failed_connects(log: &str) -> usize {
-    count_lines(log, &FAILED_LINES)
+/// The number of failed receiver connects in the driver lines.
+fn failed_connects(log: &LogText) -> usize {
+    log.driver_lines()
+        .filter(|l| FAILED_LINES.iter().any(|p| l.message.contains(p)))
+        .count()
 }
 
-/// The number of canceled receiver connects in the driver log.
-fn canceled_connects(log: &str) -> usize {
-    log.matches(CANCEL_LINE).count()
+/// The number of canceled receiver connects in the driver lines.
+fn canceled_connects(log: &LogText) -> usize {
+    log.driver_count(CANCEL_LINE)
 }
 
-/// The time of the last full connect in the driver log, in ms.
-fn connect_ms(log: &str) -> Option<u64> {
-    let (_, rest) = log.rsplit_once("] connected in ")?;
+/// The time of the last full connect in the driver lines, in ms.
+fn connect_ms(log: &LogText) -> Option<u64> {
+    let line = log
+        .driver_lines()
+        .filter(|l| l.message.contains(CONNECTED_LINE))
+        .last()?;
+    let (_, rest) = line.message.rsplit_once(CONNECTED_LINE)?;
     rest.split_once(" ms")?.0.parse().ok()
 }
 
-/// Driver log line for a telnet link that did not open at the connect. The driver tries again.
+/// Part of a driver line for a telnet link that did not open at the connect. The driver tries
+/// again.
 const TELNET_RETRY: &str = "] telnet not open, trying again";
 
-/// Checks the driver log after the last wake-up of [`quick_wake`]: no failed connect since the
-/// step started, then exactly one connect and no drop. The telnet link must not be lost and must be
-/// open again after a telnet retry. With `telnet`, it must open. Returns the number of telnet
-/// retry lines after the last wake-up. The driver logs at most one for each connect.
-fn after_wake(tail: &str, failed: usize, telnet: bool) -> Result<usize, String> {
+/// Part of the driver line for the wake-up event.
+const WAKE_EVENT: &str = "] Got event: exit_standby";
+
+/// The mark of the first driver line for the wake-up event in `log` at or after `wake`. `wake` if
+/// there is none. Lines of the standby that come after `wake` but before the event do not count
+/// as lines after the wake-up.
+fn wake_start(log: &LogText, wake: LogMark) -> LogMark {
+    log.driver_lines()
+        .find(|l| l.mark() >= wake && l.message.contains(WAKE_EVENT))
+        .map_or(wake, |l| l.mark())
+}
+
+/// Checks the log from the driver line of the last wake-up event of [`quick_wake`] on: no failed
+/// connect since the step started, then exactly one connect, no drop and no driver line at level
+/// WARN or ERROR. The telnet link must not be lost and must be open again after a telnet retry.
+/// With `telnet`, it must open. Returns the number of telnet retry lines after the last wake-up.
+/// The driver logs at most one for each connect.
+fn after_wake(tail: &LogText, failed: usize, telnet: bool) -> Result<usize, String> {
     if failed > 0 {
         return Err(format!("connects failed: {failed}"));
     }
     let connects = status_count(tail, "Connected");
-    let drops = status_count(tail, "Disconnected") + status_count(tail, "Error");
+    let drops = status_count(tail, "Disconnected");
     if connects != 1 || drops != 0 {
         return Err(format!(
             "after the last exit_standby: {connects} connects, {drops} drops"
         ));
     }
-    if LOSS_LINES.iter().any(|l| tail.contains(&format!("] {l}"))) {
+    let problems: Vec<&str> = tail
+        .driver_lines()
+        .filter(LogLine::is_problem)
+        .map(|l| l.line)
+        .collect();
+    if !problems.is_empty() {
+        return Err(format!(
+            "driver lines at WARN or ERROR after the last exit_standby: {}",
+            problems.join(" | ")
+        ));
+    }
+    if tail.entries().any(|l| is_loss(&l)) {
         return Err("telnet link lost after the last exit_standby".to_owned());
     }
-    if let Some(at) = tail.rfind(TELNET_RETRY)
-        && !tail[at..].contains("] telnet connected")
+    let retry = tail
+        .driver_lines()
+        .filter(|l| l.message.contains(TELNET_RETRY))
+        .last();
+    if let Some(retry) = retry
+        && !tail
+            .entries()
+            .any(|l| l.mark() >= retry.mark() && is_telnet_connect(&l))
     {
         return Err("telnet not open after the last exit_standby".to_owned());
     }
-    if telnet && !tail.contains("] telnet connected") {
+    if telnet && !tail.entries().any(|l| is_telnet_connect(&l)) {
         return Err("telnet not connected after the last exit_standby".to_owned());
     }
-    Ok(tail.matches(TELNET_RETRY).count())
+    Ok(tail.driver_count(TELNET_RETRY))
 }
 
-/// Wait up to `limit` until the last status line of the driver log after byte `from` shows
-/// `status`. Status lines before `from` do not count. Returns the byte offset after the whole
-/// lines in which it was seen.
-async fn wait_status(ctx: &mut Ctx, from: u64, status: &str, limit: Duration) -> Result<u64, Fail> {
+/// The first new status of the driver in the lines of `log` from the mark `from` up to the mark
+/// `event`, the driver line of the wake-up event. In standby the driver must stay disconnected
+/// until this line.
+fn standby_status(log: &LogText, from: LogMark, event: LogMark) -> Option<&str> {
+    log.entries()
+        .skip_while(|l| l.mark() < from)
+        .take_while(|l| l.mark() < event)
+        .find_map(|l| new_status(&l))
+}
+
+/// Wait up to `limit` until the last status line of the driver log after `from` shows `status`.
+/// Status lines before `from` do not count. Returns the mark after the whole lines in which it
+/// was seen.
+async fn wait_status(
+    ctx: &mut Ctx,
+    from: LogMark,
+    status: &str,
+    limit: Duration,
+) -> Result<LogMark, Fail> {
     debug_assert!(STATUSES.contains(&status), "{status}");
     let start = Instant::now();
     loop {
@@ -1462,10 +1519,10 @@ fn woke(before: Option<&str>, after: Option<&str>) -> bool {
     after.or(before) == Some("Connected")
 }
 
-/// The standby and wake-up events of [`quick_wake`], up to the last standby. `from` is the byte
-/// offset in the driver log where the step starts. Returns the byte offset of the driver log after
-/// the lines in which the driver is disconnected.
-async fn standby_burst(ctx: &mut Ctx, from: u64) -> Result<u64, Fail> {
+/// The standby and wake-up events of [`quick_wake`], up to the last standby. `from` is the mark
+/// in the driver log where the step starts. Returns the mark after the lines in which the driver
+/// is disconnected.
+async fn standby_burst(ctx: &mut Ctx, from: LogMark) -> Result<LogMark, Fail> {
     ctx.client.send_event("enter_standby").await?;
     wait_status(ctx, from, "Disconnected", Duration::from_secs(5)).await?;
     for (awake, asleep) in QUICK_GAPS_MS {
@@ -1479,28 +1536,42 @@ async fn standby_burst(ctx: &mut Ctx, from: u64) -> Result<u64, Fail> {
 
 /// The Remote wakes up and goes to standby again with short gaps. With the short gaps, a standby
 /// can come while a connect still runs, and a wake-up while the old link still closes. After the
-/// last standby the driver must disconnect from the receiver. No connect may fail during the
-/// step. After the last wake-up the driver must connect once, stay connected and show the values
-/// of the receiver. If the step fails before the last wake-up, the Remote wakes up again. The
-/// result shows the connect time of the driver, how many connects were canceled in the step and
+/// last standby the driver must disconnect from the receiver and stay disconnected until the driver
+/// line of the last wake-up event. No connect may fail during the step. From this line on, the
+/// driver must connect once, stay connected, log no driver line at level WARN or ERROR and show the
+/// values of the receiver. If the step fails before the last wake-up, the Remote wakes up again.
+/// The result shows the connect time of the driver, how many connects were canceled in the step and
 /// how many telnet retry lines came after the last wake-up.
 pub async fn quick_wake(ctx: &mut Ctx) -> Check {
     ensure_on(ctx).await?;
     // The end of the whole lines, so the step text does not start inside a line.
     let start = ctx.driver.line_end().await;
-    ensure!(start > 0, "the driver log has no whole line");
+    ensure!(start > LogMark::START, "the driver log has no whole line");
     let config = read_config(ctx).await?;
     let telnet = config_device(ctx, &config)?["use_telnet"] != false;
     let from = match standby_burst(ctx, start).await {
         Ok(from) => from,
         Err(e) => return first_error(Err(e), wake_again(ctx).await),
     };
+    // The end of the whole lines before the last wake-up. Only the lower bound for the search of
+    // the driver line of the wake-up event, which bounds both windows.
+    let wake = ctx.driver.line_end().await;
+    if wake < from {
+        let fail = Fail::new("the driver log could not be read");
+        return first_error(Err(fail), wake_again(ctx).await);
+    }
     ctx.client.send_event("exit_standby").await?;
     wait_status(ctx, from, "Connected", Duration::from_secs(8)).await?;
     ctx.client.listen(2).await?;
-    let step = ctx.driver.log_from(start).await;
-    let tail = ctx.driver.log_from(from).await;
+    let (step, _) = ctx.driver.log_lines(start).await;
     let failed = failed_connects(&step);
+    let event = wake_start(&step, wake);
+    if let Some(status) = standby_status(&step, from, event) {
+        return Err(Fail::new(format!(
+            "status {status} in standby before the last exit_standby"
+        )));
+    }
+    let (tail, _) = ctx.driver.log_lines(event).await;
     let retries = after_wake(&tail, failed, telnet).map_err(Fail::new)?;
     let ms = connect_ms(&tail).map_or_else(|| "?".to_owned(), |ms| ms.to_string());
     let canceled = canceled_connects(&step);
@@ -1516,26 +1587,35 @@ pub async fn quick_wake(ctx: &mut Ctx) -> Check {
 /// The longest wait for the driver to connect again after the network restart of the receiver.
 const RESTART_LIMIT: Duration = Duration::from_secs(180);
 
-/// Parts of driver log lines for a lost telnet link: from the driver and from the library.
-const LOSS_LINES: [&str; 2] = ["telnet disconnected", "telnet connection lost"];
+/// Start of a library message for a lost telnet link.
+const LIBRARY_LOSS: &str = "telnet connection lost";
 
-/// Parts of driver log lines for a connect: full connects of the driver, and telnet connects of
-/// the driver and the library.
-const CONNECT_LINES: [&str; 2] = ["] connected in", "telnet connected"];
+/// Start of a library message for an open telnet link.
+const LIBRARY_TELNET: &str = "telnet connected";
 
-fn count_lines(log: &str, parts: &[&str]) -> usize {
-    parts.iter().map(|p| log.matches(p).count()).sum()
+/// True for a library line for a lost telnet link.
+fn is_loss(line: &LogLine<'_>) -> bool {
+    line.is_library() && line.message.starts_with(LIBRARY_LOSS)
 }
 
-/// Where the last loss line of `log` starts, if any.
-fn last_loss(log: &str) -> Option<usize> {
-    LOSS_LINES.iter().filter_map(|p| log.rfind(p)).max()
+/// True for a library line for an open telnet link.
+fn is_telnet_connect(line: &LogLine<'_>) -> bool {
+    line.is_library() && line.message.starts_with(LIBRARY_TELNET)
 }
 
-/// A connect line comes after byte `from` of `log`.
-fn connected_after(log: &str, from: usize) -> bool {
-    log.get(from..)
-        .is_some_and(|rest| CONNECT_LINES.iter().any(|p| rest.contains(p)))
+/// True for a connect line: a full connect of the driver, or an open telnet link.
+fn is_connect(line: &LogLine<'_>) -> bool {
+    (line.is_driver() && line.message.contains(CONNECTED_LINE)) || is_telnet_connect(line)
+}
+
+/// The mark of the last loss line in `log`, if any.
+fn last_loss(log: &LogText) -> Option<LogMark> {
+    log.entries().filter(is_loss).last().map(|l| l.mark())
+}
+
+/// A connect line of `log` starts at or after the mark `from`.
+fn connected_after(log: &LogText, from: LogMark) -> bool {
+    log.entries().any(|l| l.mark() >= from && is_connect(&l))
 }
 
 /// Restart the network of the receiver with the `NETWORK_RESTART` command, like a receiver that
@@ -1557,14 +1637,14 @@ pub async fn receiver_restart(ctx: &mut Ctx) -> Check {
     let start = Instant::now();
     let mp = ctx.mp();
     // Only a connect line after the last loss line counts: the link must go down first.
-    let mut from: Option<usize> = None;
+    let mut from: Option<LogMark> = None;
     let mut lost = 0;
     loop {
-        let (log, _) = ctx.driver.log_lines(mark).await;
+        let (log, end) = ctx.driver.log_lines(mark).await;
         if let Some(at) = last_loss(&log) {
             from = Some(at);
         } else if from.is_none() && ctx.client.text(&mp, "state") == "UNAVAILABLE" {
-            from = Some(log.len());
+            from = Some(end);
         }
         if from.is_some() && lost == 0 {
             lost = start.elapsed().as_secs().max(1);
@@ -3315,7 +3395,7 @@ pub async fn probe_again(ctx: &mut Ctx) -> Check {
         // A failed probe saves no new one: no wait for it.
         let log = ctx.driver.log_from(start).await;
         ensure!(
-            !log.contains(PROBE_FAILED_LINE),
+            !log.driver_has(PROBE_FAILED_LINE),
             "the probe failed, see the driver log"
         );
         newer_probe(ctx, &before).await?
@@ -3425,7 +3505,7 @@ fn same_ids(before: &BTreeSet<String>, after: &BTreeSet<String>, when: &str) -> 
     Ok(())
 }
 
-/// Driver log line for a setup flow that is aborted while it waits for user input.
+/// Part of a driver line for a setup flow that is aborted while it waits for user input.
 const ABORT_LINE: &str = "State machine transition: WaitSetupUserData -> RequireSetup";
 
 /// Abort the setup flow like a user on the Remote. Fails if a setup event is waiting or comes in
@@ -3470,7 +3550,7 @@ pub async fn abort_setup(ctx: &mut Ctx) -> Check {
             .map_err(|e| Fail::new(format!("abort: {e}")));
         join_errors(page, abort)?;
     }
-    let aborts = ctx.driver.log_from(from).await.matches(ABORT_LINE).count();
+    let aborts = ctx.driver.log_from(from).await.driver_count(ABORT_LINE);
     ensure!(
         aborts == 2,
         "the driver logged {aborts} of 2 aborted setup flows (the info log of the driver is needed)"
@@ -4363,16 +4443,22 @@ pub async fn ws_close(ctx: &mut Ctx) -> Check {
     }
 }
 
+/// Driver line of a session after its id when the Remote closed the connection.
+const CLOSE_LINE: &str = " Remote closed connection";
+
+/// Driver line of a session after its id when the session stopped.
+const STOP_LINE: &str = " stopped";
+
 /// Whether `log` has the close line and the stop line of the session `id` (`[ip:port]`). The
-/// message of a line must start with `id`, after the `[time level target] ` part.
-fn session_end(log: &str, id: &str) -> (bool, bool) {
+/// message of a driver line must start with `id`.
+fn session_end(log: &LogText, id: &str) -> (bool, bool) {
     let (mut closed, mut stopped) = (false, false);
     let rests = log
-        .lines()
-        .filter_map(|l| l.split_once("] ")?.1.strip_prefix(id));
+        .driver_lines()
+        .filter_map(|l| l.message.strip_prefix(id));
     for rest in rests {
-        closed |= rest.starts_with(" Remote closed connection");
-        stopped |= rest == " stopped";
+        closed |= rest.starts_with(CLOSE_LINE);
+        stopped |= rest == STOP_LINE;
     }
     (closed, stopped)
 }
@@ -4790,16 +4876,37 @@ pub async fn driver_restart(ctx: &mut Ctx) -> Check {
 /// Settings file of the driver. It holds the debug log option.
 const SETTINGS_FILE: &str = "settings.json";
 
-/// Number of debug lines in `log`. The level is the second word of a log line, so a receiver
-/// text in another line does not count.
-fn debug_lines(log: &str) -> usize {
-    log.lines()
-        .filter(|l| l.starts_with('[') && l.split(' ').nth(1) == Some("DEBUG"))
-        .count()
+/// Part of the driver line when the debug log option was saved but `RUST_LOG` is set.
+const RUST_LOG_LINE: &str = "RUST_LOG is used instead";
+
+/// Parts of the driver lines when the debug log option was saved on or off.
+const DEBUG_ON_LINE: &str = "debug log on";
+const DEBUG_OFF_LINE: &str = "debug log off";
+
+/// Driver line at the start when the debug log option is on.
+const DEBUG_START_LINE: &str = "Debug log is on";
+
+/// Number of debug lines of all targets in `log`.
+fn debug_lines(log: &LogText) -> usize {
+    log.entries().filter(|l| l.level == "DEBUG").count()
 }
 
-/// The log after byte `start`. Only that part is read.
-async fn log_after(ctx: &Ctx, start: u64) -> String {
+/// Number of debug lines of all targets in `log`, from the first driver line whose message
+/// contains `from` on. `None` if no driver line has `from`.
+fn debug_lines_from(log: &LogText, from: &str) -> Option<usize> {
+    let at = log
+        .driver_lines()
+        .find(|l| l.message.contains(from))?
+        .mark();
+    Some(
+        log.entries()
+            .filter(|l| l.mark() >= at && l.level == "DEBUG")
+            .count(),
+    )
+}
+
+/// The log after `start`. Only that part is read.
+async fn log_after(ctx: &Ctx, start: LogMark) -> LogText {
     ctx.driver.log_from(start).await
 }
 
@@ -4858,37 +4965,34 @@ async fn debug_log_checks(ctx: &mut Ctx) -> Check {
     restart_plain(ctx).await?;
     entity_ids(ctx).await?;
     let log = log_after(ctx, start).await;
-    ensure!(
-        debug_lines(&log) == 0,
-        "{} debug lines with the option off",
-        debug_lines(&log)
-    );
+    let off = debug_lines(&log);
+    ensure!(off == 0, "{off} debug lines with the option off");
 
     let start = ctx.driver.log_size().await;
     save_debug_log(ctx, true).await?;
     entity_ids(ctx).await?;
     let log = log_after(ctx, start).await;
     ensure!(
-        !log.contains("RUST_LOG is used instead"),
+        !log.driver_has(RUST_LOG_LINE),
         "the driver uses RUST_LOG, but it was started without it"
     );
-    let on = log
-        .find("debug log on")
-        .ok_or_else(|| Fail::new("no 'debug log on' line after the option was saved"))?;
-    ensure!(
-        debug_lines(&log[on..]) > 0,
-        "no debug lines after the option was turned on"
-    );
+    let on = debug_lines_from(&log, DEBUG_ON_LINE).ok_or_else(|| {
+        Fail::new(format!(
+            "no '{DEBUG_ON_LINE}' line after the option was saved"
+        ))
+    })?;
+    ensure!(on > 0, "no debug lines after the option was turned on");
     wait_settings(ctx, true).await?;
 
     let start = ctx.driver.log_size().await;
     save_debug_log(ctx, false).await?;
     entity_ids(ctx).await?;
     let log = log_after(ctx, start).await;
-    let off = log
-        .find("debug log off")
-        .ok_or_else(|| Fail::new("no 'debug log off' line after the option was saved"))?;
-    let after = debug_lines(&log[off..]);
+    let after = debug_lines_from(&log, DEBUG_OFF_LINE).ok_or_else(|| {
+        Fail::new(format!(
+            "no '{DEBUG_OFF_LINE}' line after the option was saved"
+        ))
+    })?;
     ensure!(
         after == 0,
         "{after} debug lines after the option was turned off"
@@ -4904,8 +5008,8 @@ async fn debug_log_checks(ctx: &mut Ctx) -> Check {
     entity_ids(ctx).await?;
     let log = log_after(ctx, start).await;
     ensure!(
-        log.contains("Debug log is on"),
-        "no 'Debug log is on' line after a start with the option on"
+        log.driver_has(DEBUG_START_LINE),
+        "no '{DEBUG_START_LINE}' line after a start with the option on"
     );
     ensure!(
         debug_lines(&log) > 0,
@@ -5083,6 +5187,9 @@ async fn config_back(ctx: &mut Ctx, good: String) -> Result<(), Fail> {
 const UNUSED_NAME: &str = "Unused receiver";
 const UNUSED_ADDRESS: &str = "192.0.2.1";
 
+/// Part of the driver line when a receiver without subscribed entities is disconnected.
+const NOT_IN_USE_LINE: &str = "] not in use, disconnecting";
+
 /// A second receiver without subscribed entities is not connected. It connects once an entity
 /// is subscribed, and disconnects when the last one is unsubscribed.
 pub async fn unused_receiver(ctx: &mut Ctx) -> Check {
@@ -5118,9 +5225,13 @@ pub async fn unused_receiver(ctx: &mut Ctx) -> Check {
         wait_available(ctx, 20).await?;
         ctx.client.listen(3).await?;
         // The name in brackets starts the lines of its actor. The entity list holds the name
-        // without brackets.
+        // without brackets. The library lines have the address in their fields and spans, so
+        // the lines of all targets count.
         let name = format!("[{UNUSED_NAME}]");
-        let tried = |log: &str| log.contains(UNUSED_ADDRESS) || log.contains(&name);
+        let tried = |log: &LogText| {
+            log.entries()
+                .any(|l| l.message.contains(UNUSED_ADDRESS) || l.message.contains(&name))
+        };
         ensure!(
             !tried(&ctx.driver.log_from(from).await),
             "the unused receiver was connected"
@@ -5143,7 +5254,7 @@ pub async fn unused_receiver(ctx: &mut Ctx) -> Check {
         ctx.client.listen(1).await?;
         let log = ctx.driver.log_from(from).await;
         ensure!(
-            log.contains(&format!("[{UNUSED_NAME}] not in use, disconnecting")),
+            log.driver_has(&format!("[{UNUSED_NAME}{NOT_IN_USE_LINE}")),
             "no disconnect after the unsubscribe"
         );
         Ok("not connected without subscriptions; connected after a subscribe, disconnected after the unsubscribe".to_owned())
@@ -5288,9 +5399,10 @@ async fn volume_answer(ctx: &Ctx) -> Option<String> {
     }
 }
 
-/// The panic line of the driver log and the line after it, which holds the panic message.
-fn panic_line(log: &str) -> Option<String> {
-    let mut lines = log.lines();
+/// The panic line of the driver log and the line after it, which holds the panic message. A
+/// panic line has no log line start, so the raw text is read.
+fn panic_line(log: &LogText) -> Option<String> {
+    let mut lines = log.raw().lines();
     let line = lines.find(|l| l.starts_with("thread '") && l.contains(" panicked at "))?;
     Some(match lines.next() {
         Some(message) => format!("{line} {message}"),
@@ -5298,17 +5410,24 @@ fn panic_line(log: &str) -> Option<String> {
     })
 }
 
+/// The lines of all targets at `level` in `log`.
+fn level_lines<'a>(log: &'a LogText, level: &str) -> Vec<LogLine<'a>> {
+    log.entries().filter(|l| l.level == level).collect()
+}
+
+/// Part of the driver line at ERROR for a broken config file.
+const MOVED_LINE: &str = "The file was moved to";
+
 pub async fn log(ctx: &mut Ctx) -> Check {
     let text = ctx.driver.log_text().await;
-    let lines = |tag: &str| -> Vec<&str> { text.lines().filter(|l| l.contains(tag)).collect() };
     // The broken file check causes one ERROR line.
-    let errors: Vec<&str> = lines(" ERROR ")
+    let errors: Vec<LogLine> = level_lines(&text, "ERROR")
         .into_iter()
-        .filter(|l| !l.contains("The file was moved to"))
+        .filter(|l| !(l.is_driver() && l.message.contains(MOVED_LINE)))
         .collect();
-    let warnings = lines(" WARN ");
+    let warnings = level_lines(&text, "WARN");
     for line in errors.iter().chain(&warnings) {
-        println!("      {line}");
+        println!("      {}", line.line);
     }
     if let Some(line) = panic_line(&text) {
         return Err(Fail::new(format!(
@@ -5345,7 +5464,7 @@ pub async fn log(ctx: &mut Ctx) -> Check {
     Ok(format!(
         "{} warnings, no errors{unasked}. Log: {}",
         warnings.len(),
-        ctx.driver.log.display()
+        ctx.driver.log_path().display()
     ))
 }
 
@@ -5771,6 +5890,10 @@ async fn sweep_back(
     }
 }
 
+/// Part of the driver line when a select option is not run because of the receiver state. The
+/// reason follows.
+const IGNORED_LINE: &str = "select_option ignored: ";
+
 /// Set one option, wait for the select and its sensor, then compare with the receiver.
 async fn sweep_one(ctx: &mut Ctx, kind: &str, option: &Value) -> Result<Outcome, Fail> {
     let select = ctx.select(kind);
@@ -5792,14 +5915,14 @@ async fn sweep_one(ctx: &mut Ctx, kind: &str, option: &Value) -> Result<Outcome,
     }
     // A command that the receiver state does not allow is answered with OK, and the driver logs
     // the reason.
-    const IGNORED: &str = "select_option ignored: ";
-    if response["code"] == 200
-        && let Some(reason) = log_after(ctx, log_start)
-            .await
-            .split_once(IGNORED)
-            .and_then(|(_, rest)| rest.lines().next())
-    {
-        return Ok(Outcome::Refused(reason.to_owned()));
+    if response["code"] == 200 {
+        let log = log_after(ctx, log_start).await;
+        let reason = log
+            .driver_lines()
+            .find_map(|l| l.message.split_once(IGNORED_LINE).map(|(_, rest)| rest));
+        if let Some(reason) = reason {
+            return Ok(Outcome::Refused(reason.to_owned()));
+        }
     }
     ensure!(
         response["code"] == 200,
@@ -7898,7 +8021,169 @@ fn not_past_length(position: i64, duration: Option<i64>) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::driver::log::test_line;
     use denon_marantz::{Brand, DeviceFeatures, Info};
+
+    /// Target of the device actor of the driver.
+    const ACTOR: &str = "uc_intg_denonmarantz::device::actor";
+
+    /// Target of the telnet module of the library.
+    const TELNET: &str = "denon_marantz::telnet";
+
+    /// Each text that the checks look for in driver lines is in a code line of the driver source.
+    #[test]
+    fn driver_texts_are_in_the_driver_source() {
+        use lookup::{ADDRESS_LINE, HOST_LINE, RESOLVED_LINE};
+        let actor = (
+            "src/device/actor.rs",
+            include_str!("../../../src/device/actor.rs"),
+        );
+        let setup = (
+            "src/controller/handler/setup.rs",
+            include_str!("../../../src/controller/handler/setup.rs"),
+        );
+        let ws = (
+            "src/server/ws/connection.rs",
+            include_str!("../../../src/server/ws/connection.rs"),
+        );
+        let controller = (
+            "src/controller/mod.rs",
+            include_str!("../../../src/controller/mod.rs"),
+        );
+        let device = (
+            "src/device/mod.rs",
+            include_str!("../../../src/device/mod.rs"),
+        );
+        let (abort_head, abort_states) = ABORT_LINE.split_once(": ").unwrap();
+        let (abort_from, abort_to) = abort_states.split_once(" -> ").unwrap();
+        let debug_log = DEBUG_ON_LINE.strip_suffix(" on").unwrap();
+        assert_eq!(Some(debug_log), DEBUG_OFF_LINE.strip_suffix(" off"));
+        let (command, ignored) = IGNORED_LINE.split_once(' ').unwrap();
+        let ignored = ignored.strip_suffix(": ").unwrap();
+        let mut texts = vec![
+            ("PROBE_FAILED_LINE", PROBE_FAILED_LINE.to_owned(), setup),
+            ("CONNECTED_LINE", format!("{CONNECTED_LINE}{{}} ms"), actor),
+            (
+                "STATUS_LINE",
+                format!("{STATUS_LINE}{{old:?}} -> {{status:?}}"),
+                actor,
+            ),
+            ("CANCEL_LINE", CANCEL_LINE.to_owned(), actor),
+            (
+                "TELNET_RETRY",
+                TELNET_RETRY.to_owned(),
+                (
+                    "src/device/discovery.rs",
+                    include_str!("../../../src/device/discovery.rs"),
+                ),
+            ),
+            (
+                "WAKE_EVENT",
+                // The event name comes from the Remote.
+                format!(
+                    "{}{{msg}}",
+                    WAKE_EVENT.strip_suffix("exit_standby").unwrap()
+                ),
+                (
+                    "src/server/ws/events.rs",
+                    include_str!("../../../src/server/ws/events.rs"),
+                ),
+            ),
+            (
+                "ABORT_LINE",
+                format!("{abort_head}: {{old_state:?}} -> {{state:?}}"),
+                controller,
+            ),
+            ("ABORT_LINE", format!("    {abort_from} => {{"), controller),
+            ("ABORT_LINE", format!("    {abort_to} => {{"), controller),
+            ("CLOSE_LINE", format!("\"[{{}}]{CLOSE_LINE}"), ws),
+            ("STOP_LINE", format!("\"[{{}}]{STOP_LINE}\""), ws),
+            ("RUST_LOG_LINE", format!(", {RUST_LOG_LINE}\""), setup),
+            (
+                "DEBUG_ON_LINE",
+                format!("{debug_log} {{}}\", if on {{ \"on\" }} else {{ \"off\" }}"),
+                setup,
+            ),
+            (
+                "DEBUG_START_LINE",
+                format!("\"{DEBUG_START_LINE}\""),
+                ("src/main.rs", include_str!("../../../src/main.rs")),
+            ),
+            (
+                "HOST_LINE",
+                format!("{HOST_LINE}{{host}}{RESOLVED_LINE}"),
+                actor,
+            ),
+            ("ADDRESS_LINE", format!("{ADDRESS_LINE}{{}} -> "), actor),
+            (
+                "NOT_IN_USE_LINE",
+                format!("\"[{{}}{NOT_IN_USE_LINE}\""),
+                (
+                    "src/controller/devices.rs",
+                    include_str!("../../../src/controller/devices.rs"),
+                ),
+            ),
+            (
+                "IGNORED_LINE",
+                format!("\"{command}\""),
+                (
+                    "src/device/commands.rs",
+                    include_str!("../../../src/device/commands.rs"),
+                ),
+            ),
+            (
+                "IGNORED_LINE",
+                format!("{{cmd_name}} {ignored}{{after}}: "),
+                actor,
+            ),
+            (
+                "MOVED_LINE",
+                format!(". {MOVED_LINE} {{}}"),
+                (
+                    "src/config_store.rs",
+                    include_str!("../../../src/config_store.rs"),
+                ),
+            ),
+        ];
+        texts.extend(FAILED_LINES.map(|t| ("FAILED_LINES", t.to_owned(), actor)));
+        for (name, text, (file, src)) in texts {
+            // Text that is only in the `mod tests` block at the end of the file does not count.
+            let code = src
+                .split_once("\n#[cfg(test)]\nmod tests {")
+                .map_or(src, |(code, _)| code);
+            let found = code
+                .lines()
+                .any(|l| !l.trim_start().starts_with("//") && l.contains(&text));
+            assert!(found, "{name}: {text:?} is not in a code line of {file}");
+        }
+
+        let (_, body) = device.1.split_once("pub enum DeviceStatus {").unwrap();
+        let (body, _) = body.split_once('}').unwrap();
+        let variants: Vec<&str> = body
+            .lines()
+            .map(|l| l.trim().trim_end_matches(','))
+            .filter(|l| !l.is_empty() && !l.starts_with("//"))
+            .collect();
+        assert_eq!(
+            STATUSES.as_slice(),
+            variants,
+            "STATUSES: not the DeviceStatus variants of {}",
+            device.0
+        );
+    }
+
+    /// Driver lines of the device actor at INFO, one for each message.
+    fn actor(messages: &[&str]) -> String {
+        messages
+            .iter()
+            .map(|m| test_line("INFO", ACTOR, m))
+            .collect()
+    }
+
+    /// A log text of driver lines of the device actor at INFO.
+    fn actor_log(messages: &[&str]) -> LogText {
+        LogText::of(&actor(messages))
+    }
 
     #[test]
     fn only_sound_modes_with_a_code_are_picked() {
@@ -8357,26 +8642,37 @@ mod tests {
             "absent": ["VSVST ?"],
             "complete": true
         });
-        let failed = format!("WARN [1] {PROBE_FAILED_LINE}: timeout");
+        let message = format!("[1] {PROBE_FAILED_LINE}: timeout");
+        let setup = "uc_intg_denonmarantz::controller::handler::setup";
+        let failed = LogText::of(&test_line("WARN", setup, &message));
+        let other = LogText::of(&format!(
+            "{}{message}\n",
+            test_line("DEBUG", "denon_marantz::avr", "title:")
+        ));
+        let empty = LogText::of("");
         let incomplete = json!({ "firmware": { "heos": "3.1" }, "complete": false });
         // Before: none for a new setup, a stored one on the configure page.
         for before in [Value::Null, incomplete.clone()] {
-            let Ok(note) = probe_note(&probe, &before, false, "") else {
+            let Ok(note) = probe_note(&probe, &before, false, &empty) else {
                 panic!("no note")
             };
             assert!(note.contains(r#"["VSVST ?"]"#), "{note}");
-            assert!(probe_note(&before, &before, true, "").is_ok());
-            assert!(probe_note(&Value::Null, &before, false, "").is_err());
+            assert!(probe_note(&before, &before, true, &empty).is_ok());
+            assert!(probe_note(&Value::Null, &before, false, &empty).is_err());
             assert!(probe_note(&probe, &before, false, &failed).is_err());
-            assert!(probe_note(&incomplete, &before, false, "").is_err());
+            assert!(
+                probe_note(&probe, &before, false, &other).is_ok(),
+                "a library line and a line without a start do not count"
+            );
+            assert!(probe_note(&incomplete, &before, false, &empty).is_err());
             // A missing firmware id is only a note.
             let no_firmware = json!({ "firmware": {}, "complete": true });
-            let Ok(note) = probe_note(&no_firmware, &before, false, "") else {
+            let Ok(note) = probe_note(&no_firmware, &before, false, &empty) else {
                 panic!("no note")
             };
             assert!(note.contains("no firmware id"), "{note}");
             // A skip keeps the probe from before.
-            assert!(probe_note(&probe, &before, true, "").is_err());
+            assert!(probe_note(&probe, &before, true, &empty).is_err());
         }
     }
 
@@ -9030,16 +9326,36 @@ mod tests {
 
     #[test]
     fn debug_lines_count_only_the_level() {
-        let log = "[2026-11-26T10:00:00.123Z DEBUG uc_intg_denonmarantz] [A] <- {}\n\
+        let setup = "uc_intg_denonmarantz::controller::handler::setup";
+        let text = "[2026-11-26T10:00:00.123Z DEBUG uc_intg_denonmarantz] [A] <- {}\n\
             [2026-11-26T10:00:00.124Z INFO  uc_intg_denonmarantz] title: A DEBUG song\n\
             DEBUG at the start\n\
             [2026-11-26T10:00:00.125Z DEBUG denon_marantz] connected\n";
-        assert_eq!(2, debug_lines(log));
-        assert_eq!(0, debug_lines(""));
+        let log = LogText::of(text);
+        assert_eq!(2, debug_lines(&log));
+        assert_eq!(0, debug_lines(&LogText::of("")));
+        assert_eq!(None, debug_lines_from(&log, "debug log on"));
+        let on = test_line("INFO", setup, "[ws1] debug log on");
+        let log = LogText::of(&format!("{text}{on}{text}"));
+        assert_eq!(Some(2), debug_lines_from(&log, "debug log on"));
+        let log = LogText::at(500, &format!("{text}{on}{text}"));
+        assert_eq!(
+            Some(2),
+            debug_lines_from(&log, "debug log on"),
+            "a log read from a later mark"
+        );
+        let library = test_line("DEBUG", "denon_marantz::avr", "debug log on");
+        let log = LogText::of(&format!("{library}{text}"));
+        assert_eq!(
+            None,
+            debug_lines_from(&log, "debug log on"),
+            "only a driver line starts the count"
+        );
     }
 
     #[test]
     fn panic_line_finds_the_panic() {
+        let panic_line = |text: &str| super::panic_line(&LogText::of(text));
         assert_eq!(None, panic_line(""));
         assert_eq!(None, panic_line("[ts INFO x] [A] connected in 20 ms\n"));
         assert_eq!(
@@ -9113,9 +9429,10 @@ mod tests {
 
     #[test]
     fn session_end_finds_the_lines_of_one_session() {
+        let session_end = |text: &str, id| super::session_end(&LogText::of(text), id);
         let id = "[127.0.0.1:5000]";
         assert_eq!((false, false), session_end("", id));
-        let log = "[ts INFO uc_intg_denonmarantz::server::ws::connection] [127.0.0.1:5000] \
+        let log = "[ts INFO  uc_intg_denonmarantz::server::ws::connection] [127.0.0.1:5000] \
                    Remote closed connection. Reason: Some(CloseReason { code: Other(4001), \
                    description: Some(\"bye\") })\n\
                    [ts DEBUG uc_intg_denonmarantz::server::ws::connection] [127.0.0.1:5000] stopped\n";
@@ -9125,13 +9442,23 @@ mod tests {
             session_end(log, "[127.0.0.1:500]"),
             "another port"
         );
-        let other = "[ts DEBUG x] [127.0.0.1:50001] stopped\n\
-                     [ts DEBUG x] [127.0.0.1:5000] stopped later\n\
-                     [ts DEBUG x] [A] title: [127.0.0.1:5000] Remote closed connection\n";
-        assert_eq!((false, false), session_end(other, id));
+        let other = "[ts DEBUG uc_intg_denonmarantz] [127.0.0.1:50001] stopped\n\
+                     [ts DEBUG uc_intg_denonmarantz] [127.0.0.1:5000] stopped later\n\
+                     [ts DEBUG uc_intg_denonmarantz] [A] title: \
+                     [127.0.0.1:5000] Remote closed connection\n\
+                     [ts DEBUG denon_marantz] [127.0.0.1:5000] stopped\n\
+                     [127.0.0.1:5000] stopped\n";
+        assert_eq!(
+            (false, false),
+            session_end(other, id),
+            "other sessions, a library line and a line without a start"
+        );
         assert_eq!(
             (false, true),
-            session_end("[ts DEBUG x] [127.0.0.1:5000] stopped\n", id)
+            session_end(
+                "[ts DEBUG uc_intg_denonmarantz] [127.0.0.1:5000] stopped\n",
+                id
+            )
         );
     }
 
@@ -9259,162 +9586,404 @@ mod tests {
 
     #[test]
     fn last_status_reads_the_last_status_line() {
-        assert_eq!(None, last_status(""));
-        assert_eq!(None, last_status("[A] connected in 20 ms\n"));
-        let log = "[A] status Disconnected -> Connecting\n\
-                   [A] status Connecting -> Connected\n\
-                   [A] connected in 20 ms\n";
-        assert_eq!(Some("Connected"), last_status(log));
-        let log = format!("{log}[A] status Connected -> Disconnected\r\n");
-        assert_eq!(Some("Disconnected"), last_status(&log));
-        let log = "[2026-11-26T10:00:00.000Z DEBUG uc_intg_denonmarantz::device::actor] \
+        assert_eq!(None, last_status(&LogText::of("")));
+        assert_eq!(None, last_status(&actor_log(&["[A] connected in 20 ms"])));
+        let text = actor(&[
+            "[A] status Disconnected -> Connecting",
+            "[A] status Connecting -> Connected",
+            "[A] connected in 20 ms",
+        ]);
+        assert_eq!(Some("Connected"), last_status(&LogText::of(&text)));
+        let text = format!(
+            "{text}[2026-11-26T10:00:00.000Z DEBUG {ACTOR}] [A] status \
+             Connected -> Disconnected\r\n"
+        );
+        assert_eq!(Some("Disconnected"), last_status(&LogText::of(&text)));
+        let text = "[2026-11-26T10:00:00.000Z DEBUG uc_intg_denonmarantz::device::actor] \
                    [A] status Disconnected -> Connecting\n\
                    [2026-11-26T10:00:00.050Z DEBUG denon_marantz::avr] status page not available\n";
         assert_eq!(
             Some("Connecting"),
-            last_status(log),
+            last_status(&LogText::of(text)),
             "a line without -> does not count"
         );
-        let log = format!("{log}[ws1] -> {{\"kind\":\"event\"}}\n");
+        let ws = "uc_intg_denonmarantz::server::ws::connection";
+        let text = format!(
+            "{text}{}",
+            test_line("DEBUG", ws, "[ws1] -> {\"kind\":\"event\"}")
+        );
         assert_eq!(
             Some("Connecting"),
-            last_status(&log),
+            last_status(&LogText::of(&text)),
             "a WebSocket line does not count"
         );
-        let log = format!("{log}[A] status Connecting -> Error\n");
-        assert_eq!(Some("Error"), last_status(&log));
-        assert_eq!(None, new_status("[A] status Connected -> Foo"));
+        let library = test_line("DEBUG", TELNET, "[A] status Connecting -> Disconnected");
+        let message = "[A] status Connecting -> Disconnected\n";
+        let text = format!("{text}{library}{message}");
+        assert_eq!(
+            Some("Connecting"),
+            last_status(&LogText::of(&text)),
+            "a library line and a line without a start do not count"
+        );
+        let text = format!(
+            "{text}{}",
+            actor(&["[A] status Connecting -> Disconnected"])
+        );
+        assert_eq!(Some("Disconnected"), last_status(&LogText::of(&text)));
+        assert_eq!(
+            None,
+            last_status(&actor_log(&["[A] status Connected -> Foo"]))
+        );
+        let cut = format!(
+            "{}{}",
+            actor(&["[A] status Connecting -> Connected"]),
+            test_line("INFO", ACTOR, "[A] status Connected -> Disconn").trim_end()
+        );
         assert_eq!(
             Some("Connected"),
-            last_status("[A] status Connecting -> Connected\n[A] status Connected -> Disconn"),
+            last_status(&LogText::of(&cut)),
             "a cut last line does not count"
         );
     }
 
     #[test]
     fn status_count_counts_one_new_status() {
-        let log = "[A] status Disconnected -> Connecting\n\
-                   [A] status Connecting -> Connected\n\
-                   [A] status Connected -> Disconnected\n\
-                   [A] status Disconnected -> Connected\r\n\
-                   [ws1] -> Connected\n";
-        assert_eq!(2, status_count(log, "Connected"));
-        assert_eq!(1, status_count(log, "Disconnected"));
-        assert_eq!(0, status_count(log, "Error"));
-        assert_eq!(0, status_count("", "Connected"));
-        let log = "[A] address changed: 1 -> 2\n\
-                   [A] status page failed: a -> b\n\
-                   [A -> B] status Connecting -> Connected\n";
-        assert_eq!(1, status_count(log, "Connected"));
-        assert_eq!(Some("Connected"), last_status(log));
-        assert_eq!(None, new_status("[A] status page failed: a -> b"));
+        let ws = test_line(
+            "DEBUG",
+            "uc_intg_denonmarantz::server::ws::connection",
+            "[ws1] -> Connected",
+        );
+        let text = format!(
+            "{}{}{ws}",
+            actor(&[
+                "[A] status Disconnected -> Connecting",
+                "[A] status Connecting -> Connected",
+                "[A] status Connected -> Disconnected",
+            ]),
+            test_line("INFO", ACTOR, "[A] status Disconnected -> Connected\r").as_str()
+        );
+        let log = LogText::of(&text);
+        assert_eq!(2, status_count(&log, "Connected"));
+        assert_eq!(1, status_count(&log, "Disconnected"));
+        assert_eq!(1, status_count(&log, "Connecting"));
+        assert_eq!(0, status_count(&log, "Foo"), "an unknown status");
+        assert_eq!(0, status_count(&LogText::of(""), "Connected"));
+        let log = actor_log(&[
+            "[A] address changed: 1 -> 2",
+            "[A] status page failed: a -> b",
+            "[A -> B] status Connecting -> Connected",
+        ]);
+        assert_eq!(1, status_count(&log, "Connected"));
+        assert_eq!(Some("Connected"), last_status(&log));
     }
 
     #[test]
     fn connect_ms_reads_the_last_connect() {
-        assert_eq!(None, connect_ms(""));
-        assert_eq!(None, connect_ms("[A] connected in ? ms\n"));
-        let log = "[A] connected in 20 ms\n\
-                   [A] connected in 45 ms\n";
-        assert_eq!(Some(45), connect_ms(log));
+        assert_eq!(None, connect_ms(&LogText::of("")));
+        assert_eq!(None, connect_ms(&actor_log(&["[A] connected in ? ms"])));
+        let log = actor_log(&["[A] connected in 20 ms", "[A] connected in 45 ms"]);
+        assert_eq!(Some(45), connect_ms(&log));
+        let text = format!(
+            "{}{}[A] connected in 70 ms\n",
+            actor(&["[A] connected in 20 ms"]),
+            test_line("DEBUG", TELNET, "x] connected in 60 ms")
+        );
+        assert_eq!(
+            Some(20),
+            connect_ms(&LogText::of(&text)),
+            "a library line and a line without a start do not count"
+        );
     }
 
     #[test]
     fn after_wake_needs_one_connect_and_no_drop() {
-        let one = "[A] status Disconnected -> Connecting\n\
-                   [A] status Connecting -> Connected\n";
-        assert_eq!(Ok(0), after_wake(one, 0, false));
+        let after_wake =
+            |text: &str, failed, telnet| after_wake(&LogText::of(text), failed, telnet);
+        let one = actor(&[
+            "[A] status Disconnected -> Connecting",
+            "[A] status Connecting -> Connected",
+        ]);
+        assert_eq!(Ok(0), after_wake(&one, 0, false));
         assert_eq!(
             Err("connects failed: 1".to_owned()),
-            after_wake(one, 1, false)
+            after_wake(&one, 1, false)
         );
         assert!(after_wake("", 0, false).is_err(), "no connect");
         let dropped = format!(
-            "{one}[A] status Connected -> Disconnected\n\
-             [A] status Disconnected -> Connecting\n\
-             [A] status Connecting -> Connected\n"
+            "{one}{}",
+            actor(&[
+                "[A] status Connected -> Disconnected",
+                "[A] status Disconnected -> Connecting",
+                "[A] status Connecting -> Connected",
+            ])
         );
         assert_eq!(
             Err("after the last exit_standby: 2 connects, 1 drops".to_owned()),
             after_wake(&dropped, 0, false)
         );
-        let error = format!("{one}[A] status Connected -> Error\n");
-        assert!(after_wake(&error, 0, false).is_err(), "error status");
-        let retry = format!("{one}[A] telnet not open, trying again: refused\n");
+        let lost = format!("{one}{}", actor(&["[A] status Connected -> Disconnected"]));
+        assert!(after_wake(&lost, 0, false).is_err(), "lost link");
+        let retry = format!(
+            "{one}{}",
+            test_line("DEBUG", ACTOR, "[A] telnet not open, trying again: refused")
+        );
         assert_eq!(
             Err("telnet not open after the last exit_standby".to_owned()),
             after_wake(&retry, 0, true)
         );
-        let open = format!("{retry}[A] telnet connected\n");
+        let open = format!(
+            "{retry}{}",
+            test_line("DEBUG", TELNET, "telnet connected host=h avr{id=1 host=h}")
+        );
         assert_eq!(Ok(1), after_wake(&open, 0, true));
-        let lib = format!("{retry}[ts DEBUG denon_marantz::telnet] telnet connected host=h\n");
-        assert_eq!(Ok(1), after_wake(&lib, 0, true), "the library line counts");
-        let lost = format!("{open}[A] telnet disconnected\n");
+        let driver = format!("{retry}{}", actor(&["[A] telnet connected"]));
+        assert_eq!(
+            Err("telnet not open after the last exit_standby".to_owned()),
+            after_wake(&driver, 0, true),
+            "a driver line does not count"
+        );
+        let lost = format!(
+            "{open}{}",
+            test_line(
+                "DEBUG",
+                TELNET,
+                "telnet connection lost host=h reason=closed by the receiver avr{id=1 host=h}"
+            )
+        );
         assert_eq!(
             Err("telnet link lost after the last exit_standby".to_owned()),
             after_wake(&lost, 0, true)
         );
-        let lib_lost = format!(
-            "{open}[ts DEBUG denon_marantz::telnet] telnet connection lost host=h \
-             reason=closed by the receiver\n"
+        let again = format!(
+            "{open}{}",
+            test_line("DEBUG", ACTOR, "[A] telnet not open, trying again: refused")
         );
-        assert_eq!(
-            Err("telnet link lost after the last exit_standby".to_owned()),
-            after_wake(&lib_lost, 0, true)
-        );
-        let again = format!("{open}[A] telnet not open, trying again: refused\n");
         assert!(
             after_wake(&again, 0, true).is_err(),
             "only a later open counts"
         );
         assert_eq!(
             Err("telnet not connected after the last exit_standby".to_owned()),
-            after_wake(one, 0, true)
+            after_wake(&one, 0, true)
         );
-        let started = format!("{one}[ts DEBUG denon_marantz::telnet] telnet connected host=h\n");
+        let started = format!(
+            "{one}{}",
+            test_line("DEBUG", TELNET, "telnet connected host=h")
+        );
         assert_eq!(Ok(0), after_wake(&started, 0, true));
+        // Text in a message or in a line without a start is not a telnet line.
+        let fake = format!(
+            "{one}{}[A] telnet connected\n{}",
+            test_line("DEBUG", "denon_marantz::avr", "title: telnet connected"),
+            test_line("DEBUG", ACTOR, "[A] title: telnet connection lost")
+        );
+        assert_eq!(
+            Err("telnet not connected after the last exit_standby".to_owned()),
+            after_wake(&fake, 0, true)
+        );
+    }
+
+    #[test]
+    fn standby_status_counts_only_lines_before_the_wake_up() {
+        let warn = test_line("WARN", ACTOR, "[A] HTTP read failed: timeout");
+        let connecting = test_line("INFO", ACTOR, "[A] status Disconnected -> Connecting");
+        let text = format!("{connecting}{warn}{connecting}");
+        let log = LogText::at(100, &text);
+        let mark = |at: usize| LogMark::at(100 + at as u64);
+        let from = mark(connecting.len());
+        assert_eq!(
+            None,
+            standby_status(&log, from, mark(connecting.len() + warn.len())),
+            "a WARN line only"
+        );
+        assert_eq!(
+            Some("Connecting"),
+            standby_status(&log, from, mark(text.len())),
+            "a connect in standby"
+        );
+        assert_eq!(
+            None,
+            standby_status(&log, from, from),
+            "nothing between the marks"
+        );
+    }
+
+    #[test]
+    fn standby_status_ends_at_the_wake_up_event() {
+        let ws = "uc_intg_denonmarantz::server::ws::events";
+        let event = test_line("INFO", ws, "[ws1] Got event: exit_standby");
+        let down = test_line("INFO", ACTOR, "[A] status Connected -> Disconnected");
+        let connecting = test_line("INFO", ACTOR, "[A] status Disconnected -> Connecting");
+        let mark = |at: usize| LogMark::at(100 + at as u64);
+        let late = format!("{down}{connecting}{event}");
+        let log = LogText::at(100, &late);
+        let from = mark(down.len());
+        let at = wake_start(&log, from);
+        assert_eq!(mark(down.len() + connecting.len()), at);
+        assert_eq!(
+            Some("Connecting"),
+            standby_status(&log, from, at),
+            "a connect after the sim mark but before the event"
+        );
+        let woke = format!("{down}{event}{connecting}");
+        let log = LogText::at(100, &woke);
+        let at = wake_start(&log, from);
+        assert_eq!(mark(down.len()), at);
+        assert_eq!(
+            None,
+            standby_status(&log, from, at),
+            "a connect after the event"
+        );
+    }
+
+    #[test]
+    fn wake_start_is_the_first_wake_up_event_after_the_mark() {
+        let ws = "uc_intg_denonmarantz::server::ws::events";
+        let event = test_line("INFO", ws, "[ws1] Got event: exit_standby");
+        let standby = test_line("INFO", ws, "[ws1] Got event: enter_standby");
+        let status = test_line("INFO", ACTOR, "[A] status Connecting -> Disconnected");
+        let text = format!("{event}{status}{standby}{event}{event}");
+        let log = LogText::at(100, &text);
+        let mark = |at: usize| LogMark::at(100 + at as u64);
+        let wake = mark(event.len());
+        let second = mark(event.len() + status.len() + standby.len());
+        assert_eq!(
+            second,
+            wake_start(&log, wake),
+            "the first event at or after the mark"
+        );
+        assert_eq!(
+            second,
+            wake_start(&log, second),
+            "an event at the mark counts"
+        );
+        let end = mark(text.len());
+        assert_eq!(end, wake_start(&log, end), "no event: the mark");
+        let library = test_line("INFO", TELNET, "[ws1] Got event: exit_standby");
+        let other = LogText::at(100, &format!("{status}{library}"));
+        assert_eq!(
+            mark(0),
+            wake_start(&other, mark(0)),
+            "only a driver line counts"
+        );
+    }
+
+    #[test]
+    fn after_wake_fails_on_driver_warnings_and_errors() {
+        let after_wake = |text: &str| after_wake(&LogText::of(text), 0, false);
+        let one = actor(&[
+            "[A] status Disconnected -> Connecting",
+            "[A] status Connecting -> Connected",
+        ]);
+        let warn = test_line("WARN", ACTOR, "[A] HTTP read failed: timeout");
+        let error = test_line("ERROR", "uc_intg_denonmarantz", "broken");
+        let Err(e) = after_wake(&format!("{one}{warn}{error}")) else {
+            panic!("a WARN and an ERROR line");
+        };
+        assert_eq!(
+            format!(
+                "driver lines at WARN or ERROR after the last exit_standby: {} | {}",
+                warn.trim_end(),
+                error.trim_end()
+            ),
+            e
+        );
+        let library = test_line("WARN", TELNET, "telnet read failed");
+        let actix = test_line("ERROR", "actix_server::builder", "x");
+        let text = test_line("INFO", ACTOR, "[A] title: WARN ERROR");
+        assert_eq!(
+            Ok(0),
+            after_wake(&format!("{one}{library}{actix}{text}WARN at the start\n")),
+            "lines of other targets, levels in a message and lines without a start"
+        );
     }
 
     #[test]
     fn failed_connects_counts_only_receiver_connects() {
-        let log = "[A] connect failed: timeout\n\
-                   [A] not found on the network\n\
-                   [A] HEOS connect failed: refused\n\
-                   telnet reconnect failed\n\
-                   HEOS reconnect failed\n\
-                   [A] connect with the stored values failed: timeout\n";
-        assert_eq!(2, failed_connects(log));
-        assert_eq!(0, failed_connects(""));
+        let log = actor_log(&[
+            "[A] connect failed: timeout",
+            "[A] not found on the network",
+            "[A] HEOS connect failed: refused",
+            "telnet reconnect failed",
+            "HEOS reconnect failed",
+            "[A] connect with the stored values failed: timeout",
+        ]);
+        assert_eq!(2, failed_connects(&log));
+        assert_eq!(0, failed_connects(&LogText::of("")));
+        let other = format!(
+            "{}[A] connect failed: timeout\n",
+            test_line("DEBUG", TELNET, "x] connect failed: timeout")
+        );
+        assert_eq!(0, failed_connects(&LogText::of(&other)));
     }
 
     #[test]
     fn canceled_connects_counts_cancel_lines() {
-        let log = "[A] connect canceled\n\
-                   [A] connect canceled\n\
-                   [A] result of an old connect attempt ignored\n";
-        assert_eq!(2, canceled_connects(log));
-        assert_eq!(0, canceled_connects(""));
+        let log = actor_log(&[
+            "[A] connect canceled",
+            "[A] connect canceled",
+            "[A] result of an old connect attempt ignored",
+        ]);
+        assert_eq!(2, canceled_connects(&log));
+        assert_eq!(0, canceled_connects(&LogText::of("")));
     }
 
     #[test]
     fn only_a_connect_after_the_last_loss_counts() {
-        let old = "[A] connected in 20 ms\n";
-        assert_eq!(None, last_loss(old));
-        let lost = format!("{old}telnet connection lost\n");
-        let at = last_loss(&lost).expect("lost");
+        let old = actor(&["[A] connected in 20 ms"]);
+        assert_eq!(None, last_loss(&LogText::of(&old)));
+        let lost = format!(
+            "{old}{}",
+            test_line("DEBUG", TELNET, "telnet connection lost host=h reason=x")
+        );
+        let log = LogText::of(&lost);
+        let at = last_loss(&log).expect("lost");
+        assert_eq!(LogMark::at(old.len() as u64), at);
         assert!(
-            !connected_after(&lost, at),
+            !connected_after(&log, at),
             "the old connect is before the loss"
         );
-        let again = format!("{lost}[A] telnet disconnected\ntelnet connected\n");
-        let at = last_loss(&again).expect("lost");
-        assert!(at > lost.len(), "the last loss line");
-        assert!(connected_after(&again, at));
+        let again = format!(
+            "{lost}{}{}",
+            test_line("DEBUG", TELNET, "telnet connection lost host=h reason=y"),
+            test_line("DEBUG", TELNET, "telnet connected host=h")
+        );
+        let log = LogText::of(&again);
+        let at = last_loss(&log).expect("lost");
+        assert_eq!(LogMark::at(lost.len() as u64), at, "the last loss line");
+        assert!(connected_after(&log, at));
+        let log = LogText::at(1000, &again);
+        assert_eq!(
+            Some(LogMark::at(1000 + lost.len() as u64)),
+            last_loss(&log),
+            "a log read from a later mark"
+        );
+        let second = LogMark::at(old.len() as u64);
+        let open = format!(
+            "{lost}{}",
+            test_line("DEBUG", TELNET, "telnet connected host=h")
+        );
+        assert!(connected_after(&LogText::of(&open), second));
+        let driver = format!("{lost}{}", actor(&["[A] telnet connected"]));
         assert!(
-            !connected_after("[A] telnet disconnected\n", 0),
+            !connected_after(&LogText::of(&driver), second),
+            "a driver line does not count"
+        );
+        let loss = test_line("DEBUG", TELNET, "telnet connection lost host=h reason=x");
+        assert!(
+            !connected_after(&LogText::of(&loss), LogMark::START),
             "not a connect line"
         );
-        assert!(!connected_after(old, old.len() + 1), "past the end");
+        let end = LogMark::at(old.len() as u64);
+        assert!(!connected_after(&LogText::of(&old), end), "past the end");
+        let fake = format!(
+            "{lost}telnet connected\n{}",
+            test_line("DEBUG", "denon_marantz::avr", "title: telnet connected")
+        );
+        assert!(
+            !connected_after(&LogText::of(&fake), second),
+            "a line without a start and text in a message"
+        );
     }
 
     #[test]

@@ -4,9 +4,11 @@
 //! How the driver finds the receiver when the stored address does not answer.
 
 use super::{
-    UNUSED_ADDRESS, config_back, config_device, connect_ms, first_error, log_after, read_config,
-    restart, wait_available,
+    CONNECTED_LINE, UNUSED_ADDRESS, config_back, config_device, connect_ms, first_error, log_after,
+    read_config, restart, wait_available,
 };
+use crate::driver::LogMark;
+use crate::driver::log::LogText;
 use crate::{Check, Ctx, Fail};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -16,11 +18,12 @@ use tokio::time::sleep;
 /// receiver.
 const MAX_SEARCH_MS: u64 = 20_000;
 
-/// Part of the driver log line when the stored address changed after a connect.
-const ADDRESS_LINE: &str = "] address changed: ";
+/// Part of the driver line when the stored address changed after a connect.
+pub(super) const ADDRESS_LINE: &str = "] address changed: ";
 
-/// Part of the driver log line for a full connect.
-const CONNECTED_LINE: &str = "] connected in ";
+/// Parts of the driver line when a host name was resolved. The host name goes between them.
+pub(super) const HOST_LINE: &str = "] host name ";
+pub(super) const RESOLVED_LINE: &str = " resolved to ";
 
 /// The stored address does not answer: the driver must find the receiver by the host name of
 /// `--host-name` (part "host name") and by a search for its MAC address or serial number (part
@@ -66,7 +69,7 @@ async fn host_part(ctx: &mut Ctx, config: &Value, address: &str, host: &str) -> 
     let from = start(ctx, lookup_config(config, &ctx.key, Some(host))?).await?;
     let ms = connected(ctx, from, address, Some(host)).await?;
     let log = log_after(ctx, from).await;
-    if !log.contains(&format!("] host name {host} resolved to ")) {
+    if !log.driver_has(&format!("{HOST_LINE}{host}{RESOLVED_LINE}")) {
         return Err(Fail::new("no host name line in the driver log"));
     }
     Ok(format!("connected in {ms} ms"))
@@ -80,7 +83,7 @@ async fn search_part(ctx: &mut Ctx, config: &Value, address: &str, option: Optio
     let found = connected(ctx, from, address, None).await;
     let log = log_after(ctx, from).await;
     let ms = found?;
-    if log.contains("] host name ") {
+    if log.driver_has(HOST_LINE) {
         return Err(Fail::new("the driver used a host name, but none is stored"));
     }
     if ms > MAX_SEARCH_MS {
@@ -96,12 +99,12 @@ async fn search_part(ctx: &mut Ctx, config: &Value, address: &str, option: Optio
 }
 
 /// Send the current dimmer option again while the driver still connects. The answer must be OK
-/// and come in less than 10 s. Skips if the connect line of the driver log starts before the
-/// command was sent.
-async fn command_during_connect(ctx: &mut Ctx, from: u64, option: Option<&str>) -> Check {
+/// and come in less than 10 s. Skips if the connect line of the driver starts before the command
+/// was sent.
+async fn command_during_connect(ctx: &mut Ctx, from: LogMark, option: Option<&str>) -> Check {
     const ENDED: &str = "the connect ended before the command";
     let option = option.ok_or_else(|| Fail::skip("no dimmer option"))?;
-    if log_after(ctx, from).await.contains(CONNECTED_LINE) {
+    if log_after(ctx, from).await.driver_has(CONNECTED_LINE) {
         return Err(Fail::skip(ENDED));
     }
     let dimmer = ctx.select("dimmer");
@@ -117,7 +120,7 @@ async fn command_during_connect(ctx: &mut Ctx, from: u64, option: Option<&str>) 
         .await?;
     let ms = start.elapsed().as_millis();
     let (log, _) = ctx.driver.log_lines(from).await;
-    if connected_before(&log, from, sent) {
+    if connected_before(&log, sent) {
         return Err(Fail::skip(ENDED));
     }
     Ok(format!(
@@ -125,19 +128,17 @@ async fn command_during_connect(ctx: &mut Ctx, from: u64, option: Option<&str>) 
     ))
 }
 
-/// The first connect line of `log` starts before the log offset `sent`. `log` is the driver log
-/// from the offset `from`. Its byte offsets are the offsets in the log file, which is true for a
-/// log in UTF-8.
-fn connected_before(log: &str, from: u64, sent: u64) -> bool {
-    log.find(CONNECTED_LINE).is_some_and(|at| {
-        let line = log[..at].rfind('\n').map_or(0, |i| i + 1);
-        from + (line as u64) < sent
-    })
+/// The first connect line of the driver in `log` starts before the mark `sent`. The marks of the
+/// lines are exact for a log in UTF-8.
+fn connected_before(log: &LogText, sent: LogMark) -> bool {
+    log.driver_lines()
+        .find(|l| l.message.contains(CONNECTED_LINE))
+        .is_some_and(|l| l.mark() < sent)
 }
 
 /// Stop the driver, write `config` and start the driver again with a new Remote. Gives the log
 /// size before the start.
-async fn start(ctx: &mut Ctx, config: Value) -> Result<u64, Fail> {
+async fn start(ctx: &mut Ctx, config: Value) -> Result<LogMark, Fail> {
     ctx.driver.stop().await;
     tokio::fs::write(ctx.driver.config_file(), config.to_string()).await?;
     let from = ctx.driver.log_size().await;
@@ -150,14 +151,14 @@ async fn start(ctx: &mut Ctx, config: Value) -> Result<u64, Fail> {
 /// `address` again and the host name must be `host`. Gives the connect time from the log.
 async fn connected(
     ctx: &mut Ctx,
-    from: u64,
+    from: LogMark,
     address: &str,
     host: Option<&str>,
 ) -> Result<u64, Fail> {
     wait_available(ctx, 30).await?;
     let log = log_after(ctx, from).await;
     let ms = connect_ms(&log).ok_or_else(|| Fail::new("no connect line in the driver log"))?;
-    if !log.contains(&format!("{ADDRESS_LINE}{UNUSED_ADDRESS} -> {address}")) {
+    if !log.driver_has(&format!("{ADDRESS_LINE}{UNUSED_ADDRESS} -> {address}")) {
         return Err(Fail::new(format!(
             "no address change to {address} in the driver log"
         )));
@@ -223,18 +224,35 @@ fn combine<const N: usize>(parts: [(&str, Check); N]) -> Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::driver::log::test_line;
 
     #[test]
     fn connected_before_compares_the_line_start_with_the_send_offset() {
-        let log = "[1 INFO] start\n[2 INFO] connected in 5 ms\n";
-        // The connect line starts at offset 100 + 15.
-        assert!(connected_before(log, 100, 116));
-        assert!(!connected_before(log, 100, 115));
+        let actor = "uc_intg_denonmarantz::device::actor";
+        let first = test_line("INFO", actor, "[A] start");
+        let connect = test_line("INFO", actor, "[A] connected in 5 ms");
+        let log = LogText::at(100, &format!("{first}{connect}"));
+        let at = 100 + first.len() as u64;
+        assert!(connected_before(&log, LogMark::at(at + 1)));
+        assert!(!connected_before(&log, LogMark::at(at)));
         // A line cut at the send offset started before it.
-        assert!(connected_before(log, 100, 120));
-        assert!(!connected_before("[1 INFO] start\n", 100, 200));
-        assert!(connected_before("[2 INFO] connected in 5 ms\n", 0, 1));
-        assert!(!connected_before("[2 INFO] connected in 5 ms\n", 0, 0));
+        assert!(connected_before(&log, LogMark::at(at + 5)));
+        assert!(!connected_before(
+            &LogText::at(100, &first),
+            LogMark::at(500)
+        ));
+        assert!(connected_before(&LogText::of(&connect), LogMark::at(1)));
+        assert!(!connected_before(&LogText::of(&connect), LogMark::START));
+        let library = test_line("DEBUG", "denon_marantz::telnet", "x] connected in 5 ms");
+        assert!(
+            !connected_before(&LogText::of(&library), LogMark::at(1)),
+            "a library line"
+        );
+        let text = "[A] connected in 5 ms\n";
+        assert!(
+            !connected_before(&LogText::of(text), LogMark::at(1)),
+            "no line start"
+        );
     }
 
     fn config() -> Value {

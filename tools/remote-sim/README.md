@@ -541,11 +541,16 @@ Volume during the set back:
   probe. The check fails as in `setup`: a skip must keep the probe that `config.json` had before. Without a
   skip, `config.json` must get a probe with a higher `number` than before within 10 s after the setup. It waits
   up to 330 s for the end of the setup.
+- `quick_wake` sends standby and wake-up events with short gaps. No connect may fail in the step. After the last
+  standby the driver must stay disconnected until the driver line of the last wake-up event
+  (`Got event: exit_standby`). From this line on, the driver must connect once, not drop the connection, log no
+  driver line at level WARN or ERROR, and keep the telnet link open (with telnet, it must open).
 - `ws_keepalive` and `ws_close` use another WebSocket connection to the driver. `ws_keepalive` sends a ping every
   second for 5 s and needs each pong within 1 s. `ws_close` closes with code 4001 and reason `bye`, needs the
   same code and reason back, and the driver log must show within 3 s that the session ended.
-- `log` fails on a panic or an ERROR line in the driver log (except the line of the broken file check). It shows
-  the WARN lines and asks once if all of them are expected: n + Enter fails the check.
+- `log` fails on a panic or a line at level ERROR in the driver log, from the driver or another crate (except
+  the line of the broken file check). It shows the lines at level WARN and asks once if all of them are
+  expected: n + Enter fails the check.
 - `receiver_restart` runs only with `--only receiver_restart`. It sends `NETWORK_RESTART` to the receiver and
   checks that the driver connects again (at most 3 minutes) and shows the values of the receiver.
 - `ws_idle` runs only with `--only ws_idle`. Another WebSocket connection to the driver sends nothing for 45 s
@@ -650,6 +655,12 @@ the source from before again, and the set back fails: the check asks you to set 
   name, for example `denon_marantz=trace,denon_marantz_heos=trace`.
 - The checks read debug lines of the driver, so do not set `uc_intg_denonmarantz` or `denon_marantz` below
   `debug`.
+- The checks read the driver log by lines: `[<time> <level> <target>] <message>`. A text only counts in the message
+  of a line, and only for the targets that the check needs. Most checks read only the lines of the driver (target
+  `uc_intg_denonmarantz`). The lines for an open or lost telnet link in `quick_wake` and `receiver_restart` come
+  only from the library (target `denon_marantz`). The `log` check, the count of debug lines in `debug_log` and the
+  connect lines of the other receiver in `unused_receiver` read the lines of all targets. A line without this
+  start, for example the second line of a message, only counts for the panic in `log`.
 - Only the `debug_log` check starts the driver without `RUST_LOG`, because `RUST_LOG` overrides the debug log
   option of the setup. It sets `settings.json` back at the end.
 - The trace shows the full telnet and HEOS lines only if the driver is built with

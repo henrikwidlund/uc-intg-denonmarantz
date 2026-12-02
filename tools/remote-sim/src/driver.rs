@@ -3,7 +3,10 @@
 
 //! The driver as a child process. mDNS is off, so the driver needs no root rights.
 
+pub mod log;
+
 use crate::Fail;
+use log::LogText;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -12,11 +15,28 @@ use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::time::sleep;
 
+/// A byte position in the driver log. Outside tests, only the code of the `driver` module makes
+/// one, so a line index or a length cannot be used as a mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LogMark(u64);
+
+impl LogMark {
+    /// The start of the log.
+    pub const START: Self = Self(0);
+
+    /// A mark at byte `at`.
+    #[cfg(test)]
+    pub const fn at(at: u64) -> Self {
+        Self(at)
+    }
+}
+
 pub struct Driver {
     bin: PathBuf,
     pub dir: PathBuf,
     pub port: u16,
-    pub log: PathBuf,
+    /// Only the log methods of this type read this file.
+    log: PathBuf,
     child: Option<Child>,
 }
 
@@ -113,62 +133,76 @@ impl Driver {
         self.dir.join("config.json")
     }
 
+    /// The path of the driver log, to show it.
+    pub fn log_path(&self) -> &Path {
+        &self.log
+    }
+
     /// The whole driver log. Empty if it cannot be read.
-    pub async fn log_text(&self) -> String {
-        self.log_from(0).await
+    pub async fn log_text(&self) -> LogText {
+        self.log_from(LogMark::START).await
     }
 
-    /// The driver log after byte `start`. Empty if it cannot be read. Bytes that are not UTF-8,
-    /// for example a character cut at `start` or at the end of a write, become U+FFFD.
-    pub async fn log_from(&self, start: u64) -> String {
-        self.read_from(start).await.map_or_else(String::new, lossy)
+    /// The driver log after `start`. Empty if it cannot be read. Bytes that are not UTF-8, for
+    /// example a character cut at `start` or at the end of a write, become U+FFFD.
+    pub async fn log_from(&self, start: LogMark) -> LogText {
+        let text = self.read_from(start).await.map_or_else(String::new, lossy);
+        LogText::new(text, start)
     }
 
-    /// The whole lines of the driver log after byte `start`, and the byte offset after the last
-    /// of them. A line that is still being written is left out. Empty, with `start`, if the log
-    /// cannot be read.
-    pub async fn log_lines(&self, start: u64) -> (String, u64) {
+    /// The whole lines of the driver log after `start`, and the mark after the last of them. A
+    /// line that is still being written is left out. Empty, with `start`, if the log cannot be
+    /// read.
+    pub async fn log_lines(&self, start: LogMark) -> (LogText, LogMark) {
         let Some(mut bytes) = self.read_from(start).await else {
-            return (String::new(), start);
+            return (LogText::new(String::new(), start), start);
         };
         let len = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
         bytes.truncate(len);
-        (lossy(bytes), start + len as u64)
+        (
+            LogText::new(lossy(bytes), start),
+            LogMark(start.0 + len as u64),
+        )
     }
 
-    /// The byte offset after the last whole line of the driver log. Reads the log from the end in
-    /// chunks. 0 if the log has no whole line or cannot be read.
-    pub async fn line_end(&self) -> u64 {
+    /// The mark after the last whole line of the driver log. Reads the log from the end in
+    /// chunks. [`LogMark::START`] if the log has no whole line or cannot be read.
+    pub async fn line_end(&self) -> LogMark {
         let path = self.log.clone();
         let end = tokio::task::spawn_blocking(move || {
             line_end_in(&mut std::fs::File::open(path)?, LINE_END_CHUNK)
         });
-        end.await.ok().and_then(Result::ok).unwrap_or(0)
+        LogMark(end.await.ok().and_then(Result::ok).unwrap_or(0))
     }
 
-    /// The last match of `find` in the whole lines of the driver log, and the byte offset after
-    /// them. `find` must give the last match in its text. It gets the end of the log first and
-    /// more of it only while it finds nothing. `(None, 0)` if the log cannot be read.
-    pub async fn find_last<T, F>(&self, find: F) -> (Option<T>, u64)
+    /// The last match of `find` in the whole lines of the driver log, and the mark after them.
+    /// `find` must give the last match in its text. It gets the end of the log first and more of
+    /// it only while it finds nothing. `(None, LogMark::START)` if the log cannot be read.
+    pub async fn find_last<T, F>(&self, find: F) -> (Option<T>, LogMark)
     where
         T: Send + 'static,
-        F: Fn(&str) -> Option<T> + Send + 'static,
+        F: Fn(&LogText) -> Option<T> + Send + 'static,
     {
         let path = self.log.clone();
         let found = tokio::task::spawn_blocking(move || {
             find_last_in(&mut std::fs::File::open(path)?, LINE_END_CHUNK, find)
         });
-        found.await.ok().and_then(Result::ok).unwrap_or((None, 0))
+        found
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or((None, LogMark::START))
     }
 
-    /// Size of the driver log in bytes. 0 if it cannot be read. The offset can be inside a line,
-    /// see [`Driver::line_end`].
-    pub async fn log_size(&self) -> u64 {
-        tokio::fs::metadata(&self.log).await.map_or(0, |m| m.len())
+    /// Size of the driver log as a mark. [`LogMark::START`] if it cannot be read. The mark can be
+    /// inside a line, see [`Driver::line_end`].
+    pub async fn log_size(&self) -> LogMark {
+        LogMark(tokio::fs::metadata(&self.log).await.map_or(0, |m| m.len()))
     }
 
-    /// The bytes of the driver log after byte `start`. `None` if it cannot be read.
-    async fn read_from(&self, start: u64) -> Option<Vec<u8>> {
+    /// The bytes of the driver log after `start`. `None` if it cannot be read.
+    async fn read_from(&self, start: LogMark) -> Option<Vec<u8>> {
+        let start = start.0;
         let path = self.log.clone();
         let read = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
             let mut file = std::fs::File::open(path)?;
@@ -208,24 +242,23 @@ fn line_end_in<F: Read + Seek>(file: &mut F, chunk: usize) -> std::io::Result<u6
     Ok(0)
 }
 
-/// The last match of `find` in the whole lines of `file`, and the byte offset after them. Reads
-/// `chunk` bytes before the last line end first, then twice as many each time `find` gives
-/// nothing. The first line of the read part is left out unless the part starts at byte 0, because
-/// it can be cut.
+/// The last match of `find` in the whole lines of `file`, and the mark after them. Reads `chunk`
+/// bytes before the last line end first, then twice as many each time `find` gives nothing. The
+/// first line of the read part is left out unless the part starts at byte 0, because it can be
+/// cut.
 fn find_last_in<R, T>(
     file: &mut R,
     chunk: usize,
-    find: impl Fn(&str) -> Option<T>,
-) -> std::io::Result<(Option<T>, u64)>
+    find: impl Fn(&LogText) -> Option<T>,
+) -> std::io::Result<(Option<T>, LogMark)>
 where
     R: Read + Seek,
 {
     let end = line_end_in(file, chunk)?;
     let mut window = chunk as u64;
-    let mut bytes = Vec::new();
     loop {
         let start = end.saturating_sub(window);
-        bytes.resize(usize::try_from(end - start).unwrap_or(usize::MAX), 0);
+        let mut bytes = vec![0; usize::try_from(end - start).unwrap_or(usize::MAX)];
         file.seek(SeekFrom::Start(start))?;
         file.read_exact(&mut bytes)?;
         let skip = if start == 0 {
@@ -236,11 +269,13 @@ where
                 .position(|&b| b == b'\n')
                 .map_or(bytes.len(), |i| i + 1)
         };
-        if let Some(found) = find(&String::from_utf8_lossy(&bytes[skip..])) {
-            return Ok((Some(found), end));
+        bytes.drain(..skip);
+        let text = LogText::new(lossy(bytes), LogMark(start + skip as u64));
+        if let Some(found) = find(&text) {
+            return Ok((Some(found), LogMark(end)));
         }
         if start == 0 {
-            return Ok((None, end));
+            return Ok((None, LogMark(end)));
         }
         window = window.saturating_mul(2);
     }
@@ -291,37 +326,42 @@ mod tests {
 
     #[tokio::test]
     async fn the_log_is_read_from_an_offset() {
+        let m = LogMark::at;
         let dir = std::env::temp_dir().join(format!("remote-sim-log-test-{}", std::process::id()));
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let driver = Driver::new(Path::new("none"), &dir, 0);
-        assert_eq!("", driver.log_text().await, "no file");
-        assert_eq!(0, driver.log_size().await, "no file");
+        assert_eq!("", driver.log_text().await.raw(), "no file");
+        assert_eq!(LogMark::START, driver.log_size().await, "no file");
         tokio::fs::write(&driver.log, "ab\u{e4}cd").await.unwrap();
-        assert_eq!("ab\u{e4}cd", driver.log_text().await);
-        assert_eq!("cd", driver.log_from(4).await);
-        assert_eq!("\u{fffd}cd", driver.log_from(3).await, "cut character");
-        assert_eq!("", driver.log_from(100).await, "after the end");
-        assert_eq!(6, driver.log_size().await);
+        assert_eq!("ab\u{e4}cd", driver.log_text().await.raw());
+        assert_eq!("cd", driver.log_from(m(4)).await.raw());
+        assert_eq!(
+            "\u{fffd}cd",
+            driver.log_from(m(3)).await.raw(),
+            "cut character"
+        );
+        assert_eq!("", driver.log_from(m(100)).await.raw(), "after the end");
+        assert_eq!(m(6), driver.log_size().await);
         tokio::fs::write(&driver.log, "ab\ncd\nef").await.unwrap();
-        assert_eq!(("ab\ncd\n".to_owned(), 6), driver.log_lines(0).await);
-        assert_eq!(("cd\n".to_owned(), 6), driver.log_lines(3).await);
-        assert_eq!(
-            (String::new(), 6),
-            driver.log_lines(6).await,
-            "no whole line"
-        );
-        assert_eq!(
-            (String::new(), 100),
-            driver.log_lines(100).await,
-            "after the end"
-        );
-        assert_eq!(6, driver.line_end().await);
-        let last = |log: &str| log.lines().last().map(str::to_owned);
-        assert_eq!((Some("cd".to_owned()), 6), driver.find_last(last).await);
+        let lines = async |start| {
+            let (text, end) = driver.log_lines(m(start)).await;
+            (text.raw().to_owned(), end)
+        };
+        assert_eq!(("ab\ncd\n".to_owned(), m(6)), lines(0).await);
+        assert_eq!(("cd\n".to_owned(), m(6)), lines(3).await);
+        assert_eq!((String::new(), m(6)), lines(6).await, "no whole line");
+        assert_eq!((String::new(), m(100)), lines(100).await, "after the end");
+        assert_eq!(m(6), driver.line_end().await);
+        let last = |log: &LogText| log.raw().lines().last().map(str::to_owned);
+        assert_eq!((Some("cd".to_owned()), m(6)), driver.find_last(last).await);
         tokio::fs::remove_file(&driver.log).await.unwrap();
-        assert_eq!(0, driver.line_end().await, "no file");
-        assert_eq!((None, 0), driver.find_last(last).await, "no file");
+        assert_eq!(LogMark::START, driver.line_end().await, "no file");
+        assert_eq!(
+            (None, LogMark::START),
+            driver.find_last(last).await,
+            "no file"
+        );
         tokio::fs::remove_dir_all(&dir).await.unwrap();
     }
 
@@ -340,13 +380,15 @@ mod tests {
     #[test]
     fn the_last_match_is_found_from_the_end() {
         let last = |text: &str, chunk| {
-            let find = |log: &str| {
-                log.lines()
+            let find = |log: &LogText| {
+                log.raw()
+                    .lines()
                     .rev()
                     .find(|l| l.starts_with('s'))
                     .map(str::to_owned)
             };
-            find_last_in(&mut std::io::Cursor::new(text), chunk, find).unwrap()
+            let (found, end) = find_last_in(&mut std::io::Cursor::new(text), chunk, find).unwrap();
+            (found, end.0)
         };
         assert_eq!((None, 0), last("", 4), "empty");
         assert_eq!(
@@ -370,6 +412,16 @@ mod tests {
             last("abs1\ncd\n", 3),
             "a line cut by the read part is not matched"
         );
+    }
+
+    #[test]
+    fn the_found_lines_have_their_place_in_the_file() {
+        let line = log::test_line("INFO", "uc_intg_denonmarantz", "[A] x");
+        let text = format!("first\n{line}");
+        let first_mark = |log: &LogText| log.entries().next().map(|l| l.mark());
+        let (found, end) = find_last_in(&mut std::io::Cursor::new(&text), 8, first_mark).unwrap();
+        assert_eq!(Some(LogMark::at(6)), found, "after the cut first line");
+        assert_eq!(LogMark::at(text.len() as u64), end);
     }
 
     #[test]
