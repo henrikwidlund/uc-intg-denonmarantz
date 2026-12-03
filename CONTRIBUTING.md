@@ -15,7 +15,7 @@ Maintainers do not merge changes that only change style or make the code harder 
 
 Contributions must also follow the other rules in this document.
 
-## DOs and DON'Ts
+## Rules
 
 Please do:
 
@@ -26,7 +26,7 @@ Please do:
 Please do not:
 
 - **DON'T** make PRs for style changes only.
-- **DON'T** send big PRs without warning. Open an issue first, so we can agree on a direction before you spend a lot of time.
+- **DON'T** send big PRs before an issue. Open an issue first, so we can agree on the plan before you spend much time.
 - **DON'T** commit code that you did not write. If you find code that fits this project, open an issue and discuss it first.
 - **DON'T** change license files or headers. If you see a problem with them, open an issue.
 - **DON'T** add new features without an issue and a discussion first.
