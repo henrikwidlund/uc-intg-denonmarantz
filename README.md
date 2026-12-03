@@ -552,6 +552,10 @@ cargo audit --file tools/remote-sim/Cargo.lock
 These are the checks of CI. CI also runs the tests on all release targets and `cargo check` with the minimum
 Rust version (`rust-version` in `Cargo.toml`).
 
+With the `sensitive-logs` feature, the trace logs show the full telnet and HEOS lines, not only the
+command. Set `RUST_LOG=info,denon_marantz=trace,denon_marantz_heos=trace` to see them. These lines can hold
+titles and account names: use the feature only for tests, never in a release.
+
 The allocation tests (`src/entities/alloc_tests.rs` and `alloc_entity_change_text` in
 `src/controller/devices.rs`) count the allocations of the test thread, so they run with the other tests. Each
 test fails when the allocations or the bytes of one run are above its limits. Run

@@ -148,6 +148,26 @@ pub fn test_line(level: &str, target: &str, message: &str) -> String {
     format!("[2026-11-26T22:04:31.442Z {level:<5} {target}] {message}\n")
 }
 
+/// The part of `src` before the first inline test module: a `#[cfg(test)]` line with a
+/// `mod <name> {` line after it, with or without `pub`. Source checks use it, so text that is
+/// only in test modules does not count.
+#[cfg(test)]
+pub fn code_part(src: &str) -> &str {
+    const CFG_TEST: &str = "\n#[cfg(test)]\n";
+    src.match_indices(CFG_TEST)
+        .find(|&(at, _)| {
+            let line = src[at + CFG_TEST.len()..]
+                .lines()
+                .next()
+                .unwrap_or_default();
+            let item = line.strip_prefix("pub").map_or(line, |rest| {
+                rest.split_once(' ').map_or("", |(_, item)| item)
+            });
+            item.starts_with("mod ") && line.ends_with('{')
+        })
+        .map_or(src, |(at, _)| &src[..at])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,8 +300,29 @@ mod tests {
             "[2026-11-26T22:04:31.442Z WARN  uc_intg_denonmarantz] careful\n",
             line
         );
-        let src = include_str!("../../../../src/logging.rs");
+        let src = code_part(include_str!("../../../../src/logging.rs"));
         assert!(src.contains(r#""{}[{:.3} {} {}] ","#), "line start");
-        assert!(src.contains(r#"Level::WARN => "WARN ","#), "padded level");
+        for level in LEVELS {
+            let arm = format!("Level::{level} => \"{level:<5}\",");
+            assert!(src.contains(&arm), "padded level: {arm}");
+        }
+        let manifest = include_str!("../../../../Cargo.toml");
+        let name = format!("\nname = \"{}\"\n", DRIVER_TARGET.replace('_', "-"));
+        assert!(manifest.contains(&name), "driver crate name");
+        let library = format!("\n{} = {{", LIBRARY_TARGET.replace('_', "-"));
+        assert!(manifest.contains(&library), "library crate name");
+    }
+
+    #[test]
+    fn code_part_ends_at_the_first_test_module() {
+        let src = "fn a() {}\n#[cfg(test)]\nfn helper() {}\n#[cfg(test)]\nmod page_tests {\n}\n";
+        assert_eq!("fn a() {}\n#[cfg(test)]\nfn helper() {}", code_part(src));
+        let src = "fn a() {}\n#[cfg(test)]\npub(super) mod hooks {\n}\n";
+        assert_eq!("fn a() {}", code_part(src));
+        let src = "fn a() {}\n#[cfg(test)]\npub mod hooks {\n}\n";
+        assert_eq!("fn a() {}", code_part(src));
+        let src = "fn a() {}\n#[cfg(test)]\nmod wait_limit_tests;\n";
+        assert_eq!(src, code_part(src));
+        assert_eq!("x", code_part("x"));
     }
 }

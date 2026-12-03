@@ -1587,10 +1587,12 @@ pub async fn quick_wake(ctx: &mut Ctx) -> Check {
 /// The longest wait for the driver to connect again after the network restart of the receiver.
 const RESTART_LIMIT: Duration = Duration::from_secs(180);
 
-/// Start of a library message for a lost telnet link.
+/// Start of a library message for a lost telnet link. The library logs it in
+/// `crates/denon-marantz/src/telnet.rs`.
 const LIBRARY_LOSS: &str = "telnet connection lost";
 
-/// Start of a library message for an open telnet link.
+/// Start of a library message for an open telnet link. The library logs it in
+/// `crates/denon-marantz/src/telnet.rs`.
 const LIBRARY_TELNET: &str = "telnet connected";
 
 /// True for a library line for a lost telnet link.
@@ -8144,7 +8146,7 @@ fn not_past_length(position: i64, duration: Option<i64>) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::driver::log::test_line;
+    use crate::driver::log::{code_part, test_line};
     use denon_marantz::{Brand, DeviceFeatures, Info};
 
     /// Target of the device actor of the driver.
@@ -8329,17 +8331,15 @@ mod tests {
         ];
         texts.extend(FAILED_LINES.map(|t| ("FAILED_LINES", t.to_owned(), actor)));
         for (name, text, (file, src)) in texts {
-            // Text that is only in the `mod tests` block at the end of the file does not count.
-            let code = src
-                .split_once("\n#[cfg(test)]\nmod tests {")
-                .map_or(src, |(code, _)| code);
-            let found = code
+            let found = code_part(src)
                 .lines()
                 .any(|l| !l.trim_start().starts_with("//") && l.contains(&text));
             assert!(found, "{name}: {text:?} is not in a code line of {file}");
         }
 
-        let (_, body) = device.1.split_once("pub enum DeviceStatus {").unwrap();
+        let (_, body) = code_part(device.1)
+            .split_once("pub enum DeviceStatus {")
+            .unwrap();
         let (body, _) = body.split_once('}').unwrap();
         let variants: Vec<&str> = body
             .lines()
@@ -9581,7 +9581,7 @@ mod tests {
 
     #[test]
     fn abort_line_matches_the_driver_log() {
-        let src = include_str!("../../../src/controller/mod.rs");
+        let src = code_part(include_str!("../../../src/controller/mod.rs"));
         assert!(src.contains(r#"info!("State machine transition: {old_state:?} -> {state:?}")"#));
         let (from, to) = ABORT_LINE
             .strip_prefix("State machine transition: ")
@@ -9593,12 +9593,12 @@ mod tests {
             .map(|(block, _)| block)
             .expect("state of ABORT_LINE");
         assert!(block.contains(&format!("AbortSetup => {to}")));
-        let setup = include_str!("../../../src/controller/handler/setup.rs");
+        let setup = code_part(include_str!("../../../src/controller/handler/setup.rs"));
         assert!(
             setup.contains("operation_mode::Input::AbortSetup"),
             "a user abort uses the AbortSetup input"
         );
-        let event = include_str!("../../../src/controller/handler/r2_event.rs");
+        let event = code_part(include_str!("../../../src/controller/handler/r2_event.rs"));
         let abort = event
             .split_once("R2Event::AbortDriverSetup =>")
             .map(|(_, rest)| rest.split_once("R2Event::").map_or(rest, |(arm, _)| arm))
@@ -9646,18 +9646,18 @@ mod tests {
 
     #[test]
     fn session_end_lines_match_the_driver_log() {
-        let src = include_str!("../../../src/server/ws/connection.rs");
+        let src = code_part(include_str!("../../../src/server/ws/connection.rs"));
         assert!(src.contains(r#"debug!("[{}] stopped", self.id);"#));
         assert!(
             src.contains(r#"info!("[{}] Remote closed connection. Reason: {reason:?}", self.id);"#)
         );
-        let index = include_str!("../../../src/server/ws/mod.rs");
+        let index = code_part(include_str!("../../../src/server/ws/mod.rs"));
         assert!(index.contains("|addr| addr.to_string()"), "id is ip:port");
     }
 
     #[test]
     fn idle_time_is_longer_than_the_driver_timeout() {
-        let src = include_str!("../../../src/configuration.rs");
+        let src = code_part(include_str!("../../../src/configuration.rs"));
         assert!(src.contains("interval: Duration::from_secs(20),"));
         assert!(src.contains("timeout: Duration::from_secs(40),"));
         const { assert!(IDLE_SECS > 40) };

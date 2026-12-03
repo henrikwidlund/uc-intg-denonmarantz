@@ -161,8 +161,9 @@ stateDiagram-v2
 - A lost telnet link does not change the status. The actor then reads the state over HTTP at
   once and every 10 s, until telnet is back.
 - Dropping the last `Arc<Avr>` closes telnet and HEOS gracefully in the background, up to 1 s
-  each. The library does this. It is the same for the connection of the actor and for the own connection
-  of the setup probe.
+  each, while the runtime runs. The library does this. It is the same for the connection of the
+  actor and for the own connection of the setup probe. At driver exit, open connections are not
+  closed gracefully.
 - After a requested `Disconnect`, the entities keep their state until the next connect.
   Otherwise they become unavailable when the receiver does not answer on telnet or HTTP, or the
   connection is lost.

@@ -2004,7 +2004,8 @@ fn signal_check(info: &denon_marantz::Info) -> bool {
     discovery::receiver_kind(info).comm_api_version.is_none() || info.has_signal_check()
 }
 
-/// Time to open telnet for the tuner check, and to wait for each of its answers.
+/// Time to open telnet for the tuner check, for each write and for each of its answers. The close
+/// at the end can take up to 1 s more.
 const TUNER_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// The default of the tuner option: from `Deviceinfo.xml`, else from the telnet check while the
