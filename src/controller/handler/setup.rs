@@ -3664,6 +3664,22 @@ mod tests {
                 Some(HEOS_VERSION),
                 config_file(name)[0]["probe"]["firmware"]["heos"].as_str()
             );
+            // The probe opens one HEOS connection and closes it gracefully. The connection of the
+            // device actor stays open.
+            until_with(
+                "the probe HEOS connection to close",
+                || heos.graceful_closes() + heos.other_closes() >= 1,
+                || {
+                    format!(
+                        "{} open, {} graceful, {} other",
+                        heos.connections(),
+                        heos.graceful_closes(),
+                        heos.other_closes()
+                    )
+                },
+            )
+            .await;
+            assert_eq!(0, heos.other_closes());
             // The device actor connects and does not probe again.
             let key: &'static str = config_file(name)[0]["id"]
                 .as_str()

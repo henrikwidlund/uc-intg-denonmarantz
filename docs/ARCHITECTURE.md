@@ -160,6 +160,9 @@ stateDiagram-v2
 - In HTTP mode the actor reads the state over HTTP every 10 s.
 - A lost telnet link does not change the status. The actor then reads the state over HTTP at
   once and every 10 s, until telnet is back.
+- When the actor closes a connection, telnet and HEOS close in the background. Each waits up to
+  1 s for the receiver to close its side. The setup probe closes its own connection the same
+  way, before it gives its result.
 - After a requested `Disconnect`, the entities keep their state until the next connect.
   Otherwise they become unavailable when the receiver does not answer on telnet or HTTP, or the
   connection is lost.

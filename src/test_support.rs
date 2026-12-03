@@ -1167,6 +1167,18 @@ pub struct FakeHeos {
     ip: Arc<Mutex<&'static str>>,
     /// Holds the answer to `player/get_players` back, see [`FakeHeos::players`].
     players: Hold,
+    closes: Arc<HeosCloses>,
+}
+
+/// How the client closed the connections of a [`FakeHeos`].
+#[derive(Default)]
+struct HeosCloses {
+    /// The connections that the client opened.
+    accepted: AtomicUsize,
+    /// The client closed its side and still read, as a close that waits for the device does.
+    graceful: AtomicUsize,
+    /// A reset, or a socket that the client dropped at once.
+    other: AtomicUsize,
 }
 
 impl FakeHeos {
@@ -1186,10 +1198,13 @@ impl FakeHeos {
         let hang = Arc::new(AtomicBool::new(false));
         let ip = Arc::new(Mutex::new(ip));
         let players = Hold::default();
+        let closes = Arc::new(HeosCloses::default());
         let (state, seen, sender) = (item.clone(), received.clone(), events.clone());
         let (silent, address, list) = (hang.clone(), ip.clone(), players.clone());
+        let counts = closes.clone();
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
+                counts.accepted.fetch_add(1, Ordering::SeqCst);
                 let fake = HeosLink {
                     ip: address.clone(),
                     item: state.clone(),
@@ -1197,6 +1212,7 @@ impl FakeHeos {
                     events: sender.clone(),
                     hang: silent.clone(),
                     players: list.clone(),
+                    closes: counts.clone(),
                 };
                 tokio::spawn(serve_heos(socket, fake));
             }
@@ -1209,7 +1225,25 @@ impl FakeHeos {
             hang,
             ip,
             players,
+            closes,
         }
+    }
+
+    /// How many connections the client opened.
+    pub fn connections(&self) -> usize {
+        self.closes.accepted.load(Ordering::SeqCst)
+    }
+
+    /// How many connections the client closed gracefully: it closed its side and still read
+    /// what the fake sent after that.
+    pub fn graceful_closes(&self) -> usize {
+        self.closes.graceful.load(Ordering::SeqCst)
+    }
+
+    /// How many connections ended in another way, for example with a reset, or with a socket
+    /// that the client dropped without a wait.
+    pub fn other_closes(&self) -> usize {
+        self.closes.other.load(Ordering::SeqCst)
     }
 
     /// The hold of the answer to `player/get_players`. The client finds the player, and with it
@@ -1284,6 +1318,7 @@ struct HeosLink {
     events: tokio::sync::broadcast::Sender<String>,
     hang: Arc<AtomicBool>,
     players: Hold,
+    closes: Arc<HeosCloses>,
 }
 
 async fn serve_heos(socket: TcpStream, fake: HeosLink) {
@@ -1295,6 +1330,7 @@ async fn serve_heos(socket: TcpStream, fake: HeosLink) {
         events,
         hang,
         players,
+        closes,
     } = fake;
     let (reader, mut writer) = socket.into_split();
     let mut lines = tokio::io::BufReader::new(reader).lines();
@@ -1308,7 +1344,22 @@ async fn serve_heos(socket: TcpStream, fake: HeosLink) {
         };
         let out = tokio::select! {
             line = lines.next_line() => {
-                let Ok(Some(line)) = line else { return };
+                let line = match line {
+                    Ok(Some(line)) => line,
+                    Ok(None) => {
+                        let count = if still_reads(&mut writer).await {
+                            &closes.graceful
+                        } else {
+                            &closes.other
+                        };
+                        count.fetch_add(1, Ordering::SeqCst);
+                        return;
+                    }
+                    Err(_) => {
+                        closes.other.fetch_add(1, Ordering::SeqCst);
+                        return;
+                    }
+                };
                 let line = line.trim_end().trim_start_matches("heos://").to_owned();
                 let (name, args) = line.split_once('?').unwrap_or((&line, ""));
                 let answer = heos_answer(name, args, *ip.lock().expect("lock"), &item.lock().expect("lock"));
@@ -1331,9 +1382,23 @@ async fn serve_heos(socket: TcpStream, fake: HeosLink) {
             .await
             .is_err()
         {
+            closes.other.fetch_add(1, Ordering::SeqCst);
             return;
         }
     }
+}
+
+/// After the end of the stream from the client: true if the client still reads. A graceful close
+/// reads until the device closes its side. A socket that the client dropped answers data with a
+/// reset, and the next write fails.
+async fn still_reads(writer: &mut OwnedWriteHalf) -> bool {
+    if writer.write_all(b"\r\n").await.is_err() {
+        return false;
+    }
+    // Time for a reset that must not come: on loopback, the reset of a dropped socket comes at
+    // once. A graceful close reads for up to one second.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    writer.write_all(b"\r\n").await.is_ok()
 }
 
 fn heos_answer(name: &str, args: &str, ip: &str, item: &HeosItem) -> String {

@@ -2370,6 +2370,34 @@ async fn the_heos_client_is_new_after_a_disconnect() {
     .await;
 }
 
+#[actix::test]
+async fn a_disconnect_closes_heos_gracefully() {
+    let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+    TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
+    let rig = rig(answers_all, QUICK).await;
+    until("HEOS connected", || {
+        heos.count("player/get_players") >= 1
+            && heos.count("system/register_for_change_events") >= 1
+    })
+    .await;
+    let open = heos.connections();
+    rig.actor.send(Disconnect).await.expect("disconnect");
+    // Dropping the `Avr` would end the connections without a graceful close.
+    until_with(
+        "HEOS closed",
+        || heos.graceful_closes() + heos.other_closes() >= open,
+        || {
+            format!(
+                "{open} open, {} graceful, {} other",
+                heos.graceful_closes(),
+                heos.other_closes()
+            )
+        },
+    )
+    .await;
+    assert_eq!(0, heos.other_closes());
+}
+
 /// The receiver values that the actor stored last.
 fn stored_info(events: &Mutex<Vec<DeviceEvent>>) -> Option<Info> {
     events
