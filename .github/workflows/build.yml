@@ -107,7 +107,9 @@ jobs:
 
       - name: Install the Remote toolchain
         run: |
-          curl -sSfL --proto =https --proto-redir =https --retry 3 -o "$RUNNER_TEMP/sdk.tar.gz" "$SDK_URL"
+          # Stop a connect after 30 s, and a download that stays below 100 kB/s for 60 s,
+          # so a stalled transfer fails early.
+          curl -sSfL --proto =https --proto-redir =https --retry 3 --connect-timeout 30 --speed-limit 100000 --speed-time 60 -o "$RUNNER_TEMP/sdk.tar.gz" "$SDK_URL"
           echo "$SDK_SHA256  $RUNNER_TEMP/sdk.tar.gz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/sdk.tar.gz"
           rm "$RUNNER_TEMP/sdk.tar.gz"
