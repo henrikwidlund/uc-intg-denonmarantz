@@ -5,9 +5,10 @@
 /.config-backup-*/
 /config.json.before-link-test
 /config.json
-/cache_*.json
 /driver.log
 /tools/remote-sim/target
 /settings.json
 remote-sim-restore.txt
 /tools/remote-sim/avoid-sources.txt
+/UCR3_logs*
+.idea/
