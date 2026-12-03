@@ -33,7 +33,7 @@ cargo run --release --manifest-path tools/remote-sim/Cargo.toml -- <receiver add
 - Before it starts the driver, the tool builds it with `cargo build --release --locked` in the repository folder.
   It starts the binary that cargo names, so the target folder of cargo is used, for example from
   `CARGO_TARGET_DIR`. If the build fails, the tool stops before it connects to the receiver.
-- It starts the driver without mDNS, so it needs no root rights.
+- It starts the driver without mDNS.
 - The results go to `test-results/remote-sim-results-<time>.md` in the repository folder.
 
 To check only the selects and the switches:
@@ -167,14 +167,47 @@ cargo run --release --manifest-path tools/remote-sim/Cargo.toml -- <receiver add
   (`NET` for HEOS, `BT`) do not go through the guard. If the volume watch ends a wait after the guard tried a
   select and before it checked the source, the levels of the source were not checked: the guard holds its mute
   as in step 6, also if the receiver was muted before the guard, and the receiver stays muted until you unmute
-  it by hand. A hard stop (Ctrl-C or a crash) while the guard holds the mute leaves the receiver muted, and the
-  next run takes muted as its start state.
+  it by hand.
+- Ctrl-C: the first Ctrl-C stops the check that runs, at the point where it waits, and no other check starts.
+  The tool says so on the terminal. The end steps `restore_power` and `log` still run. Before them the tool
+  stops the driver, writes back the `config.json` that it read after the `states` step, starts the driver again
+  and connects a new Remote, because the stopped check can leave the driver stopped or with another
+  configuration, and Ctrl-C on a terminal also goes to the driver process. A stop before the end of `states`
+  keeps `config.json` as it is. The report gets a `STOP` line for the stopped check, the summary ends with
+  "stopped by Ctrl-C", the results file is written and the exit code is 130. If the stopped check noted a
+  volume failure (a rise, or a volume read or lowering that failed), the `STOP` line names it and the check
+  counts as failed.
+  - The end steps set back only the power, the mute state and a volume above the start volume. What the stopped
+    check changed is not set back: for example the source, the sound mode, the dimmer, a select, the tone
+    control, the bass, the sleep timer, or HEOS that plays or is paused. Check these by hand. The settings and
+    the source of `simple_commands` and `settings_restore` are in the [restore file](#restore-file): the next
+    run sets them back at its start.
+  - If the stop comes while the mute guard has tried a select and has not checked the source, the guard holds
+    its mute as in step 6: `restore_power` does not unmute and does not switch the receiver on, and you unmute
+    by hand. If the stop comes after the guard muted and before it tried a select, the source is not changed
+    and `restore_power` unmutes by its normal rule.
+  - A second Ctrl-C, or a first Ctrl-C while the end steps run, ends the tool at once: the driver is stopped,
+    nothing more is set back and no results file is written. Check the power, the mute state and the volume by
+    hand. A receiver that the guard muted stays muted, and the next run takes muted as its start state. The
+    same holds after a crash of the tool.
+  - Before the first check starts (driver build, set back of the restore file, driver start), Ctrl-C ends the
+    tool at once. A stop during the set back of the restore file keeps the file, and a receiver that the guard
+    muted stays muted.
+  - After the last step, Ctrl-C skips the wait for the close of the second connection: the driver is still
+    stopped, the results file is still written, the summary ends with "Ctrl-C after the last step" and the exit
+    code is 130.
 - At the end, `restore_power` sets the power and the mute state back to the start (but while the mute guard
   holds its mute, see step 6 of the mute guard, it does not unmute and does not switch the receiver on: it
   skips and says why) and, with the second connection, lowers the volume to the start volume (not above -40 dB)
   if it is higher. It does not wait for a volume answer while the main zone is known to be off or in standby. If
   the receiver does not answer the volume query, it starts new queries for up to 30 s, and each query waits up
   to 25 s for its answer.
+  - The power at the start is the power of the main zone on the second connection. `states` fails if the
+    driver does not show that power within 5 s. Without the second connection, or if it does not know the
+    power, the receiver counts as on unless the driver shows `OFF`.
+  - A receiver that was off gets no `off` command only if the driver shows `OFF` and the second connection
+    does not say that the main zone is on. After an `off` command, the second connection must see the main
+    zone go off within 10 s, else `restore_power` fails.
 
 ## Volume watch
 
@@ -253,6 +286,9 @@ too.
 
 When nothing is set back and the file stays:
 
+- At the start of a run, the volume before the set back is not known or is above -40 dB (the same rule as for
+  `settings_restore`). The note says which of the two. If it is above -40 dB, lower the volume and start the
+  tool again. If it is not known, the note gives the error of the volume read.
 - The file has a source line that is never sent and also a source line that would be sent.
 - The file has no source line: the settings could go to another source. The same holds while the main zone is
   not on.
@@ -261,8 +297,7 @@ When nothing is set back and the file stays:
   while the main zone is off.
 
 The source is set back only if the main zone is on, exactly one source was saved, and both the saved source and
-the current source may be selected (see `--avoid-sources` in [Options](#options)). At the start of a run the
-volume before the set back must be known and at or below -40 dB too; else the file stays. The saved source is
+the current source may be selected (see `--avoid-sources` in [Options](#options)). The saved source is
 selected with the mute guard (see [Safety rules for the volume](#safety-rules-for-the-volume)). If the guard
 does not unmute in the set back at the start of a run, it holds its mute for the whole run and after it (see
 step 6 of the mute guard).
@@ -323,6 +358,11 @@ command.
 A sound mode that the receiver does not take is only a note and does not keep the file: the input signal can limit
 the sound modes.
 
+A read is skipped with "telnet events were lost during the read" if the tool could not keep up with the telnet
+lines of the receiver: an answer can then be missing. A check that only read is skipped. A set back stops, also
+before its first line is sent, and the restore file stays: in a check this is a failure, at the start of a run
+the note says so.
+
 A read waits for the answers, at most 15 s. A query that the receiver does not answer while it answers others
 counts as not answered after a short quiet time. While the receiver answers none of the queries, they are asked
 again. The queries that still have no answer at 15 s are printed on the terminal, and the note of the settings
@@ -331,8 +371,9 @@ before the simple commands, the note of the commands left out because their valu
 
 Volume during the set back:
 
-- The volume is read before this set back, and after it a volume above that volume or above -40 dB is lowered to
-  it (it is never raised), and the note says so.
+- At the start of a run, the volume is read before the set back. If it is not known or above -40 dB, nothing
+  is sent (see above). After the set back a volume above that volume is lowered to it (it is never raised), and
+  the note says so.
 - At the end of `simple_commands` and `settings_restore`, the set back is watched (see the
   [volume watch](#volume-watch)): a rise is set back and the check fails. A volume above -40 dB after the set
   back is lowered to -40 dB and the check fails. A volume that is not known fails the check too. In both cases
@@ -382,7 +423,8 @@ Volume during the set back:
   - Set back: at the end the start source is set back (see
     [Source set back after a question](#source-set-back-after-a-question)).
 - `heos` compares the media player with a second HEOS connection, and pauses and plays once if the item can
-  pause.
+  pause. If it fails after the pause was sent and before the play was answered, the failure text ends with
+  "HEOS may be left paused".
   - If HEOS plays nothing on the main zone, it asks you to start HEOS Music. The question is not asked, and the
     check is skipped, if one of these is true: no terminal, no `--avoid-sources`, no second connection, no
     volume is known, the higher of the receiver and the driver volume is above -40 dB, the source names page
@@ -532,12 +574,39 @@ Volume during the set back:
   - Search: without a host name, the driver must find the receiver by its MAC address or serial number within
     20 s. While the driver still connects, the dimmer is set to the option it already has: the command must wait
     for the connect and work. The part is skipped if the connect ended before the dimmer command was sent.
+  - The note has one text for each part. If both parts are skipped, the check is skipped, and the note gives
+    the reason of each part: "host name skipped: ...; search skipped: ...".
 - `unreachable` configures the documentation address `192.0.2.1`, where nothing answers. The receiver must
   become unavailable, and the Dim dimmer command must fail fast, unless the driver finds the receiver again by
   its id. Then the address is configured again and the dimmer is set back to its start option. If the start
   option is not known, no dimmer command is sent.
 - `configure_options` (after `http_mode`) changes "Show all sources", sets it back and checks the source list
-  without a restart of the driver.
+  without a restart of the driver. If the second connection shows a source that is not in use, the list must
+  have more sources with the option on. Else it must have at least as many, and the note says "not tested: no
+  hidden source".
+- `remote_commands` sends `DIMMER_TOGGLE` with the remote entity and sets the dimmer back after each part, also
+  after a failure. It first sends one toggle and then one more, to learn the dimmer values after one and after
+  two toggles. Then a sequence of two toggles and a command with repeat 2 must each give the value of two
+  toggles, and the repeat must be answered before its second step. The value must also stay for the pause
+  between the two steps (0.3 s in the sequence, 1 s in the repeat) plus 0.5 s. If two toggles do not give a
+  clear result (the dimmer is back at its start value, or the value did not change again), these two values are
+  not checked, and the note says so. Then a run with repeat 20 and 2 s between the steps is stopped with
+  `stop_send` after 0.5 s: the driver log must have the line "stopped, steps sent" for it, and the dimmer must
+  not change in the next 2.5 s. After a failure, a run that can still be open (its stop was not seen) gets a
+  `stop_send` before the dimmer is set back. The check is skipped if the start dimmer option is not known: the
+  toggles could not be set back.
+- `debug_log` checks the debug log option of the setup with a driver that is started without `RUST_LOG`. It
+  changes only the `debug_log` value of `settings.json` and sets the file back at the end. With the option off,
+  the log must have no debug lines. After the option is turned on, the Remote goes to standby and wakes up, so
+  that the driver connects to the receiver again: after that the log must have debug lines of the driver and of
+  the library. If the driver did not connect again, the library lines are not needed and the note says
+  "library debug lines not tested". Then the option is turned off, and the driver is started with the option on.
+- `extra_entities` changes the tone control switch and the bass level and sets them back. The tone control is
+  switched off and on again only if it is on at the start; if it is off, nothing is sent for it and the note
+  says "tone control is off, not toggled". The bass is lowered by one step first and then raised again, so it
+  is never above its start value; at the lowest value it is not changed. The bass is changed only if tone
+  control is on and the Dirac filter is off: else nothing is sent for it and the note says "bass not changed"
+  with the reason.
 - `probe_again` (with telnet only) ticks "Check again which settings the receiver has" on the configure page.
   The probe only reads values; nothing is turned on. If the main zone is off, the check asks you to turn the
   receiver on, as in `setup` (Enter probes again, s + Enter skips the probe). Without a terminal it skips the
@@ -551,6 +620,10 @@ Volume during the set back:
 - `ws_keepalive` and `ws_close` use another WebSocket connection to the driver. `ws_keepalive` sends a ping every
   second for 5 s and needs each pong within 1 s. `ws_close` closes with code 4001 and reason `bye`, needs the
   same code and reason back, and the driver log must show within 3 s that the session ended.
+- `ws_driver_restart` (after `ws_close`) opens another WebSocket connection, stops the driver and starts it
+  again, like a driver update. The client must see the end of its connection within 5 s, connect again within
+  10 s (it tries every 0.5 s) and get the entity states. The driver is started again also when the check
+  fails, and the main connection is opened again.
 - `log` fails on a panic or a line at level ERROR in the driver log, from the driver or another crate (except
   the line of the broken file check). It shows the lines at level WARN and asks once if all of them are
   expected: n + Enter fails the check.
@@ -629,24 +702,28 @@ the source from before again, and the set back fails: the check asks you to set 
     back, and `heos` is skipped.
 - The names in `tools/remote-sim/avoid-sources.txt` are always added to `--avoid-sources`, separated by commas or
   new lines. Git ignores this file, so it can hold the real names of your sources. Write one short name per
-  entry, for example `Oppo`, and no comments: the whole entry must be part of a name or the telnet name of the
+  entry, for example `Blu-ray`, and no comments: the whole entry must be part of a name or the telnet name of the
   source.
 - `--kinds` and `--avoid-sources` can be given more than once; the lists are joined. A missing value, a value
   without names and a value that starts with `-` are refused. Spaces around names are removed.
 - Only one receiver address is allowed.
 - `--host-name <name>`: the host name of the receiver for the `address_lookup` check.
 - `--no-build` does not build the driver: the tool starts the driver binary as it is. `--driver` does the same.
+  If the default binary is missing with `--no-build`, or the path of `--driver` is not a file, the run stops
+  before the receiver is contacted. If the binary is in a repository and may be older than its source, the tool
+  prints a warning and goes on.
 - `--no-power` skips the power check. The other checks still switch the receiver on if it is off.
 - `--no-oracle` does not open the second connection. The values are then not compared with the receiver. Without
   the second connection the volume cannot be read from the receiver, so the checks do not switch the receiver
   on: a check that needs a power on is skipped. The `power`, `volume`, `sound_mode`, `select_sweep`,
   `extra_entities`, `settings_restore`, `simple_commands`, `signal`, `media_info` and `media_keys` checks are
   also skipped, `heos` does not ask you to start HEOS Music, and no source is selected. The `mute` check then
-  uses the volume of the driver.
+  uses the volume of the driver. The set back of the restore file at the start still connects to the receiver.
 - `--driver <path>`, `--port <port>` and `--commands <path>` change the driver binary, the port and the command
   table. With `--no-build`, the default driver binary is `target/release/uc-intg-denonmarantz`. The default
   command table is `resources/commands.tsv`. Both are in the repository folder, so the tool works from any
-  folder.
+  folder. The default port is 19090. If another process uses the port, the run stops before the build and
+  before the receiver is contacted.
 
 ## Log
 
@@ -673,11 +750,12 @@ the source from before again, and the set back fails: the check asks you to set 
 
 ## Checks of the tool
 
-CI checks the format of the tool, runs clippy and runs its unit tests, but not the checks against a receiver. Run
-the same checks after you change the tool:
+CI checks the format of the tool, runs clippy, builds its docs and runs its unit tests, but not the checks against
+a receiver. Run the same checks after you change the tool:
 
 ```shell
 cargo fmt --all --check --manifest-path tools/remote-sim/Cargo.toml
 cargo clippy --locked --all-targets --manifest-path tools/remote-sim/Cargo.toml -- -D warnings
-cargo test --locked --manifest-path tools/remote-sim/Cargo.toml
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items --manifest-path tools/remote-sim/Cargo.toml
+cargo test --locked --manifest-path tools/remote-sim/Cargo.toml --no-fail-fast
 ```

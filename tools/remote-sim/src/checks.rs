@@ -26,6 +26,8 @@ mod parts;
 mod prompt;
 mod signal;
 
+use parts::EMPTY;
+
 pub use keys::media_keys;
 pub use lookup::address_lookup;
 pub use media::media_info;
@@ -63,6 +65,32 @@ fn strings(v: &Value) -> Vec<String> {
 
 fn is_on(state: &str) -> bool {
     matches!(state, "ON" | "PLAYING" | "PAUSED")
+}
+
+/// The media player state `state` tells the power of the receiver. `UNAVAILABLE`, `UNKNOWN` and
+/// no state do not.
+fn power_known(state: &str) -> bool {
+    !matches!(state, "" | "UNAVAILABLE" | "UNKNOWN")
+}
+
+/// The receiver counts as on at the start with every media player state but `OFF`. Only a
+/// receiver that was off is switched off at the end.
+fn on_at_start(state: &str) -> bool {
+    state != "OFF"
+}
+
+/// The receiver counts as on at the start. `power` is the power of the main zone on the second
+/// connection: if it is known, the receiver was on only with [`Power::On`]. Else `state`, the
+/// media player state, tells it, see [`on_at_start`].
+fn start_on(state: &str, power: Option<Power>) -> bool {
+    power.map_or_else(|| on_at_start(state), |power| power == Power::On)
+}
+
+/// [`restore_power`] sends no `off` command to a receiver that was off: the media player state
+/// `state` is `OFF`, and `power`, the power of the main zone on the second connection, is not on.
+/// An unknown power does not count as on.
+fn off_like_start(state: &str, power: Option<Power>) -> bool {
+    state == "OFF" && power != Some(Power::On)
 }
 
 async fn entity_list(ctx: &mut Ctx) -> Result<Vec<Value>, Fail> {
@@ -153,6 +181,35 @@ async fn wait_available(ctx: &mut Ctx, secs: u64) -> Result<String, Fail> {
     Ok(state.as_str().unwrap_or_default().to_owned())
 }
 
+/// Longest wait of [`wait_power`] in seconds.
+const POWER_KNOWN_SECS: u64 = 15;
+
+/// Longest wait of [`states`] in seconds for a media player state that agrees with the power of
+/// the main zone on the second connection.
+const POWER_AGREE_SECS: u64 = 5;
+
+/// Longest wait of [`restore_power`] in seconds for the second connection to see the main zone go
+/// off.
+const POWER_OFF_SECS: u64 = 10;
+
+/// Wait for a state of the media player that tells the power of the receiver, see
+/// [`power_known`].
+async fn wait_power(ctx: &mut Ctx) -> Result<String, Fail> {
+    let mp = ctx.mp();
+    let state = ctx
+        .client
+        .wait_attr(&mp, "state", POWER_KNOWN_SECS, |v| {
+            v.as_str().is_some_and(power_known)
+        })
+        .await
+        .map_err(|e| {
+            Fail::new(format!(
+                "the driver does not show the power of the receiver: {e}"
+            ))
+        })?;
+    Ok(state.as_str().unwrap_or_default().to_owned())
+}
+
 fn norm(text: &str) -> String {
     text.parse::<f64>()
         .map_or_else(|_| text.to_owned(), |f| format!("{f:.1}"))
@@ -205,20 +262,38 @@ fn compared_without_value(name: &str, telnet_signal: bool) -> bool {
     }
 }
 
+/// The difference between the media player state `state` and `power`, the power of the main zone
+/// on the second connection: one of them is on and the other is not. `None` if they agree or the
+/// power is not known.
+fn power_mismatch(state: &str, power: Option<Power>) -> Option<String> {
+    let on = power? == Power::On;
+    (is_on(state) != on).then(|| {
+        let shown = if state.is_empty() { "no state" } else { state };
+        let receiver = if on { "on" } else { "off" };
+        format!("state: shows {shown}, the receiver is {receiver}")
+    })
+}
+
 /// Values of selects and sensors that differ from the values of the receiver. A value without a
-/// value on the second connection is compared only if [`compared_without_value`] says so.
+/// value on the second connection is compared only if [`compared_without_value`] says so. If the
+/// media player and the second connection do not agree on the power, that is the only difference,
+/// see [`power_mismatch`]. The values are compared only when both are on.
 fn mismatches(ctx: &Ctx, offered: &BTreeSet<String>) -> Vec<String> {
     let Some(oracle) = &ctx.oracle else {
         return Vec::new();
     };
     let telnet_signal = oracle.avr().info().has_signal_check();
-    if !is_on(&ctx.client.text(&ctx.mp(), "state")) {
-        return Vec::new();
-    }
+    let shown_state = ctx.client.text(&ctx.mp(), "state");
+    let driver_on = is_on(&shown_state);
     // Only the expected values are copied, not the whole state.
-    let expected = oracle.with_state(|state| {
-        (state.zone(Zone::Main).power == Some(Power::On)).then(|| oracle::expected(state))
+    let (power, expected) = oracle.with_state(|state| {
+        let power = state.zone(Zone::Main).power;
+        let expected = (driver_on && power == Some(Power::On)).then(|| oracle::expected(state));
+        (power, expected)
     });
+    if let Some(bad) = power_mismatch(&shown_state, power) {
+        return vec![bad];
+    }
     let Some(expected) = expected else {
         return Vec::new();
     };
@@ -249,7 +324,7 @@ fn mismatches(ctx: &Ctx, offered: &BTreeSet<String>) -> Vec<String> {
         if !ctx.tuner && rest.starts_with("tuner_") {
             continue;
         }
-        let empty = if kind == "switch" { "UNKNOWN" } else { "--" };
+        let empty = if kind == "switch" { "UNKNOWN" } else { EMPTY };
         let want = norm(expected.as_deref().unwrap_or(empty));
         if got != want {
             bad.push(format!("{name}: shows {got}, receiver has {want}"));
@@ -574,7 +649,7 @@ async fn change_select(ctx: &mut Ctx, kind: &str, secs: u64) -> Result<(String, 
     let options = strings(ctx.client.attr(&select, "options").unwrap_or(&Value::Null));
     let Some(other) = options
         .iter()
-        .find(|o| **o != current && *o != "--")
+        .find(|o| **o != current && *o != EMPTY)
         .cloned()
     else {
         return Err(Fail::skip(format!(
@@ -704,7 +779,7 @@ fn volume_to_send(fresh: f64, limit: f64) -> Option<f64> {
 
 /// The volume `v` is above `baseline`, the volume at the start, or above [`MAX_VOLUME`].
 fn above_baseline(v: f64, baseline: Option<f64>) -> bool {
-    v > baseline.map_or(MAX_VOLUME, |b| b.min(MAX_VOLUME))
+    v > unmute_limit(baseline)
 }
 
 /// Join two results, for example of set back steps. All errors are kept, the first one first.
@@ -824,7 +899,7 @@ async fn select_back(
     secs: u64,
     force: bool,
 ) -> Result<(), Fail> {
-    if old.is_empty() || old == "--" {
+    if old.is_empty() || old == EMPTY {
         return Ok(());
     }
     ctx.client.listen_ms(300).await?;
@@ -859,15 +934,28 @@ pub async fn metadata(ctx: &mut Ctx) -> Check {
     Ok(format!("driver {}", version["version"]["driver"]))
 }
 
-pub async fn setup_first(ctx: &mut Ctx) -> Check {
-    let address = ctx.opt.address.clone();
+/// Ask the driver to start a setup flow. Setup events that were not read are dropped first, so
+/// the next page is a page of this flow.
+async fn request_setup(ctx: &mut Ctx, reconfigure: bool) -> Result<(), Fail> {
+    ctx.client.clear_setup();
     ctx.client
         .request_ok(
             "setup_driver",
-            json!({ "reconfigure": false, "setup_data": {} }),
+            json!({ "reconfigure": reconfigure, "setup_data": {} }),
         )
-        .await?;
-    let page = ctx.client.next_page(10).await?;
+        .await
+        .map(drop)
+}
+
+/// Start a setup flow with [`request_setup`] and wait for its first page.
+async fn start_setup(ctx: &mut Ctx, reconfigure: bool) -> Result<Value, Fail> {
+    request_setup(ctx, reconfigure).await?;
+    ctx.client.next_page(10).await
+}
+
+pub async fn setup_first(ctx: &mut Ctx) -> Check {
+    let address = ctx.opt.address.clone();
+    let page = start_setup(ctx, false).await?;
     ensure!(
         field_ids(&page).contains(&"restore_from_backup".to_owned()),
         "first page: {page}"
@@ -1074,7 +1162,10 @@ pub async fn states(ctx: &mut Ctx) -> Check {
     ctx.client.send_event("connect").await?;
     let count = subscribe_all(ctx).await?;
     let state = wait_available(ctx, 20).await?;
-    ctx.was_on = is_on(&state);
+    // Set before the wait: if the power stays unknown, the end must not switch the receiver off.
+    ctx.was_on = on_at_start(&state);
+    let state = wait_power(ctx).await?;
+    ctx.was_on = on_at_start(&state);
     ctx.client.listen(2).await?;
     let mp = ctx.mp();
     // The driver values first: `restore_power` needs them if a later part of this step fails.
@@ -1093,6 +1184,10 @@ pub async fn states(ctx: &mut Ctx) -> Check {
     };
     let oracle = match connect.await {
         Ok(oracle) => {
+            // The receiver tells its power: a wrong driver state must not change what the end
+            // steps do.
+            let power = oracle.with_state(|state| state.zone(Zone::Main).power);
+            ctx.was_on = start_on(&state, power);
             ctx.oracle = Some(oracle);
             // The second telnet connection must not push the driver out.
             ctx.client.listen(3).await?;
@@ -1118,6 +1213,20 @@ pub async fn states(ctx: &mut Ctx) -> Check {
                 after != "UNAVAILABLE",
                 "the driver lost the receiver when a second telnet connection started"
             );
+            // The driver can show a power change a moment later.
+            if let Some(power) = power {
+                let on = power == Power::On;
+                let agreed = ctx
+                    .client
+                    .wait_attr(&mp, "state", POWER_AGREE_SECS, |v| {
+                        v.as_str().is_some_and(|s| is_on(s) == on)
+                    })
+                    .await;
+                if let Err(e) = agreed {
+                    let shown = ctx.client.text(&mp, "state");
+                    return Err(power_mismatch(&shown, Some(power)).map_or(e, Fail::new));
+                }
+            }
             "values are compared with a second connection".to_owned()
         }
         Err(e) => format!("NO second connection ({e}): values are not compared with the receiver"),
@@ -1176,7 +1285,7 @@ pub async fn values(ctx: &mut Ctx) -> Check {
     verify_fresh(ctx).await?;
     let empty: Vec<String> = SENSORS
         .iter()
-        .filter(|k| ctx.client.text(&ctx.sensor(k), "value") == "--")
+        .filter(|k| ctx.client.text(&ctx.sensor(k), "value") == EMPTY)
         .map(|k| (*k).to_owned())
         .collect();
     Ok(format!(
@@ -1319,8 +1428,8 @@ pub async fn remote_wake(ctx: &mut Ctx) -> Check {
     let first = ctx.client.text(&ctx.mp(), "state");
     let took = start.elapsed().as_millis();
     ensure!(
-        first != "UNAVAILABLE",
-        "first state after a new connect: {first}"
+        !first.is_empty() && first != "UNAVAILABLE",
+        "first state after a new connect: {first:?}"
     );
     subscribe_all(ctx).await?;
     Ok(format!("state {first} after {took} ms"))
@@ -1728,37 +1837,230 @@ pub async fn selects(ctx: &mut Ctx) -> Check {
     first_error(result, undo)
 }
 
+/// Part of the driver line when `stop_send` stops a run of the remote entity. The command name
+/// comes before it and the number of sent steps after it.
+const RUN_STOPPED_LINE: &str = " stopped, steps sent: ";
+
+/// The number of steps in the first driver line of `log` that says that a run of `command` was
+/// stopped.
+fn steps_sent(log: &LogText, command: &str) -> Option<u64> {
+    log.driver_lines().find_map(|l| {
+        let (head, steps) = l.message.split_once(RUN_STOPPED_LINE)?;
+        head.ends_with(command)
+            .then(|| steps.trim().parse().ok())
+            .flatten()
+    })
+}
+
+/// Wait up to 3 s for the driver line that says that a run of `command` was stopped, in the whole
+/// lines after `from`. Returns its number of sent steps.
+async fn wait_run_stopped(ctx: &mut Ctx, from: LogMark, command: &str) -> Result<u64, Fail> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let (log, _) = ctx.driver.log_lines(from).await;
+        if let Some(steps) = steps_sent(&log, command) {
+            return Ok(steps);
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "no driver line '{command}{RUN_STOPPED_LINE}' in 3 s after stop_send"
+        );
+        ctx.client.listen_ms(100).await?;
+    }
+}
+
+/// The dimmer value after `steps` toggles from `start`, where one toggle gives `first` and two
+/// toggles give `second`. `None` for more steps: the value is not known.
+fn after_toggles<'a>(
+    steps: u64,
+    start: &'a str,
+    first: &'a str,
+    second: &'a str,
+) -> Option<&'a str> {
+    match steps {
+        0 => Some(start),
+        1 => Some(first),
+        2 => Some(second),
+        _ => None,
+    }
+}
+
+/// Two toggles from `start` give a clear result: `second`, the value after them, is not the start
+/// value and not `first`, the value after one toggle. A dimmer with two values is back at the
+/// start value after two toggles, which looks like no toggle.
+fn two_toggles_clear(start: &str, first: &str, second: &str) -> bool {
+    second != start && second != first
+}
+
+/// Pause in ms between the two steps of the repeat case of [`remote_commands`]. The answer must
+/// come before the second step.
+const REPEAT_DELAY_MS: u64 = 1000;
+
+/// Pause in ms between the steps of the run that [`remote_commands`] stops with `stop_send`.
+const STOPPED_DELAY_MS: u64 = 2000;
+
+/// Time in ms from the answer to the start of the long run of [`remote_commands`] until
+/// `stop_send` is sent.
+const STOP_AFTER_MS: u64 = 500;
+
+/// Pause in ms between the two steps of the sequence case of [`remote_commands`].
+const SEQUENCE_DELAY_MS: u64 = 300;
+
+/// Listen for `delay_ms`, the pause between two steps of a run of [`remote_commands`], plus
+/// 500 ms, then fail if the dimmer sensor does not show `second`, the value after two toggles: a
+/// run that sends a third toggle sends it in this time. `case` names the run in the error.
+async fn still_two_toggles(
+    ctx: &mut Ctx,
+    sensor: &str,
+    delay_ms: u64,
+    second: &str,
+    case: &str,
+) -> Result<(), Fail> {
+    ctx.client.listen_ms(delay_ms + 500).await?;
+    let shown = ctx.client.text(sensor, "value");
+    ensure!(
+        shown == second,
+        "after {case}: the dimmer went on to {shown} from {second}, the value after two toggles"
+    );
+    Ok(())
+}
+
+/// Stop the long run of `command` that [`remote_commands`] sent and did not see stopped: send
+/// `stop_send`, without a look at its result, and wait for the driver line of the stop after
+/// `from`, see [`wait_run_stopped`]. An error says that the stop was not seen: the run may still
+/// go on.
+async fn stop_run(ctx: &mut Ctx, remote: &str, from: LogMark, command: &str) -> Result<(), Fail> {
+    let _ = ctx
+        .client
+        .command("remote", remote, "stop_send", json!({}))
+        .await;
+    wait_run_stopped(ctx, from, command)
+        .await
+        .map(drop)
+        .map_err(|e| Fail::new(format!("the run of {command} was not seen stopped: {e}")))
+}
+
+/// Commands of the remote entity, all with `DIMMER_TOGGLE`: one command, a sequence of two, a
+/// repeat of two and a long run that `stop_send` stops. One and two toggles from the start value
+/// are sent first, to learn the values that they give. After each case the dimmer sensor must
+/// show the value of its number of toggles, and the dimmer is set back to its start option, also
+/// after a failure. If two toggles do not give a clear result (see [`two_toggles_clear`]), the
+/// values after the sequence and the repeat are not checked and the note says so. Else the value
+/// must also stay after the sequence and the repeat, see [`still_two_toggles`]. Skips if the
+/// start dimmer option is not known: the toggles could not be set back. A long run that can still
+/// be open (its stop was not seen) gets a `stop_send` before the dimmer is set back, see
+/// [`stop_run`].
 pub async fn remote_commands(ctx: &mut Ctx) -> Check {
+    const TOGGLE: &str = "DIMMER_TOGGLE";
     ensure_on(ctx).await?;
     let remote = ctx.remote();
-    let dimmer = ctx.select("dimmer");
     let sensor = ctx.sensor("dimmer");
-    let old = ctx.client.text(&dimmer, "current_option");
+    let old = ctx.client.text(&ctx.select("dimmer"), "current_option");
+    if old.is_empty() || old == EMPTY {
+        return Err(Fail::skip("the start dimmer option is not known"));
+    }
+    // The log position before the long run, while the run can be open: its command was sent and
+    // its stop was not seen.
+    let mut open_run = None;
     let result = async {
+        let toggle = json!({ "command": TOGGLE });
         ctx.client
-            .command_ok(
-                "remote",
-                &remote,
-                "send_cmd",
-                json!({ "command": "DIMMER_TOGGLE" }),
-            )
+            .command_ok("remote", &remote, "send_cmd", toggle.clone())
             .await?;
-        ctx.client
+        let first = ctx
+            .client
             .wait_attr(&sensor, "value", 6, |v| {
                 v.as_str().is_some_and(|s| s != old)
             })
             .await?;
+        let first = first.as_str().unwrap_or_default().to_owned();
+        // One more toggle, to learn the value after two toggles.
+        ctx.client
+            .command_ok("remote", &remote, "send_cmd", toggle)
+            .await?;
+        let second = ctx
+            .client
+            .wait_attr(&sensor, "value", 6, |v| {
+                v.as_str().is_some_and(|s| s != first)
+            })
+            .await
+            .map_err(|e| Fail::new(format!("second toggle: {e}")))?;
+        let second = second.as_str().unwrap_or_default().to_owned();
         set_option(ctx, "dimmer", &old, 6).await?;
-        // A sequence of two commands, repeated.
+        let clear = two_toggles_clear(&old, &first, &second);
+        // A sequence of the same command, two times.
         ctx.client
             .command_ok(
                 "remote",
                 &remote,
                 "send_cmd_sequence",
-                json!({ "sequence": ["DIMMER_TOGGLE", "DIMMER_TOGGLE"], "delay": 300 }),
+                json!({ "sequence": [TOGGLE, TOGGLE], "delay": SEQUENCE_DELAY_MS }),
             )
             .await?;
-        ctx.client.listen(2).await?;
+        if clear {
+            ctx.client
+                .wait_text(&sensor, "value", 6, &second)
+                .await
+                .map_err(|e| Fail::new(format!("after a sequence of two toggles: {e}")))?;
+            let case = "a sequence of two toggles";
+            still_two_toggles(ctx, &sensor, SEQUENCE_DELAY_MS, &second, case).await?;
+        } else {
+            ctx.client.listen(2).await?;
+        }
+        set_option(ctx, "dimmer", &old, 6).await?;
+        // Repeat and delay. The answer comes before the run ends.
+        let start = Instant::now();
+        ctx.client
+            .command_ok(
+                "remote",
+                &remote,
+                "send_cmd",
+                json!({ "command": TOGGLE, "repeat": 2, "delay": REPEAT_DELAY_MS }),
+            )
+            .await?;
+        let repeat = start.elapsed().as_millis();
+        ensure!(
+            repeat < u128::from(REPEAT_DELAY_MS),
+            "repeat 2 with delay {REPEAT_DELAY_MS} answered after {repeat} ms"
+        );
+        if clear {
+            ctx.client
+                .wait_text(&sensor, "value", 6, &second)
+                .await
+                .map_err(|e| Fail::new(format!("after a repeat of two toggles: {e}")))?;
+            let case = "a repeat of two toggles";
+            still_two_toggles(ctx, &sensor, REPEAT_DELAY_MS, &second, case).await?;
+        } else {
+            ctx.client.listen_ms(REPEAT_DELAY_MS + 1000).await?;
+        }
+        set_option(ctx, "dimmer", &old, 6).await?;
+        // A long run stops at `stop_send`.
+        let mark = ctx.driver.line_end().await;
+        open_run = Some(mark);
+        ctx.client
+            .command_ok(
+                "remote",
+                &remote,
+                "send_cmd",
+                json!({ "command": TOGGLE, "repeat": 20, "delay": STOPPED_DELAY_MS }),
+            )
+            .await?;
+        ctx.client.listen_ms(STOP_AFTER_MS).await?;
+        ctx.client
+            .command_ok("remote", &remote, "stop_send", json!({}))
+            .await?;
+        let steps = wait_run_stopped(ctx, mark, TOGGLE).await?;
+        open_run = None;
+        ensure!(steps < 20, "stop_send: the driver log says {steps} steps");
+        // A run that goes on sends its next step in this time.
+        ctx.client.listen_ms(STOPPED_DELAY_MS + 500).await?;
+        let shown = ctx.client.text(&sensor, "value");
+        if let Some(expected) = after_toggles(steps, &old, &first, &second) {
+            ensure!(
+                shown == expected,
+                "stop_send after {steps} steps: the dimmer shows {shown}, not {expected}"
+            );
+        }
         set_option(ctx, "dimmer", &old, 6).await?;
         // The remote entity refuses an empty command.
         let (response, _) = ctx
@@ -1771,11 +2073,26 @@ pub async fn remote_commands(ctx: &mut Ctx) -> Check {
             response["code"]
         );
         verify_all(ctx, 6).await?;
-        Ok(String::new())
+        let two = if clear {
+            format!("a sequence and a repeat of two give {second}")
+        } else {
+            format!(
+                "two toggles give {second}: the value after a sequence and a repeat is not checked"
+            )
+        };
+        Ok(format!(
+            "dimmer {old} -> {first} by one toggle, {two}, repeat answered after {repeat} ms, \
+             stop_send stopped a run after {steps} steps"
+        ))
     }
     .await;
-    let undo = select_back(ctx, "dimmer", &old, 6, result.is_err()).await;
-    first_error(result, undo)
+    // A run that goes on would toggle the dimmer after its set back.
+    let stopped = match open_run {
+        Some(mark) => stop_run(ctx, &remote, mark, TOGGLE).await,
+        None => Ok(()),
+    };
+    let back = select_back(ctx, "dimmer", &old, 6, result.is_err()).await;
+    first_error(result, join_errors(stopped, back))
 }
 
 /// Mute and unmute. Runs only if the receiver is not muted and its volume is at or below the
@@ -1964,11 +2281,9 @@ impl Note for (u128, &str) {}
 /// not by the name. `None` for a source that reports what plays, or for a name that fits no source
 /// or more than one.
 fn source_title<'a>(sources: &[SourceInfo], label: &'a str) -> Option<&'a str> {
-    let mut found = sources.iter().filter(|s| label_fits(s, label));
-    match (found.next(), found.next()) {
-        (Some(info), None) if !info.source.reports_playing() => Some(label),
-        _ => None,
-    }
+    one_fit(sources, label)
+        .filter(|info| !info.source.reports_playing())
+        .map(|_| label)
 }
 
 /// The driver list `list` has two sources: the start source and one more to select. The `Source`
@@ -2162,12 +2477,24 @@ impl SourceRule<'_> {
     /// also counts here: it can only make a name fit more than one source. A name that fits more
     /// than one source is not selected.
     fn label_ok(&self, label: &str) -> bool {
-        let mut found = self.sources.iter().filter(|s| label_fits(s, label));
-        match (found.next(), found.next()) {
-            (Some(info), None) => may_send_source(self.opt, info, self.tuner),
-            _ => false,
-        }
+        one_fit(self.sources, label).is_some_and(|info| may_send_source(self.opt, info, self.tuner))
     }
+}
+
+/// The only source in `sources` that the name `label` of the driver list fits (see
+/// [`label_fits`]). `None` if it fits no source or more than one.
+fn one_fit<'a>(sources: &'a [SourceInfo], label: &str) -> Option<&'a SourceInfo> {
+    let mut found = sources.iter().filter(|s| label_fits(s, label));
+    match (found.next(), found.next()) {
+        (Some(info), None) => Some(info),
+        _ => None,
+    }
+}
+
+/// The name and the text in parentheses of a label like `name (text)`. `None` for a label
+/// without parentheses at its end.
+fn split_suffix(label: &str) -> Option<(&str, &str)> {
+    label.strip_suffix(')')?.rsplit_once(" (")
 }
 
 /// The driver can show the source with this name. The telnet name counts too.
@@ -2179,9 +2506,7 @@ fn label_fits(info: &SourceInfo, label: &str) -> bool {
         info.source.select_text(),
     ];
     let suffix = label_suffix(&info.source);
-    let with_suffix = label
-        .strip_suffix(')')
-        .and_then(|rest| rest.rsplit_once(" ("))
+    let with_suffix = split_suffix(label)
         .filter(|(_, s)| *s == suffix)
         .map(|(name, _)| name);
     names
@@ -2361,11 +2686,7 @@ fn label_source(ctx: &Ctx, label: &str) -> Option<Source> {
 /// The source in `sources` that the name `label` of the driver list fits (see [`label_fits`]).
 /// `None` if it fits no source or more than one.
 fn source_of_label<'a>(sources: &'a [SourceInfo], label: &str) -> Option<&'a Source> {
-    let mut found = sources.iter().filter(|s| label_fits(s, label));
-    match (found.next(), found.next()) {
-        (Some(info), None) => Some(&info.source),
-        _ => None,
-    }
+    one_fit(sources, label).map(|info| &info.source)
 }
 
 /// The name of `source` in the source list of the driver, from one state of the second
@@ -2688,11 +3009,7 @@ fn same_source(receiver: Option<(&Source, Option<&SourceInfo>)>, label: &str, ol
     match receiver {
         Some((_, Some(info))) => {
             let name = driver_name(info);
-            old == name
-                || old
-                    .strip_suffix(')')
-                    .and_then(|rest| rest.rsplit_once(" ("))
-                    == Some((name, label_suffix(&info.source)))
+            old == name || split_suffix(old) == Some((name, label_suffix(&info.source)))
         }
         Some((source, None)) => source.display_name() == old,
         None => label == old,
@@ -3002,7 +3319,7 @@ pub async fn sound_mode(ctx: &mut Ctx) -> Check {
                 .await?;
             let shown = ctx.client.text(&mp, "sound_mode");
             ensure!(
-                ctx.client.text(&ctx.sensor("sound_mode"), "value") != "--",
+                ctx.client.text(&ctx.sensor("sound_mode"), "value") != EMPTY,
                 "the sound mode sensor is empty"
             );
             verify_all(ctx, 6).await?;
@@ -3185,11 +3502,11 @@ pub async fn power(ctx: &mut Ctx) -> Check {
         ctx.client.listen(1).await?;
         let (volume_sensor, eco) = (ctx.sensor("volume_db"), ctx.select("eco_mode"));
         ensure!(
-            ctx.client.text(&volume_sensor, "value") == "--",
+            ctx.client.text(&volume_sensor, "value") == EMPTY,
             "volume sensor while off"
         );
         ensure!(
-            ctx.client.text(&eco, "current_option") == "--",
+            ctx.client.text(&eco, "current_option") == EMPTY,
             "eco select while off"
         );
         ensure!(
@@ -3351,13 +3668,7 @@ async fn configure_with(
 /// Start the setup again and open the page of _Configure selected device_ for the receiver.
 async fn configure_page(ctx: &mut Ctx) -> Result<Value, Fail> {
     let key = ctx.key.clone();
-    ctx.client
-        .request_ok(
-            "setup_driver",
-            json!({ "reconfigure": true, "setup_data": {} }),
-        )
-        .await?;
-    ctx.client.next_page(10).await?;
+    start_setup(ctx, true).await?;
     ctx.client
         .answer(json!({ "choice": key, "action": "configure" }))
         .await?;
@@ -3534,13 +3845,7 @@ pub async fn abort_setup(ctx: &mut Ctx) -> Check {
     let ids = entity_ids(ctx).await?;
     let from = ctx.driver.log_size().await;
     for round in 1..=2 {
-        ctx.client.clear_setup();
-        ctx.client
-            .request_ok(
-                "setup_driver",
-                json!({ "reconfigure": true, "setup_data": {} }),
-            )
-            .await?;
+        request_setup(ctx, true).await?;
         // The setup flow is open now: abort it also when the page is wrong.
         let page = match ctx.client.next_page(10).await {
             Ok(page) if field_ids(&page).iter().any(|f| f == "choice") => Ok(()),
@@ -4082,9 +4387,9 @@ async fn signal_entities(
     Ok((note, last))
 }
 
-/// Why the bass is not changed in HTTP mode, or `None` if it may be changed. `tone` is the state
-/// of the tone control switch, `dirac_off` is from [`dirac_off`]. The tone control and the Dirac
-/// filter are not changed by the check.
+/// Why the bass is not changed, or `None` if it may be changed. `tone` is the state of the tone
+/// control switch, `dirac_off` is from [`dirac_off`]. The tone control and the Dirac filter are
+/// not changed for the bass.
 fn bass_skip(tone: &str, dirac_off: Option<bool>) -> Option<String> {
     if tone != "ON" {
         return Some(format!("the tone control is {tone:?}, not ON"));
@@ -4102,7 +4407,7 @@ fn bass_skip(tone: &str, dirac_off: Option<bool>) -> Option<String> {
 fn dirac_off(receiver: Option<DiracFilter>, select: Option<&str>, supported: bool) -> Option<bool> {
     match (receiver, select) {
         (Some(filter), _) => Some(filter == DiracFilter::Off),
-        (None, Some("" | "--")) => None,
+        (None, Some("" | EMPTY)) => None,
         (None, Some(option)) => Some(option == DiracFilter::Off.label()),
         (None, None) => (!supported).then_some(true),
     }
@@ -4120,6 +4425,22 @@ fn whole_db(value: &Value) -> Option<i64> {
 /// The bass level one `step` lower than `value`, or `None` if that is below `min`.
 fn bass_lower(value: i64, step: i64, min: i64) -> Option<i64> {
     value.checked_sub(step).filter(|v| *v >= min)
+}
+
+/// The step and the lowest value of the bass number entity `bass` in whole dB, from its options.
+/// Without the options: 1 and -6.
+async fn bass_range(ctx: &mut Ctx, bass: &str) -> Result<(i64, i64), Fail> {
+    let options = entity_list(ctx)
+        .await?
+        .into_iter()
+        .find(|e| e["entity_id"] == bass)
+        .map(|mut e| e["options"].take())
+        .unwrap_or_default();
+    let step = options["step"]
+        .as_f64()
+        .map_or(1, |s| (s.round() as i64).max(1));
+    let min = options["min"].as_f64().map_or(-6, |m| m.round() as i64);
+    Ok((step, min))
 }
 
 /// In HTTP mode, lower the bass one step and set it back. The driver must show the new value
@@ -4171,16 +4492,7 @@ async fn http_bass(ctx: &mut Ctx, expected: &BTreeSet<&'static str>) -> Result<S
     if let Some(why) = bass_skip(&tone, off) {
         return Ok(format!("bass not changed: {why}, {eq}"));
     }
-    let options = entity_list(ctx)
-        .await?
-        .into_iter()
-        .find(|e| e["entity_id"] == bass.as_str())
-        .map(|mut e| e["options"].take())
-        .unwrap_or_default();
-    let step = options["step"]
-        .as_f64()
-        .map_or(1, |s| (s.round() as i64).max(1));
-    let min = options["min"].as_f64().map_or(-6, |m| m.round() as i64);
+    let (step, min) = bass_range(ctx, &bass).await?;
     let Some(start) = ctx.client.attr(&bass, "value").and_then(whole_db) else {
         return Ok(format!("bass has no value, {eq}"));
     };
@@ -4282,13 +4594,46 @@ async fn set_show_all(ctx: &mut Ctx, on: bool) -> Result<(), Fail> {
 /// Time for the source list to change after a change of "Show all sources", in seconds.
 const SHOW_ALL_SECS: u64 = 6;
 
-/// Change the setup option "Show all sources" and check that the driver uses it without a restart:
-/// with the option on, the source list has at least as many sources as with it off. The option is
-/// set back to the value of `config.json`, also after a failure.
+/// Note of [`configure_options`] when the receiver has no source that is hidden.
+const NO_HIDDEN_SOURCE: &str = "not tested: no hidden source";
+
+/// The second connection shows a source that is not in use: the driver hides it unless "Show all
+/// sources" is on. `false` without the second connection.
+fn has_hidden_source(ctx: &Ctx) -> bool {
+    ctx.oracle.as_ref().is_some_and(|oracle| {
+        oracle.with_state(|state| hidden_source(state.device().sources.as_slice()))
+    })
+}
+
+/// One of `sources` is not in use.
+fn hidden_source(sources: &[SourceInfo]) -> bool {
+    sources.iter().any(|s| s.in_use == Some(false))
+}
+
+/// Compare the numbers of sources with "Show all sources" on (`on`) and off (`off`). With a
+/// hidden source (`hidden`), on must show more sources. Else it must show at least as many, and
+/// the note ends with [`NO_HIDDEN_SOURCE`].
+fn show_all_result(on: usize, off: usize, hidden: bool) -> Result<String, String> {
+    let counts = format!("{on} sources with all sources shown, {off} without");
+    match (hidden, on.cmp(&off)) {
+        (true, std::cmp::Ordering::Greater) => Ok(counts),
+        (true, _) => Err(format!(
+            "{counts}, but the receiver has a source that is not in use"
+        )),
+        (false, std::cmp::Ordering::Less) => Err(counts),
+        (false, _) => Ok(format!("{counts} ({NO_HIDDEN_SOURCE})")),
+    }
+}
+
+/// Change the setup option "Show all sources" and check that the driver uses it without a restart.
+/// If the second connection shows a source that is not in use, the source list must have more
+/// sources with the option on than with it off; else at least as many, see [`show_all_result`].
+/// The option is set back to the value of `config.json`, also after a failure.
 pub async fn configure_options(ctx: &mut Ctx) -> Check {
     let config = read_config(ctx).await?;
     let start = config_device(ctx, &config)?["show_all_inputs"] == true;
     let before = source_count(ctx, 0, |_| true).await?;
+    let hidden = has_hidden_source(ctx);
     let result = async {
         set_show_all(ctx, !start).await?;
         let after = source_count(ctx, SHOW_ALL_SECS, |n| n != before).await?;
@@ -4297,13 +4642,7 @@ pub async fn configure_options(ctx: &mut Ctx) -> Check {
         } else {
             (after, before)
         };
-        ensure!(
-            on >= off,
-            "{on} sources with all sources shown, {off} without"
-        );
-        Ok(format!(
-            "{on} sources with all sources shown, {off} without"
-        ))
+        show_all_result(on, off, hidden).map_err(Fail::new)
     }
     .await;
     // Always set back, also after a failure.
@@ -4324,13 +4663,7 @@ pub async fn configure_options(ctx: &mut Ctx) -> Check {
 pub async fn backup_restore(ctx: &mut Ctx) -> Check {
     let key = ctx.key.clone();
     let ids = entity_ids(ctx).await?;
-    ctx.client
-        .request_ok(
-            "setup_driver",
-            json!({ "reconfigure": true, "setup_data": {} }),
-        )
-        .await?;
-    ctx.client.next_page(10).await?;
+    start_setup(ctx, true).await?;
     ctx.client
         .answer(json!({ "choice": key, "action": "backup" }))
         .await?;
@@ -4341,13 +4674,7 @@ pub async fn backup_restore(ctx: &mut Ctx) -> Check {
     ctx.client.answer(json!({})).await?;
     ctx.client.setup_done(10).await?;
 
-    ctx.client
-        .request_ok(
-            "setup_driver",
-            json!({ "reconfigure": true, "setup_data": {} }),
-        )
-        .await?;
-    ctx.client.next_page(10).await?;
+    start_setup(ctx, true).await?;
     ctx.client
         .answer(json!({ "choice": key, "action": "restore" }))
         .await?;
@@ -4360,7 +4687,11 @@ pub async fn backup_restore(ctx: &mut Ctx) -> Check {
     ctx.client
         .answer(json!({ "restore_data": "not a backup" }))
         .await?;
-    ctx.client.next_page(10).await?;
+    let page = ctx.client.next_page(10).await?;
+    ensure!(
+        field_ids(&page).contains(&"restore_data".to_owned()),
+        "page after a wrong restore text: {page}"
+    );
     ctx.client.answer(json!({ "restore_data": backup })).await?;
     ctx.client.setup_done(20).await?;
     refresh_remote(ctx).await?;
@@ -4431,7 +4762,7 @@ pub async fn ws_close(ctx: &mut Ctx) -> Check {
     close_echo(frame.as_ref(), CLOSE_CODE, CLOSE_REASON).map_err(Fail::new)?;
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        let (closed, stopped) = session_end(&log_after(ctx, mark).await, &id);
+        let (closed, stopped) = session_end(&ctx.driver.log_from(mark).await, &id);
         if closed && stopped {
             return Ok(format!(
                 "close {CLOSE_CODE} {CLOSE_REASON:?} answered, session {id} stopped"
@@ -4443,6 +4774,55 @@ pub async fn ws_close(ctx: &mut Ctx) -> Check {
         );
         sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// A Remote connects again after the driver was stopped and started, like a Remote after a driver
+/// update. Another WebSocket connection must see the end of its connection, connect again as the
+/// same client (see [`Client::reconnect`]) and get the entity states. The driver is started also
+/// when the check fails, and the main connection is opened again.
+pub async fn ws_driver_restart(ctx: &mut Ctx) -> Check {
+    let mut client = Client::connect(ctx.driver.port).await?;
+    let stopped = Instant::now();
+    ctx.driver.stop().await;
+    let ended = client.wait_closed(Duration::from_secs(5)).await;
+    if let Err(e) = ctx.driver.start().await {
+        // Start once more, else all later steps fail without a driver.
+        let again = restart(ctx)
+            .await
+            .map_err(|e| Fail::new(format!("second start: {e}")));
+        return first_error(Err(e), again);
+    }
+    let result = async {
+        let Some(ended) = ended else {
+            return Err(Fail::new(
+                "the client did not see the end of the connection in 5 s",
+            ));
+        };
+        let connected = client
+            .reconnect(ctx.driver.port, Duration::from_secs(10))
+            .await?;
+        client.send_event("connect").await?;
+        let states = client.request_ok("get_entity_states", Value::Null).await?;
+        let count = states.as_array().map_or(0, Vec::len);
+        ensure!(count > 0, "no entity states after the reconnect: {states}");
+        Ok((connected.duration_since(stopped), ended, count))
+    }
+    .await;
+    drop(client);
+    // The next steps need the main connection and a connected receiver. The check error is
+    // reported before an error of this part.
+    let ready = async {
+        ctx.reconnect().await?;
+        subscribe_all(ctx).await?;
+        wait_available(ctx, 30).await?;
+        wait_power(ctx).await.map(drop)
+    }
+    .await;
+    let (took, ended, count) = first_error(result, ready)?;
+    Ok(format!(
+        "end of the connection: {ended}, connected again {} ms after the driver stop, {count} entity states",
+        took.as_millis()
+    ))
 }
 
 /// Driver line of a session after its id when the Remote closed the connection.
@@ -4477,14 +4857,18 @@ pub async fn unreachable(ctx: &mut Ctx) -> Check {
     let old_dimmer = ctx.client.text(&ctx.select("dimmer"), "current_option");
     // The Dim command was sent: the set back is sent also if the driver shows the start option.
     let mut dim_sent = false;
-    // 192.0.2.0/24 is for documentation: nothing answers.
-    configure(ctx, "192.0.2.1", None).await?;
     let result = async {
+        // 192.0.2.0/24 is for documentation: nothing answers at [`UNUSED_ADDRESS`].
+        configure(ctx, UNUSED_ADDRESS, None).await?;
         let down = ctx.client.wait_text(&mp, "state", 20, "UNAVAILABLE").await;
         if down.is_err() {
+            ensure!(
+                address_saved(ctx, &address).await?,
+                "still available with an address that does not answer"
+            );
             return Ok("the driver found the receiver again by its id".to_owned());
         }
-        if old_dimmer.is_empty() || old_dimmer == "--" {
+        if old_dimmer.is_empty() || old_dimmer == EMPTY {
             return Ok(
                 "unavailable, no dimmer command: the start dimmer option is not known".to_owned(),
             );
@@ -4502,22 +4886,11 @@ pub async fn unreachable(ctx: &mut Ctx) -> Check {
             .await?;
         if response["code"] == 200 {
             // The driver can find the receiver by its id while the command waits. It saves the
-            // address a moment after the answer. The receiver address can be a host name, and the
-            // driver can save one of its IP addresses.
-            let ips: Vec<IpAddr> = tokio::net::lookup_host((address.as_str(), 0))
-                .await
-                .map(|addrs| addrs.map(|a| a.ip()).collect())
-                .unwrap_or_default();
-            let mut found = false;
-            for _ in 0..10 {
-                let config = read_config(ctx).await?;
-                if is_address(&config_device(ctx, &config)?["address"], &address, &ips) {
-                    found = true;
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            ensure!(found, "a command worked without a connection");
+            // address a moment after the answer.
+            ensure!(
+                address_saved(ctx, &address).await?,
+                "a command worked without a connection"
+            );
             return Ok(format!(
                 "the driver found the receiver again by its id while the command waited {} ms",
                 took.as_millis()
@@ -4541,7 +4914,7 @@ pub async fn unreachable(ctx: &mut Ctx) -> Check {
     .await;
     if let Err(e) = restored {
         if !dim_sent {
-            return Err(e);
+            return first_error(result, Err(e));
         }
         return Err(Fail::new(match result {
             Ok(_) => format!("dimmer not set back: {e}"),
@@ -4550,6 +4923,24 @@ pub async fn unreachable(ctx: &mut Ctx) -> Check {
     }
     let back = select_back(ctx, "dimmer", &old_dimmer, 6, dim_sent).await;
     first_error(result, back)
+}
+
+/// Wait up to 5 s until `config.json` has `address` for the receiver: the driver found the
+/// receiver by its id and saved the address. The receiver address can be a host name, and the
+/// driver can save one of its IP addresses.
+async fn address_saved(ctx: &Ctx, address: &str) -> Result<bool, Fail> {
+    let ips: Vec<IpAddr> = tokio::net::lookup_host((address, 0))
+        .await
+        .map(|addrs| addrs.map(|a| a.ip()).collect())
+        .unwrap_or_default();
+    for _ in 0..10 {
+        let config = read_config(ctx).await?;
+        if is_address(&config_device(ctx, &config)?["address"], address, &ips) {
+            return Ok(true);
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+    Ok(false)
 }
 
 /// The `address` field of a configuration is `address`, or one of `ips`, the IP addresses of
@@ -4567,8 +4958,8 @@ async fn read_config(ctx: &Ctx) -> Result<Value, Fail> {
     serde_json::from_str(&text).map_err(|e| Fail::new(format!("config.json: {e}")))
 }
 
-/// Fields of the file of the Python integration. `signal_poll_secs` is new: it is not written
-/// while it has no value.
+/// Fields of the file of the Python integration. `signal_poll_secs` is not a field of the Python
+/// integration: it is not written while it has no value.
 const PYTHON_FIELDS: [&str; 13] = [
     "id",
     "name",
@@ -4781,6 +5172,57 @@ async fn bad_configs(ctx: &Ctx) -> Result<Vec<std::path::PathBuf>, Fail> {
     Ok(found)
 }
 
+/// The device key and the configuration file of the driver after the base steps. A check can
+/// change both, for example `python_config` and `unreachable`. [`after_stop`] sets them back.
+pub struct Good {
+    key: String,
+    config: Vec<u8>,
+}
+
+impl Good {
+    /// Read both now. `None` if the configuration file cannot be read or is not JSON.
+    pub async fn read(ctx: &Ctx) -> Option<Self> {
+        let config = tokio::fs::read(ctx.driver.config_file()).await.ok()?;
+        serde_json::from_slice::<Value>(&config).ok()?;
+        Some(Self {
+            key: ctx.key.clone(),
+            config,
+        })
+    }
+}
+
+/// Get the driver ready for the end steps after the checks were stopped with Ctrl-C. The stopped
+/// check can leave the driver stopped, started without `RUST_LOG`, in a setup flow, in standby,
+/// or with a changed configuration file or device key, and a Ctrl-C on a terminal goes to the
+/// driver process too. So the driver is stopped, the device key and the configuration file of
+/// [`Ctx::good`] are set back (they are left as they are after a stop in the base steps), and the
+/// driver is started with a new Remote connection. Then it waits until the media player shows
+/// the power of the receiver. Nothing is sent to the receiver here.
+pub async fn after_stop(ctx: &mut Ctx) -> Result<(), Fail> {
+    ctx.driver.stop().await;
+    let file = match &ctx.good {
+        Some(good) => {
+            ctx.key.clone_from(&good.key);
+            let path = ctx.driver.config_file();
+            tokio::fs::write(&path, &good.config)
+                .await
+                .map_err(|e| Fail::new(format!("{} not set back: {e}", path.display())))
+        }
+        None => Ok(()),
+    };
+    let started = async {
+        restart(ctx).await?;
+        if ctx.key.is_empty() {
+            return Ok(());
+        }
+        ctx.client.refresh_states().await?;
+        wait_available(ctx, 20).await?;
+        wait_power(ctx).await.map(drop)
+    }
+    .await;
+    join_errors(file, started)
+}
+
 /// Start the driver again and connect a new Remote.
 async fn restart(ctx: &mut Ctx) -> Result<(), Fail> {
     ctx.driver.start().await?;
@@ -4831,9 +5273,9 @@ pub async fn driver_restart(ctx: &mut Ctx) -> Check {
     }
     same_ids(&ids, &entity_ids(ctx).await?, "after the restart")?;
     subscribe_all(ctx).await?;
-    // `verify_all` compares nothing while the driver does not show the receiver as on: wait for
-    // on first. If the second connection says that the main zone is in standby or off, the media
-    // player must show OFF.
+    // `verify_all` in `settle` takes every state that is not on for a main zone in standby or
+    // off: the media player must show OFF then, so it is checked here. For a main zone that is
+    // on, this wait gives a clear error text.
     let power = ctx
         .oracle
         .as_ref()
@@ -4907,22 +5349,70 @@ fn debug_lines_from(log: &LogText, from: &str) -> Option<usize> {
     )
 }
 
-/// The log after `start`. Only that part is read.
-async fn log_after(ctx: &Ctx, start: LogMark) -> LogText {
-    ctx.driver.log_from(start).await
+/// Number of debug lines of the driver and of the library in `log`.
+fn debug_counts(log: &LogText) -> (usize, usize) {
+    log.entries()
+        .filter(|l| l.level == "DEBUG")
+        .fold((0, 0), |(driver, library), l| {
+            (
+                driver + usize::from(l.is_driver()),
+                library + usize::from(l.is_library()),
+            )
+        })
+}
+
+/// The settings of the file text `before` with the debug log option set to `on`. The other values
+/// stay. A missing file or one that is not a JSON object gives only the option.
+fn settings_with_debug_log(before: Option<&[u8]>, on: bool) -> Value {
+    let mut settings: Value = before
+        .and_then(|s| serde_json::from_slice(s).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    settings["debug_log"] = on.into();
+    settings
+}
+
+/// Make the driver talk to the receiver: the Remote goes to standby and wakes up, so the driver
+/// closes its connection and opens it again. Nothing that changes the receiver is sent. The
+/// wake-up is sent also when the standby failed.
+async fn standby_and_wake(ctx: &mut Ctx) -> Result<(), Fail> {
+    let from = ctx.driver.line_end().await;
+    let asleep = async {
+        ctx.client.send_event("enter_standby").await?;
+        wait_status(ctx, from, "Disconnected", Duration::from_secs(5))
+            .await
+            .map(drop)
+    }
+    .await;
+    first_error(asleep, wake_again(ctx).await)
+}
+
+/// The note about the library debug lines after the option was turned on: `library` lines in the
+/// time in which the driver had to connect again, with the result `traffic` of that connect.
+/// Error if the driver connected again and the library logged no debug line. If it did not
+/// connect again, the library had no reason to log: the note says that this is not tested. If
+/// the library logged lines and `traffic` is an error, the note has the error.
+fn library_note(library: usize, traffic: Result<(), Fail>) -> Result<String, String> {
+    match (library, traffic) {
+        (0, Ok(())) => Err(
+            "no debug lines of the library after the option was turned on and the driver \
+             connected again"
+                .to_owned(),
+        ),
+        (0, Err(e)) => Ok(format!(
+            "library debug lines not tested: the driver did not connect again ({e})"
+        )),
+        (count, Ok(())) => Ok(format!("{count} library debug lines")),
+        (count, Err(e)) => Ok(format!(
+            "{count} library debug lines (standby and wake-up failed: {e})"
+        )),
+    }
 }
 
 /// Turn the debug log option on or off with "Save settings" in the configuration mode.
 async fn save_debug_log(ctx: &mut Ctx, on: bool) -> Result<(), Fail> {
     let key = ctx.key.clone();
-    ctx.client.clear_setup();
-    ctx.client
-        .request_ok(
-            "setup_driver",
-            json!({ "reconfigure": true, "setup_data": {} }),
-        )
-        .await?;
-    let page = ctx.client.next_page(10).await?;
+    let page = start_setup(ctx, true).await?;
     ensure!(
         field_ids(&page).iter().any(|f| f == "debug_log"),
         "configuration mode page without debug_log: {page}"
@@ -4957,39 +5447,50 @@ async fn wait_settings(ctx: &Ctx, on: bool) -> Result<(), Fail> {
 }
 
 /// Start the driver with the debug log option off, turn it on with the setup, then off, then
-/// start the driver with the option on. The driver starts without `RUST_LOG`, because `RUST_LOG`
-/// overrides the option.
-async fn debug_log_checks(ctx: &mut Ctx) -> Check {
+/// start the driver with the option on. `before` is the settings file before the step: only its
+/// debug log option is changed. The driver starts without `RUST_LOG`, because `RUST_LOG`
+/// overrides the option. After the option is turned on, the driver and the library must write
+/// debug lines. The library logs only when it talks to the receiver, so the driver is made to
+/// connect again with [`standby_and_wake`], see [`library_note`].
+async fn debug_log_checks(ctx: &mut Ctx, before: Option<&[u8]>) -> Check {
     let settings = ctx.driver.dir.join(SETTINGS_FILE);
     ctx.driver.stop().await;
-    tokio::fs::write(&settings, r#"{"debug_log":false}"#).await?;
+    let off = settings_with_debug_log(before, false);
+    tokio::fs::write(&settings, off.to_string()).await?;
     let start = ctx.driver.log_size().await;
     restart_plain(ctx).await?;
     entity_ids(ctx).await?;
-    let log = log_after(ctx, start).await;
+    let log = ctx.driver.log_from(start).await;
     let off = debug_lines(&log);
     ensure!(off == 0, "{off} debug lines with the option off");
 
     let start = ctx.driver.log_size().await;
     save_debug_log(ctx, true).await?;
     entity_ids(ctx).await?;
-    let log = log_after(ctx, start).await;
+    let log = ctx.driver.log_from(start).await;
     ensure!(
         !log.driver_has(RUST_LOG_LINE),
         "the driver uses RUST_LOG, but it was started without it"
     );
-    let on = debug_lines_from(&log, DEBUG_ON_LINE).ok_or_else(|| {
-        Fail::new(format!(
-            "no '{DEBUG_ON_LINE}' line after the option was saved"
-        ))
-    })?;
-    ensure!(on > 0, "no debug lines after the option was turned on");
+    ensure!(
+        log.driver_has(DEBUG_ON_LINE),
+        "no '{DEBUG_ON_LINE}' line after the option was saved"
+    );
     wait_settings(ctx, true).await?;
+    // Only lines after the option is saved count.
+    let mark = ctx.driver.log_size().await;
+    let traffic = standby_and_wake(ctx).await;
+    let (driver, library) = debug_counts(&ctx.driver.log_from(mark).await);
+    ensure!(
+        driver > 0,
+        "no debug lines of the driver after the option was turned on"
+    );
+    let library = library_note(library, traffic).map_err(Fail::new)?;
 
     let start = ctx.driver.log_size().await;
     save_debug_log(ctx, false).await?;
     entity_ids(ctx).await?;
-    let log = log_after(ctx, start).await;
+    let log = ctx.driver.log_from(start).await;
     let after = debug_lines_from(&log, DEBUG_OFF_LINE).ok_or_else(|| {
         Fail::new(format!(
             "no '{DEBUG_OFF_LINE}' line after the option was saved"
@@ -5008,7 +5509,7 @@ async fn debug_log_checks(ctx: &mut Ctx) -> Check {
     let start = ctx.driver.log_size().await;
     restart_plain(ctx).await?;
     entity_ids(ctx).await?;
-    let log = log_after(ctx, start).await;
+    let log = ctx.driver.log_from(start).await;
     ensure!(
         log.driver_has(DEBUG_START_LINE),
         "no '{DEBUG_START_LINE}' line after a start with the option on"
@@ -5017,7 +5518,9 @@ async fn debug_log_checks(ctx: &mut Ctx) -> Check {
         debug_lines(&log) > 0,
         "no debug lines after a start with the option on"
     );
-    Ok("option on, off and on after a start".to_owned())
+    Ok(format!(
+        "option on ({driver} driver debug lines, {library}), off and on after a start"
+    ))
 }
 
 /// The debug log option of the setup. The driver of the other checks gets `RUST_LOG`, so the
@@ -5030,7 +5533,7 @@ pub async fn debug_log(ctx: &mut Ctx) -> Check {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
-    let result = debug_log_checks(ctx).await;
+    let result = debug_log_checks(ctx, before.as_deref()).await;
     ctx.driver.stop().await;
     let file = match &before {
         Some(bytes) => tokio::fs::write(&settings, bytes).await.map_err(Fail::from),
@@ -5053,7 +5556,8 @@ pub async fn debug_log(ctx: &mut Ctx) -> Check {
         };
         let ready = async {
             subscribe_all(ctx).await?;
-            wait_available(ctx, 20).await.map(|_| ())
+            wait_available(ctx, 20).await?;
+            wait_power(ctx).await.map(drop)
         }
         .await;
         join_errors(first, ready)
@@ -5184,9 +5688,10 @@ async fn config_back(ctx: &mut Ctx, good: String) -> Result<(), Fail> {
     settle(ctx).await
 }
 
-/// Name and address of the receiver that is added but not used. 192.0.2.1 is a documentation
-/// address: nothing answers there.
+/// Name of the receiver that is added but not used.
 const UNUSED_NAME: &str = "Unused receiver";
+/// Address of the receiver that is added but not used, and of the receiver in `unreachable`. It
+/// is a documentation address: nothing answers there.
 const UNUSED_ADDRESS: &str = "192.0.2.1";
 
 /// Part of the driver line when a receiver without subscribed entities is disconnected.
@@ -5293,7 +5798,9 @@ pub async fn broken_config(ctx: &mut Ctx) -> Check {
 
 // ---------------------------------------------------------------- end
 
-/// Set the power and the mute state back to the start. A receiver that was off is switched off.
+/// Set the power and the mute state back to the start. A receiver that was off is switched off;
+/// nothing is sent if [`off_like_start`] says so, after the waiting events are read. After the
+/// `off` command, [`main_zone_goes_off`] must see the main zone go off.
 /// A receiver that was on is switched on if it is off. With the second connection, the volume is
 /// lowered to the start volume (not above [`MAX_VOLUME`]) first, then the mute state is set back;
 /// an unmute goes through [`unmute_safely`] with the start volume. [`volume_answer`] runs first,
@@ -5307,7 +5814,17 @@ pub async fn restore_power(ctx: &mut Ctx) -> Check {
     }
     let mp = ctx.mp();
     if !ctx.was_on {
+        // The client has the state of its last read: read the waiting events first.
+        ctx.client.listen_ms(300).await?;
+        let power = ctx
+            .oracle
+            .as_ref()
+            .and_then(|oracle| oracle.with_state(|state| state.zone(Zone::Main).power));
+        if off_like_start(&ctx.client.text(&mp, "state"), power) {
+            return Ok("the receiver is off, like at the start".into());
+        }
         switch_off(ctx).await?;
+        main_zone_goes_off(ctx).await?;
         return Ok("the receiver is off again, like at the start".into());
     }
     let Some((muted, volume)) = ctx.start.as_ref().map(|s| (s.muted, s.volume)) else {
@@ -5360,6 +5877,20 @@ pub async fn restore_power(ctx: &mut Ctx) -> Check {
         errors = join_errors(errors, mute);
     }
     errors.map(|()| notes.join(", "))
+}
+
+/// Wait at most [`POWER_OFF_SECS`] until the second connection does not say that the main zone
+/// is on. The events of the driver are read in that time. Does nothing without that connection.
+async fn main_zone_goes_off(ctx: &mut Ctx) -> Result<(), Fail> {
+    let deadline = Instant::now() + Duration::from_secs(POWER_OFF_SECS);
+    while ctx.oracle.as_ref().is_some_and(Oracle::main_on) {
+        ensure!(
+            Instant::now() < deadline,
+            "the receiver is still on {POWER_OFF_SECS} s after the off command"
+        );
+        ctx.client.listen_ms(200).await?;
+    }
+    Ok(())
 }
 
 /// Switch the receiver off with the driver and wait until the driver shows `OFF`.
@@ -5641,7 +6172,7 @@ async fn sweep_select(
     };
     for option in options
         .iter()
-        .filter(|o| **o != json!("--") && **o != original)
+        .filter(|o| **o != json!(EMPTY) && **o != original)
     {
         match sweep_one(ctx, kind, option).await {
             Ok(outcome) => {
@@ -5666,7 +6197,7 @@ async fn sweep_select(
     }
     // A problem of the set back counts only if the driver does not show the start option then: a
     // receiver that ignored the sweep was never changed.
-    if original != Value::Null && original != json!("--") {
+    if original != Value::Null && original != json!(EMPTY) {
         let what = format!("{kind} back to {original}");
         match sweep_one(ctx, kind, &original).await {
             Ok(outcome) => {
@@ -5727,7 +6258,7 @@ pub async fn select_sweep(ctx: &mut Ctx) -> Check {
                 read_ok = false;
             }
         }
-        let is_known = |v: &Value| v.as_str().is_some_and(|shown| shown != "--");
+        let is_known = |v: &Value| v.as_str().is_some_and(|shown| shown != EMPTY);
         if let Err(e) = ctx
             .client
             .wait_attr(&dirac, "current_option", OPTIONS_WAIT_SECS, is_known)
@@ -5907,7 +6438,7 @@ fn dirac_start(swept: bool, read_ok: bool, known: bool, shown: &Value) -> DiracS
         ready: swept && read_ok && known,
         set_off: shown
             .as_str()
-            .is_some_and(|shown| shown != "Off" && shown != "--"),
+            .is_some_and(|shown| shown != "Off" && shown != EMPTY),
     }
 }
 
@@ -5946,7 +6477,7 @@ async fn selects_back(ctx: &mut Ctx, originals: &[(&str, Value)], problems: &mut
         let shown = ctx.client.attr(&ctx.select(kind), "current_option");
         if *kind == "dirac_filter"
             || original.is_null()
-            || original == "--"
+            || original == EMPTY
             || shown == Some(original)
         {
             continue;
@@ -5973,7 +6504,7 @@ enum Sweep {
 /// driver and the receiver were then compared, if the receiver gives the filter.
 fn dirac_back_needed(dirac: &Value, shown: Option<&Value>, sweep: Sweep) -> bool {
     *dirac != Value::Null
-        && dirac.as_str() != Some("--")
+        && dirac.as_str() != Some(EMPTY)
         && !(sweep == Sweep::Clean && shown == Some(dirac))
 }
 
@@ -6041,7 +6572,7 @@ async fn sweep_one(ctx: &mut Ctx, kind: &str, option: &Value) -> Result<Outcome,
     // A command that the receiver state does not allow is answered with OK, and the driver logs
     // the reason.
     if response["code"] == 200 {
-        let log = log_after(ctx, log_start).await;
+        let log = ctx.driver.log_from(log_start).await;
         let reason = log
             .driver_lines()
             .find_map(|l| l.message.split_once(IGNORED_LINE).map(|(_, rest)| rest));
@@ -7206,10 +7737,36 @@ async fn compare_group(
 
 // ---------------------------------------------------------------- extra entities
 
-/// Switch the tone control and change the bass level, then restore both. The triggers and the
-/// Bluetooth transmitter are not changed: they can switch other equipment. The changes and the set
-/// back are watched with the start volume from [`start_volume`], see [`watched`]: a rise is
-/// lowered and fails.
+/// Note of [`extra_entities`] when the tone control is off at the start.
+const TONE_OFF_NOTE: &str = "tone control is off, not toggled";
+
+/// If [`extra_entities`] toggles the tone control from the switch state `before`: only when it is
+/// on. Then the tone control goes off and on again, so the check never switches on a tone control
+/// that was off: its bass and treble levels can make the sound louder.
+fn tone_toggled(before: &str) -> bool {
+    before == "ON"
+}
+
+/// Why [`extra_entities`] does not change the bass, from [`bass_skip`], or `None` if it may be
+/// changed. `tone` is the id of the tone control switch.
+async fn extra_bass_skip(ctx: &mut Ctx, tone: &str) -> Result<Option<String>, Fail> {
+    let state = ctx.client.text(tone, "state");
+    let id = ctx.select("dirac_filter");
+    let select = entity_ids(ctx)
+        .await?
+        .contains(&id)
+        .then(|| ctx.client.text(&id, "current_option"));
+    let config = read_config(ctx).await?;
+    let supported = config_device(ctx, &config)?["is_dirac_supported"] == true;
+    let off = dirac_off(oracle_dirac(ctx), select.as_deref(), supported);
+    Ok(bass_skip(&state, off))
+}
+
+/// Switch the tone control off and on again if it is on (see [`tone_toggled`]), and change the
+/// bass level, then restore both. The bass is changed only if [`bass_skip`] allows it: with the
+/// tone control on and the Dirac filter off. The triggers and the Bluetooth transmitter are not
+/// changed: they can switch other equipment. The changes and the set back are watched with the
+/// start volume from [`start_volume`], see [`watched`]: a rise is lowered and fails.
 pub async fn extra_entities(ctx: &mut Ctx) -> Check {
     ensure_on(ctx).await?;
     verify_fresh(ctx).await?;
@@ -7233,56 +7790,66 @@ pub async fn extra_entities(ctx: &mut Ctx) -> Check {
         volume,
         "while the tone was changed",
         async |ctx: &mut Ctx| {
-            tone_changed = true;
-            let (response, _) = ctx
-                .client
-                .command("switch", &tone, "toggle", json!({}))
-                .await?;
-            if driver_refused(&response) {
-                tone_changed = false;
-                // The driver refuses it, for example when a Dirac filter blocks the tone control.
-                notes.push(format!(
-                    "tone control refused: {}",
-                    response["msg_data"]["message"]
-                        .as_str()
-                        .unwrap_or("no reason")
-                ));
-            } else {
-                ensure!(response["code"] == 200, "toggle: code {}", response["code"]);
-                let after = if before == "ON" { "OFF" } else { "ON" };
-                if ctx
+            if tone_toggled(&before) {
+                tone_changed = true;
+                let (response, _) = ctx
                     .client
-                    .wait_text(&tone, "state", 6, after)
-                    .await
-                    .is_err()
-                {
-                    // The receiver can ignore it, for example in a direct sound mode. The driver is
-                    // right if it shows what the receiver has.
-                    verify_all(ctx, 3).await?;
-                    notes.push("tone control: the receiver did not change it".to_owned());
+                    .command("switch", &tone, "toggle", json!({}))
+                    .await?;
+                if driver_refused(&response) {
+                    tone_changed = false;
+                    // The driver refuses it, for example when a Dirac filter blocks the tone
+                    // control.
+                    notes.push(format!(
+                        "tone control refused: {}",
+                        response["msg_data"]["message"]
+                            .as_str()
+                            .unwrap_or("no reason")
+                    ));
                 } else {
-                    verify_all(ctx, 6).await?;
-                    ctx.client
-                        .command_ok("switch", &tone, "toggle", json!({}))
-                        .await?;
-                    ctx.client.wait_text(&tone, "state", 6, &before).await?;
-                    verify_all(ctx, 6).await?;
-                    notes.push("tone control toggled and restored".to_owned());
+                    ensure!(response["code"] == 200, "toggle: code {}", response["code"]);
+                    if ctx
+                        .client
+                        .wait_text(&tone, "state", 6, "OFF")
+                        .await
+                        .is_err()
+                    {
+                        // The receiver can ignore it, for example in a direct sound mode. The
+                        // driver is right if it shows what the receiver has.
+                        verify_all(ctx, 3).await?;
+                        notes.push("tone control: the receiver did not change it".to_owned());
+                    } else {
+                        verify_all(ctx, 6).await?;
+                        ctx.client
+                            .command_ok("switch", &tone, "toggle", json!({}))
+                            .await?;
+                        ctx.client.wait_text(&tone, "state", 6, &before).await?;
+                        verify_all(ctx, 6).await?;
+                        notes.push("tone control toggled and restored".to_owned());
+                    }
                 }
+            } else {
+                notes.push(TONE_OFF_NOTE.to_owned());
             }
 
+            if let Some(why) = extra_bass_skip(ctx, &tone).await? {
+                notes.push(format!("bass not changed: {why}"));
+                return Ok(notes.join(", "));
+            }
+            let (step, min) = bass_range(ctx, &bass).await?;
             let start = ctx.client.attr(&bass, "value").and_then(whole_db);
-            bass_start = start;
-            match start {
+            // Down first, then back up: the bass is never above its start.
+            match start.map(|start| (start, bass_lower(start, step, min))) {
                 None => notes.push("bass has no value".to_owned()),
-                Some(start) => {
-                    let (up, back) = if start < 6 {
-                        ("increment", "decrement")
-                    } else {
-                        ("decrement", "increment")
-                    };
-                    let moved = if start < 6 { start + 1 } else { start - 1 };
-                    let (response, _) = ctx.client.command("number", &bass, up, json!({})).await?;
+                Some((start, None)) => {
+                    notes.push(format!("bass {start} dB is the lowest value, not changed"));
+                }
+                Some((start, Some(moved))) => {
+                    bass_start = Some(start);
+                    let (response, _) = ctx
+                        .client
+                        .command("number", &bass, "decrement", json!({}))
+                        .await?;
                     if driver_refused(&response) {
                         bass_start = None;
                         // The driver refuses it, for example when a Dirac filter blocks the tone
@@ -7295,7 +7862,11 @@ pub async fn extra_entities(ctx: &mut Ctx) -> Check {
                         ));
                         return Ok(notes.join(", "));
                     }
-                    ensure!(response["code"] == 200, "{up}: code {}", response["code"]);
+                    ensure!(
+                        response["code"] == 200,
+                        "decrement: code {}",
+                        response["code"]
+                    );
                     let moved_to = ctx
                         .client
                         .wait_attr(&bass, "value", 6, |v| whole_db(v) == Some(moved))
@@ -7306,7 +7877,7 @@ pub async fn extra_entities(ctx: &mut Ctx) -> Check {
                     } else {
                         verify_all(ctx, 6).await?;
                         ctx.client
-                            .command_ok("number", &bass, back, json!({}))
+                            .command_ok("number", &bass, "increment", json!({}))
                             .await?;
                         ctx.client
                             .wait_attr(&bass, "value", 6, |v| whole_db(v) == Some(start))
@@ -7769,25 +8340,31 @@ async fn heos_playing_checks(
 
     // Play and pause go to HEOS. An item that cannot pause is not paused here: it would stop.
     let note_pause = if player.controls().pause {
-        ctx.client
-            .command_ok("media_player", &mp, "play_pause", json!({}))
-            .await?;
-        let played_at = ctx.client.text(&mp, "media_position_updated_at");
-        ctx.client.wait_text(&mp, "state", 6, "PAUSED").await?;
-        let heos_state = heos.player(pid).and_then(|p| p.play_state);
-        ensure!(
-            heos_state == Some(PlayState::Pause),
-            "the driver shows PAUSED, HEOS has {heos_state:?}"
-        );
-        // The Remote stops its count at the time of the pause.
-        let paused_at = ctx.client.text(&mp, "media_position_updated_at");
-        ensure!(
-            paused_at != played_at,
-            "media_position_updated_at did not change with the pause"
-        );
-        ctx.client
-            .command_ok("media_player", &mp, "play_pause", json!({}))
-            .await?;
+        // From the send of the pause until the play is answered, an error can leave HEOS paused.
+        let paused = async {
+            ctx.client
+                .command_ok("media_player", &mp, "play_pause", json!({}))
+                .await?;
+            let played_at = ctx.client.text(&mp, "media_position_updated_at");
+            ctx.client.wait_text(&mp, "state", 6, "PAUSED").await?;
+            let heos_state = heos.player(pid).and_then(|p| p.play_state);
+            ensure!(
+                heos_state == Some(PlayState::Pause),
+                "the driver shows PAUSED, HEOS has {heos_state:?}"
+            );
+            // The Remote stops its count at the time of the pause.
+            let paused_at = ctx.client.text(&mp, "media_position_updated_at");
+            ensure!(
+                paused_at != played_at,
+                "media_position_updated_at did not change with the pause"
+            );
+            ctx.client
+                .command_ok("media_player", &mp, "play_pause", json!({}))
+                .await?;
+            Ok(paused_at)
+        }
+        .await;
+        let paused_at = paused.map_err(left_paused)?;
         ctx.client.wait_text(&mp, "state", 6, "PLAYING").await?;
         ensure!(
             ctx.client.text(&mp, "media_position_updated_at") != paused_at,
@@ -7807,6 +8384,17 @@ async fn heos_playing_checks(
     Ok(format!(
         "{title:?}, {note_position}, {events} position events in {HEOS_QUIET_SECS} s, {note_pause}"
     ))
+}
+
+/// Text at the end of a failure of [`heos_playing_checks`] after it sent the pause and before the
+/// play was answered.
+const LEFT_PAUSED: &str = "HEOS may be left paused";
+
+/// The failure `fail` with [`LEFT_PAUSED`] after its text.
+fn left_paused(mut fail: Fail) -> Fail {
+    fail.msg.push_str(". ");
+    fail.msg.push_str(LEFT_PAUSED);
+    fail
 }
 
 /// What the HEOS player plays, if its state is play.
@@ -8179,7 +8767,7 @@ mod tests {
     fn the_dirac_filter_is_swept_only_from_a_known_start() {
         let slot = json!("Cinema");
         let off = json!("Off");
-        let unknown = json!("--");
+        let unknown = json!(EMPTY);
         let start = |ready, set_off| DiracStart { ready, set_off };
         // Arguments: swept, read_ok, known, shown.
         assert_eq!(
@@ -8253,6 +8841,11 @@ mod tests {
                 actor,
             ),
             ("CANCEL_LINE", CANCEL_LINE.to_owned(), actor),
+            (
+                "RUN_STOPPED_LINE",
+                format!("{{}}{RUN_STOPPED_LINE}{{steps}}\","),
+                actor,
+            ),
             (
                 "TELNET_RETRY",
                 TELNET_RETRY.to_owned(),
@@ -8563,10 +9156,10 @@ mod tests {
 
     #[test]
     fn start_source_must_be_listed_and_allowed() {
-        let opt = options(&["oppo"]);
+        let opt = options(&["disc"]);
         let sources = [
             source("TV", Some("TV Audio"), None),
-            source("BD", Some("Oppo"), None),
+            source("BD", Some("Disc"), None),
             source("NET", Some("HEOS Music"), None),
         ];
         let rule = SourceRule {
@@ -8574,10 +9167,10 @@ mod tests {
             sources: &sources,
             tuner: false,
         };
-        let shown = list(&["TV Audio", "Oppo", "HEOS Music", "Source"]);
+        let shown = list(&["TV Audio", "Disc", "HEOS Music", "Source"]);
         assert_eq!(start_source_ok(&rule, "TV Audio", &shown), Ok(()));
         assert_eq!(start_source_ok(&rule, "HEOS Music", &shown), Ok(()));
-        assert!(start_source_ok(&rule, "Oppo", &shown).is_err(), "avoided");
+        assert!(start_source_ok(&rule, "Disc", &shown).is_err(), "avoided");
         assert!(start_source_ok(&rule, "", &shown).is_err(), "no source");
         assert!(start_source_ok(&rule, "Source", &shown).is_err());
         assert!(
@@ -8588,15 +9181,15 @@ mod tests {
 
     #[test]
     fn same_source_compares_what_the_driver_shows() {
-        let bd = source("BD", Some("OPPO"), None);
-        let mut renamed = source("BD", Some("OPPO"), None);
+        let bd = source("BD", Some("DISC"), None);
+        let mut renamed = source("BD", Some("DISC"), None);
         renamed.default_name = Some("Blu-ray".to_owned());
         let unnamed = source("TV", None, None);
-        assert!(same_source(Some((&src("BD"), Some(&bd))), "", "OPPO"));
-        assert!(same_source(Some((&src("BD"), Some(&bd))), "", "OPPO (BD)"));
-        assert!(!same_source(Some((&src("BD"), Some(&bd))), "", "OPPO (TV)"));
+        assert!(same_source(Some((&src("BD"), Some(&bd))), "", "DISC"));
+        assert!(same_source(Some((&src("BD"), Some(&bd))), "", "DISC (BD)"));
+        assert!(!same_source(Some((&src("BD"), Some(&bd))), "", "DISC (TV)"));
         assert!(
-            same_source(Some((&src("BD"), Some(&bd))), "Apple TV", "OPPO"),
+            same_source(Some((&src("BD"), Some(&bd))), "Apple TV", "DISC"),
             "the receiver decides, the driver can be late"
         );
         assert!(
@@ -8608,10 +9201,10 @@ mod tests {
             !same_source(Some((&src("BD"), Some(&bd))), "", ""),
             "no start source"
         );
-        assert!(same_source(None, "OPPO", "OPPO"));
+        assert!(same_source(None, "DISC", "DISC"));
         assert!(!same_source(None, "", ""));
-        assert!(!same_source(None, "Apple TV", "OPPO"));
-        assert!(!same_source(Some((&src("GAME"), None)), "", "OPPO"));
+        assert!(!same_source(None, "Apple TV", "DISC"));
+        assert!(!same_source(Some((&src("GAME"), None)), "", "DISC"));
     }
 
     fn state(lines: &[&str]) -> denon_marantz::State {
@@ -8715,10 +9308,10 @@ mod tests {
 
     #[test]
     fn now_ok_follows_the_source_rule() {
-        let opt = options(&["oppo"]);
+        let opt = options(&["disc"]);
         let sources = [
             source("MPLAY", Some("Apple TV"), None),
-            source("BD", Some("OPPO"), None),
+            source("BD", Some("DISC"), None),
             source("GAME", Some("Same"), None),
             source("TV", Some("Same"), None),
         ];
@@ -8729,15 +9322,15 @@ mod tests {
         };
         assert_eq!(now_ok(&rule, None, "Apple TV"), Ok(()));
         assert_eq!(
-            now_ok(&rule, None, "OPPO"),
-            Err("the source OPPO may not be changed".to_owned())
+            now_ok(&rule, None, "DISC"),
+            Err("the source DISC may not be changed".to_owned())
         );
         assert_eq!(
             now_ok(&rule, None, ""),
             Err("the source (unknown) may not be changed".to_owned())
         );
         // The source of the second connection decides: the driver can show an old source.
-        assert_eq!(now_ok(&rule, Some(&src("MPLAY")), "OPPO"), Ok(()));
+        assert_eq!(now_ok(&rule, Some(&src("MPLAY")), "DISC"), Ok(()));
         assert_eq!(
             now_ok(&rule, Some(&src("BD")), "Apple TV"),
             Err("the source BD may not be changed".to_owned())
@@ -9139,7 +9732,7 @@ mod tests {
     fn oracle_gate_needs_the_avoid_list_and_the_second_connection() {
         let none = crate::tests::options(&[]);
         assert_eq!(oracle_gate(&none, None).err(), Some("no --avoid-sources"));
-        let avoid = crate::tests::options(&["Oppo"]);
+        let avoid = crate::tests::options(&["Disc"]);
         assert_eq!(
             oracle_gate(&avoid, None).err(),
             Some("no second connection")
@@ -9153,7 +9746,7 @@ mod tests {
         );
         // `--no-oracle` opens no second connection. The `--no-oracle` error and the pass need a
         // connection, so they are not tested here.
-        no_oracle.avoid_sources = vec!["Oppo".to_owned()];
+        no_oracle.avoid_sources = vec!["Disc".to_owned()];
         assert_eq!(
             oracle_gate(&no_oracle, None).err(),
             Some("no second connection")
@@ -9435,7 +10028,7 @@ mod tests {
         );
         assert_eq!(Some(true), dirac_off(None, Some(off), true));
         assert_eq!(Some(false), dirac_off(None, Some("Cinema"), true));
-        assert_eq!(None, dirac_off(None, Some("--"), true));
+        assert_eq!(None, dirac_off(None, Some(EMPTY), true));
         assert_eq!(None, dirac_off(None, Some(""), true));
         assert_eq!(None, dirac_off(None, None, true), "no select, Dirac set up");
         assert_eq!(Some(true), dirac_off(None, None, false), "no Dirac");
@@ -9453,19 +10046,19 @@ mod tests {
 
     #[test]
     fn a_source_may_be_selected_only_with_a_name_that_is_not_avoided() {
-        let opt = options(&["oppo"]);
+        let opt = options(&["disc"]);
         let tv = source("MPLAY", Some("Apple TV"), None);
         assert!(may_send_source(&opt, &tv, false));
         assert!(
             !may_send_source(&options(&[]), &tv, false),
             "no --avoid-sources"
         );
-        let renamed = source("BD", Some("OPPO"), None);
+        let renamed = source("BD", Some("DISC"), None);
         assert!(!may_send_source(&opt, &renamed, false));
-        let auto = source("BD", Some("Blu-ray"), Some("Oppo UDP-203"));
+        let auto = source("BD", Some("Blu-ray"), Some("Disc Player 1"));
         assert!(!may_send_source(&opt, &auto, false), "auto name");
         let default = SourceInfo {
-            default_name: Some("Oppo".to_owned()),
+            default_name: Some("Disc".to_owned()),
             ..source("BD", Some("Blu-ray"), None)
         };
         assert!(!may_send_source(&opt, &default, false), "default name");
@@ -9504,6 +10097,139 @@ mod tests {
             assert!(!may_send_source(&opt, &tuner, false), "{name}");
             assert!(may_send_source(&opt, &tuner, true), "{name}");
         }
+    }
+
+    #[test]
+    fn debug_counts_split_the_driver_and_the_library() {
+        let actor = "uc_intg_denonmarantz::device::actor";
+        let text = [
+            test_line("DEBUG", actor, "[A] status Connecting -> Connected"),
+            test_line("INFO", actor, "[A] a DEBUG word"),
+            test_line("DEBUG", "denon_marantz::telnet", "telnet connected"),
+            test_line("DEBUG", "denon_marantz_heos", "connected"),
+            test_line("DEBUG", "actix_server", "other crate"),
+            test_line("DEBUG", "uc_intg_denonmarantz", "[A] <- {}"),
+        ]
+        .concat();
+        assert_eq!((2, 2), debug_counts(&LogText::of(&text)));
+        assert_eq!((0, 0), debug_counts(&LogText::of("")));
+    }
+
+    #[test]
+    fn the_library_must_log_only_after_a_new_connect() {
+        assert_eq!(
+            Ok("3 library debug lines".to_owned()),
+            library_note(3, Ok(()))
+        );
+        assert_eq!(
+            Ok("1 library debug lines (standby and wake-up failed: late)".to_owned()),
+            library_note(1, Err(Fail::new("late")))
+        );
+        assert!(library_note(0, Ok(())).is_err());
+        assert_eq!(
+            Ok(
+                "library debug lines not tested: the driver did not connect again (late)"
+                    .to_owned()
+            ),
+            library_note(0, Err(Fail::new("late")))
+        );
+    }
+
+    #[test]
+    fn the_debug_log_option_is_set_in_the_old_settings() {
+        let old = br#"{"debug_log":true,"other":5}"#;
+        assert_eq!(
+            json!({ "debug_log": false, "other": 5 }),
+            settings_with_debug_log(Some(old), false)
+        );
+        assert_eq!(
+            json!({ "debug_log": true, "other": 5 }),
+            settings_with_debug_log(Some(br#"{"other":5}"#), true)
+        );
+        for bad in [None, Some(&b"not JSON"[..]), Some(&b"[1]"[..])] {
+            assert_eq!(
+                json!({ "debug_log": false }),
+                settings_with_debug_log(bad, false)
+            );
+        }
+    }
+
+    #[test]
+    fn steps_sent_reads_the_stop_line_of_the_command() {
+        let actor = "uc_intg_denonmarantz::device::actor";
+        let other = test_line("DEBUG", actor, "[A] MUTE_TOGGLE stopped, steps sent: 7");
+        let sending = test_line("DEBUG", actor, "[A] sending DIMMER_TOGGLE after 0 ms");
+        let stop = test_line("DEBUG", actor, "[A] DIMMER_TOGGLE stopped, steps sent: 1");
+        let library = test_line(
+            "DEBUG",
+            "denon_marantz",
+            "[A] DIMMER_TOGGLE stopped, steps sent: 9",
+        );
+        let log = LogText::of(&format!("{other}{sending}{library}{stop}"));
+        assert_eq!(Some(1), steps_sent(&log, "DIMMER_TOGGLE"));
+        assert_eq!(Some(7), steps_sent(&log, "MUTE_TOGGLE"));
+        assert_eq!(None, steps_sent(&log, "DIMMER_DIM"));
+        let cut = test_line("DEBUG", actor, "[A] DIMMER_TOGGLE stopped, steps sent: x");
+        assert_eq!(None, steps_sent(&LogText::of(&cut), "DIMMER_TOGGLE"));
+    }
+
+    #[test]
+    fn toggles_from_the_start_value() {
+        assert_eq!(Some("Bright"), after_toggles(0, "Bright", "Dim", "Dark"));
+        assert_eq!(Some("Dim"), after_toggles(1, "Bright", "Dim", "Dark"));
+        assert_eq!(Some("Dark"), after_toggles(2, "Bright", "Dim", "Dark"));
+        assert_eq!(None, after_toggles(3, "Bright", "Dim", "Dark"));
+        assert!(two_toggles_clear("Bright", "Dim", "Dark"));
+        assert!(!two_toggles_clear("Bright", "Off", "Bright"), "two values");
+        assert!(!two_toggles_clear("Bright", "Dim", "Dim"));
+    }
+
+    #[test]
+    fn show_all_needs_more_sources_only_with_a_hidden_source() {
+        let counts = "9 sources with all sources shown, 7 without";
+        assert_eq!(Ok(counts.to_owned()), show_all_result(9, 7, true));
+        assert!(
+            show_all_result(7, 7, true).is_err(),
+            "equal with a hidden source"
+        );
+        assert!(show_all_result(6, 7, true).is_err());
+        assert_eq!(
+            Ok(format!("{counts} ({NO_HIDDEN_SOURCE})")),
+            show_all_result(9, 7, false)
+        );
+        assert_eq!(
+            Ok(format!(
+                "7 sources with all sources shown, 7 without ({NO_HIDDEN_SOURCE})"
+            )),
+            show_all_result(7, 7, false)
+        );
+        assert!(show_all_result(6, 7, false).is_err());
+        let used = source("CD", None, None);
+        let hidden = SourceInfo {
+            in_use: Some(false),
+            ..source("DVD", None, None)
+        };
+        let unknown = SourceInfo {
+            in_use: None,
+            ..source("TV", None, None)
+        };
+        assert!(!hidden_source(&[]));
+        assert!(!hidden_source(&[used.clone(), unknown]));
+        assert!(hidden_source(&[used, hidden]));
+    }
+
+    #[test]
+    fn the_tone_control_is_toggled_only_when_it_is_on() {
+        assert!(tone_toggled("ON"));
+        assert!(!tone_toggled("OFF"));
+        assert!(!tone_toggled("UNKNOWN"));
+    }
+
+    #[test]
+    fn a_failure_after_the_pause_says_that_heos_may_be_paused() {
+        let fail = left_paused(Fail::skip("no answer"));
+        assert_eq!("no answer. HEOS may be left paused", fail.msg);
+        assert!(fail.skip, "a skip stays a skip");
     }
 
     #[test]
@@ -9656,6 +10382,81 @@ mod tests {
     }
 
     #[test]
+    fn driver_times_are_the_same_as_in_the_driver() {
+        let actor = code_part(include_str!("../../../src/device/actor.rs"));
+        assert!(actor.contains(&format!(
+            "const HTTP_POLL_INTERVAL: Duration = Duration::from_secs({HTTP_POLL_SECS});"
+        )));
+        let store = code_part(include_str!("../../../src/config_store.rs"));
+        assert!(store.contains(&format!(
+            "pub const DEFAULT_SIGNAL_SECS: u16 = {DEFAULT_SIGNAL_SECS};"
+        )));
+        assert!(store.contains(&format!(
+            "pub const MIN_SIGNAL_SECS: u16 = {MIN_SIGNAL_SECS};"
+        )));
+        let setup = code_part(include_str!("../../../src/controller/handler/setup.rs"));
+        assert!(setup.contains(&format!(
+            "const MAX_SIGNAL_POLL_SECS: u16 = {MAX_SIGNAL_SECS};"
+        )));
+    }
+
+    #[test]
+    fn the_power_is_known_only_from_a_power_state() {
+        for state in ["ON", "PLAYING", "PAUSED", "OFF"] {
+            assert!(power_known(state), "{state}");
+        }
+        for state in ["", "UNAVAILABLE", "UNKNOWN"] {
+            assert!(!power_known(state), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn only_off_counts_as_off_at_the_start() {
+        assert!(!on_at_start("OFF"));
+        for state in ["ON", "PLAYING", "PAUSED", "UNKNOWN", "UNAVAILABLE", ""] {
+            assert!(on_at_start(state), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn power_mismatch_compares_the_state_with_the_main_zone() {
+        for state in ["ON", "PLAYING", "PAUSED"] {
+            assert_eq!(None, power_mismatch(state, Some(Power::On)), "{state}");
+            assert_eq!(
+                Some(format!("state: shows {state}, the receiver is off")),
+                power_mismatch(state, Some(Power::Standby))
+            );
+            assert!(power_mismatch(state, Some(Power::Off)).is_some(), "{state}");
+        }
+        for state in ["OFF", "UNKNOWN", "UNAVAILABLE"] {
+            assert_eq!(
+                Some(format!("state: shows {state}, the receiver is on")),
+                power_mismatch(state, Some(Power::On))
+            );
+            // Both off: nothing to compare.
+            assert_eq!(None, power_mismatch(state, Some(Power::Standby)), "{state}");
+            assert_eq!(None, power_mismatch(state, Some(Power::Off)), "{state}");
+        }
+        assert_eq!(
+            Some("state: shows no state, the receiver is on".to_owned()),
+            power_mismatch("", Some(Power::On))
+        );
+        // The second connection does not know the power.
+        for state in ["ON", "OFF", "UNKNOWN", ""] {
+            assert_eq!(None, power_mismatch(state, None), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn split_suffix_takes_the_last_parentheses() {
+        assert_eq!(Some(("TV", "GAME")), split_suffix("TV (GAME)"));
+        assert_eq!(Some(("A (B)", "C")), split_suffix("A (B) (C)"));
+        assert_eq!(None, split_suffix("TV"));
+        assert_eq!(None, split_suffix("TV (GAME"));
+        assert_eq!(None, split_suffix("TV(GAME)"));
+    }
+
+    #[test]
     fn idle_time_is_longer_than_the_driver_timeout() {
         let src = code_part(include_str!("../../../src/configuration.rs"));
         assert!(src.contains("interval: Duration::from_secs(20),"));
@@ -9682,6 +10483,47 @@ mod tests {
             json!({ "name": {} }),
         ];
         assert_eq!(vec!["b", "c", "d", "?"], unnamed(&list));
+    }
+
+    #[test]
+    fn the_start_power_comes_from_the_receiver_when_it_is_known() {
+        for state in [
+            "ON",
+            "PLAYING",
+            "PAUSED",
+            "OFF",
+            "UNKNOWN",
+            "UNAVAILABLE",
+            "",
+        ] {
+            assert!(start_on(state, Some(Power::On)), "{state:?}");
+            assert!(!start_on(state, Some(Power::Standby)), "{state:?}");
+            assert!(!start_on(state, Some(Power::Off)), "{state:?}");
+            assert_eq!(on_at_start(state), start_on(state, None), "{state:?}");
+        }
+        assert!(!start_on("OFF", None));
+        assert!(start_on("ON", None));
+    }
+
+    #[test]
+    fn no_off_command_only_when_the_driver_and_the_receiver_are_off() {
+        assert!(off_like_start("OFF", None), "no second connection");
+        assert!(off_like_start("OFF", Some(Power::Standby)));
+        assert!(off_like_start("OFF", Some(Power::Off)));
+        assert!(
+            !off_like_start("OFF", Some(Power::On)),
+            "wrong driver state"
+        );
+        for state in ["ON", "PLAYING", "PAUSED", "UNKNOWN", "UNAVAILABLE", ""] {
+            for power in [
+                None,
+                Some(Power::On),
+                Some(Power::Standby),
+                Some(Power::Off),
+            ] {
+                assert!(!off_like_start(state, power), "{state:?} {power:?}");
+            }
+        }
     }
 
     #[test]
@@ -10176,7 +11018,7 @@ mod tests {
         assert!(label_fits(&bd, "BD"));
         assert!(!label_fits(&bd, "Blu-ray (DVD)"));
         assert!(!label_fits(&bd, "Blu"));
-        let opt = options(&["oppo"]);
+        let opt = options(&["disc"]);
         let sources = [bd, source("DVD", Some("Blu-ray"), None)];
         let rule = SourceRule {
             opt: &opt,
@@ -10190,7 +11032,7 @@ mod tests {
 
     fn receiver_sources() -> Vec<SourceInfo> {
         vec![
-            source("BD", Some("OPPO"), None),
+            source("BD", Some("DISC"), None),
             source("TV", Some("TV Audio"), None),
             source("MPLAY", Some("Apple TV"), None),
         ]
@@ -10203,9 +11045,9 @@ mod tests {
             source("TV", Some("TV"), None),
             source("SAT/CBL", Some("Cable"), None),
             source("IRADIO", Some("Radio"), None),
-            source("BD", Some("OPPO"), None),
+            source("BD", Some("DISC"), None),
         ];
-        let labels = ["TV (GAME)", "TV (TV)", "Cable (SAT/CBL)", "Radio", "OPPO"];
+        let labels = ["TV (GAME)", "TV (TV)", "Cable (SAT/CBL)", "Radio", "DISC"];
         // A shared name fits both sources; the name with the suffix fits one.
         assert_eq!(source_of_label(&sources, "TV"), None, "shared name");
         assert_eq!(source_of_label(&sources, "TV (GAME)"), Some(&src("GAME")));
@@ -10237,7 +11079,7 @@ mod tests {
             "no name in the driver"
         );
         assert_eq!(
-            label_of_source(&sources, ["OPPO", "OPPO"], &src("BD")),
+            label_of_source(&sources, ["DISC", "DISC"], &src("BD")),
             None,
             "two names"
         );
@@ -10286,14 +11128,14 @@ mod tests {
 
     #[test]
     fn other_source_is_one_that_may_be_selected() {
-        let opt = options(&["oppo"]);
+        let opt = options(&["disc"]);
         let sources = receiver_sources();
         let rule = SourceRule {
             opt: &opt,
             sources: &sources,
             tuner: false,
         };
-        let shown = list(&["Source", "OPPO", "TV Audio", "Apple TV"]);
+        let shown = list(&["Source", "DISC", "TV Audio", "Apple TV"]);
         assert_eq!(
             other_source(&rule, "TV Audio", &shown),
             Ok("Apple TV".to_owned())
@@ -10302,26 +11144,26 @@ mod tests {
             other_source(&rule, "Apple TV", &shown),
             Ok("TV Audio".to_owned())
         );
-        let two = list(&["Source", "OPPO", "Apple TV"]);
+        let two = list(&["Source", "DISC", "Apple TV"]);
         assert!(
             other_source(&rule, "Apple TV", &two).is_err(),
             "only one source"
         );
-        // The telnet name counts too: `BD` avoids the source shown as `OPPO`.
+        // The telnet name counts too: `BD` avoids the source shown as `DISC`.
         let by_telnet_name = options(&["bd", "tv audio"]);
         let rule = SourceRule {
             opt: &by_telnet_name,
             ..rule
         };
-        let shown = list(&["OPPO", "Apple TV", "TV Audio"]);
+        let shown = list(&["DISC", "Apple TV", "TV Audio"]);
         assert!(other_source(&rule, "Apple TV", &shown).is_err());
     }
 
     #[test]
     fn other_source_needs_a_start_source_that_can_be_set_back() {
-        let shown = list(&["Source", "OPPO", "TV Audio", "Apple TV"]);
+        let shown = list(&["Source", "DISC", "TV Audio", "Apple TV"]);
         let sources = receiver_sources();
-        let opt = options(&["oppo"]);
+        let opt = options(&["disc"]);
         let rule = SourceRule {
             opt: &opt,
             sources: &sources,
@@ -10337,7 +11179,7 @@ mod tests {
             "not in the list"
         );
         assert!(
-            other_source(&rule, "OPPO", &shown).is_err(),
+            other_source(&rule, "DISC", &shown).is_err(),
             "the set back would select an avoided source"
         );
     }
@@ -10355,7 +11197,7 @@ mod tests {
 
     #[test]
     fn source_and_tuner_commands_follow_the_start_source() {
-        let opt = options(&["oppo"]);
+        let opt = options(&["disc"]);
         let mut sources = receiver_sources();
         sources.push(source("TUNER", Some("Radio"), None));
         let rule = SourceRule {
@@ -10386,7 +11228,7 @@ mod tests {
             "not known"
         );
 
-        let radio = options(&["oppo", "radio"]);
+        let radio = options(&["disc", "radio"]);
         let rule = SourceRule {
             opt: &radio,
             ..rule
@@ -10559,7 +11401,7 @@ mod tests {
         // The start filter is not known.
         assert!(!dirac_back_needed(&Value::Null, None, Sweep::Failed));
         assert!(!dirac_back_needed(
-            &json!("--"),
+            &json!(EMPTY),
             Some(&other),
             Sweep::Failed
         ));

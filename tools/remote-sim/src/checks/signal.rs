@@ -10,7 +10,7 @@ use super::prompt::{
     Answer, Ask, Raised, Watched, ask_watched, note_rise, rise_back, stops, terminal, watched,
 };
 use super::{
-    DEFAULT_SIGNAL_SECS, DRIVER_SLACK_SECS, HTTP_POLL_SECS, MIN_SIGNAL_SECS, SetBack,
+    DEFAULT_SIGNAL_SECS, DRIVER_SLACK_SECS, EMPTY, HTTP_POLL_SECS, MIN_SIGNAL_SECS, SetBack,
     VOLUME_NOT_SAFE, cap_volume, compared_without_value, config_device, driver_volume, ensure_on,
     entity_ids, first_error, join_rises, norm, read_config, read_sources, receiver_volume, shown,
     source_back, start_volume, strings,
@@ -178,7 +178,7 @@ fn differences(ctx: &Ctx, sensors: &[Sensor], telnet_signal: bool) -> Vec<String
             continue;
         }
         let got = shown(ctx.client.attr(&sensor.id, "value"));
-        let want = norm(expected.as_deref().unwrap_or("--"));
+        let want = norm(expected.as_deref().unwrap_or(EMPTY));
         if got != want {
             bad.push(format!("{name}: shows {got}, receiver has {want}"));
         }
@@ -303,6 +303,30 @@ fn loud_part(
     Some(raised_part(label, rise, stop))
 }
 
+/// After an answer of the owner: lower a volume above [`MAX_VOLUME`](super::MAX_VOLUME) with
+/// [`cap_volume`], then a volume above the start volume `start` with [`rise_back`]. Gives the part
+/// of [`loud_part`], or of [`raised_part`] if the volume could not be read. `None` if the volume
+/// was not too high.
+async fn capped_part(
+    ctx: &mut Ctx,
+    label: &str,
+    start: f64,
+    stop: &mut Stop,
+) -> Option<Result<Part, Fail>> {
+    let loud = match cap_volume(ctx, Some(start)).await {
+        Ok(loud) => loud,
+        Err(e) => {
+            let rise = note_rise(ctx, Raised::new(e.msg, false));
+            return Some(raised_part(label, rise, stop));
+        }
+    };
+    if let Some(text) = &loud {
+        note_rise(ctx, Raised::new(format!("{label}: {text}"), true));
+    }
+    let rise = rise_back(ctx, start, "after the volume check").await;
+    loud_part(label, loud, rise, stop)
+}
+
 /// The prompts and the start volume of [`check_one`].
 struct Prompts<'a> {
     /// The line under each prompt.
@@ -352,18 +376,7 @@ async fn check_one(
         match answer {
             // The owner can change the volume with the source.
             Answer::Done => {
-                let loud = match cap_volume(ctx, Some(start)).await {
-                    Ok(loud) => loud,
-                    Err(e) => {
-                        let rise = note_rise(ctx, Raised::new(e.msg, false));
-                        return raised_part(label, rise, stop);
-                    }
-                };
-                if let Some(text) = &loud {
-                    note_rise(ctx, Raised::new(format!("{label}: {text}"), true));
-                }
-                let rise = rise_back(ctx, start, "after the volume check").await;
-                if let Some(part) = loud_part(label, loud, rise, stop) {
+                if let Some(part) = capped_part(ctx, label, start, stop).await {
                     return part;
                 }
             }
@@ -373,18 +386,8 @@ async fn check_one(
             }
             // The next prompt must not start above the limit or the start volume.
             Answer::Skip | Answer::Yes | Answer::No | Answer::NoTerminal => {
-                let loud = match cap_volume(ctx, Some(start)).await {
-                    Ok(loud) => loud,
-                    Err(e) => {
-                        let rise = note_rise(ctx, Raised::new(e.msg, false));
-                        return raised_part(label, rise, stop);
-                    }
-                };
-                if let Some(text) = &loud {
-                    note_rise(ctx, Raised::new(format!("{label}: {text}"), true));
-                }
-                let rise = rise_back(ctx, start, "after the volume check").await;
-                return loud_part(label, loud, rise, stop)
+                return capped_part(ctx, label, start, stop)
+                    .await
                     .unwrap_or_else(|| Ok(Part::Skipped(format!("{label}: the owner skipped"))));
             }
         }
@@ -813,8 +816,8 @@ mod tests {
     fn the_hint_lists_the_sources_to_avoid() {
         assert_eq!(None, avoid_hint(&[]));
         assert_eq!(
-            Some("Do not use: oppo, bluray".to_owned()),
-            avoid_hint(&["oppo".to_owned(), "bluray".to_owned()])
+            Some("Do not use: disc, bluray".to_owned()),
+            avoid_hint(&["disc".to_owned(), "bluray".to_owned()])
         );
     }
 

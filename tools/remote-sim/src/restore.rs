@@ -373,8 +373,9 @@ impl<'q> Saved<'q> {
 /// counts as not answered after a short quiet time. While the receiver answers none of the
 /// queries, they are asked again. The queries that still have no answer at [`ANSWER_LIMIT`] are
 /// late: they are printed and kept in the result. A skip if a value changed during the read, see
-/// [`changed_values`]: then it is not known which line is the value. Fails if the connection ends
-/// during the read.
+/// [`changed_values`]: then it is not known which line is the value. A skip with [`LOST_EVENTS`]
+/// if the event channel dropped events: then an answer can be missing. Fails if the connection
+/// ends during the read.
 pub async fn read<'q>(avr: &Avr, part: &Part<'q>) -> Result<Saved<'q>, Fail> {
     read_with(avr, part, false).await
 }
@@ -384,6 +385,9 @@ pub async fn read<'q>(avr: &Avr, part: &Part<'q>) -> Result<Saved<'q>, Fail> {
 pub async fn read_for_save<'q>(avr: &Avr, part: &Part<'q>) -> Result<Saved<'q>, Fail> {
     read_with(avr, part, true).await
 }
+
+/// Text of the skip of [`read`] when the event channel dropped telnet events.
+const LOST_EVENTS: &str = "telnet events were lost during the read";
 
 /// [`read`], or [`read_for_save`] if `leave_out_sound` is true.
 async fn read_with<'q>(
@@ -399,25 +403,30 @@ async fn read_with<'q>(
     let asks: Vec<Ask<'_>> = part.asked.iter().map(|q| Ask::Raw(q)).collect();
     let mut wait = std::pin::pin!(oracle::ask_wait(avr, &asks, ANSWER_LIMIT));
     let mut lines: Vec<String> = Vec::new();
+    // The channel dropped events: an answer can be missing.
+    let mut lost = false;
     let asked = loop {
         tokio::select! {
             biased;
             event = events.recv() => match event {
                 Ok(event) => take_answer(part, &event, &mut lines),
-                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Lagged(_)) => lost = true,
                 Err(RecvError::Closed) => break wait.as_mut().await?,
             },
             asked = wait.as_mut() => break asked?,
         }
     };
     // The library sends the event of a line before the wait can end, so the events of all
-    // answers are here.
+    // answers are in the channel, apart from the events that it dropped.
     loop {
         match events.try_recv() {
             Ok(event) => take_answer(part, &event, &mut lines),
-            Err(TryRecvError::Lagged(_)) => {}
+            Err(TryRecvError::Lagged(_)) => lost = true,
             Err(TryRecvError::Empty | TryRecvError::Closed) => break,
         }
+    }
+    if lost {
+        return Err(Fail::skip(LOST_EVENTS));
     }
     let late: Vec<&'static str> = if asked.late {
         part.asked
@@ -649,7 +658,7 @@ pub async fn write(avr: &Avr, saved: &Saved<'_>, source: SourceSend) -> Result<M
                     return Ok(Missed::NotSent(lines.to_vec(), SOURCE_NOT_ALLOWED));
                 };
                 // A source command can switch the zone on, at a volume that nothing lowers here.
-                if avr.snapshot().zone(Zone::Main).power != Some(Power::On) {
+                if avr.state().borrow().zone(Zone::Main).power != Some(Power::On) {
                     return Ok(Missed::NotSent(lines.to_vec(), ZONE_NOT_ON));
                 }
                 let target = line
@@ -1840,15 +1849,13 @@ pub async fn forget() {
 /// [`file_source`] gives a reason. The file also stays when a setting was not set back. When all
 /// was set back but the receiver does not offer the query of a line (see [`not_offered`]), the file
 /// keeps only those lines and the marked source, see [`lines_to_keep`]. The volume is read before
-/// the write, and after the write a volume above it or above the limit is lowered (see
-/// [`lower_to`]). If that read fails, or it is above -40 dB, and the saved source differs from the
-/// source now, nothing is sent, nothing is lowered and the file stays (see [`file_source`]). If it
-/// fails and the source is the same, only a volume above the limit is lowered and the result says
-/// so. The write itself is not watched: a rise is lowered only after it. The queries come from the
-/// lines of the file and the receiver info, see [`Queries::for_lines`]. Returns what was done, with
-/// the lines of the file that [`load`] leaves out: the lines of [`not_offered`] apart from the
-/// lines that are never sent. `None` if there is nothing to set back. Without a connection the
-/// lines that are left out are not known.
+/// the write, and after the write a volume above it is lowered (see [`lower_to`]). If that read
+/// fails, or the volume is above -40 dB, nothing is sent, nothing is lowered and the file stays
+/// (see [`set_back_volume`]). The write itself is not watched: a rise is lowered only after it.
+/// The queries come from the lines of the file and the receiver info, see [`Queries::for_lines`].
+/// Returns what was done, with the lines of the file that [`load`] leaves out: the lines of
+/// [`not_offered`] apart from the lines that are never sent. `None` if there is nothing to set
+/// back. Without a connection the lines that are left out are not known.
 pub async fn after_early_stop(opt: &Options) -> Option<String> {
     let text = tokio::fs::read_to_string(&*FILE).await.ok()?;
     let oracle = match Oracle::connect(&opt.address).await {
@@ -1875,19 +1882,21 @@ pub async fn after_early_stop(opt: &Options) -> Option<String> {
         let known = start.as_ref().ok().copied();
         let source = match file_source(&oracle, opt, saved.lines(), known).await {
             Ok(source) => source,
-            Err(why) => {
+            Err(mut why) => {
+                // The reason of a failed volume read, for the owner.
+                if let Err(e) = start
+                    && why == VOLUME_NOT_KNOWN
+                {
+                    let _ = write!(why, " ({})", e.msg);
+                }
                 oracle.close().await;
                 return Ok(Err(why));
             }
         };
         let missed = write(oracle.avr(), &saved, source).await;
-        let limit = start
-            .as_ref()
-            .map_or(checks::MAX_VOLUME, |s| s.min(checks::MAX_VOLUME));
-        let mut volume = lower_to(&oracle, limit).await;
-        if let Err(e) = start {
-            volume += &format!(". The volume before the set back is not known: {e}");
-        }
+        // `file_source` gives a reason without a volume at or below the limit.
+        let limit = known.map_or(checks::MAX_VOLUME, |s| s.min(checks::MAX_VOLUME));
+        let volume = lower_to(&oracle, limit).await;
         oracle.close().await;
         match missed {
             Ok(missed) => Ok(Ok((missed, volume))),
@@ -2135,26 +2144,62 @@ fn all_zone_stereo_ok(line: &str) -> bool {
 /// [`SourceSend::Allowed`] only if the saved source is not the source now and may be set back. If
 /// it is the source now, [`SourceSend::Never`]: the source rule is not checked, so [`write()`]
 /// sends no source line if the source changes before it. `start` is the receiver volume before the
-/// set back, on the scale of the Remote (dB plus 80), for the mute guard: without it, or above
-/// [`checks::MAX_VOLUME`], no source is selected.
+/// set back, on the scale of the Remote (dB plus 80). It is the limit of the lowering after the
+/// write and the start volume of the mute guard: nothing is sent if [`set_back_volume`] gives a
+/// reason for it.
 async fn file_source(
     oracle: &Oracle,
     opt: &Options,
     lines: &[String],
     start: Option<f64>,
 ) -> Result<SourceSend, String> {
+    let state = oracle.state();
+    let on = state.zone(Zone::Main).power == Some(Power::On);
+    match file_source_plan(lines, on, start, |source| state.main_source_is(source))? {
+        FileSource::Never => Ok(SourceSend::Never),
+        FileSource::SetBack { saved, start } => {
+            match checks::source_set_back(oracle, opt, &saved).await {
+                Some(why) => Err(why),
+                None => Ok(SourceSend::Allowed { start }),
+            }
+        }
+    }
+}
+
+/// What [`file_source_plan`] found for the source of the file.
+enum FileSource {
+    /// The saved source is the source now: [`SourceSend::Never`].
+    Never,
+    /// The source `saved` is not the source now. If it may be set back, [`SourceSend::Allowed`]
+    /// with `start`.
+    SetBack { saved: Source, start: f64 },
+}
+
+/// The part of [`file_source`] that asks the receiver nothing. `on` is true if the main zone is
+/// on, `start` is the receiver volume before the set back, and `is_now` says if a source is the
+/// source of the main zone now. The volume rule comes before the source: without a start volume
+/// at or below the limit nothing is sent, also if the saved source is the source now or the
+/// source is marked.
+fn file_source_plan(
+    lines: &[String],
+    on: bool,
+    start: Option<f64>,
+    is_now: impl Fn(&Source) -> bool,
+) -> Result<FileSource, String> {
     if let Some(why) = source_lines_refused(lines) {
         return Err(why.to_owned());
     }
-    let state = oracle.state();
-    let zone = state.zone(Zone::Main);
-    if zone.power != Some(Power::On) {
+    if !on {
         return Err("the main zone is not on".to_owned());
     }
+    let start = match set_back_volume(start) {
+        Ok(start) => start,
+        Err(why) => return Err(why.to_owned()),
+    };
     if lines.iter().any(|l| l.starts_with(MARKED_SOURCE)) {
         return match single_code(lines, MARKED_SOURCE) {
-            Some(code) if Source::from_name(code).is_some_and(|s| state.main_source_is(&s)) => {
-                Ok(SourceSend::Never)
+            Some(code) if Source::from_name(code).is_some_and(|s| is_now(&s)) => {
+                Ok(FileSource::Never)
             }
             Some(code) => Err(format!(
                 "the start source {code} is not selected, and this file does not set it back"
@@ -2163,22 +2208,26 @@ async fn file_source(
         };
     }
     match saved_source(lines).and_then(Source::from_name) {
-        Some(saved) if state.main_source_is(&saved) => Ok(SourceSend::Never),
+        Some(saved) if is_now(&saved) => Ok(FileSource::Never),
         None => Err("no single saved source".to_owned()),
-        Some(saved) => match (checks::source_set_back(oracle, opt, &saved).await, start) {
-            (Some(why), _) => Err(why),
-            (None, Some(start)) if start <= checks::MAX_VOLUME => {
-                Ok(SourceSend::Allowed { start })
-            }
-            (None, Some(_)) => Err(
-                "the volume before the set back is above -40 dB, so the saved source is not selected"
-                    .to_owned(),
-            ),
-            (None, None) => Err(
-                "the volume before the set back is not known, so the saved source is not selected"
-                    .to_owned(),
-            ),
-        },
+        Some(saved) => Ok(FileSource::SetBack { saved, start }),
+    }
+}
+
+/// Why [`after_early_stop`] sends nothing: the volume before the set back is not known.
+const VOLUME_NOT_KNOWN: &str = "the volume before the set back is not known, so nothing is sent";
+/// Why [`after_early_stop`] sends nothing: the volume before the set back is above the limit.
+const VOLUME_TOO_HIGH: &str = "the volume before the set back is above -40 dB, so nothing is sent";
+
+/// The volume `start` before the set back of [`FILE`], on the scale of the Remote (dB plus 80),
+/// if the set back may send at it: it is known and at or below [`checks::MAX_VOLUME`]. Else why
+/// nothing is sent. A setting can make the sound louder, and a rise can be seen and lowered only
+/// from a known volume.
+fn set_back_volume(start: Option<f64>) -> Result<f64, &'static str> {
+    match start {
+        None => Err(VOLUME_NOT_KNOWN),
+        Some(start) if start <= checks::MAX_VOLUME => Ok(start),
+        Some(_) => Err(VOLUME_TOO_HIGH),
     }
 }
 
@@ -3116,7 +3165,7 @@ mod tests {
     /// A line that sets `query` to `value`, made from the Denon query text.
     fn line_of(query: Query, value: &str) -> String {
         let text = query.text(Brand::Denon).expect("query text");
-        format!("{} {value}", text.trim_end_matches('?').trim_end())
+        format!("{} {value}", answer_prefix(text))
     }
 
     #[test]
@@ -3425,6 +3474,63 @@ mod tests {
                 lines: owned(&["PSAUROPR MED"]),
             })
         );
+    }
+
+    #[test]
+    fn the_file_source_plan_sends_nothing_without_a_volume_at_or_below_the_limit() {
+        let owned = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let same = owned(&["SITV", "PSBAS 50"]);
+        let marked = owned(&["#SITV", "PSBAS 50"]);
+        for lines in [&same, &marked] {
+            for is_now in [true, false] {
+                let plan = |start| file_source_plan(lines, true, start, |_| is_now).err();
+                assert_eq!(
+                    Some(VOLUME_NOT_KNOWN.to_owned()),
+                    plan(None),
+                    "{lines:?}, selected: {is_now}"
+                );
+                assert_eq!(
+                    Some(VOLUME_TOO_HIGH.to_owned()),
+                    plan(Some(checks::MAX_VOLUME + 0.5)),
+                    "{lines:?}, selected: {is_now}"
+                );
+            }
+            assert!(matches!(
+                file_source_plan(lines, true, Some(checks::MAX_VOLUME), |_| true),
+                Ok(FileSource::Never)
+            ));
+            assert_eq!(
+                Some("the main zone is not on".to_owned()),
+                file_source_plan(lines, false, Some(checks::MAX_VOLUME), |_| true).err()
+            );
+        }
+        assert!(matches!(
+            file_source_plan(&same, true, Some(40.0), |_| false),
+            Ok(FileSource::SetBack { start, .. }) if start == 40.0
+        ));
+        assert_eq!(
+            Some(
+                "the start source TV is not selected, and this file does not set it back"
+                    .to_owned()
+            ),
+            file_source_plan(&marked, true, Some(40.0), |_| false).err()
+        );
+    }
+
+    #[test]
+    fn the_set_back_of_the_file_needs_a_known_volume_at_or_below_the_limit() {
+        assert_eq!(Err(VOLUME_NOT_KNOWN), set_back_volume(None));
+        assert_eq!(
+            Err(VOLUME_TOO_HIGH),
+            set_back_volume(Some(checks::MAX_VOLUME + 0.5))
+        );
+        assert_eq!(Err(VOLUME_TOO_HIGH), set_back_volume(Some(98.0)));
+        assert_eq!(
+            Ok(checks::MAX_VOLUME),
+            set_back_volume(Some(checks::MAX_VOLUME))
+        );
+        assert_eq!(Ok(0.0), set_back_volume(Some(0.0)));
+        assert_eq!(Ok(25.5), set_back_volume(Some(25.5)));
     }
 
     #[tokio::test]

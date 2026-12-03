@@ -23,11 +23,11 @@ mod ws;
 use driver::Driver;
 use std::fmt::{self, Display};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use ws::Client;
 
 /// All steps in the order of [`run`].
-const STEPS: [&str; 43] = [
+const STEPS: [&str; 44] = [
     "metadata",
     "setup",
     "entities",
@@ -57,6 +57,7 @@ const STEPS: [&str; 43] = [
     "ws_keepalive",
     "ws_idle",
     "ws_close",
+    "ws_driver_restart",
     "unreachable",
     "config_file",
     "address_lookup",
@@ -76,7 +77,7 @@ const STEPS: [&str; 43] = [
 const BASE_STEPS: [&str; 3] = ["setup", "entities", "states"];
 /// Steps at the end that set the power and the mute state back to the start, lower the volume to
 /// the start volume (not above -40 dB, only with the second connection) if it is higher, and check
-/// the driver log. They always run.
+/// the driver log. They always run, also after a stop with Ctrl-C, see [`run`].
 const END_STEPS: [&str; 2] = ["restore_power", "log"];
 /// Steps that run only if `--only` names them.
 const OPT_IN_STEPS: [&str; 2] = ["ws_idle", "receiver_restart"];
@@ -94,6 +95,16 @@ fn selected(only: &[String], skip: &[String], name: &str) -> bool {
         !OPT_IN_STEPS.contains(&name)
     } else {
         BASE_STEPS.contains(&name) || only.iter().any(|n| n == name)
+    }
+}
+
+/// If the step `name` runs. After a stop of the checks with Ctrl-C (`stopped`), only the
+/// [`END_STEPS`] run. Else [`selected`] tells.
+fn runs(only: &[String], skip: &[String], stopped: bool, name: &str) -> bool {
+    if stopped {
+        END_STEPS.contains(&name)
+    } else {
+        selected(only, skip, name)
     }
 }
 
@@ -163,13 +174,19 @@ async fn build_driver() -> Result<PathBuf, String> {
             .spawn()?;
         let mut bin = None;
         if let Some(stdout) = child.stdout.take() {
-            // Cargo writes UTF-8 JSON. Reading stops at a line that is not UTF-8 or at a read
-            // error.
-            for line in std::io::BufReader::new(stdout)
-                .lines()
-                .map_while(Result::ok)
-            {
-                if let Some(path) = artifact_executable(&line) {
+            // All output is read, so cargo never waits on a full pipe. Bytes that are not UTF-8
+            // become U+FFFD.
+            for line in std::io::BufReader::new(stdout).split(b'\n') {
+                let line = match line {
+                    Ok(line) => line,
+                    Err(e) => {
+                        // Without the output, the build result is not known: stop cargo.
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(e);
+                    }
+                };
+                if let Some(path) = artifact_executable(&String::from_utf8_lossy(&line)) {
                     bin = Some(path);
                 }
             }
@@ -245,16 +262,32 @@ impl Display for Fail {
 /// Result of a check: a note for the report.
 pub type Check = Result<String, Fail>;
 
+/// Where the driver binary comes from.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Build {
+    /// Built with [`BUILD_ARGS`] before the start.
+    Cargo,
+    /// `--no-build`: [`repo_bin`] as it is.
+    Repo,
+    /// `--driver <path>`: that binary as it is. It wins over `--no-build`.
+    Custom(PathBuf),
+}
+
+/// The release binary of the driver in the target folder of the repository.
+fn repo_bin() -> PathBuf {
+    repo_root().join("target/release").join(BIN_NAME)
+}
+
 pub struct Options {
     pub address: String,
-    pub bin: PathBuf,
+    /// Where the driver binary comes from.
+    pub build: Build,
     pub only: Vec<String>,
     pub skip: Vec<String>,
     pub no_power: bool,
-    /// No second connection to the receiver: the values are not compared with it.
+    /// No second connection to the receiver: the values are not compared with it. The set back of
+    /// the restore file at the start still connects to the receiver.
     pub no_oracle: bool,
-    /// Do not build the driver before the start.
-    pub no_build: bool,
     pub port: u16,
     pub commands: PathBuf,
     /// Selects for the sweep. Empty: all.
@@ -296,7 +329,9 @@ pub struct Ctx {
     pub oracle: Option<oracle::Oracle>,
     /// Device key: the MAC address or serial number of the receiver.
     pub key: String,
-    /// The receiver was on at the start.
+    /// The receiver counts as on at the start. If the second connection knows the power of the
+    /// main zone in the `states` step: the main zone was on. Else: true for every start state of
+    /// the media player but `OFF`. True before the `states` step.
     pub was_on: bool,
     /// Mute and volume at the start of the run, as read by the `states` step. `None` before that
     /// step.
@@ -309,6 +344,13 @@ pub struct Ctx {
     pub stdin: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
     /// The rises of the receiver volume in the current step.
     pub rises: checks::Rises,
+    /// The device key and the configuration file after the base steps, for [`checks::after_stop`].
+    /// `None` before that.
+    pub good: Option<checks::Good>,
+    /// The step that runs, and its start.
+    running: Option<(&'static str, Instant)>,
+    /// The checks were stopped with Ctrl-C, see [`run`].
+    stopped: bool,
     report: Vec<String>,
     failed: usize,
     skipped: usize,
@@ -348,18 +390,24 @@ impl Ctx {
         self.client.send_event("connect").await
     }
 
-    fn selected(&self, name: &str) -> bool {
-        selected(&self.opt.only, &self.opt.skip, name)
+    fn runs(&self, name: &str) -> bool {
+        runs(&self.opt.only, &self.opt.skip, self.stopped, name)
     }
 
     /// Run a check and print the result. Returns false for a failure.
-    async fn step(&mut self, name: &str, check: impl AsyncFnOnce(&mut Self) -> Check) -> bool {
-        if !self.selected(name) {
+    async fn step(
+        &mut self,
+        name: &'static str,
+        check: impl AsyncFnOnce(&mut Self) -> Check,
+    ) -> bool {
+        if !self.runs(name) {
             return true;
         }
         let start = Instant::now();
+        self.running = Some((name, start));
         self.rises = checks::Rises::default();
         let mut result = check(self).await;
+        self.running = None;
         let ms = start.elapsed().as_millis();
         // A rise is a failure, also when a later error or a skip left it out of the result.
         let (msg, failed) = match &result {
@@ -397,6 +445,116 @@ impl Ctx {
         self.report.push(line);
         tag != "FAIL"
     }
+
+    /// Mark the checks as stopped with Ctrl-C, so that only the [`END_STEPS`] run from here on.
+    /// Returns the step that was running and the time it ran.
+    fn stop(&mut self) -> Option<(&'static str, Duration)> {
+        self.stopped = true;
+        self.running
+            .take()
+            .map(|(name, start)| (name, start.elapsed()))
+    }
+
+    /// Add the `STOP` line for the step `running` of [`Ctx::stop`]. `ready` is the result of
+    /// [`checks::after_stop`]. A stopped step with a noted rise counts as failed.
+    fn stop_line(&mut self, running: Option<(&'static str, Duration)>, ready: Result<(), Fail>) {
+        let ready = ready.as_ref().err().map(|e| e.msg.as_str());
+        let (mut line, failed) = stop_text(running, ready, &self.rises);
+        if failed {
+            self.failed += 1;
+        }
+        if !self.answers.is_empty() {
+            line.push_str(" [owner: ");
+            line.push_str(&self.answers.join("; "));
+            line.push(']');
+            self.answers.clear();
+        }
+        println!("{line}");
+        self.report.push(line);
+    }
+}
+
+/// The `STOP` line for the step `running` of [`Ctx::stop`], without the answers of the owner, and
+/// true if the stopped step counts as failed. `ready` is the error of [`checks::after_stop`].
+/// `rises` are the rises that the stopped step noted: they are added, with the stop text after a
+/// rise that was not lowered, and make the step a failure. Without a stopped step they are from a
+/// step that ended, whose result holds them.
+fn stop_text(
+    running: Option<(&str, Duration)>,
+    ready: Option<&str>,
+    rises: &checks::Rises,
+) -> (String, bool) {
+    let mut line = match running {
+        Some((name, ran)) => format!(
+            "STOP  {name} ({} ms): stopped by Ctrl-C. {STOP_LEFT}",
+            ran.as_millis()
+        ),
+        None => "STOP  stopped by Ctrl-C between two steps".to_owned(),
+    };
+    if let Some(msg) = ready {
+        line.push_str(". The driver is not ready for the end steps: ");
+        line.push_str(msg);
+    }
+    let rises = running.and_then(|_| rises.missing(""));
+    if let Some(text) = &rises {
+        line.push_str(". FAIL, volume failures of this step: ");
+        line.push_str(text);
+    }
+    (line, rises.is_some())
+}
+
+/// What the end steps do not set back after a stop in the middle of a step.
+const STOP_LEFT: &str = "The end steps set back only the power, the mute state and a higher \
+    volume. Check by hand what this step changes, for example the source or a sound setting";
+
+/// The first lines after a Ctrl-C.
+const STOP_TEXT: &str = "\nCtrl-C: the checks stop. The end steps restore_power and log still \
+    run, with a new start of the driver. Press Ctrl-C again to end at once";
+
+/// The lines after a second Ctrl-C.
+const HARD_STOP_TEXT: &str = "\nCtrl-C: the tool ends at once. The receiver is not set back \
+    and no results file is written: check the power, the mute state and the volume by hand";
+
+/// The end of the summary after a Ctrl-C that came after the last step.
+const LATE_STOP_TEXT: &str = ", Ctrl-C after the last step";
+
+/// Exit code of a run that was stopped with Ctrl-C.
+const STOP_EXIT: i32 = 130;
+
+/// The presses of Ctrl-C. A task listens from [`CtrlC::listen`] on, so a press between two waits
+/// is kept.
+struct CtrlC(tokio::sync::mpsc::UnboundedReceiver<()>);
+
+impl CtrlC {
+    /// Start to listen. The task takes the signal at its first run, at the next wait of the
+    /// caller; from then on a Ctrl-C does not end the process by itself.
+    fn listen() -> Self {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while tokio::signal::ctrl_c().await.is_ok() && tx.send(()).is_ok() {}
+        });
+        Self(rx)
+    }
+
+    /// Wait for the next press. Never ends if the signal cannot be read.
+    async fn pressed(&mut self) {
+        if self.0.recv().await.is_none() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// True if a press waits. It takes that press.
+    fn was_pressed(&mut self) -> bool {
+        self.0.try_recv().is_ok()
+    }
+}
+
+/// End the process at once after a second Ctrl-C. The driver is stopped first: the exit runs no
+/// drop.
+async fn hard_stop(ctx: &mut Ctx) -> ! {
+    eprintln!("{HARD_STOP_TEXT}");
+    ctx.driver.stop().await;
+    std::process::exit(STOP_EXIT);
 }
 
 fn parse() -> Result<Options, String> {
@@ -407,12 +565,11 @@ fn parse() -> Result<Options, String> {
 fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut opt = Options {
         address: String::new(),
-        bin: repo_root().join("target/release/uc-intg-denonmarantz"),
+        build: Build::Cargo,
         only: Vec::new(),
         skip: Vec::new(),
         no_power: false,
         no_oracle: false,
-        no_build: false,
         port: 19090,
         commands: repo_root().join("resources/commands.tsv"),
         kinds: Vec::new(),
@@ -422,8 +579,7 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--driver" => {
-                opt.bin = args.next().ok_or("--driver needs a path")?.into();
-                opt.no_build = true;
+                opt.build = Build::Custom(args.next().ok_or("--driver needs a path")?.into());
             }
             "--only" => opt.only.extend(step_list("--only", args.next())?),
             "--skip" => {
@@ -450,7 +606,11 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
                 opt.host_name = Some(name);
             }
             "--no-oracle" => opt.no_oracle = true,
-            "--no-build" => opt.no_build = true,
+            "--no-build" => {
+                if opt.build == Build::Cargo {
+                    opt.build = Build::Repo;
+                }
+            }
             "--no-power" => opt.no_power = true,
             "--port" => {
                 opt.port = args
@@ -501,12 +661,13 @@ fn name_list(flag: &str, value: Option<String>) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-/// Step names of `--only` or `--skip`, separated by commas. Refuses a missing value and unknown
-/// or empty names.
+/// Step names of `--only` or `--skip`, separated by commas. Spaces around a name are removed.
+/// Refuses a missing value and unknown or empty names.
 fn step_list(flag: &str, value: Option<String>) -> Result<Vec<String>, String> {
     let value = value.ok_or_else(|| format!("{flag} needs step names"))?;
     value
         .split(',')
+        .map(str::trim)
         .map(|name| {
             if STEPS.contains(&name) {
                 Ok(name.to_owned())
@@ -571,50 +732,47 @@ async fn main() {
             );
             opt.avoid_sources.extend(names);
         }
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(2);
-        }
+        Err(e) => early_exit(&e),
     }
     if let Some(note) = skip_note(&opt.skip) {
         println!("{note}");
     }
-    // Before the receiver is contacted: a failed build stops the run.
-    if !opt.no_build {
-        match build_driver().await {
-            Ok(bin) => opt.bin = bin,
-            Err(e) => {
-                eprintln!("{e}");
-                if restore::FILE.exists() {
-                    eprintln!(
-                        "The settings of the last run are not set back. They are in {}",
-                        restore::FILE.display()
-                    );
-                }
-                std::process::exit(2);
-            }
-        }
+    // A busy port stops the run before the build and before the receiver is contacted.
+    if let Err(e) = driver::check_port_free(opt.port).await {
+        early_exit(&e.msg);
+    }
+    // Before the receiver is contacted: a failed build or a missing binary stops the run.
+    let bin = driver_bin(&opt.build)
+        .await
+        .unwrap_or_else(|e| early_exit(&e));
+    if opt.build != Build::Cargo
+        && let Some(text) = old_driver(&bin, &opt.build)
+    {
+        println!("{text}");
     }
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let dir = std::env::temp_dir().join(format!("remote-sim-{stamp}"));
     if let Err(e) = tokio::fs::create_dir_all(&dir).await {
-        eprintln!("cannot create {}: {e}", dir.display());
-        std::process::exit(2);
+        early_exit(&format!("cannot create {}: {e}", dir.display()));
     }
     start_log(&dir);
     if let Some(note) = restore::after_early_stop(&opt).await {
         println!("{note}");
     }
-    let mut driver = Driver::new(&opt.bin, &dir, opt.port);
+    let mut driver = Driver::new(&bin, &dir, opt.port);
     if let Err(e) = driver.start().await {
+        // The exit runs no drop, so the driver is stopped here.
+        driver.stop().await;
         eprintln!("{e}");
         std::process::exit(2);
     }
     let client = match Client::connect(opt.port).await {
         Ok(c) => c,
         Err(e) => {
+            // The exit runs no drop, so the driver is stopped here.
+            driver.stop().await;
             eprintln!("{e}");
             std::process::exit(2);
         }
@@ -631,6 +789,9 @@ async fn main() {
         tuner: true,
         answers: Vec::new(),
         rises: checks::Rises::default(),
+        good: None,
+        running: None,
+        stopped: false,
         // Started at once on a terminal, so lines typed before a prompt are dropped. A run in the
         // background with a terminal stdin stops; use `< /dev/null` there.
         stdin: checks::terminal().then(checks::stdin_lines),
@@ -638,12 +799,27 @@ async fn main() {
         failed: 0,
         skipped: 0,
     };
-    run(&mut ctx).await;
+    let mut ctrl_c = CtrlC::listen();
+    run(&mut ctx, &mut ctrl_c).await;
+    // A Ctrl-C from here on: the close of the second connection is not awaited, the driver is
+    // still stopped and the results file is still written.
+    let mut late = false;
     if let Some(oracle) = &ctx.oracle {
-        oracle.close().await;
+        late = tokio::select! {
+            biased;
+            () = ctrl_c.pressed() => true,
+            () = oracle.close() => false,
+        };
     }
     ctx.driver.stop().await;
-    let summary = format!("{} checks failed, {} skipped", ctx.failed, ctx.skipped);
+    late |= ctrl_c.was_pressed();
+    let mut summary = format!("{} checks failed, {} skipped", ctx.failed, ctx.skipped);
+    if ctx.stopped {
+        summary.push_str(", stopped by Ctrl-C");
+    }
+    if late {
+        summary.push_str(LATE_STOP_TEXT);
+    }
     println!("\n{summary}");
     ctx.report.push(String::new());
     ctx.report.push(summary);
@@ -657,18 +833,174 @@ async fn main() {
         Ok(()) => println!("Results: {}", file.display()),
         Err(e) => eprintln!("cannot write {}: {e}", file.display()),
     }
-    std::process::exit(i32::from(ctx.failed > 0));
+    let stopped = ctx.stopped || late;
+    std::process::exit(exit_code(ctx.failed, stopped));
 }
 
-async fn run(ctx: &mut Ctx) {
+/// The exit code of a run that came to its end: [`STOP_EXIT`] after a stop with Ctrl-C, else 1 if
+/// a check failed.
+fn exit_code(failed: usize, stopped: bool) -> i32 {
+    if stopped {
+        STOP_EXIT
+    } else {
+        i32::from(failed > 0)
+    }
+}
+
+/// Print `msg` and end with exit code 2. For a stop before the set back of the restore file: if
+/// that file is there, a second line says that its settings are not set back.
+fn early_exit(msg: &str) -> ! {
+    eprintln!("{msg}");
+    if restore::FILE.exists() {
+        eprintln!(
+            "The settings of the last run are not set back. They are in {}",
+            restore::FILE.display()
+        );
+    }
+    std::process::exit(2);
+}
+
+/// The driver binary for `build`. [`Build::Cargo`] builds it first.
+async fn driver_bin(build: &Build) -> Result<PathBuf, String> {
+    match build {
+        Build::Cargo => build_driver().await,
+        Build::Repo => existing_repo_bin(repo_bin()),
+        Build::Custom(bin) => existing_custom_bin(bin),
+    }
+}
+
+/// `bin` for [`Build::Custom`], or an error if the file is missing.
+fn existing_custom_bin(bin: &Path) -> Result<PathBuf, String> {
+    if bin.is_file() {
+        Ok(bin.to_path_buf())
+    } else {
+        Err(format!(
+            "{} not found. Check the path of --driver",
+            bin.display()
+        ))
+    }
+}
+
+/// `bin` for [`Build::Repo`], or an error if the file is missing.
+fn existing_repo_bin(bin: PathBuf) -> Result<PathBuf, String> {
+    if bin.is_file() {
+        Ok(bin)
+    } else {
+        Err(format!(
+            "{} not found. Build it or leave out --no-build, or use --driver <path>",
+            bin.display()
+        ))
+    }
+}
+
+/// A warning if the driver binary is older than a file in `src` or `resources`, or than
+/// `Cargo.toml`, `Cargo.lock` or `build.rs` of its repo. The repo is the folder above
+/// `target/<profile>/` with a `Cargo.toml`. `None` if it is not older or not in a repo. For
+/// [`Build::Repo`] the hint names [`BUILD_ARGS`] and says to leave out `--no-build`.
+fn old_driver(bin: &Path, build: &Build) -> Option<String> {
+    let built = std::fs::metadata(bin).ok()?.modified().ok()?;
+    let profile = bin.parent()?.file_name()?.to_str()?;
+    let root = bin.ancestors().nth(3)?;
+    let root = if root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        root
+    };
+    if !root.join("Cargo.toml").is_file() {
+        return None;
+    }
+    let hint = match profile {
+        _ if *build == Build::Repo => {
+            format!("cargo {} or leave out --no-build", BUILD_ARGS.join(" "))
+        }
+        "debug" => "cargo build".to_owned(),
+        "release" => "cargo build --release".to_owned(),
+        other => format!("cargo build --profile {other}"),
+    };
+    let modified = |f: &str| std::fs::metadata(root.join(f)).ok()?.modified().ok();
+    let newest = ["src", "resources"]
+        .iter()
+        .filter_map(|d| newest_file(&root.join(d)))
+        .chain(
+            ["Cargo.toml", "Cargo.lock", "build.rs"]
+                .into_iter()
+                .filter_map(modified),
+        )
+        .max()?;
+    (newest > built).then(|| {
+        format!(
+            "WARNING: the driver binary {} may be older than the source: run {hint} \
+             (ignore this if it has nothing to build)",
+            bin.display()
+        )
+    })
+}
+
+/// Time of the newest file in `dir` and its subfolders.
+fn newest_file(dir: &Path) -> Option<std::time::SystemTime> {
+    let mut newest = None;
+    for entry in std::fs::read_dir(dir).ok()?.filter_map(Result::ok) {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let time = if kind.is_dir() {
+            newest_file(&entry.path())
+        } else {
+            entry.metadata().ok().and_then(|m| m.modified().ok())
+        };
+        newest = newest.max(time);
+    }
+    newest
+}
+
+/// Run the steps. The first Ctrl-C stops the base and middle steps: the step that runs is dropped
+/// where it waits, [`checks::after_stop`] gets the driver ready, and the end steps still run. A
+/// second Ctrl-C, or a first one while the end steps run, ends the process at once, see
+/// [`hard_stop`].
+async fn run(ctx: &mut Ctx, ctrl_c: &mut CtrlC) {
+    let stopped = tokio::select! {
+        biased;
+        () = ctrl_c.pressed() => true,
+        () = first_steps(ctx) => false,
+    };
+    if stopped {
+        println!("{STOP_TEXT}");
+        let running = ctx.stop();
+        let ready = tokio::select! {
+            biased;
+            () = ctrl_c.pressed() => None,
+            ready = checks::after_stop(ctx) => Some(ready),
+        };
+        match ready {
+            Some(ready) => ctx.stop_line(running, ready),
+            None => hard_stop(ctx).await,
+        }
+    }
+    let ended = tokio::select! {
+        biased;
+        () = ctrl_c.pressed() => false,
+        () = end_steps(ctx) => true,
+    };
+    if !ended {
+        hard_stop(ctx).await;
+    }
+}
+
+/// The base steps and, if they pass, the middle steps.
+async fn first_steps(ctx: &mut Ctx) {
     // A failed setup or connect makes the other checks fail, so only the end steps run then.
     if ctx.step("metadata", checks::metadata).await
         && ctx.step("setup", checks::setup_first).await
         && ctx.step("entities", checks::entities).await
         && ctx.step("states", checks::states).await
     {
+        ctx.good = checks::Good::read(ctx).await;
         middle_steps(ctx).await;
     }
+}
+
+/// The steps of [`END_STEPS`].
+async fn end_steps(ctx: &mut Ctx) {
     ctx.step("restore_power", checks::restore_power).await;
     ctx.step("log", checks::log).await;
 }
@@ -703,6 +1035,8 @@ async fn middle_steps(ctx: &mut Ctx) {
     // Takes 45 s, so only with `--only ws_idle`.
     ctx.step("ws_idle", checks::ws_idle).await;
     ctx.step("ws_close", checks::ws_close).await;
+    ctx.step("ws_driver_restart", checks::ws_driver_restart)
+        .await;
     ctx.step("unreachable", checks::unreachable).await;
     ctx.step("config_file", checks::config_file).await;
     ctx.step("address_lookup", checks::address_lookup).await;
@@ -726,12 +1060,11 @@ pub mod tests {
     pub fn options(avoid: &[&str]) -> Options {
         Options {
             address: String::new(),
-            bin: PathBuf::new(),
+            build: Build::Cargo,
             only: Vec::new(),
             skip: Vec::new(),
             no_power: false,
             no_oracle: false,
-            no_build: false,
             port: 0,
             commands: PathBuf::new(),
             kinds: Vec::new(),
@@ -782,6 +1115,69 @@ pub mod tests {
     }
 
     #[test]
+    fn after_a_stop_only_the_end_steps_run() {
+        let only = names(&["volume"]);
+        let skip = names(&["restore_power", "log", "mute"]);
+        for name in STEPS {
+            let end = END_STEPS.contains(&name);
+            assert_eq!(end, runs(&[], &[], true, name), "{name}");
+            assert_eq!(end, runs(&only, &[], true, name), "--only, {name}");
+            assert_eq!(end, runs(&[], &skip, true, name), "--skip, {name}");
+            assert_eq!(
+                selected(&only, &skip, name),
+                runs(&only, &skip, false, name),
+                "no stop, {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn stop_line_holds_the_rises_of_the_stopped_step() {
+        let ran = Duration::from_millis(1500);
+        let none = checks::Rises::default();
+        let (line, failed) = stop_text(Some(("volume", ran)), None, &none);
+        assert_eq!(
+            format!("STOP  volume (1500 ms): stopped by Ctrl-C. {STOP_LEFT}"),
+            line
+        );
+        assert!(!failed);
+        let lowered = checks::Rises {
+            texts: vec!["a".to_owned(), "b".to_owned()],
+            stop: false,
+        };
+        let (line, failed) = stop_text(Some(("volume", ran)), Some("no driver"), &lowered);
+        assert_eq!(
+            format!(
+                "STOP  volume (1500 ms): stopped by Ctrl-C. {STOP_LEFT}. The driver is not ready \
+                 for the end steps: no driver. FAIL, volume failures of this step: a; b"
+            ),
+            line
+        );
+        assert!(failed);
+        let stop = checks::Rises {
+            texts: vec!["a".to_owned()],
+            stop: true,
+        };
+        let (line, failed) = stop_text(Some(("volume", ran)), None, &stop);
+        assert!(
+            line.ends_with(". FAIL, volume failures of this step: a; stop: no more sound prompts"),
+            "{line}"
+        );
+        assert!(failed);
+        let (line, failed) = stop_text(None, None, &stop);
+        assert_eq!("STOP  stopped by Ctrl-C between two steps", line);
+        assert!(!failed, "the rises are from a step that ended");
+    }
+
+    #[test]
+    fn exit_codes() {
+        assert_eq!(0, exit_code(0, false));
+        assert_eq!(1, exit_code(3, false));
+        assert_eq!(STOP_EXIT, exit_code(0, true));
+        assert_eq!(STOP_EXIT, exit_code(2, true));
+    }
+
+    #[test]
     fn step_lists_are_parts_of_steps() {
         for name in BASE_STEPS.iter().chain(&END_STEPS).chain(&OPT_IN_STEPS) {
             assert!(STEPS.contains(name), "{name}");
@@ -802,25 +1198,33 @@ pub mod tests {
         &src[start..start + len]
     }
 
-    /// `STEPS` has the steps of `run` and `middle_steps` in the order they run.
+    /// `STEPS` has the steps of `first_steps`, `middle_steps` and `end_steps` in the order they
+    /// run.
     #[test]
     fn steps_match_run() {
         let src = include_str!("main.rs");
         let middle = body(src, "async fn middle_steps(");
-        let raw_run = body(src, "async fn run(");
-        // The end steps also run when a base step fails, so they come after the `if`.
-        let call_at = raw_run
-            .find("middle_steps(ctx).await;\n    }\n")
-            .expect("end of if");
+        let first = body(src, "async fn first_steps(");
+        let end = body(src, "async fn end_steps(");
+        // The end steps also run when a base step fails or the checks are stopped, so they have
+        // their own fn, which `run` calls after the other steps.
+        let run_fn = body(src, "async fn run(");
+        let first_at = run_fn.find("first_steps(ctx)").expect("first_steps in run");
+        let end_at = run_fn.find("end_steps(ctx)").expect("end_steps in run");
+        assert!(end_at > first_at, "end_steps not after first_steps");
+        assert!(!run_fn.contains("ctx.step("), "a step in run itself");
+        assert_eq!(
+            END_STEPS.len(),
+            end.matches("ctx.step(\"").count(),
+            "end_steps has other steps"
+        );
         for name in END_STEPS {
             let call = format!("ctx.step(\"{name}\"");
             assert!(!middle.contains(&call), "{name} in middle_steps");
-            assert!(
-                raw_run.find(&call).expect(name) > call_at,
-                "{name} not after the if"
-            );
+            assert!(!first.contains(&call), "{name} in first_steps");
+            assert!(end.contains(&call), "{name} not in end_steps");
         }
-        let run = raw_run.replace("middle_steps(ctx).await", middle);
+        let run = first.replace("middle_steps(ctx).await", middle) + end;
         let mut last = 0;
         for name in STEPS {
             let at = run
@@ -851,8 +1255,9 @@ pub mod tests {
     fn step_names() {
         let only = |v: &str| step_list("--only", Some(v.to_owned()));
         assert_eq!(Ok(names(&["volume", "log"])), only("volume,log"));
+        assert_eq!(Ok(names(&["volume", "log"])), only(" volume , log "));
         assert!(step_list("--only", None).is_err(), "missing value");
-        for bad in ["", "volum", "volume,", "a,,b", ",volume"] {
+        for bad in ["", " ", "volum", "volume,", "volume, ", "a,,b", ",volume"] {
             let e = only(bad).expect_err(bad);
             assert!(e.contains("Steps: metadata, setup"), "{e}");
         }
@@ -881,22 +1286,22 @@ pub mod tests {
         let opt = parse(&[
             "192.0.2.1",
             "--avoid-sources",
-            "oppo",
+            "cable",
             "--avoid-sources",
             "bluray",
         ])
         .expect("valid");
-        assert_eq!(names(&["oppo", "bluray"]), opt.avoid_sources);
+        assert_eq!(names(&["cable", "bluray"]), opt.avoid_sources);
         let opt = parse(&["192.0.2.1", "--kinds", "dimmer", "--kinds", "eco"]).expect("valid");
         assert_eq!(names(&["dimmer", "eco"]), opt.kinds);
     }
 
     #[test]
     fn list_names_are_trimmed_and_one_address_is_allowed() {
-        let opt = parse(&["192.0.2.1", "--avoid-sources", "bluray, oppo"]).expect("valid");
-        assert_eq!(names(&["bluray", "oppo"]), opt.avoid_sources);
-        assert!(!opt.may_select("OPPO"));
-        let Err(e) = parse(&["192.0.2.1", "--avoid-sources", "bluray,", "oppo"]) else {
+        let opt = parse(&["192.0.2.1", "--avoid-sources", "bluray, cable"]).expect("valid");
+        assert_eq!(names(&["bluray", "cable"]), opt.avoid_sources);
+        assert!(!opt.may_select("CABLE"));
+        let Err(e) = parse(&["192.0.2.1", "--avoid-sources", "bluray,", "cable"]) else {
             panic!("two addresses accepted");
         };
         assert!(e.contains("more than one receiver address"), "{e}");
@@ -916,14 +1321,104 @@ pub mod tests {
 
     #[test]
     fn no_build_option() {
-        assert!(!parse(&["192.0.2.1"]).expect("valid").no_build);
-        assert!(parse(&["192.0.2.1", "--no-build"]).expect("valid").no_build);
-        assert!(
-            parse(&["192.0.2.1", "--driver", "/bin/driver"])
-                .expect("valid")
-                .no_build
+        let build = |args: &[&str]| parse(args).expect("valid").build;
+        assert_eq!(Build::Cargo, build(&["192.0.2.1"]));
+        assert_eq!(Build::Repo, build(&["192.0.2.1", "--no-build"]));
+        let custom = Build::Custom(PathBuf::from("/bin/driver"));
+        assert_eq!(custom, build(&["192.0.2.1", "--driver", "/bin/driver"]));
+        assert_eq!(
+            custom,
+            build(&["192.0.2.1", "--driver", "/bin/driver", "--no-build"])
         );
+        assert_eq!(
+            custom,
+            build(&["192.0.2.1", "--no-build", "--driver", "/bin/driver"])
+        );
+        assert!(parse(&["192.0.2.1", "--driver"]).is_err(), "no path");
         assert_eq!(["build", "--release", "--locked"], BUILD_ARGS);
+    }
+
+    #[test]
+    fn old_driver_binary() {
+        use std::time::{Duration, SystemTime};
+        let root = std::env::temp_dir().join(format!("remote-sim-old-{}", std::process::id()));
+        let bin = root.join("target/release/driver");
+        let custom = Build::Custom(bin.clone());
+        std::fs::create_dir_all(bin.parent().expect("parent")).expect("target");
+        std::fs::create_dir_all(root.join("src/sub")).expect("src");
+        std::fs::write(root.join("Cargo.toml"), "").expect("Cargo.toml");
+        std::fs::write(root.join("src/sub/a.rs"), "").expect("source");
+        let set = |time: SystemTime| {
+            std::fs::File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&bin)
+                .and_then(|f| f.set_modified(time))
+                .expect("set time");
+        };
+        let now = SystemTime::now();
+        set(now - Duration::from_secs(100));
+        let warning = old_driver(&bin, &custom).expect("older than the source");
+        assert!(
+            warning.contains("run cargo build --release (ignore"),
+            "{warning}"
+        );
+        let warning = old_driver(&bin, &Build::Repo).expect("older than the source");
+        assert!(
+            warning.contains("run cargo build --release --locked or leave out --no-build (ignore"),
+            "{warning}"
+        );
+        std::fs::remove_file(root.join("Cargo.toml")).expect("remove Cargo.toml");
+        assert!(old_driver(&bin, &custom).is_none(), "not in a repo");
+        std::fs::write(root.join("Cargo.toml"), "").expect("Cargo.toml");
+        set(now + Duration::from_secs(100));
+        assert!(old_driver(&bin, &custom).is_none(), "newer than the source");
+        // Only Cargo.lock is newer, as after a dependency update.
+        let age = |path: &Path, time: SystemTime| {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .and_then(|f| f.set_modified(time))
+                .expect("set time");
+        };
+        age(&root.join("src/sub/a.rs"), now - Duration::from_secs(300));
+        age(&root.join("Cargo.toml"), now - Duration::from_secs(300));
+        set(now - Duration::from_secs(100));
+        assert!(old_driver(&bin, &custom).is_none(), "older source");
+        std::fs::write(root.join("Cargo.lock"), "").expect("Cargo.lock");
+        assert!(old_driver(&bin, &custom).is_some(), "newer Cargo.lock");
+        assert!(
+            old_driver(&root.join("missing"), &custom).is_none(),
+            "no binary"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn driver_binary_choice() {
+        let custom = PathBuf::from("/no/such/driver");
+        assert_eq!(
+            Err("/no/such/driver not found. Check the path of --driver".to_owned()),
+            driver_bin(&Build::Custom(custom.clone())).await
+        );
+        assert_eq!(
+            Err(
+                "/no/such/driver not found. Build it or leave out --no-build, or use --driver \
+                 <path>"
+                    .to_owned()
+            ),
+            existing_repo_bin(custom)
+        );
+        let file = std::env::temp_dir().join(format!("remote-sim-repo-bin-{}", std::process::id()));
+        std::fs::write(&file, "").expect("write");
+        assert_eq!(Ok(file.clone()), existing_repo_bin(file.clone()));
+        assert_eq!(
+            Ok(file.clone()),
+            driver_bin(&Build::Custom(file.clone())).await,
+            "a file is taken as it is"
+        );
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]
@@ -995,8 +1490,8 @@ pub mod tests {
     #[test]
     fn default_paths_are_in_the_repository() {
         let opt = parse(&["192.0.2.1"]).expect("valid");
-        assert!(opt.bin.ends_with("target/release/uc-intg-denonmarantz"));
-        assert!(opt.bin.starts_with(repo_root()));
+        assert!(repo_bin().ends_with("target/release/uc-intg-denonmarantz"));
+        assert!(repo_bin().starts_with(repo_root()));
         assert!(opt.commands.starts_with(repo_root()));
         assert!(repo_root().join("resources/commands.tsv").is_file());
     }
@@ -1004,10 +1499,10 @@ pub mod tests {
     #[test]
     fn avoid_file_names_are_split_by_commas_and_lines() {
         assert_eq!(
-            names(&["Oppo", "Blu-ray", "Game"]),
-            avoid_names(" Oppo ,\n\nBlu-ray\r\nGame,")
+            names(&["Cable", "Blu-ray", "Game"]),
+            avoid_names(" Cable ,\n\nBlu-ray\r\nGame,")
         );
-        assert_eq!(names(&["Oppo"]), avoid_names("\u{feff}Oppo\n"));
+        assert_eq!(names(&["Cable"]), avoid_names("\u{feff}Cable\n"));
         assert!(avoid_names("\n , \n").is_empty());
         let missing = std::env::temp_dir().join("remote-sim-no-such-avoid-file.txt");
         assert_eq!(Ok(Vec::new()), read_avoid_file(&missing));
@@ -1027,8 +1522,8 @@ pub mod tests {
     #[test]
     fn without_sources_to_avoid_no_source_is_selected() {
         assert!(!options(&[]).may_select("Apple TV"));
-        let opt = options(&["Oppo"]);
+        let opt = options(&["Cable"]);
         assert!(opt.may_select("Apple TV"));
-        assert!(!opt.may_select("OPPO Blu-ray"));
+        assert!(!opt.may_select("CABLE Box"));
     }
 }

@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Henrik Widlund
 // SPDX-License-Identifier: MPL-2.0
 
-//! The driver as a child process. mDNS is off, so the driver needs no root rights.
+//! The driver as a child process. mDNS is off.
 
 pub mod log;
 
@@ -61,12 +61,7 @@ impl Driver {
     pub async fn start_with(&mut self, rust_log: bool) -> Result<(), Fail> {
         self.stop().await;
         // Another process on the port would look like a started driver.
-        if TcpStream::connect(("127.0.0.1", self.port)).await.is_ok() {
-            return Err(Fail::new(format!(
-                "port {} is used by another process. Stop it or use --port",
-                self.port
-            )));
-        }
+        check_port_free(self.port).await?;
         // The child process needs a file of the standard library.
         let log = tokio::fs::OpenOptions::new()
             .create(true)
@@ -297,9 +292,62 @@ fn log_filter(caller: Option<&str>) -> String {
     }
 }
 
+/// Fails if a process listens on `port` on 127.0.0.1.
+pub async fn check_port_free(port: u16) -> Result<(), Fail> {
+    if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+        return Err(Fail::new(format!(
+            "port {port} is used by another process. Stop it or use --port"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A port that was free a moment ago.
+    async fn free_port() -> u16 {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind");
+        listener.local_addr().expect("address").port()
+    }
+
+    #[tokio::test]
+    async fn a_free_port_passes_and_a_missing_binary_fails() {
+        let port = free_port().await;
+        assert!(check_port_free(port).await.is_ok());
+        let dir = std::env::temp_dir().join(format!("remote-sim-bin-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("test folder");
+        let bin = dir.join("missing-driver");
+        let mut driver = Driver::new(&bin, &dir, port);
+        let error = driver.start_with(false).await.expect_err("no binary");
+        assert!(
+            error
+                .msg
+                .starts_with(&format!("cannot start {}: ", bin.display())),
+            "{}",
+            error.msg
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_driver_that_ends_at_start_fails() {
+        let port = free_port().await;
+        let dir = std::env::temp_dir().join(format!("remote-sim-end-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("test folder");
+        let mut driver = Driver::new(Path::new("/usr/bin/true"), &dir, port);
+        let error = driver.start().await.expect_err("ended");
+        assert!(
+            error.msg.starts_with("the driver ended at start: "),
+            "{}",
+            error.msg
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[tokio::test]
     async fn a_used_port_is_not_taken_for_a_started_driver() {

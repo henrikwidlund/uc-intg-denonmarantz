@@ -3,8 +3,9 @@
 
 //! How the driver finds the receiver when the stored address does not answer.
 
+use super::parts::{EMPTY, combine};
 use super::{
-    CONNECTED_LINE, UNUSED_ADDRESS, config_back, config_device, connect_ms, first_error, log_after,
+    CONNECTED_LINE, UNUSED_ADDRESS, config_back, config_device, connect_ms, first_error,
     read_config, restart, wait_available,
 };
 use crate::driver::LogMark;
@@ -40,14 +41,14 @@ pub async fn address_lookup(ctx: &mut Ctx) -> Check {
         .to_owned();
     let dimmer = ctx.select("dimmer");
     let option =
-        Some(ctx.client.text(&dimmer, "current_option")).filter(|o| !o.is_empty() && o != "--");
+        Some(ctx.client.text(&dimmer, "current_option")).filter(|o| !o.is_empty() && o != EMPTY);
     let result = async {
         let host = match ctx.opt.host_name.clone() {
             Some(host) => host_part(ctx, &config, &address, &host).await,
             None => Err(Fail::skip("no --host-name")),
         };
         let search = search_part(ctx, &config, &address, option.as_deref()).await;
-        combine([("host name", host), ("search", search)])
+        combine(&[("host name", host.into()), ("search", search.into())])
     }
     .await;
     let undo = config_back(ctx, good).await;
@@ -68,7 +69,7 @@ async fn host_part(ctx: &mut Ctx, config: &Value, address: &str, host: &str) -> 
     }
     let from = start(ctx, lookup_config(config, &ctx.key, Some(host))?).await?;
     let ms = connected(ctx, from, address, Some(host)).await?;
-    let log = log_after(ctx, from).await;
+    let log = ctx.driver.log_from(from).await;
     if !log.driver_has(&format!("{HOST_LINE}{host}{RESOLVED_LINE}")) {
         return Err(Fail::new("no host name line in the driver log"));
     }
@@ -81,7 +82,7 @@ async fn search_part(ctx: &mut Ctx, config: &Value, address: &str, option: Optio
     let from = start(ctx, lookup_config(config, &ctx.key, None)?).await?;
     let command = command_during_connect(ctx, from, option).await;
     let found = connected(ctx, from, address, None).await;
-    let log = log_after(ctx, from).await;
+    let log = ctx.driver.log_from(from).await;
     let ms = found?;
     if log.driver_has(HOST_LINE) {
         return Err(Fail::new("the driver used a host name, but none is stored"));
@@ -104,7 +105,7 @@ async fn search_part(ctx: &mut Ctx, config: &Value, address: &str, option: Optio
 async fn command_during_connect(ctx: &mut Ctx, from: LogMark, option: Option<&str>) -> Check {
     const ENDED: &str = "the connect ended before the command";
     let option = option.ok_or_else(|| Fail::skip("no dimmer option"))?;
-    if log_after(ctx, from).await.driver_has(CONNECTED_LINE) {
+    if ctx.driver.log_from(from).await.driver_has(CONNECTED_LINE) {
         return Err(Fail::skip(ENDED));
     }
     let dimmer = ctx.select("dimmer");
@@ -156,7 +157,7 @@ async fn connected(
     host: Option<&str>,
 ) -> Result<u64, Fail> {
     wait_available(ctx, 30).await?;
-    let log = log_after(ctx, from).await;
+    let log = ctx.driver.log_from(from).await;
     let ms = connect_ms(&log).ok_or_else(|| Fail::new("no connect line in the driver log"))?;
     if !log.driver_has(&format!("{ADDRESS_LINE}{UNUSED_ADDRESS} -> {address}")) {
         return Err(Fail::new(format!(
@@ -197,28 +198,6 @@ fn lookup_config(config: &Value, key: &str, host: Option<&str>) -> Result<Value,
         None => device.remove("host"),
     };
     Ok(config)
-}
-
-/// Join the results of the parts. A skipped part is a note. The check fails if a part fails.
-fn combine<const N: usize>(parts: [(&str, Check); N]) -> Check {
-    let mut notes = Vec::with_capacity(N);
-    let mut failed = false;
-    for (name, result) in parts {
-        match result {
-            Ok(note) => notes.push(format!("{name}: {note}")),
-            Err(e) if e.skip => notes.push(format!("{name} skipped: {e}")),
-            Err(e) => {
-                failed = true;
-                notes.push(format!("{name} FAILED: {e}"));
-            }
-        }
-    }
-    let text = notes.join("; ");
-    if failed {
-        Err(Fail::new(text))
-    } else {
-        Ok(text)
-    }
 }
 
 #[cfg(test)]
@@ -275,16 +254,5 @@ mod tests {
         assert!(without[0].get("host").is_none(), "{without}");
         assert!(lookup_config(&config(), "C", None).is_err());
         assert!(lookup_config(&json!({}), "A", None).is_err());
-    }
-
-    #[test]
-    fn combine_fails_only_on_a_failed_part() {
-        let ok = combine([("a", Ok("x".to_owned())), ("b", Err(Fail::skip("y")))]);
-        assert_eq!(ok.ok().as_deref(), Some("a: x; b skipped: y"));
-        let Err(e) = combine([("a", Err(Fail::new("x"))), ("b", Ok("y".to_owned()))]) else {
-            panic!("a failed part fails");
-        };
-        assert!(!e.skip);
-        assert_eq!(e.msg, "a FAILED: x; b: y");
     }
 }

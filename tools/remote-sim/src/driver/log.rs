@@ -332,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn code_part_ends_at_the_first_test_module() {
+    fn code_part_ends_at_the_first_inline_test_module() {
         let code = "fn a() {}";
         for module in [
             "mod tests {",

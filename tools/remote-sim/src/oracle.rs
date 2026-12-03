@@ -449,12 +449,7 @@ pub fn expected(state: &State) -> Vec<Expected> {
                 _ => "Off".to_owned(),
             }),
         ),
-        (
-            "sensor.all_zone_stereo",
-            device
-                .all_zone_stereo
-                .map(|on| if on { "ON" } else { "OFF" }.to_owned()),
-        ),
+        ("sensor.all_zone_stereo", on_off(device.all_zone_stereo)),
         (
             "sensor.bluetooth_level",
             device.bluetooth_level_db().map(|db| db.to_string()),

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::{Bytes, Message, Utf8Bytes};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
@@ -22,6 +22,9 @@ type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// Longest time to wait for the answer to a request. The driver must answer in less than 10 s.
 const ANSWER_LIMIT: Duration = Duration::from_secs(15);
+
+/// Time between two connect tries of [`Client::reconnect`].
+const RECONNECT_PAUSE: Duration = Duration::from_millis(500);
 
 /// A frame from [`read_frames`], or the error that ended the connection.
 type Frame = Result<Message, Fail>;
@@ -45,19 +48,58 @@ pub struct Client {
     position_changes: HashMap<String, usize>,
 }
 
-impl Client {
-    pub async fn connect(port: u16) -> Result<Self, Fail> {
-        let (ws, _) = connect_async(format!("ws://127.0.0.1:{port}/")).await?;
+/// The parts of a [`Client`] that belong to one connection.
+struct Link {
+    sink: SplitSink<Ws, Message>,
+    frames: mpsc::UnboundedReceiver<Frame>,
+    reader: JoinHandle<()>,
+    local: SocketAddr,
+}
+
+impl Link {
+    /// Split `ws` and start its reader task.
+    fn open(ws: Ws) -> Result<Self, Fail> {
         let local = match ws.get_ref() {
             MaybeTlsStream::Plain(tcp) => tcp.local_addr()?,
             _ => return Err(Fail::new("not a plain TCP connection")),
         };
         let (sink, stream) = ws.split();
         let (tx, frames) = mpsc::unbounded_channel();
-        let mut client = Self {
+        Ok(Self {
             sink,
             frames,
             reader: tokio::spawn(read_frames(stream, tx)),
+            local,
+        })
+    }
+}
+
+/// The address of the driver on `port`.
+fn driver_url(port: u16) -> String {
+    format!("ws://127.0.0.1:{port}/")
+}
+
+/// How a connection ended, from the close frame `frame` of the driver.
+fn close_text(frame: Option<&CloseFrame>) -> String {
+    match frame {
+        Some(f) => format!("close frame {} {:?}", u16::from(f.code), f.reason.as_str()),
+        None => "close frame without a code".to_owned(),
+    }
+}
+
+impl Client {
+    pub async fn connect(port: u16) -> Result<Self, Fail> {
+        let (ws, _) = connect_async(driver_url(port)).await?;
+        let Link {
+            sink,
+            frames,
+            reader,
+            local,
+        } = Link::open(ws)?;
+        let mut client = Self {
+            sink,
+            frames,
+            reader,
             local,
             next_id: 0,
             attrs: HashMap::new(),
@@ -69,6 +111,60 @@ impl Client {
             .pump(Instant::now() + Duration::from_millis(300))
             .await?;
         Ok(client)
+    }
+
+    /// Wait until the connection ends: with a close frame of the driver, or with an error of the
+    /// connection, for example when the driver process ends. Returns how it ended, or `None`
+    /// after `wait`. Text messages are recorded.
+    pub async fn wait_closed(&mut self, wait: Duration) -> Option<String> {
+        let deadline = Instant::now() + wait;
+        loop {
+            match self.next_frame(deadline).await {
+                Ok(None) => return None,
+                Ok(Some(Message::Close(frame))) => return Some(close_text(frame.as_ref())),
+                Ok(Some(Message::Text(text))) => {
+                    // A message that is not JSON does not end the wait.
+                    let _ = self.text_message(text.as_str());
+                }
+                Ok(Some(_)) => {}
+                Err(e) => return Some(e.msg),
+            }
+        }
+    }
+
+    /// Connect this client again to the driver on `port`, like a Remote whose connection ended.
+    /// A connect that fails is tried again after [`RECONNECT_PAUSE`], until `wait` is over. The
+    /// request ids go on, and the entity states and setup events stay. Returns the time of the
+    /// connect.
+    pub async fn reconnect(&mut self, port: u16, wait: Duration) -> Result<Instant, Fail> {
+        let deadline = Instant::now() + wait;
+        let url = driver_url(port);
+        let ws = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let error = match timeout(left, connect_async(url.as_str())).await {
+                Ok(Ok((ws, _))) => break ws,
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => "the connect did not end".to_owned(),
+            };
+            if Instant::now() + RECONNECT_PAUSE >= deadline {
+                return Err(Fail::new(format!(
+                    "no new connection in {} ms: {error}",
+                    wait.as_millis()
+                )));
+            }
+            sleep(RECONNECT_PAUSE).await;
+        };
+        let connected = Instant::now();
+        let link = Link::open(ws)?;
+        self.reader.abort();
+        self.sink = link.sink;
+        self.frames = link.frames;
+        self.reader = link.reader;
+        self.local = link.local;
+        // The driver sends the authentication answer at once.
+        self.pump(Instant::now() + Duration::from_millis(300))
+            .await?;
+        Ok(connected)
     }
 
     /// Local address of the socket, as the driver logs it.
@@ -203,7 +299,12 @@ impl Client {
         let deadline = Instant::now() + ANSWER_LIMIT;
         loop {
             match self.pump(deadline).await? {
-                None => return Err(Fail::new(format!("no answer to {msg} in 15 s"))),
+                None => {
+                    return Err(Fail::new(format!(
+                        "no answer to {msg} in {} s",
+                        ANSWER_LIMIT.as_secs()
+                    )));
+                }
                 Some(v) if v["kind"] == "resp" && v["req_id"] == id => return Ok(v),
                 Some(_) => {}
             }
@@ -546,6 +647,109 @@ mod tests {
         assert_eq!(pong.as_ref(), b"hb");
         drop(client);
         drop(ws);
+    }
+
+    #[tokio::test]
+    async fn a_client_sees_the_end_and_connects_again() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let (end, ended) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            // The first connection ends without a close frame, like a driver that is stopped.
+            let (tcp, _) = listener.accept().await.map_err(|e| e.to_string())?;
+            let first = tokio_tungstenite::accept_async(tcp)
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = ended.await;
+            drop(first);
+            let (tcp, _) = listener.accept().await.map_err(|e| e.to_string())?;
+            let mut ws = tokio_tungstenite::accept_async(tcp)
+                .await
+                .map_err(|e| e.to_string())?;
+            while let Some(frame) = ws.next().await {
+                if let Message::Text(text) = frame.map_err(|e| e.to_string())? {
+                    return Ok(text.as_str().to_owned());
+                }
+            }
+            Err("closed without a message".to_owned())
+        });
+        let mut client = Client::connect(port)
+            .await
+            .map_err(|e| e.msg)
+            .expect("connect");
+        end.send(()).expect("server task");
+        let first = client.local_addr();
+        client.next_id = 7;
+        client.record(&json!({
+            "kind": "event",
+            "msg": "entity_change",
+            "msg_data": { "entity_id": "e", "attributes": { "state": "ON" } },
+        }));
+        let ended = client.wait_closed(Duration::from_secs(2)).await;
+        assert!(ended.is_some(), "the end of the first connection is seen");
+        client
+            .reconnect(port, Duration::from_secs(5))
+            .await
+            .map_err(|e| e.msg)
+            .expect("reconnect");
+        assert_ne!(first, client.local_addr(), "a new socket");
+        assert_eq!("ON", client.text("e", "state"), "the states stay");
+        client
+            .send(json!({ "id": 1 }))
+            .await
+            .map_err(|e| e.msg)
+            .expect("send");
+        let got = timeout(Duration::from_secs(2), server)
+            .await
+            .expect("a message in 2 s")
+            .expect("server task")
+            .expect("message");
+        assert_eq!(r#"{"id":1}"#, got);
+        assert_eq!(7, client.next_id, "the request ids go on");
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_without_a_driver_fails_at_the_limit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let (end, ended) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let first = tokio_tungstenite::accept_async(tcp)
+                .await
+                .expect("WebSocket");
+            let _ = ended.await;
+            drop(first);
+            // The listener ends here: the port is closed.
+        });
+        let mut client = Client::connect(port)
+            .await
+            .map_err(|e| e.msg)
+            .expect("connect");
+        end.send(()).expect("server task");
+        server.await.expect("server task");
+        let Err(e) = client.reconnect(port, Duration::from_millis(100)).await else {
+            panic!("a connect to a closed port worked");
+        };
+        assert!(
+            e.msg.starts_with("no new connection in 100 ms: "),
+            "{}",
+            e.msg
+        );
+    }
+
+    #[test]
+    fn close_text_names_the_code_and_reason() {
+        let frame = CloseFrame {
+            code: 1001.into(),
+            reason: Utf8Bytes::from_static("away"),
+        };
+        assert_eq!("close frame 1001 \"away\"", close_text(Some(&frame)));
+        assert_eq!("close frame without a code", close_text(None));
     }
 
     #[test]

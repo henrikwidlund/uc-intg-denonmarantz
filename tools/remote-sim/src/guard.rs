@@ -1426,7 +1426,7 @@ mod tests {
             show(&not_sent)
         );
         assert_eq!(fake.mute_sends.get(), 0, "nothing is muted");
-        let mut driver = FakeDriver::new(vec![("BD", "OPPO")]);
+        let mut driver = FakeDriver::new(vec![("BD", "DISC")]);
         let send = async |_: &mut FakeDriver, _: Option<&str>| Ok(Sent::Sent(()));
         let not_sent = guarded(
             &fake,
@@ -1445,9 +1445,9 @@ mod tests {
         );
         assert_eq!(fake.mute_sends.get(), 0, "nothing is muted");
         assert!(fake.has("TV"));
-        let mut driver = FakeDriver::new(vec![("TV", "TV Audio"), ("BD", "OPPO")]);
+        let mut driver = FakeDriver::new(vec![("TV", "TV Audio"), ("BD", "DISC")]);
         let send = async |_: &mut FakeDriver, label: Option<&str>| {
-            assert_eq!(label, Some("OPPO"), "the guard gives the name");
+            assert_eq!(label, Some("DISC"), "the guard gives the name");
             fake.source.replace(Some(src("BD")));
             Ok(Sent::Sent(()))
         };
@@ -1462,7 +1462,7 @@ mod tests {
         )
         .await;
         assert!(matches!(done, Ok(Switched::Done(_))), "{}", show(&done));
-        assert_eq!(driver.waited, ["OPPO"]);
+        assert_eq!(driver.waited, ["DISC"]);
 
         // Levels fail: the select back waits for the name of the previous source too.
         let mut fake = Fake::new(false);
@@ -1483,7 +1483,7 @@ mod tests {
         )
         .await;
         assert!(matches!(back, Ok(Switched::Back(_))), "{}", show(&back));
-        assert_eq!(driver.waited, ["OPPO", "TV Audio"]);
+        assert_eq!(driver.waited, ["DISC", "TV Audio"]);
         assert!(fake.has("TV"));
 
         // A refusal on the first try that the caller takes as done: no wait, no level read.

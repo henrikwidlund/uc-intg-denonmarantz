@@ -657,25 +657,25 @@ mod tests {
 
     #[test]
     fn tuner_source_follows_the_source_rule() {
-        let opt = options(&["oppo"]);
+        let opt = options(&["disc"]);
         let sources = [
             source("MPLAY", "Apple TV"),
             source("TUNER", "Tuner"),
-            source("BD", "OPPO"),
+            source("BD", "DISC"),
         ];
         let rule = SourceRule {
             opt: &opt,
             sources: &sources,
             tuner: true,
         };
-        let names = list(&["Apple TV", "Tuner", "OPPO"]);
+        let names = list(&["Apple TV", "Tuner", "DISC"]);
         assert_eq!(
             tuner_source(&rule, "Apple TV", &names),
             Ok("Tuner".to_owned())
         );
         assert_eq!(tuner_source(&rule, "Tuner", &names), Ok("Tuner".to_owned()));
         assert!(
-            tuner_source(&rule, "OPPO", &names).is_err(),
+            tuner_source(&rule, "DISC", &names).is_err(),
             "start source avoided"
         );
         assert!(tuner_source(&rule, "", &names).is_err(), "no start source");
@@ -689,7 +689,7 @@ mod tests {
             tuner_source(&no_tuner, "Apple TV", &names),
             Err("the TUNER source may not be selected: it is in --avoid-sources, no --avoid-sources is given, it is not in use or has no name, or the driver shows no tuner".to_owned())
         );
-        let avoided = options(&["oppo", "tuner"]);
+        let avoided = options(&["disc", "tuner"]);
         let avoid_rule = SourceRule {
             opt: &avoided,
             sources: &sources,
@@ -710,7 +710,7 @@ mod tests {
 
     #[test]
     fn tuner_source_is_only_the_tuner_and_needs_a_listed_name() {
-        let opt = options(&["oppo"]);
+        let opt = options(&["disc"]);
         let sources = [
             source("MPLAY", "Apple TV"),
             source("HDRADIO", "HD Radio"),
