@@ -201,9 +201,10 @@ impl Oracle {
         self.avr.snapshot()
     }
 
-    /// Read the state now with `read`, without a copy of the state.
+    /// Read the state now with `read`, without a copy of the state. The state is locked while
+    /// `read` runs: keep it short and call no method of the receiver in it.
     pub fn with_state<T>(&self, read: impl FnOnce(&State) -> T) -> T {
-        read(&self.avr.state().borrow())
+        self.avr.with_state(read)
     }
 
     pub async fn close(&self) {
@@ -222,7 +223,8 @@ pub async fn fresh_volume(avr: &Avr) -> Result<f64, Fail> {
 
 /// Ask the queries `asks`, wait at most `limit`, and read the answers from the state with `read`,
 /// without a copy of the state. Error if a query was not answered: a value from before the
-/// question is not used.
+/// question is not used. The state is locked while `read` runs: keep it short and call no method
+/// of the receiver in it.
 pub async fn ask_fresh<T>(
     avr: &Avr,
     asks: &[Ask<'_>],
@@ -236,7 +238,7 @@ pub async fn ask_fresh<T>(
             asked.unanswered.join(", ")
         )));
     }
-    Ok(read(&avr.state().borrow()))
+    Ok(avr.with_state(read))
 }
 
 /// Read the default and automatic names of the sources and the input levels of the current

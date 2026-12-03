@@ -658,7 +658,7 @@ pub async fn write(avr: &Avr, saved: &Saved<'_>, source: SourceSend) -> Result<M
                     return Ok(Missed::NotSent(lines.to_vec(), SOURCE_NOT_ALLOWED));
                 };
                 // A source command can switch the zone on, at a volume that nothing lowers here.
-                if avr.state().borrow().zone(Zone::Main).power != Some(Power::On) {
+                if avr.with_state(|state| state.zone(Zone::Main).power) != Some(Power::On) {
                     return Ok(Missed::NotSent(lines.to_vec(), ZONE_NOT_ON));
                 }
                 let target = line

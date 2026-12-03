@@ -76,6 +76,8 @@ so add the section before you push the tag.
 - The receiver is searched again after three failed reads in a row of one connection. Failed reads
   of an earlier connection do not count.
 - Text for the receiver with the DEL character is refused.
+- HEOS items with text fields without a value are shown.
+- A blank sound mode from the receiver keeps the sound mode that was shown.
 
 ### Development
 

@@ -177,7 +177,8 @@ fn db_text(db: Option<i8>) -> String {
 /// Read the source names and the input levels from the web interface with
 /// [`oracle::read_source_names`]. A failed read is done once more after [`SOURCE_PAGES_RETRY`].
 /// Returns what `read` reads from the state after the read that worked, without a copy of the
-/// state.
+/// state. The state is locked while `read` runs: keep it short and call no method of the
+/// receiver in it.
 pub async fn read_pages<T>(avr: &Avr, read: impl FnOnce(&State) -> T) -> Result<T, String> {
     if oracle::read_source_names(avr).await.is_err() {
         sleep(SOURCE_PAGES_RETRY).await;
@@ -185,7 +186,7 @@ pub async fn read_pages<T>(avr: &Avr, read: impl FnOnce(&State) -> T) -> Result<
             .await
             .map_err(|e| format!("{}, also in a second read", e.msg))?;
     }
-    Ok(read(&avr.state().borrow()))
+    Ok(avr.with_state(read))
 }
 
 /// The receiver as the guard uses it. Each value comes from a question that the receiver answered

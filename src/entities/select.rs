@@ -15,8 +15,8 @@ use denon_marantz::proto::{
     TunerBand,
 };
 use denon_marantz::{
-    Avr, Command, MAX_QUICK_SELECT, MAX_TUNER_PRESET, Query, SoundModeEntry, Source, SpecFeature,
-    State, Zone,
+    Avr, Command, DEFAULT_QUICK_SELECTS, MAX_QUICK_SELECT, MAX_TUNER_PRESET, Query, SoundModeEntry,
+    Source, SpecFeature, State, Zone,
 };
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -131,8 +131,6 @@ const MULTI_EQ_MODES: &[MultiEq] = &[
     MultiEq::Reference,
 ];
 const TUNER_BANDS: &[TunerBand] = &[TunerBand::Am, TunerBand::Fm];
-/// Quick selects of a receiver: the first five exist on all models.
-const QUICK_SELECTS: usize = 5;
 
 /// The query of the value. `None` for the selects that depend on the setup or the generation.
 pub(super) const fn query(kind: SelectKind) -> Option<Query> {
@@ -428,7 +426,7 @@ fn quick_select_labels(v: &View<'_>) -> Vec<String> {
     let max = usize::from(MAX_QUICK_SELECT);
     let listed = v.cfg.info().and_then(|info| info.quick_select_count);
     let count = listed.map_or_else(
-        || names.len().clamp(QUICK_SELECTS, max),
+        || names.len().clamp(usize::from(DEFAULT_QUICK_SELECTS), max),
         |n| usize::from(n).min(max),
     );
     slot_labels(names, count, kind)

@@ -87,7 +87,7 @@ fn target(cmd_id: &str, current: Option<bool>) -> Result<bool, ServiceError> {
 
 /// Run a switch command: `on`, `off` or `toggle`.
 pub async fn command(avr: &Avr, kind: SwitchKind, cmd_id: &str) -> Result<(), ServiceError> {
-    let current = value(&avr.state().borrow(), kind);
+    let current = avr.with_state(|state| value(state, kind));
     let on = target(cmd_id, current)?;
     match kind {
         SwitchKind::ToneControl => avr.tone().set_enabled(on).await?,

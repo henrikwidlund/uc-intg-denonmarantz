@@ -498,15 +498,17 @@ impl DenonActor {
     fn emit_kinds(&mut self, keep: impl Fn(EntityKind) -> bool, labels: bool) {
         if let Some(avr) = &self.avr {
             self.last_artwork = avr.artwork_url();
-            match select::active_sound_mode(&avr.state().borrow(), self.sound_groups) {
-                select::ActiveSoundMode::Option(mode)
-                    if self.sound_mode.as_deref() != Some(mode) =>
-                {
-                    self.sound_mode = Some(mode.to_owned());
-                }
-                select::ActiveSoundMode::NoOption => self.sound_mode = None,
-                select::ActiveSoundMode::Option(_) | select::ActiveSoundMode::Unknown => {}
-            }
+            avr.with_state(
+                |state| match select::active_sound_mode(state, self.sound_groups) {
+                    select::ActiveSoundMode::Option(mode)
+                        if self.sound_mode.as_deref() != Some(mode) =>
+                    {
+                        self.sound_mode = Some(mode.to_owned());
+                    }
+                    select::ActiveSoundMode::NoOption => self.sound_mode = None,
+                    select::ActiveSoundMode::Option(_) | select::ActiveSoundMode::Unknown => {}
+                },
+            );
         }
         let player = |kind| kind == EntityKind::MediaPlayer;
         let mut changes = self.build(None, |kind| !player(kind) && keep(kind), labels);
@@ -537,20 +539,20 @@ impl DenonActor {
         let sound_mode = self.sound_mode.as_deref();
         if let Some(avr) = &self.avr {
             // A borrow of the state: no copy. It is not held longer than this call.
-            let state = avr.state();
-            let state = state.borrow();
-            let view = View {
-                state: &state,
-                cfg: &self.cfg,
-                connected,
-                artwork_url: artwork,
-                paused: self.paused,
-                sound_mode,
-                sound_groups: self.sound_groups,
-                heos,
-                position: self.heos_position.map(|p| p.shown),
-            };
-            build_changes(&view, keep, labels)
+            avr.with_state(|state| {
+                let view = View {
+                    state,
+                    cfg: &self.cfg,
+                    connected,
+                    artwork_url: artwork,
+                    paused: self.paused,
+                    sound_mode,
+                    sound_groups: self.sound_groups,
+                    heos,
+                    position: self.heos_position.map(|p| p.shown),
+                };
+                build_changes(&view, keep, labels)
+            })
         } else {
             let view = View {
                 state: &self.last,
@@ -797,8 +799,7 @@ impl DenonActor {
         self.keep_state = false;
         self.http_ok = true;
         self.http_checked = true;
-        self.telnet_up =
-            self.cfg.use_telnet && *avr.telnet_status().borrow() == TelnetStatus::Connected;
+        self.telnet_up = self.cfg.use_telnet && avr.is_telnet_connected();
         self.names_asked = 0;
         // The live receiver goes to `self.avr`. An early receiver of a start that failed closes
         // when it is dropped.
@@ -1056,7 +1057,7 @@ impl DenonActor {
         }
         let Some(avr) = &self.avr else { return };
         let main = denon_marantz::Zone::Main;
-        if avr.state().borrow().zone(main).power != Some(denon_marantz::proto::Power::On) {
+        if avr.with_state(|state| state.zone(main).power) != Some(denon_marantz::proto::Power::On) {
             debug!("[{}] probe waits for the main zone", self.cfg.name);
             return;
         }
@@ -1274,7 +1275,7 @@ impl DenonActor {
     /// it. A new connection does not know the form until the receiver reports a preset.
     fn save_preset_form(&mut self) {
         let Some(avr) = &self.avr else { return };
-        let form = avr.state().borrow().device().tuner.preset_form();
+        let form = avr.with_state(|state| state.device().tuner.preset_form());
         if form.is_none() || form == self.cfg.tuner_preset_form() {
             return;
         }
@@ -1290,7 +1291,10 @@ impl DenonActor {
             return;
         };
         let reads = discovery::ExtraReads::new(&self.cfg);
-        let Some(names) = discovery::Names::in_use(reads, &avr.avr().state().borrow()) else {
+        let Some(names) = avr
+            .avr()
+            .with_state(|state| discovery::Names::in_use(reads, state))
+        else {
             return;
         };
         if self.names_asked & names.bit() != 0 {
@@ -1326,7 +1330,7 @@ impl DenonActor {
             if pending & names.bit() == 0 {
                 continue;
             }
-            let Some(merged) = names.merged(&self.cfg, &avr.state().borrow()) else {
+            let Some(merged) = avr.with_state(|state| names.merged(&self.cfg, state)) else {
                 continue;
             };
             let cfg = Arc::make_mut(&mut self.cfg);
@@ -1726,9 +1730,9 @@ impl DenonActor {
 
     /// Whether network audio plays now.
     fn net_audio_playing(&self) -> bool {
-        self.avr
-            .as_ref()
-            .is_some_and(|avr| avr.state().borrow().device().now_playing.is_playing() == Some(true))
+        self.avr.as_ref().is_some_and(|avr| {
+            avr.with_state(|state| state.device().now_playing.is_playing()) == Some(true)
+        })
     }
 
     /// Run the steps of a remote command in the background. It first waits for a running connect,
@@ -1877,7 +1881,7 @@ impl DenonActor {
     fn telnet_connected_now(&self) -> bool {
         self.avr
             .as_ref()
-            .is_some_and(|avr| *avr.telnet_status().borrow() == TelnetStatus::Connected)
+            .is_some_and(|avr| avr.is_telnet_connected())
     }
 
     /// Read what only HTTP gives and the extra values after a telnet reconnect, if no such read
@@ -2335,13 +2339,13 @@ impl Handler<Changed> for DenonActor {
                             debug!(
                                 "[{}] power: {:?}",
                                 self.cfg.name,
-                                avr.state().borrow().zone(main).power
+                                avr.with_state(|state| state.zone(main).power)
                             );
                         } else {
                             debug!(
-                                "[{}] source: {:?}",
+                                "[{}] source: {}",
                                 self.cfg.name,
-                                avr.state().borrow().zone(main).source
+                                avr.with_state(|state| format!("{:?}", state.zone(main).source))
                             );
                         }
                     }

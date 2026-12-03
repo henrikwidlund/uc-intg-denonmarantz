@@ -57,7 +57,7 @@ impl Link {
     /// HEOS plays in the main zone on this player ([`denon_marantz::heos_in_use`]). False while the
     /// connection is closed. The player is locked before the state, as in the library.
     pub fn in_use(&self, avr: &Avr) -> bool {
-        self.with_player(|player| denon_marantz::heos_in_use(&avr.state().borrow(), player))
+        self.with_player(|player| avr.with_state(|state| denon_marantz::heos_in_use(state, player)))
             .unwrap_or(false)
     }
 

@@ -336,7 +336,7 @@ pub async fn run(
 /// The main zone is in standby.
 fn receiver_off(avr: &Avr) -> bool {
     matches!(
-        avr.state().borrow().zone(Zone::Main).power,
+        avr.with_state(|state| state.zone(Zone::Main).power),
         Some(Power::Standby | Power::Off)
     )
 }
@@ -482,9 +482,10 @@ async fn heos_transport(
     Some(heos_run(heos, action, deadline).await)
 }
 
-/// Read a value of the state. The state is not copied, and the borrow ends before any wait.
+/// Read a value of the state. The state is not copied, and the borrow ends before any wait. The
+/// state is locked while `f` runs: keep it short and call no method of the receiver in it.
 fn read<T>(avr: &Avr, f: impl FnOnce(&State) -> T) -> T {
-    f(&avr.state().borrow())
+    avr.with_state(f)
 }
 
 /// The main zone plays the HD Radio tuner.

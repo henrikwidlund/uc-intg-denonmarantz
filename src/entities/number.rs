@@ -99,7 +99,7 @@ pub async fn command(
     cmd_id: &str,
     params: Option<&Map<String, Value>>,
 ) -> Result<(), ServiceError> {
-    let current = value(&avr.state().borrow(), kind);
+    let current = avr.with_state(|state| value(state, kind));
     let db = target(cmd_id, params, current)?;
     match kind {
         NumberKind::Bass => avr.tone().set_bass_db(db).await?,
