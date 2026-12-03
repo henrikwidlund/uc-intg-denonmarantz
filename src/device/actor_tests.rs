@@ -2382,7 +2382,7 @@ async fn a_disconnect_closes_heos_gracefully() {
     .await;
     let open = heos.connections();
     rig.actor.send(Disconnect).await.expect("disconnect");
-    // Dropping the `Avr` would end the connections without a graceful close.
+    // The actor drops the `Avr`, and the library closes HEOS gracefully in the background.
     until_with(
         "HEOS closed",
         || heos.graceful_closes() + heos.other_closes() >= open,

@@ -437,8 +437,9 @@ pub async fn probe(
 
 /// [`probe`] with the time limit `limit` for all tries. On a receiver with HEOS, it also opens
 /// HEOS and waits up to [`HEOS_PROBE_WAIT`] after the probe, so that the result has the HEOS
-/// version. When it runs to the end, it closes its connections, see [`disconnect`]. A cancelled
-/// probe, for example after a setup abort, drops them without a graceful close.
+/// version. At the end, and also when the probe is cancelled, for example after a setup abort,
+/// dropping the `Avr` closes its connections gracefully in the background while the runtime runs.
+/// The result can come before the close ends.
 pub(crate) async fn probe_within(
     host: &str,
     info: Info,
@@ -447,26 +448,14 @@ pub(crate) async fn probe_within(
     limit: Duration,
 ) -> Result<ProbeResult, Error> {
     let avr = builder(host, None, 0, stored).known(info).connect().await?;
-    let result = probe_own(&avr, stored, name, limit).await;
-    disconnect(&avr).await;
-    result
-}
-
-/// The steps of [`probe_within`] on its own connection `avr`.
-async fn probe_own(
-    avr: &Avr,
-    stored: QuerySet,
-    name: &str,
-    limit: Duration,
-) -> Result<ProbeResult, Error> {
     avr.telnet_connect().await?;
     // HEOS opens while the probe runs: the result gets the HEOS version. Without it, the device
     // actor adds the version later, see `DeviceConfig::add_heos_version`.
-    let heos = heos_ready(avr);
+    let heos = heos_ready(&avr);
     tokio::pin!(heos);
     let mut ready = None;
     // The own connection has no other reads: no gate.
-    let probe = probe_on(avr, stored, name, tokio::time::Instant::now() + limit);
+    let probe = probe_on(&avr, stored, name, tokio::time::Instant::now() + limit);
     tokio::pin!(probe);
     let result = loop {
         tokio::select! {
@@ -489,13 +478,6 @@ async fn probe_own(
 
 /// Longest wait for HEOS after the probe on the own connection, see [`probe_within`].
 const HEOS_PROBE_WAIT: Duration = Duration::from_secs(5);
-
-/// Close the telnet and HEOS connections of `avr`. Each waits up to one second for the receiver
-/// to close its side, so that it does not lose the last command. Dropping the `Avr` ends them
-/// without this wait.
-pub async fn disconnect(avr: &Avr) {
-    tokio::join!(avr.telnet_disconnect(), avr.heos_disconnect());
-}
 
 /// Open HEOS on `avr` and wait until it finds the player of the receiver. Returns false at
 /// once for a receiver without HEOS, and if HEOS does not open.

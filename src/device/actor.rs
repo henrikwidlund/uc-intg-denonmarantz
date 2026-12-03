@@ -267,20 +267,6 @@ struct Connected {
     took: Duration,
 }
 
-impl Connected {
-    /// Drop a result that is not used: stop the start and close the connections.
-    fn close(self) {
-        self.started.stop();
-        close_in_background(self.avr);
-    }
-}
-
-/// Close the telnet and HEOS connections of `avr` in the background, see
-/// `discovery::disconnect`. Dropping the last `Arc<Avr>` would end them without a graceful close.
-fn close_in_background(avr: Arc<Avr>) {
-    actix::spawn(async move { discovery::disconnect(&avr).await });
-}
-
 #[derive(Default)]
 struct Timers {
     /// The running connect attempt.
@@ -751,7 +737,7 @@ impl DenonActor {
                     act.cfg.name
                 );
                 if let Ok(connected) = result {
-                    connected.close();
+                    connected.started.stop();
                 }
                 return;
             }
@@ -759,7 +745,7 @@ impl DenonActor {
                 Ok(connected) if act.want && act.status == DeviceStatus::Connecting => {
                     act.on_connected(connected, version, start, ctx);
                 }
-                Ok(connected) => connected.close(),
+                Ok(connected) => connected.started.stop(),
                 Err(e) => {
                     match e {
                         Some(e) => warn!("[{}] connect failed: {e}", act.cfg.name),
@@ -810,11 +796,9 @@ impl DenonActor {
         self.telnet_up =
             self.cfg.use_telnet && *avr.telnet_status().borrow() == TelnetStatus::Connected;
         self.names_asked = 0;
-        if let Some(early) = self.early_tx.send_replace(None)
-            && !Arc::ptr_eq(&early, &avr)
-        {
-            close_in_background(early);
-        }
+        // The live receiver goes to `self.avr`. An early receiver of a start that failed closes
+        // when it is dropped.
+        self.early_tx.send_replace(None);
         self.paused = false;
         // The list of the receiver can be another one now. With telnet, the list can still come.
         self.sound_mode = None;
@@ -1178,8 +1162,8 @@ impl DenonActor {
         self.timers.heos = Some(ctx.spawn(keep.into_actor(self)));
     }
 
-    /// Stop following HEOS. `close` closes the connection, see `close_in_background`. A command
-    /// that runs keeps its copy of the player, but its connection closes.
+    /// Stop following HEOS. Dropping the `Avr` in `close` closes the connection. A command that
+    /// runs keeps its copy of the player until it ends.
     fn drop_heos(&mut self, ctx: &mut Context<Self>) {
         if let Some(handle) = self.timers.heos.take() {
             ctx.cancel_future(handle);
@@ -1614,9 +1598,9 @@ impl DenonActor {
     }
 
     /// Close the connection, cancel the timers and reads of it and stop the start task of the
-    /// library. The telnet and HEOS connections close in the background, see
-    /// `close_in_background`. Commands, telnet asks and the other tasks of the library end on
-    /// their own.
+    /// library. Dropping the `Avr` closes telnet and HEOS gracefully in the background, when the
+    /// last task that holds it ends. Commands, telnet asks and the other tasks of the library end
+    /// on their own.
     fn close(&mut self, ctx: &mut Context<Self>) {
         // Names that came before the close are saved now: the next connection may not ask again.
         if let Some(handle) = self.timers.names.take() {
@@ -1662,13 +1646,10 @@ impl DenonActor {
         {
             ctx.cancel_future(handle);
         }
-        if let Some(early) = self.early_tx.send_replace(None) {
-            close_in_background(early);
-        }
+        self.early_tx.send_replace(None);
         if let Some(avr) = self.avr.take() {
             // Keep the last state for the entities.
             self.last = avr.snapshot();
-            close_in_background(avr);
         }
         // After the connection is gone: a waiting setup ask sees the actor without it.
         self.on_probe(ProbeEvent::Closed, ctx);
@@ -2414,18 +2395,12 @@ impl Handler<Early> for DenonActor {
     type Result = ();
 
     fn handle(&mut self, msg: Early, _: &mut Self::Context) {
-        if msg.0 != *self.attempt.borrow() {
-            // An attempt that `close` has ended: its receiver is not the live one.
-            close_in_background(msg.1);
-        } else if self.want
-            && self.status == DeviceStatus::Connecting
-            && let Some(old) = self.early_tx.send_replace(Some(msg.1))
-        {
-            // The receiver of a start that failed.
-            close_in_background(old);
+        // A receiver of an attempt that `close` has ended, or one that comes after the connect
+        // result, is dropped. It closes unless it is the live receiver in `self.avr`. A newer
+        // receiver of the same attempt replaces the one of a start that failed.
+        if msg.0 == *self.attempt.borrow() && self.want && self.status == DeviceStatus::Connecting {
+            self.early_tx.send_replace(Some(msg.1));
         }
-        // A first early receiver stays in `early_tx`. With the same attempt and no connect that
-        // runs, the connect result came first: this is the live receiver.
     }
 }
 
