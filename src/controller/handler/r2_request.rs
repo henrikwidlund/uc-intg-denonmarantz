@@ -69,7 +69,9 @@ impl Handler<R2RequestMsg> for Controller {
         debug!("R2RequestMsg: {:?}", msg.request);
         // A Remote that sends a request is awake: not in standby and not after `disconnect`. The
         // core can send a command before `exit_standby`: the receivers it uses connect now, and
-        // the Remote gets the states that changed during standby.
+        // the Remote gets the states that changed during standby. `get_device_state` sends them
+        // after its answer, `get_entity_states` has them in its answer, each other request sends
+        // them before its answer.
         let Some(woke) = self.wake(&msg.ws_id) else {
             // The connection adds its session before it reads, so this is a driver fault, or a
             // request that waited for a full controller mailbox while the connection closed.
@@ -78,15 +80,22 @@ impl Handler<R2RequestMsg> for Controller {
         };
         if woke {
             self.update_connections(ConnectTrigger::Wake);
-            self.send_missed_states(&msg.ws_id);
         }
 
         let req_id = msg.req_id;
-        // Answered with an event, so it has no response message.
+        // Answered with an event, so it has no response message. The missed states come after it,
+        // as at `exit_standby`.
         if msg.request == R2Request::GetDeviceState {
             let event = super::super::device_state_event();
             self.send_r2_response(event, &msg.ws_id);
+            if woke {
+                self.send_missed_states(&msg.ws_id);
+            }
             return_fut_ok!(None);
+        }
+        // The answer of `get_entity_states` holds the missed states.
+        if woke && msg.request != R2Request::GetEntityStates {
+            self.send_missed_states(&msg.ws_id);
         }
         let Some(resp_msg) = msg.request.get_message() else {
             return_fut_err!(ServiceError::InternalServerError(format!(
@@ -195,7 +204,7 @@ impl Handler<R2RequestMsg> for Controller {
                 self.unsubscribe(&ws_id, unsubscribe.entity_ids.as_deref());
                 return_fut_ok!(None);
             }
-            R2Request::EntityCommand => self.entity_command(msg, resp_msg),
+            R2Request::EntityCommand => self.entity_command(msg),
             R2Request::BrowseMedia | R2Request::SearchMedia => {
                 return_fut_err!(ServiceError::NotSupported(msg.request.to_string()))
             }

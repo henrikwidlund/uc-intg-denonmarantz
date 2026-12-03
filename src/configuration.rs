@@ -27,7 +27,8 @@ const ENV_HTTP_PORT: &str = "UC_INTEGRATION_HTTP_PORT";
 pub const ENV_DISABLE_MDNS_PUBLISH: &str = "UC_DISABLE_MDNS_PUBLISH";
 /// Environment variable for Integration-API message tracing: `all`, `in` or `out`.
 ///
-/// **Attention:** only for debugging. Messages can contain PINs and personal data.
+/// **Attention:** only for debugging. Messages can contain personal data. Backup data is not
+/// logged.
 pub const ENV_API_MSG_TRACING: &str = "UC_API_MSG_TRACING";
 
 const DEF_INTERFACE: &str = "0.0.0.0";

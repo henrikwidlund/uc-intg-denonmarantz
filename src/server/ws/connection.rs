@@ -162,7 +162,8 @@ impl WsConn {
     ) {
         use actix_web::rt::time;
 
-        // Only header-based authentication is used, so the authentication message is sent right away.
+        // The driver does not check an auth token, so the authentication message is sent right
+        // away.
         // It has the driver version, so the Remote does not need to ask for it.
         let _ = session.text(self.authentication.clone()).await;
 
@@ -294,7 +295,11 @@ impl WsConn {
                 Ok(())
             }
             AggregatedMessage::Ping(bytes) => {
-                if timeout(SEND_TIMEOUT, session.pong(&bytes)).await.is_err() {
+                // Also ends the loop if the session was closed.
+                if !matches!(
+                    timeout(SEND_TIMEOUT, session.pong(&bytes)).await,
+                    Ok(Ok(()))
+                ) {
                     info!("[{}] Closing connection: Remote does not read", self.id);
                     return Err(None);
                 }
@@ -762,14 +767,22 @@ mod tests {
         }
     }
 
-    /// Start a WebSocket server on a free local port, with a test controller.
-    fn server(name: &str) -> (std::net::SocketAddr, actix_web::dev::ServerHandle) {
+    /// Start a WebSocket server on a free local port, with a test controller. The controller
+    /// removes its configuration folder when it is dropped.
+    fn server(
+        name: &str,
+    ) -> (
+        std::net::SocketAddr,
+        actix_web::dev::ServerHandle,
+        crate::controller::test_util::TestController,
+    ) {
         use crate::configuration::HeartbeatSettings;
         use crate::controller::test_util::controller;
         use crate::server::{Authentication, ws_index};
         use actix_web::{App, HttpServer, web};
 
-        let controller = web::Data::new(controller(name, None));
+        let made = controller(name, None);
+        let controller = web::Data::new(actix::Addr::clone(&made));
         let heartbeat = web::Data::new(HeartbeatSettings::default());
         let metadata = serde_json::from_value(serde_json::json!({})).expect("metadata");
         let auth = web::Data::new(Authentication::new(&metadata));
@@ -788,7 +801,7 @@ mod tests {
         let server = server.run();
         let handle = server.handle();
         actix_web::rt::spawn(server);
-        (addr, handle)
+        (addr, handle, made)
     }
 
     /// Responses that the server sends until it closes, and the close code.
@@ -796,7 +809,7 @@ mod tests {
 
     #[actix::test]
     async fn errors_go_only_to_requests_with_an_id_and_non_objects_close() {
-        let (addr, handle) = server("ws-invalid");
+        let (addr, handle, _controller) = server("ws-invalid");
 
         let (answers, close): Answers = tokio::task::spawn_blocking(move || {
             let mut s = raw::connect(addr);
@@ -900,7 +913,7 @@ mod tests {
 
     #[actix::test]
     async fn close_is_answered_with_the_same_code_and_reason() {
-        let (addr, handle) = server("ws-close");
+        let (addr, handle, _controller) = server("ws-close");
 
         let answer = tokio::task::spawn_blocking(move || {
             let mut s = raw::connect(addr);
@@ -921,7 +934,7 @@ mod tests {
     /// normal close path gives the same answer.
     #[actix::test]
     async fn close_frame_before_end_of_connection_is_read() {
-        let (addr, handle) = server("ws-close-end");
+        let (addr, handle, _controller) = server("ws-close-end");
 
         let answer = tokio::task::spawn_blocking(move || {
             let close = raw::frame(0x8, &raw::close_payload(4001, b"bye"));

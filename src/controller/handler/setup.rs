@@ -129,7 +129,10 @@ impl Found {
 
 /// Options of a receiver in the setup pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is one option of the setup page"
+)]
 pub struct Options {
     show_all_inputs: bool,
     is_denon: bool,
@@ -304,8 +307,12 @@ pub enum SetupState {
     ChooseDevice { found: Vec<Found> },
     /// Options for the chosen new device, after a choice from more than one device.
     DeviceOptions { found: Found },
-    /// Options of a configured device.
-    Configure { key: String },
+    /// Options of a configured device. `shown` is the configuration that the page shows: the
+    /// stored one with the values that the receiver gave.
+    Configure {
+        key: String,
+        shown: Box<DeviceConfig>,
+    },
     /// The main zone was off at the probe of the receiver: turn it on, or skip the probe.
     TurnOn { probed: Probed },
 }
@@ -562,9 +569,6 @@ impl Handler<SetupDriverMsg> for Controller {
         }
         self.send_ack(&msg.ws_id, msg.ack);
         let reconfigure = msg.data.reconfigure == Some(true);
-        if let Some(session) = self.sessions.get_mut(msg.ws_id.as_str()) {
-            session.reconfiguring = msg.data.reconfigure;
-        }
         self.end_setup_flow(ctx);
         self.setup_owner = Some(msg.ws_id.as_str().into());
         let flow = self.setup_flow;
@@ -687,9 +691,6 @@ impl Controller {
             return;
         }
         // An aborted setup keeps the configured devices.
-        if let Some(session) = self.sessions.get_mut(ws_id) {
-            session.reconfiguring = None;
-        }
         if !self.devices.is_empty() {
             let _ = self.sm_consume(ws_id, &operation_mode::Input::ConfigurationAvailable, ctx);
             self.update_connections(ConnectTrigger::Wake);
@@ -775,7 +776,9 @@ impl Controller {
                 let skip = parse_bool(values, "skip", false);
                 self.turn_on_input(ws_id, probed, skip, ctx);
             }
-            SetupState::Configure { key } => self.configure_input(ws_id, key, values, ctx)?,
+            SetupState::Configure { key, shown } => {
+                self.configure_input(ws_id, key, shown, values, ctx)?;
+            }
         }
         Ok(())
     }
@@ -786,6 +789,7 @@ impl Controller {
         &mut self,
         ws_id: String,
         key: String,
+        shown: Box<DeviceConfig>,
         values: &HashMap<String, String>,
         ctx: &mut Context<Self>,
     ) -> Result<(), InputError> {
@@ -794,7 +798,7 @@ impl Controller {
             Ok(a) => a,
             Err(e) => {
                 return Err(InputError::Invalid(
-                    Box::new(SetupState::Configure { key }),
+                    Box::new(SetupState::Configure { key, shown }),
                     e,
                 ));
             }
@@ -802,18 +806,19 @@ impl Controller {
         let Some(device) = self.devices.get(key.as_str()) else {
             return Err(InputError::Failed(IntegrationSetupError::NotFound));
         };
-        let options = match Options::of(&device.cfg).read(values) {
+        // A field that the input does not have keeps the value that the page showed.
+        let options = match Options::of(&shown).read(values) {
             Ok(o) => o,
             Err(e) => {
                 return Err(InputError::Invalid(
-                    Box::new(SetupState::Configure { key }),
+                    Box::new(SetupState::Configure { key, shown }),
                     e,
                 ));
             }
         };
         let probe = options.use_telnet && parse_bool(values, "probe_again", false);
         // The address that the page showed keeps the address and the host name.
-        let address = address.filter(|a| a != device.cfg.shown_address());
+        let address = address.filter(|a| a != shown.shown_address());
         match address {
             Some(host) if !is_ip(&host) => {
                 let ids = StoredIds::of(&device.cfg);
@@ -1288,10 +1293,11 @@ impl Controller {
                             cfg.tuner = detected.tuner;
                         }
                     }
+                    let page = configure_page(&cfg);
                     act.setup = Some(SetupState::Configure {
                         key: cfg.id.clone(),
+                        shown: Box::new(cfg),
                     });
-                    let page = configure_page(&cfg);
                     act.request_input(&ws_id, page, ctx);
                 }),
         );
@@ -1582,10 +1588,10 @@ impl Controller {
             Some(SetupState::ConfigMode) => Some(self.config_mode_page()),
             Some(SetupState::ChooseDevice { found }) => Some(choose_device_page(found)),
             Some(SetupState::DeviceOptions { found }) => Some(device_options_page(found)),
-            Some(SetupState::Configure { key }) => self
+            Some(SetupState::Configure { key, shown }) => self
                 .devices
-                .get(key.as_str())
-                .map(|d| configure_page(&d.cfg)),
+                .contains_key(key.as_str())
+                .then(|| configure_page(shown)),
             Some(SetupState::TurnOn { probed }) => Some(self.turn_on_page(probed)),
             None => None,
         };
@@ -1639,9 +1645,6 @@ impl Controller {
         };
         if self.sm_consume(ws_id, &input, ctx).is_err() {
             return;
-        }
-        if let Some(session) = self.sessions.get_mut(ws_id) {
-            session.reconfiguring = None;
         }
         // Configured devices keep working after a failed setup.
         if error.is_some() && !self.devices.is_empty() {
@@ -3910,6 +3913,129 @@ mod tests {
             wait_state(&events, "OK").await;
             until_saved_probe(&controller, name, 1).await;
             assert_eq!(Some(true), saved_absent(name));
+        }
+
+        /// Sets the address of a device in memory, like an address that changes while a setup
+        /// page is open.
+        #[derive(actix::Message)]
+        #[rtype(result = "()")]
+        struct SetAddress(&'static str, &'static str);
+
+        impl actix::Handler<SetAddress> for Controller {
+            type Result = ();
+            fn handle(&mut self, msg: SetAddress, _: &mut actix::Context<Self>) {
+                let device = self.devices.get_mut(msg.0).expect("device");
+                device.cfg.address = msg.1.into();
+            }
+        }
+
+        /// The address of the options page is compared with the address that the page showed,
+        /// not with the stored one: sent back unchanged, it keeps the stored address.
+        #[actix::test]
+        async fn the_address_that_the_options_page_showed_keeps_the_stored_address() {
+            use_closed_port();
+            let name = "configure-shown-address";
+            let controller = controller(name, Some(PYTHON_CONFIG));
+            let events = connect(&controller, "a").await;
+            controller
+                .send(start_setup("a", true))
+                .await
+                .expect("send")
+                .expect("setup started");
+            wait_page(&events, "action").await;
+            controller
+                .send(values(
+                    "a",
+                    &[("choice", "SERIAL0000001"), ("action", "configure")],
+                ))
+                .await
+                .expect("send")
+                .expect("ok");
+            wait_page(&events, "connection_mode").await;
+            // The stored address changes while the page is open.
+            controller
+                .send(SetAddress("SERIAL0000001", "192.0.2.7"))
+                .await
+                .expect("send");
+            controller
+                .send(values("a", &[("address", "192.0.2.6")]))
+                .await
+                .expect("send")
+                .expect("ok");
+            wait_state(&events, "OK").await;
+            let cfg = controller
+                .send(DeviceCfg("SERIAL0000001"))
+                .await
+                .expect("send")
+                .expect("device");
+            assert_eq!("192.0.2.7", cfg.address);
+        }
+
+        /// The options page shows what the receiver gave. The page that is shown again after
+        /// invalid input, and the saved options, keep these values.
+        #[actix::test]
+        async fn the_options_keep_the_values_of_the_receiver_after_invalid_input() {
+            // A receiver with Dirac Live and without a tuner.
+            const INFO: &[u8] =
+                b"<Device_Info><CommApiVers>0301</CommApiVers><ModelName>AVC-X3700H</ModelName>\
+                <DeviceZones>2</DeviceZones><MacAddress>0123456789AB</MacAddress><DiracLive/>\
+                <TunerOperation><Control>0</Control></TunerOperation></Device_Info>";
+            let _fake = fake_receiver_from(crate::test_support::Fake::start_with_info(INFO).await);
+            let name = "configure-detected";
+            // Stored: no Dirac, and the tuner is not known.
+            let config = PYTHON_CONFIG.replace(
+                r#""is_dirac_supported": true"#,
+                r#""is_dirac_supported": false"#,
+            );
+            let controller = controller(name, Some(&config));
+            let events = connect(&controller, "a").await;
+            controller
+                .send(start_setup("a", true))
+                .await
+                .expect("send")
+                .expect("setup started");
+            wait_page(&events, "action").await;
+            controller
+                .send(values(
+                    "a",
+                    &[("choice", "SERIAL0000001"), ("action", "configure")],
+                ))
+                .await
+                .expect("send")
+                .expect("ok");
+            wait_page(&events, "connection_mode").await;
+            // The Dirac and the tuner values of the last page.
+            let shown = || {
+                let page = last(&events);
+                let value = |id: &str| {
+                    page["require_user_action"]["input"]["settings"]
+                        .as_array()
+                        .expect("settings")
+                        .iter()
+                        .find(|f| f["id"] == id)
+                        .expect("field")["field"]["dropdown"]["value"]
+                        .clone()
+                };
+                (value("is_dirac_supported"), value("has_tuner"))
+            };
+            assert_eq!((json!("True"), json!("False")), shown());
+            controller
+                .send(values("a", &[("address", "not an address")]))
+                .await
+                .expect("send")
+                .expect("ok");
+            wait_invalid(&events).await;
+            assert_eq!((json!("True"), json!("False")), shown());
+            // The input has no Dirac and no tuner field: the shown values are saved.
+            controller
+                .send(values("a", &[("show_all_inputs", "true")]))
+                .await
+                .expect("send")
+                .expect("ok");
+            wait_state(&events, "OK").await;
+            let device = &config_file(name)[0];
+            assert_eq!(json!(true), device["is_dirac_supported"]);
+            assert_eq!(json!(false), device["tuner"]);
         }
 
         #[actix::test]

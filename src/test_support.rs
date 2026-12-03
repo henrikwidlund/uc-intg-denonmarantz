@@ -5,7 +5,8 @@
 //! family and records the commands that it gets. Also fake telnet, HEOS and web servers, and the
 //! wait helpers of the tests, see [`WAIT_LIMIT`].
 
-use denon_marantz::{Avr, HttpConfig, Pacing, ReceiverType, TelnetConfig};
+use crate::config_store::{DeviceConfig, IdKind, ReceiverValues};
+use denon_marantz::{Avr, HttpConfig, MissingSources, Pacing, ReceiverType, TelnetConfig};
 use std::fmt::Debug;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -141,6 +142,40 @@ impl Hold {
             released.await;
             self.0.waiting.fetch_sub(1, Ordering::SeqCst);
         }
+    }
+}
+
+/// The configuration of a Denon receiver at 127.0.0.1 with telnet, without receiver values.
+pub fn test_cfg() -> DeviceConfig {
+    DeviceConfig {
+        id: "SERIAL0000001".into(),
+        id_kind: IdKind::Serial,
+        serial: None,
+        mac: None,
+        name: "AVR".into(),
+        address: "127.0.0.1".into(),
+        host: None,
+        support_sound_mode: true,
+        show_all_inputs: false,
+        use_telnet: true,
+        update_audyssey: false,
+        zone2: false,
+        zone3: false,
+        volume_step: 0.5,
+        timeout: 2000,
+        is_denon: true,
+        is_dirac_supported: Some(true),
+        signal_poll_secs: Some(0),
+        receiver_type: None,
+        update_method: None,
+        comm_api_version: None,
+        has_tuner: None,
+        tuner_presets_lettered: None,
+        tuner: None,
+        tuner_preset_names: Vec::new(),
+        network_favorite_names: Vec::new(),
+        values: ReceiverValues::default(),
+        missing: MissingSources::default(),
     }
 }
 

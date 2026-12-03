@@ -231,7 +231,7 @@ fn pick<T, R>(io: &InOut<T>, input: bool, f: impl FnOnce(&T) -> R) -> Option<R> 
     value.as_ref().map(f)
 }
 
-/// Value and unit of a sensor. A unit of `None` is not sent.
+/// Value and unit of a sensor. A unit of `None` is sent as null.
 fn value(v: &View<'_>, kind: SensorKind) -> (Value, Option<&'static str>) {
     let zone = v.state.zone(Zone::Main);
     let device = v.state.device();

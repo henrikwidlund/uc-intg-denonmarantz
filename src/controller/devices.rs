@@ -179,20 +179,23 @@ impl Controller {
         Ok(())
     }
 
-    /// The entity definitions of all receivers, only of `entity_type` if it is given. The
-    /// receivers are in [`DeviceConfig::cmp_list_order`].
+    /// The entity definitions of all receivers, only of `entity_type` if it is given, in the
+    /// order of [`send_order`].
     pub(super) fn available_entities(
         &self,
         entity_type: Option<EntityType>,
     ) -> Vec<AvailableIntgEntity> {
-        sorted_configs(&self.devices)
-            .into_iter()
-            .flat_map(|cfg| {
-                EntityKind::all(cfg)
+        let devices = &self.devices;
+        let mut list: Vec<AvailableIntgEntity> = devices
+            .values()
+            .flat_map(|d| {
+                EntityKind::all(&d.cfg)
                     .filter(|k| entity_type.is_none_or(|t| k.entity_type() == t))
-                    .map(|k| entities::definition(cfg, k))
+                    .map(|k| entities::definition(&d.cfg, k))
             })
-            .collect()
+            .collect();
+        list.sort_unstable_by(|a, b| send_order(devices, &a.entity_id, &b.entity_id));
+        list
     }
 
     /// The ids of all entities of all receivers.
@@ -203,13 +206,17 @@ impl Controller {
             .collect()
     }
 
-    /// States of the subscribed entities, or of all entities without subscriptions.
+    /// States of the subscribed entities, or of all entities without subscriptions. The entities
+    /// of the answer leave the missed list of the Remote.
     pub(super) fn entity_states(&mut self, ws_id: &str) -> Vec<EntityChangeRef<'_>> {
         if let Some(session) = self.sessions.get_mut(ws_id) {
             session.read_states = true;
             session.read_all = !session.has_subscriptions();
-            if session.read_all {
+            if session.read_all || session.subscribe_all {
                 session.missed.clear();
+            } else {
+                let subscribed = &session.subscribed_entities;
+                session.missed.retain(|id| !subscribed.contains(id));
             }
         }
         let session = self.sessions.get(ws_id);
@@ -295,7 +302,7 @@ impl Controller {
         let Some(session) = self.sessions.get_mut(ws_id) else {
             return;
         };
-        if session.missed.is_empty() {
+        if session.standby || session.missed.is_empty() {
             return;
         }
         let (all, subscribed) = (session.subscribe_all, &session.subscribed_entities);
@@ -381,7 +388,6 @@ impl Controller {
     pub(super) fn entity_command(
         &self,
         msg: R2RequestMsg,
-        _resp_msg: &'static str,
     ) -> ResponseFuture<Result<Option<WsMessage>, ServiceError>> {
         let req_id = msg.req_id;
         let command: EntityCommand = match msg.deserialize() {
@@ -658,8 +664,10 @@ mod tests {
     use crate::config_store::DriverSettings;
     use crate::configuration::{HeartbeatSettings, Settings};
     use crate::controller::R2Session;
+    use crate::controller::test_util::TestDir;
     use serde_json::json;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
     /// Collects the texts sent to a Remote.
     struct Remote(Arc<Mutex<Vec<String>>>);
@@ -694,15 +702,23 @@ mod tests {
         texts.lock().expect("lock").clone()
     }
 
-    fn new_controller() -> Controller {
+    /// A controller that is not started, and the guard of its configuration folder. Each call
+    /// has its own folder.
+    fn new_controller() -> (Controller, TestDir) {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = TestDir::new(&format!(
+            "missed-{}",
+            NEXT.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
         let settings = Settings {
             interface: "127.0.0.1".into(),
             http_port: 0,
-            config_home: std::env::temp_dir().join("uc-intg-denonmarantz-missed"),
+            config_home: dir.path().to_path_buf(),
             heartbeat: HeartbeatSettings::default(),
         };
         let metadata = serde_json::from_value(json!({})).expect("metadata");
-        Controller::new(settings, DriverSettings::default(), metadata)
+        let controller = Controller::new(settings, DriverSettings::default(), metadata);
+        (controller, dir)
     }
 
     /// Sleep a fixed time. Only for checks that nothing more comes, not to wait for a message.
@@ -723,7 +739,7 @@ mod tests {
 
     #[actix::test]
     async fn a_remote_that_read_all_states_gets_only_the_changes_when_it_subscribes() {
-        let mut controller = new_controller();
+        let (mut controller, _dir) = new_controller();
         let ids = ["media_player.KEY", "remote.KEY", "sensor.mute.KEY"];
         for id in ids {
             controller
@@ -758,7 +774,7 @@ mod tests {
 
     #[actix::test]
     async fn the_media_player_and_the_remote_come_first() {
-        let mut controller = new_controller();
+        let (mut controller, _dir) = new_controller();
         let ids = [
             "sensor.mute.KEY",
             "select.dimmer.KEY",
@@ -795,7 +811,7 @@ mod tests {
 
     #[actix::test]
     async fn receivers_with_the_same_name_keep_their_order() {
-        let mut controller = new_controller();
+        let (mut controller, _dir) = new_controller();
         let devices = [
             ("E", "Same"),
             ("B", "Same"),
@@ -883,8 +899,42 @@ mod tests {
     }
 
     #[actix::test]
+    async fn available_entities_of_two_receivers_are_in_send_order() {
+        let (mut controller, _dir) = new_controller();
+        add_idle_device(&mut controller, "B");
+        add_idle_device(&mut controller, "A");
+        let ids: Vec<String> = controller
+            .available_entities(None)
+            .into_iter()
+            .map(|e| e.entity_id)
+            .collect();
+        assert_eq!(
+            ["media_player.A", "media_player.B", "remote.A", "remote.B"],
+            ids[..4]
+        );
+        // The other entities: all of the first receiver, then all of the second one.
+        let rest = &ids[4..];
+        assert!(rest.len() >= 2, "{rest:?}");
+        let of = |id: &String, key: &str| EntityKind::parse(id).is_some_and(|(k, _)| k == key);
+        let first_b = rest.iter().position(|id| of(id, "B")).expect("B");
+        assert!(first_b > 0, "{rest:?}");
+        assert!(rest[..first_b].iter().all(|id| of(id, "A")), "{rest:?}");
+        assert!(rest[first_b..].iter().all(|id| of(id, "B")), "{rest:?}");
+        let mut sorted = ids.clone();
+        sorted.sort_unstable_by(|a, b| send_order(&controller.devices, a, b));
+        assert_eq!(sorted, ids);
+
+        let remotes: Vec<String> = controller
+            .available_entities(Some(EntityType::Remote))
+            .into_iter()
+            .map(|e| e.entity_id)
+            .collect();
+        assert_eq!(["remote.A", "remote.B"], remotes[..]);
+    }
+
+    #[actix::test]
     async fn ids_that_do_not_parse_and_unknown_receivers_have_a_fixed_place() {
-        let mut controller = new_controller();
+        let (mut controller, _dir) = new_controller();
         add_idle_device(&mut controller, "A");
         let mut ids = [
             "sensor.mute.A",
@@ -909,7 +959,7 @@ mod tests {
 
     #[actix::test]
     async fn a_remote_that_wakes_up_gets_only_the_changes_it_missed() {
-        let mut controller = new_controller();
+        let (mut controller, _dir) = new_controller();
         let id = "media_player.KEY";
         let (_, kind) = EntityKind::parse(id).expect("id");
         controller
@@ -952,6 +1002,26 @@ mod tests {
         assert_eq!(1, sent(&a).len());
     }
 
+    #[actix::test]
+    async fn a_remote_in_standby_keeps_its_missed_list() {
+        let (mut controller, _dir) = new_controller();
+        let id = "media_player.KEY";
+        controller
+            .entities
+            .insert(id.into(), map(json!({ "state": "ON" })));
+        let texts = Arc::default();
+        let mut remote = R2Session::new(Remote(Arc::clone(&texts)).start().recipient());
+        remote.subscribed_entities.insert(id.into());
+        remote.standby = true;
+        remote.missed.insert(id.into());
+        controller.sessions.insert("a".into(), remote);
+        controller.send_missed_states("a");
+        assert!(session(&mut controller, "a").missed.contains(id));
+        // Time for a text that must not come.
+        pause().await;
+        assert_eq!(0, sent(&texts).len());
+    }
+
     /// A device whose actor never runs: the messages to it stay in its queue.
     fn add_idle_device(controller: &mut Controller, key: &str) {
         let cfg: DeviceConfig =
@@ -992,7 +1062,7 @@ mod tests {
 
     #[actix::test]
     async fn only_the_receivers_with_subscribed_entities_are_connected() {
-        let mut controller = new_controller();
+        let (mut controller, _dir) = new_controller();
         add_idle_device(&mut controller, "A");
         add_idle_device(&mut controller, "B");
         add_session(&mut controller, "a");
@@ -1015,7 +1085,7 @@ mod tests {
 
     #[actix::test]
     async fn a_receiver_stays_connected_while_an_awake_remote_uses_it() {
-        let mut controller = new_controller();
+        let (mut controller, _dir) = new_controller();
         add_idle_device(&mut controller, "A");
         add_idle_device(&mut controller, "B");
         for ws_id in ["a", "b"] {
@@ -1042,7 +1112,7 @@ mod tests {
 
     #[actix::test]
     async fn a_subscription_of_all_entities_covers_the_entities_that_come_later() {
-        let mut controller = new_controller();
+        let (mut controller, _dir) = new_controller();
         add_idle_device(&mut controller, "A");
         let texts = Arc::default();
         let remote = R2Session::new(Remote(Arc::clone(&texts)).start().recipient());
@@ -1078,7 +1148,7 @@ mod tests {
 
     #[actix::test]
     async fn the_driver_keeps_the_subscriptions_of_entities_that_go_away() {
-        let mut controller = new_controller();
+        let (mut controller, _dir) = new_controller();
         add_idle_device(&mut controller, "A");
         add_session(&mut controller, "a");
         let ids = vec!["media_player.A".to_owned(), "sensor.mute.X".to_owned()];
@@ -1101,7 +1171,7 @@ mod tests {
 
     #[actix::test]
     async fn a_remote_that_slept_before_it_subscribed_gets_the_change_when_it_subscribes() {
-        let mut controller = new_controller();
+        let (mut controller, _dir) = new_controller();
         let id = "media_player.KEY";
         let (_, kind) = EntityKind::parse(id).expect("id");
         controller
@@ -1132,7 +1202,7 @@ mod tests {
 
     #[actix::test]
     async fn a_configuration_that_the_actor_sent_before_a_setup_saves_only_the_names() {
-        let mut controller = new_controller();
+        let (mut controller, _dir) = new_controller();
         add_idle_device(&mut controller, "A");
         let (key, device) = controller.devices.get_key_value("A").expect("device");
         let key = Arc::clone(key);

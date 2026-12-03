@@ -4,9 +4,10 @@
 //! Entities of one receiver: ids, definitions and attributes.
 //!
 //! Entity ids are the ones of the Python integration: `media_player.<key>`, `remote.<key>`,
-//! `sensor.<kind>.<key>` and `select.<kind>.<key>`. The key is the serial number of the receiver.
-//! The driver has more entities than the Python integration: the other selects and sensors, the
-//! switches (`switch.<kind>.<key>`) and the numbers (`number.<kind>.<key>`).
+//! `sensor.<kind>.<key>` and `select.<kind>.<key>`. The key is the MAC address of the receiver, or
+//! its serial number for old receivers and Python configurations. The driver has more entities
+//! than the Python integration: the other selects and sensors, the switches
+//! (`switch.<kind>.<key>`) and the numbers (`number.<kind>.<key>`).
 
 pub mod media_player;
 pub mod number;

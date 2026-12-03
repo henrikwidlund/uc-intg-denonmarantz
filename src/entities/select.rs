@@ -20,6 +20,7 @@ use denon_marantz::{
 };
 use serde_json::{Map, Value};
 use std::borrow::Cow;
+use std::fmt::Write;
 
 /// Options of a select: the shown text, and the current one.
 pub struct Choices {
@@ -213,16 +214,28 @@ pub fn attributes(v: &View<'_>, kind: SelectKind, out: &mut Map<String, Value>) 
         )
     };
     let numeric = choices.numeric && !is_off(v);
-    let number = |text: &str| text.parse::<u8>().map_or_else(|_| text.into(), Value::from);
     if numeric {
         out.insert(
             "options".into(),
             options.iter().map(|o| number(o)).collect::<Vec<_>>().into(),
         );
-        out.insert("current_option".into(), number(&current));
     } else {
         out.insert("options".into(), options.into());
-        out.insert("current_option".into(), current.into());
+    }
+    out.insert("current_option".into(), option_value(current, numeric));
+}
+
+/// An option of a numeric select as a number. Text that is not a number stays text.
+fn number(text: &str) -> Value {
+    text.parse::<u8>().map_or_else(|_| text.into(), Value::from)
+}
+
+/// The current option: a number for a numeric select, see [`number`], else the text.
+fn option_value(current: String, numeric: bool) -> Value {
+    if numeric {
+        number(&current)
+    } else {
+        current.into()
     }
 }
 
@@ -230,21 +243,24 @@ pub fn attributes(v: &View<'_>, kind: SelectKind, out: &mut Map<String, Value>) 
 /// with many options when only the current one can have changed.
 pub fn current_attributes(v: &View<'_>, kind: SelectKind, out: &mut Map<String, Value>) {
     out.insert("state".into(), availability(v).into());
-    let current = match kind {
-        _ if is_off(v) => None,
-        SelectKind::TunerPreset => v
-            .state
-            .device()
-            .tuner
-            .preset
-            .and_then(|n| tuner_preset_label(v, n)),
-        SelectKind::NetworkFavorite => None,
-        _ => choices(v, kind).current,
+    let (current, numeric) = match kind {
+        _ if is_off(v) => (None, false),
+        SelectKind::TunerPreset => (
+            v.state
+                .device()
+                .tuner
+                .preset
+                .and_then(|n| tuner_preset_label(v, n)),
+            false,
+        ),
+        SelectKind::NetworkFavorite => (None, false),
+        _ => {
+            let choices = choices(v, kind);
+            (choices.current, choices.numeric)
+        }
     };
-    out.insert(
-        "current_option".into(),
-        current.unwrap_or_else(|| EMPTY.to_owned()).into(),
-    );
+    let current = current.unwrap_or_else(|| EMPTY.to_owned());
+    out.insert("current_option".into(), option_value(current, numeric));
 }
 
 /// All options of the select and the current one.
@@ -404,7 +420,8 @@ fn quick_select_number(labels: &[String], option: &str) -> Option<u8> {
 }
 
 /// The shown names of the quick selects: the name that the user gave it, else `Quick Select n`
-/// (`Smart Select n` on a Marantz receiver).
+/// (`Smart Select n` on a Marantz receiver). All names differ, so that each slot can be selected:
+/// see [`slot_labels`].
 fn quick_select_labels(v: &View<'_>) -> Vec<String> {
     let names = &v.state.device().quick_select_names;
     let kind = if v.cfg.is_denon { "Quick" } else { "Smart" };
@@ -414,7 +431,16 @@ fn quick_select_labels(v: &View<'_>) -> Vec<String> {
         || names.len().clamp(QUICK_SELECTS, max),
         |n| usize::from(n).min(max),
     );
-    (0..count)
+    slot_labels(names, count, kind)
+}
+
+/// The shown names of the first `count` quick selects. `count` is at most 32.
+///
+/// A slot without a name gets `{kind} Select n`. A name that is equal to the name of another slot
+/// gets its slot in parentheses, for example `Movie (Quick Select 2)`. This step runs again while
+/// two names are equal, so all names differ in the end.
+fn slot_labels(names: &[Option<String>], count: usize, kind: &str) -> Vec<String> {
+    let mut labels: Vec<String> = (0..count)
         .map(|i| {
             names
                 .get(i)
@@ -423,7 +449,31 @@ fn quick_select_labels(v: &View<'_>) -> Vec<String> {
                 .filter(|name| !name.is_empty())
                 .map_or_else(|| format!("{kind} Select {}", i + 1), str::to_owned)
         })
-        .collect()
+        .collect();
+    // Two names that both end with their own slot text differ, and each round adds it to at
+    // least one name that does not end with it. So `count` rounds are enough.
+    for _ in 0..count {
+        // The slots with a shared name, as bits.
+        let mut shared = 0_u32;
+        for (i, label) in labels.iter().enumerate() {
+            if labels
+                .iter()
+                .enumerate()
+                .any(|(j, other)| j != i && other == label)
+            {
+                shared |= 1 << i;
+            }
+        }
+        if shared == 0 {
+            break;
+        }
+        for (i, label) in labels.iter_mut().enumerate() {
+            if shared & (1 << i) != 0 {
+                let _ = write!(label, " ({kind} Select {})", i + 1);
+            }
+        }
+    }
+    labels
 }
 
 /// The network favorites with their number from 1: `n name` for the ones with a stored name.
@@ -818,6 +868,176 @@ mod tests {
     fn an_unknown_quick_select_is_refused() {
         assert_eq!(None, quick_select_number(&labels(), "Quick Select 2"));
         assert_eq!(None, quick_select_number(&labels(), ""));
+    }
+
+    #[test]
+    fn quick_selects_with_the_same_name_get_their_slot() {
+        let cfg = crate::entities::tests::cfg(true, true);
+        let mut state = State::new(true);
+        for line in [
+            "PWON",
+            "ZMON",
+            "SSQSNZMAQS1 Movie",
+            "SSQSNZMAQS2 Night",
+            "SSQSNZMAQS3 Movie",
+            "MSQUICK3",
+        ] {
+            let message = denon_marantz::proto::telnet::Message::parse(line).expect("message");
+            state.apply_message(&message);
+        }
+        let view = View {
+            state: &state,
+            cfg: &cfg,
+            connected: true,
+            artwork_url: None,
+            paused: false,
+            sound_mode: None,
+            sound_groups: true,
+            heos: None,
+            position: None,
+        };
+        let labels = quick_select_labels(&view);
+        // The slots with their own name keep it.
+        assert_eq!(
+            [
+                "Movie (Quick Select 1)",
+                "Night",
+                "Movie (Quick Select 3)",
+                "Quick Select 4",
+                "Quick Select 5"
+            ],
+            labels.as_slice()
+        );
+        assert_eq!(
+            Some(1),
+            quick_select_number(&labels, "Movie (Quick Select 1)")
+        );
+        assert_eq!(
+            Some(3),
+            quick_select_number(&labels, "Movie (Quick Select 3)")
+        );
+        assert_eq!(None, quick_select_number(&labels, "Movie"));
+        let choices = choices(&view, SelectKind::QuickSelect);
+        assert_eq!(labels, choices.options);
+        assert_eq!(Some("Movie (Quick Select 3)".to_owned()), choices.current);
+    }
+
+    #[test]
+    fn a_quick_select_name_with_the_slot_text_of_another_slot_stays_selectable() {
+        let names = ["A", "A", "A (Quick Select 1)"].map(|name| Some(name.to_owned()));
+        let labels = slot_labels(&names, 3, "Quick");
+        assert_eq!(
+            [
+                "A (Quick Select 1) (Quick Select 1)",
+                "A (Quick Select 2)",
+                "A (Quick Select 1) (Quick Select 3)"
+            ],
+            labels.as_slice()
+        );
+        for (i, label) in labels.iter().enumerate() {
+            assert_eq!(
+                u8::try_from(i + 1).ok(),
+                quick_select_number(&labels, label)
+            );
+        }
+    }
+
+    /// A quick select name: none, a short text, a default name, a text with slot texts at the
+    /// end, or any text.
+    fn quick_select_name() -> impl proptest::strategy::Strategy<Value = Option<String>> {
+        use proptest::prelude::*;
+        let slot_text = (
+            "[AB]{0,2}",
+            prop_oneof!["Quick", "Smart"],
+            0_u8..8,
+            1_usize..3,
+        )
+            .prop_map(|(text, kind, n, times)| {
+                let mut name = text;
+                for _ in 0..times {
+                    let _ = write!(name, " ({kind} Select {n})");
+                }
+                name
+            });
+        prop_oneof![
+            Just(None),
+            "[AB ]{0,2}".prop_map(Some),
+            "(Quick|Smart) Select [0-7]".prop_map(Some),
+            slot_text.prop_map(Some),
+            "\\PC{0,12}".prop_map(Some),
+        ]
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn quick_select_labels_differ_and_select_their_slot(
+            names in proptest::collection::vec(quick_select_name(), 0..=usize::from(MAX_QUICK_SELECT)),
+            count in 0..=usize::from(MAX_QUICK_SELECT),
+            is_denon in proptest::bool::ANY,
+        ) {
+            use proptest::prelude::*;
+            let kind = if is_denon { "Quick" } else { "Smart" };
+            let labels = slot_labels(&names, count, kind);
+            prop_assert_eq!(count, labels.len());
+            let plain: Vec<String> = (0..count)
+                .map(|i| {
+                    names
+                        .get(i)
+                        .and_then(Option::as_deref)
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map_or_else(|| format!("{kind} Select {}", i + 1), str::to_owned)
+                })
+                .collect();
+            for (i, label) in labels.iter().enumerate() {
+                prop_assert_eq!(u8::try_from(i + 1).ok(), quick_select_number(&labels, label));
+                prop_assert!(label.starts_with(plain[i].as_str()));
+                // A name that does not start with the name of another slot stays as it is.
+                let alone = plain
+                    .iter()
+                    .enumerate()
+                    .all(|(j, other)| j == i || !plain[i].starts_with(other.as_str()));
+                if alone {
+                    prop_assert_eq!(&plain[i], label);
+                }
+            }
+            // Names that all differ stay as they are.
+            let differ = plain
+                .iter()
+                .enumerate()
+                .all(|(i, name)| plain[..i].iter().all(|other| other != name));
+            if differ {
+                prop_assert_eq!(&plain, &labels);
+            }
+        }
+    }
+
+    #[test]
+    fn the_current_option_of_a_numeric_select_is_a_number_in_both_forms() {
+        let cfg = crate::entities::tests::cfg(true, true);
+        let mut state = State::new(true);
+        for line in ["PWON", "ZMON", "SPPR 2"] {
+            let message = denon_marantz::proto::telnet::Message::parse(line).expect("message");
+            state.apply_message(&message);
+        }
+        let view = View {
+            state: &state,
+            cfg: &cfg,
+            connected: true,
+            artwork_url: None,
+            paused: false,
+            sound_mode: None,
+            sound_groups: true,
+            heos: None,
+            position: None,
+        };
+        let kind = SelectKind::SpeakerPreset;
+        assert!(choices(&view, kind).numeric);
+        let (mut all, mut current) = (Map::new(), Map::new());
+        attributes(&view, kind, &mut all);
+        current_attributes(&view, kind, &mut current);
+        assert_eq!(Value::from(2), all["current_option"]);
+        assert_eq!(all["current_option"], current["current_option"]);
     }
 
     fn entry(name: &str) -> SoundModeEntry {

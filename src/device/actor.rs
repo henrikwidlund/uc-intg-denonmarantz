@@ -291,9 +291,12 @@ struct Timers {
     names: Option<SpawnHandle>,
 }
 
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag changes with other events"
+)]
 pub struct DenonActor {
-    cfg: DeviceConfig,
+    cfg: Arc<DeviceConfig>,
     /// Incremented on each `UpdateConfig`.
     cfg_version: u64,
     key: Arc<str>,
@@ -332,7 +335,7 @@ pub struct DenonActor {
     /// The last read over HTTP worked.
     http_ok: bool,
     /// A read over HTTP worked since the connect or since telnet went down. Used in telnet mode:
-    /// `http_ok` is not updated while telnet is up.
+    /// no read starts while telnet is up, so `http_ok` can be old.
     http_checked: bool,
     /// A read over HTTP is running.
     polling: bool,
@@ -346,7 +349,8 @@ pub struct DenonActor {
     names_asked: u8,
     /// The names that changed and are not saved yet, as bits of `Names::bit`.
     names_pending: u8,
-    /// The connection was closed on request: the entities keep their state.
+    /// A [`Disconnect`] came while the receiver answered: the entities keep their state while not
+    /// connected.
     keep_state: bool,
     attempts: u32,
     /// The connects look the receiver up and do not use the stored values, until one succeeds.
@@ -418,7 +422,7 @@ impl DenonActor {
         gate.set_absent(cfg.absent());
         Self {
             key,
-            cfg,
+            cfg: Arc::new(cfg),
             cfg_version: 0,
             controller,
             avr: None,
@@ -575,12 +579,12 @@ impl DenonActor {
     }
 
     /// The receiver answers: telnet is connected, or the last read over HTTP worked.
-    const fn linked(&self) -> bool {
+    fn linked(&self) -> bool {
         self.http_ok || (self.cfg.use_telnet && self.telnet_up)
     }
 
     /// Changes do not come as events: the state is read over HTTP.
-    const fn needs_poll(&self) -> bool {
+    fn needs_poll(&self) -> bool {
         !self.cfg.use_telnet || !self.telnet_up
     }
 
@@ -685,7 +689,7 @@ impl DenonActor {
 
     /// Use a new configuration.
     fn set_config(&mut self, cfg: DeviceConfig) {
-        self.cfg = cfg;
+        self.cfg = Arc::new(cfg);
         self.absent_changed();
         self.emit();
     }
@@ -717,7 +721,7 @@ impl DenonActor {
         // Values from before the connect are not valid anymore. Commands can run before the start
         // ends, so they are cleared now.
         self.expected.clear();
-        let cfg = self.cfg.clone();
+        let cfg = Arc::clone(&self.cfg);
         let version = self.cfg_version;
         let start = Instant::now();
         let known = (!self.look_up && !self.cfg.address.is_empty())
@@ -1038,7 +1042,7 @@ impl DenonActor {
             info!("[{}] probe due: {reason}", self.cfg.name);
         }
         self.probe.due = due;
-        if due.is_none() && self.cfg.add_heos_version(&now) {
+        if due.is_none() && Arc::make_mut(&mut self.cfg).add_heos_version(&now) {
             debug!("[{}] HEOS version stored for the probe", self.cfg.name);
             self.send_config();
         }
@@ -1137,7 +1141,7 @@ impl DenonActor {
     /// Store `probe` as a new result (see `DeviceConfig::add_probe`) and send it to the
     /// controller. The only place that numbers probe results.
     fn add_probe(&mut self, probe: ProbeResult) {
-        self.cfg.add_probe(probe);
+        Arc::make_mut(&mut self.cfg).add_probe(probe);
         self.absent_changed();
         self.send_config();
     }
@@ -1233,26 +1237,17 @@ impl DenonActor {
     /// command does not go to HEOS.
     fn heos_command(
         &self,
-        msg: &Command,
+        job: &commands::Job,
     ) -> Option<ResponseActFuture<Self, Result<(), ServiceError>>> {
         let link = self.heos.clone()?;
         let avr = self.avr.as_ref()?;
-        let action = match msg.kind {
-            EntityKind::MediaPlayer => {
-                media_player::command(&msg.cmd_id, msg.params.as_ref()).ok()?
-            }
-            EntityKind::Remote => {
-                let run = remote::command(&msg.cmd_id, msg.params.as_ref()).ok()?;
-                if run.steps() != 1 {
-                    return None;
-                }
-                run.actions.into_iter().next()?
-            }
-            _ => return None,
-        };
-        if !commands::is_heos_action(&action) || !link.in_use(avr) {
+        let action = job.action()?;
+        if !commands::is_heos_action(action) || !link.in_use(avr) {
             return None;
         }
+        // The actions for HEOS hold no text: the copy does not allocate.
+        let action = action.clone();
+        let msg = job.msg();
         let deadline = msg.deadline;
         let name = self.cfg.name.clone();
         let cmd_name = command_name(msg).to_owned();
@@ -1271,7 +1266,7 @@ impl DenonActor {
         self.controller.do_send(DeviceEvent::Config {
             key: self.key.clone(),
             version: self.cfg_version,
-            cfg: Box::new(self.cfg.clone()),
+            cfg: Box::new(DeviceConfig::clone(&self.cfg)),
         });
     }
 
@@ -1283,7 +1278,7 @@ impl DenonActor {
         if form.is_none() || form == self.cfg.tuner_preset_form() {
             return;
         }
-        self.cfg.set_tuner_preset_form(form);
+        Arc::make_mut(&mut self.cfg).set_tuner_preset_form(form);
         self.send_config();
     }
 
@@ -1334,9 +1329,10 @@ impl DenonActor {
             let Some(merged) = names.merged(&self.cfg, &avr.state().borrow()) else {
                 continue;
             };
+            let cfg = Arc::make_mut(&mut self.cfg);
             match names {
-                discovery::Names::TunerPresets => self.cfg.tuner_preset_names = merged,
-                discovery::Names::NetworkFavorites => self.cfg.network_favorite_names = merged,
+                discovery::Names::TunerPresets => cfg.tuner_preset_names = merged,
+                discovery::Names::NetworkFavorites => cfg.network_favorite_names = merged,
             }
             changed = true;
         }
@@ -1369,33 +1365,33 @@ impl DenonActor {
                 self.cfg.name
             );
         }
-        let new_ids = self.cfg.add_ids(info.ids());
+        let cfg = Arc::make_mut(&mut self.cfg);
+        let new_ids = cfg.add_ids(info.ids());
         // Values with a type that is not proven are not stored: the next connect would keep them.
         // The absent values do not count: the stored ones are the ones of the probe.
         let new_info = info.type_proof.is_proven()
-            && self
-                .cfg
+            && cfg
                 .info()
                 .is_none_or(|stored| !same_but_absent(stored, info));
         if new_info {
-            self.cfg.set_info(info.clone());
+            cfg.set_info(info.clone());
             // New values can come with other sources. At a connect, only a look-up connect
             // gives new values, also with a new address: it did not use the missing sources and
             // asks them again. `note_missing` stores the ones that are missing.
             // `info_changed` connects again.
-            self.cfg.missing = MissingSources::default();
+            cfg.missing = MissingSources::default();
         }
         if !new_kind && !new_ids && !new_info {
             return false;
         }
         if new_kind {
-            info!("[{}] receiver: {kind:?}", self.cfg.name);
-            self.cfg.set_kind(kind);
+            info!("[{}] receiver: {kind:?}", cfg.name);
+            cfg.set_kind(kind);
         }
         if new_ids {
             info!(
                 "[{}] receiver ids: serial {:?}, MAC {:?}",
-                self.cfg.name, self.cfg.serial, self.cfg.mac
+                cfg.name, cfg.serial, cfg.mac
             );
         }
         true
@@ -1411,7 +1407,7 @@ impl DenonActor {
             return;
         }
         info!("[{}] missing over HTTP: {missing:?}", self.cfg.name);
-        self.cfg.missing = missing;
+        Arc::make_mut(&mut self.cfg).missing = missing;
         self.send_config();
     }
 
@@ -1435,7 +1431,7 @@ impl DenonActor {
             && self.cfg.missing != MissingSources::default();
         if clear {
             debug!("[{}] missing sources cleared", self.cfg.name);
-            self.cfg.missing = MissingSources::default();
+            Arc::make_mut(&mut self.cfg).missing = MissingSources::default();
         }
         let reconnect = clear
             || self
@@ -1471,7 +1467,7 @@ impl DenonActor {
             self.cfg.name, self.cfg.address
         );
         let had_host = self.cfg.host.is_some();
-        self.cfg.set_address(address);
+        Arc::make_mut(&mut self.cfg).set_address(address);
         if !had_host && let Some(host) = &self.cfg.host {
             info!("[{}] host name kept: {host}", self.cfg.name);
         }
@@ -1496,40 +1492,45 @@ impl DenonActor {
             if act.generation != generation {
                 return;
             }
-            act.polling = false;
-            act.timers.poll_read = None;
-            act.note_missing();
-            let ok = result.is_ok();
             if let Err(e) = &result {
                 debug!("[{}] read over HTTP failed: {e}", act.cfg.name);
             }
-            // Changes of the values come as events. The entities show the link too.
-            let flipped = act.http_ok != ok;
-            act.http_ok = ok;
-            if ok {
-                act.poll_failures = 0;
-                act.http_checked = true;
-            } else {
-                act.poll_failures += 1;
-                // The receiver can have a new address. Connect again: this searches for its
-                // serial number.
-                if act.poll_failures >= POLL_FAILURES_BEFORE_RECONNECT && act.want {
-                    act.poll_failures = 0;
-                    info!(
-                        "[{}] the receiver does not answer, searching it again",
-                        act.cfg.name
-                    );
-                    act.lost_connection(ctx);
-                    act.attempts = 0;
-                    act.connect(ctx);
-                    return;
-                }
-            }
-            if flipped {
-                act.schedule_emit(ctx);
-            }
+            act.poll_read_done(result.is_ok(), ctx);
         }));
         self.timers.poll_read = Some(handle);
+    }
+
+    /// Take the result of the read of [`Self::poll_http`]: `ok` if the receiver answered.
+    fn poll_read_done(&mut self, ok: bool, ctx: &mut Context<Self>) {
+        self.polling = false;
+        self.timers.poll_read = None;
+        self.note_missing();
+        // Changes of the values come as events. The entities show the link too.
+        let flipped = self.http_ok != ok;
+        self.http_ok = ok;
+        if ok {
+            self.poll_failures = 0;
+            self.http_checked = true;
+        } else if self.needs_poll() {
+            // A read that ends after telnet came back is not counted.
+            self.poll_failures += 1;
+            // The receiver can have a new address. Connect again: this searches for its
+            // serial number.
+            if self.poll_failures >= POLL_FAILURES_BEFORE_RECONNECT && self.want {
+                self.poll_failures = 0;
+                info!(
+                    "[{}] the receiver does not answer, searching it again",
+                    self.cfg.name
+                );
+                self.lost_connection(ctx);
+                self.attempts = 0;
+                self.connect(ctx);
+                return;
+            }
+        }
+        if flipped {
+            self.schedule_emit(ctx);
+        }
     }
 
     /// The time of the signal timer, see [`signal_every`].
@@ -1589,10 +1590,15 @@ impl DenonActor {
         self.timers.signal_read = Some(handle);
     }
 
-    /// Drop the connection and mark the entities unavailable.
+    /// Drop the connection and mark the entities unavailable. Without `want`, a [`Disconnect`]
+    /// waits for a running command: the loss is handled as that disconnect, and the entities
+    /// keep their state.
     fn lost_connection(&mut self, ctx: &mut Context<Self>) {
         self.close(ctx);
         self.set_status(DeviceStatus::Disconnected);
+        if !self.want {
+            return;
+        }
         self.keep_state = false;
         self.emit();
     }
@@ -1624,6 +1630,7 @@ impl DenonActor {
         self.http_ok = false;
         self.http_checked = false;
         self.polling = false;
+        self.poll_failures = 0;
         self.signal_polling = false;
         self.refreshing = false;
         // An older connect attempt must not run on: it would read the receiver in parallel with
@@ -1712,10 +1719,7 @@ impl DenonActor {
         if !self.paused {
             return;
         }
-        let playing = self.avr.as_ref().is_some_and(|avr| {
-            avr.state().borrow().device().now_playing.is_playing() == Some(true)
-        });
-        if ends_pause(change.setting, change.zone, playing) {
+        if ends_pause(change.setting, change.zone, self.net_audio_playing()) {
             self.paused = false;
         }
     }
@@ -1725,26 +1729,6 @@ impl DenonActor {
         self.avr
             .as_ref()
             .is_some_and(|avr| avr.state().borrow().device().now_playing.is_playing() == Some(true))
-    }
-
-    /// Start a remote command with more than one step. It is answered
-    /// at once, as the Python integration does: the Remote waits at most 10 s for an answer. The
-    /// steps do not hold up the other commands. `None` for a command with one step: it runs as
-    /// the other commands.
-    fn remote_run(
-        &self,
-        msg: &Command,
-        connecting: &mut Option<Connecting>,
-        ctx: &mut Context<Self>,
-    ) -> Option<Result<(), ServiceError>> {
-        match remote::command(&msg.cmd_id, msg.params.as_ref()) {
-            Err(e) => Some(Err(e)),
-            Ok(run) if run.steps() > 1 => {
-                self.spawn_run(run, msg.clone(), connecting.take(), ctx);
-                Some(Ok(()))
-            }
-            Ok(_) => None,
-        }
     }
 
     /// Run the steps of a remote command in the background. It first waits for a running connect,
@@ -1757,7 +1741,7 @@ impl DenonActor {
         ctx: &mut Context<Self>,
     ) {
         let lock = self.cmd_lock.clone();
-        let cfg = self.cfg.clone();
+        let cfg = Arc::clone(&self.cfg);
         let expected = self.expected.clone();
         let received = Instant::now();
         let mut stop = self.run_stop.subscribe();
@@ -1958,7 +1942,7 @@ impl DenonActor {
 ///
 /// `early` gets the receiver before its start: commands that do not read the state can use it.
 async fn connect_avr(
-    cfg: DeviceConfig,
+    cfg: Arc<DeviceConfig>,
     known: Option<Info>,
     last: Option<Duration>,
     early: impl Fn(Arc<Avr>),
@@ -2456,6 +2440,8 @@ impl Handler<LinkChanged> for DenonActor {
         self.telnet_up = msg.1;
         self.on_probe(ProbeEvent::Link(msg.1), ctx);
         if msg.1 {
+            // The failed reads over HTTP count only while telnet is down.
+            self.poll_failures = 0;
             self.names_asked = 0;
             self.ask_names();
         }
@@ -2593,9 +2579,9 @@ impl Handler<Disconnect> for DenonActor {
         if let Some(handle) = self.timers.reconnect.take() {
             ctx.cancel_future(handle);
         }
-        // Asked for, for example at standby: the entities keep their state. Only a lost
-        // connection makes them unavailable.
-        self.keep_state = true;
+        // Asked for, for example at standby: with a live link, the entities keep their state.
+        // Only a lost connection makes them unavailable.
+        self.keep_state |= self.linked();
         if self.avr.is_none() {
             self.close(ctx);
             self.set_status(DeviceStatus::Disconnected);
@@ -2612,10 +2598,14 @@ impl Handler<Disconnect> for DenonActor {
                     // A connect or command that came meanwhile keeps the connection. A later
                     // `Disconnect` closes the connection itself.
                     if act.want {
-                        // Like after a connect: a lost link makes the entities unavailable.
-                        act.keep_state = false;
-                        if !act.linked() {
-                            act.schedule_emit(ctx);
+                        // The connection was kept. Like after a connect: a lost link makes the
+                        // entities unavailable. Without a connection, a connect runs or has
+                        // failed: `on_connected` and `lost_connection` set the state.
+                        if act.avr.is_some() {
+                            act.keep_state = false;
+                            if !act.linked() {
+                                act.schedule_emit(ctx);
+                            }
                         }
                     } else if act.disconnects == disconnects {
                         act.close(ctx);
@@ -2640,27 +2630,29 @@ impl Handler<UpdateConfig> for DenonActor {
 
     fn handle(&mut self, msg: UpdateConfig, ctx: &mut Self::Context) {
         let mut cfg = msg.0;
+        // A running command keeps its own copy of the configuration.
+        let old = Arc::make_mut(&mut self.cfg);
         // A setup copies the names and the form of the tuner presets from the controller. They
         // come from this actor, and the controller can still have older ones.
-        if !self.cfg.tuner_preset_names.is_empty() {
-            cfg.tuner_preset_names = std::mem::take(&mut self.cfg.tuner_preset_names);
+        if !old.tuner_preset_names.is_empty() {
+            cfg.tuner_preset_names = std::mem::take(&mut old.tuner_preset_names);
         }
-        if !self.cfg.network_favorite_names.is_empty() {
-            cfg.network_favorite_names = std::mem::take(&mut self.cfg.network_favorite_names);
+        if !old.network_favorite_names.is_empty() {
+            cfg.network_favorite_names = std::mem::take(&mut old.network_favorite_names);
         }
-        if self.cfg.tuner_presets_lettered.is_some() {
-            cfg.tuner_presets_lettered = self.cfg.tuner_presets_lettered;
+        if old.tuner_presets_lettered.is_some() {
+            cfg.tuner_presets_lettered = old.tuner_presets_lettered;
         }
         // The actor stores the probes of its connection: the controller can still have an older
         // one.
-        cfg.keep_newer_probe(&self.cfg);
-        let new_address = cfg.address != self.cfg.address;
+        cfg.keep_newer_probe(old);
+        let new_address = cfg.address != old.address;
         // A new setup clears the missing sources: the connection still has them.
         let reconnect = new_address
-            || cfg.use_telnet != self.cfg.use_telnet
-            || cfg.signal_secs() != self.cfg.signal_secs()
+            || cfg.use_telnet != old.use_telnet
+            || cfg.signal_secs() != old.signal_secs()
             || (cfg.missing == MissingSources::default()
-                && self.cfg.missing != MissingSources::default());
+                && old.missing != MissingSources::default());
         if new_address {
             self.connect_times = discovery::ConnectTimes::default();
         }
@@ -2695,11 +2687,12 @@ pub(super) async fn send_command(
     heos: Option<&heos::Link>,
     cfg: &DeviceConfig,
     expected: &Expected,
-    msg: &Command,
+    job: &commands::Job,
     attempt: Option<watch::Receiver<u64>>,
     name: &str,
 ) -> Result<(), ServiceError> {
-    let send = commands::run(avr, heos, cfg, expected, msg);
+    let msg = job.msg();
+    let send = commands::run(avr, heos, cfg, expected, job);
     let started = Instant::now();
     let result = if let Some(mut attempt) = attempt {
         if attempt.has_changed().unwrap_or(true) {
@@ -2733,7 +2726,7 @@ pub(super) async fn send_command(
 /// What [`send_again`] needs.
 pub(super) struct Resend {
     pub(super) addr: WeakAddr<DenonActor>,
-    /// See [`commands::without_state`]. False when the receiver was connected.
+    /// See [`commands::Job::without_state`]. False when the receiver was connected.
     pub(super) without_state: bool,
     /// The value of `DenonActor::disconnects` when the command came.
     pub(super) disconnects: u64,
@@ -2756,20 +2749,20 @@ async fn send_to(
     resend: &Resend,
     cfg: &DeviceConfig,
     expected: &Expected,
-    msg: &Command,
+    job: &commands::Job,
     name: &str,
 ) -> Result<(), ServiceError> {
     let first = match &target.avr {
         Some(avr) => {
             let heos = target.heos.as_ref();
-            send_command(avr, heos, cfg, expected, msg, target.attempt, name).await
+            send_command(avr, heos, cfg, expected, job, target.attempt, name).await
         }
         None => Err(ServiceError::NotConnected),
     };
     match first {
         // Boxed: the state of a resend is not kept in the future of every command.
         Err(ServiceError::NotConnected) => {
-            Box::pin(send_again(resend, cfg, expected, msg, name)).await
+            Box::pin(send_again(resend, cfg, expected, job, name)).await
         }
         other => other,
     }
@@ -2777,7 +2770,7 @@ async fn send_to(
 
 /// Send once more a command that was surely not sent: there was no receiver, or the library
 /// answered `NotConnected`. The caller holds the command lock. It waits for a running connect,
-/// until [`SEND_TIME`] before the deadline of `msg`. Nothing is sent after a [`Disconnect`] or a
+/// until [`SEND_TIME`] before the deadline of the command. Nothing is sent after a [`Disconnect`] or a
 /// reconnect after a setup change since the command came. When nothing is sent, the answer is
 /// `Timeout` if the time was over or the connect still runs after the wait, else `NotConnected`.
 /// A source command sends power on and then the source: power on can be sent twice.
@@ -2785,9 +2778,10 @@ pub(super) async fn send_again(
     resend: &Resend,
     cfg: &DeviceConfig,
     expected: &Expected,
-    msg: &Command,
+    job: &commands::Job,
     name: &str,
 ) -> Result<(), ServiceError> {
+    let msg = job.msg();
     let cmd = command_name(msg);
     let not_sent = |reason: &str| {
         info!("[{name}] {cmd} not sent: {reason}");
@@ -2849,7 +2843,7 @@ pub(super) async fn send_again(
         target.heos.as_ref(),
         cfg,
         expected,
-        msg,
+        job,
         target.attempt,
         name,
     )
@@ -2942,23 +2936,32 @@ impl Handler<Command> for DenonActor {
         if self.avr.is_none() && connecting.is_none() {
             return Box::pin(fut::ready(Err(ServiceError::NotConnected)));
         }
-        if msg.kind == EntityKind::Remote
-            && let Some(answer) = self.remote_run(&msg, &mut connecting, ctx)
-        {
-            return Box::pin(fut::ready(answer));
-        }
-        if let Some(run) = self.heos_command(&msg) {
+        let job = match commands::Job::parse(msg) {
+            commands::Parsed::Single(job) => job,
+            // A remote command with more than one step is answered at once, as the Python
+            // integration does: the Remote waits at most 10 s for an answer. The steps do not
+            // hold up the other commands.
+            commands::Parsed::Steps(run, msg) => {
+                self.spawn_run(run, msg, connecting.take(), ctx);
+                return Box::pin(fut::ready(Ok(())));
+            }
+            commands::Parsed::Invalid(e, msg) => {
+                let answer = sent(Err(e), &self.cfg.name, command_name(&msg), false);
+                return Box::pin(fut::ready(answer));
+            }
+        };
+        if let Some(run) = self.heos_command(&job) {
             return run;
         }
+        let msg = job.msg();
         let lock = self.cmd_lock.clone();
-        let cfg = self.cfg.clone();
+        let cfg = Arc::clone(&self.cfg);
         let expected = self.expected.clone();
         let received = Instant::now();
         let disconnects = self.disconnects;
         let attempt = connecting.as_ref().map(|c| c.attempt.clone());
         // Only a command during a connect can run before the start ends.
-        let without_state = self.avr.is_none()
-            && commands::without_state(&cfg, msg.kind, &msg.cmd_id, msg.params.as_ref());
+        let without_state = self.avr.is_none() && job.without_state(&cfg);
         let early = self.early_tx.subscribe();
         // Network audio plays now: a pause command pauses it.
         let was_playing = self.net_audio_playing();
@@ -2986,22 +2989,22 @@ impl Handler<Command> for DenonActor {
                         let guard = match guard {
                             Ok(guard) => guard,
                             Err(ServiceError::Timeout) => {
-                                log_no_time(&name, &msg, received);
+                                log_no_time(&name, job.msg(), received);
                                 return Err(ServiceError::Timeout);
                             }
                             Err(e) => return Err(e),
                         };
                         if stale {
-                            log_stale(&name, &msg);
+                            log_stale(&name, job.msg());
                             return Err(ServiceError::NotConnected);
                         }
                         // The wait can end late when the actor is busy.
                         if tokio::time::Instant::now() >= deadline {
-                            log_no_time(&name, &msg, received);
+                            log_no_time(&name, job.msg(), received);
                             return Err(ServiceError::Timeout);
                         }
                         if target.avr.is_some() {
-                            log_sending(&name, &msg, received, target.attempt.is_some());
+                            log_sending(&name, job.msg(), received, target.attempt.is_some());
                         }
                         let resend = Resend {
                             addr,
@@ -3012,11 +3015,11 @@ impl Handler<Command> for DenonActor {
                         let send = async move {
                             let _guard = guard;
                             let result =
-                                send_to(target, &resend, &cfg, &expected, &msg, &name).await;
-                            (result, name, msg)
+                                send_to(target, &resend, &cfg, &expected, &job, &name).await;
+                            (result, name, job)
                         };
-                        let finish = |(result, name, msg): (_, String, Command), late| {
-                            sent(result, &name, command_name(&msg), late)
+                        let finish = |(result, name, job): (_, String, commands::Job), late| {
+                            sent(result, &name, command_name(job.msg()), late)
                         };
                         answer_by(send, deadline, finish).await
                     }
@@ -3082,6 +3085,7 @@ pub(super) mod test_hooks {
 
     /// The connection state of the actor, for the tests.
     #[derive(Debug, Clone, Copy)]
+    #[expect(clippy::struct_excessive_bools, reason = "test status flags")]
     pub struct WantState {
         /// The controller wants a connection.
         pub want: bool,
@@ -3091,6 +3095,40 @@ pub(super) mod test_hooks {
         pub status: DeviceStatus,
         /// The entities keep their state while not connected.
         pub keep_state: bool,
+        /// Reads over HTTP in a row that failed while telnet was down.
+        pub poll_failures: u32,
+        /// Telnet is connected.
+        pub telnet_up: bool,
+    }
+
+    /// End the read over HTTP as failed, like a receiver that does not answer. A running read is
+    /// stopped. For tests.
+    #[derive(Message)]
+    #[rtype(result = "()")]
+    pub struct FailPollRead;
+
+    impl Handler<FailPollRead> for DenonActor {
+        type Result = ();
+
+        fn handle(&mut self, _: FailPollRead, ctx: &mut Self::Context) {
+            if let Some(handle) = self.timers.poll_read.take() {
+                ctx.cancel_future(handle);
+            }
+            self.poll_read_done(false, ctx);
+        }
+    }
+
+    /// Handle the connection as lost, like a check that finds another receiver. For tests.
+    #[derive(Message)]
+    #[rtype(result = "()")]
+    pub struct LoseConnection;
+
+    impl Handler<LoseConnection> for DenonActor {
+        type Result = ();
+
+        fn handle(&mut self, _: LoseConnection, ctx: &mut Self::Context) {
+            self.lost_connection(ctx);
+        }
     }
 
     impl DenonActor {
@@ -3260,6 +3298,8 @@ pub(super) mod test_hooks {
                 reconnect: self.timers.reconnect.is_some(),
                 status: self.status,
                 keep_state: self.keep_state,
+                poll_failures: self.poll_failures,
+                telnet_up: self.telnet_up,
             })
         }
     }
@@ -3515,39 +3555,6 @@ mod tests {
         assert!(position_moved(Some(&live(190, 30)), Some(&live(200, 0))));
     }
 
-    fn test_cfg() -> DeviceConfig {
-        DeviceConfig {
-            id: "SERIAL0000001".into(),
-            id_kind: crate::config_store::IdKind::Serial,
-            serial: None,
-            mac: None,
-            name: "AVR".into(),
-            address: "192.0.2.1".into(),
-            host: None,
-            support_sound_mode: true,
-            show_all_inputs: false,
-            use_telnet: true,
-            update_audyssey: false,
-            zone2: false,
-            zone3: false,
-            volume_step: 0.5,
-            timeout: 2000,
-            is_denon: true,
-            is_dirac_supported: Some(true),
-            signal_poll_secs: Some(0),
-            receiver_type: None,
-            update_method: None,
-            comm_api_version: None,
-            has_tuner: None,
-            tuner_presets_lettered: None,
-            tuner: None,
-            tuner_preset_names: Vec::new(),
-            network_favorite_names: Vec::new(),
-            values: crate::config_store::ReceiverValues::default(),
-            missing: MissingSources::default(),
-        }
-    }
-
     fn test_state(lines: &[&str]) -> State {
         use denon_marantz::proto::telnet::Message;
         let mut state = State::new(true);
@@ -3560,7 +3567,10 @@ mod tests {
 
     /// The entities whose attributes differ between two states.
     fn changed_kinds(before: &State, after: &State) -> Vec<EntityKind> {
-        let cfg = test_cfg();
+        let cfg = DeviceConfig {
+            address: "192.0.2.1".into(),
+            ..crate::test_support::test_cfg()
+        };
         let all = |state: &State| {
             let mode = select::active_sound_mode(state, true).option();
             let view = View {
@@ -3631,54 +3641,6 @@ mod tests {
     }
 
     #[test]
-    fn a_new_preset_reads_the_dirac_slots_too() {
-        let queries = Setting::SpeakerPreset.quiet_changes(None);
-        assert!(queries.contains(&Query::DiracSlots));
-        assert!(queries.contains(&Query::DiracFilter));
-    }
-
-    #[test]
-    fn a_filter_change_reads_tone_and_audyssey_but_not_the_filter() {
-        assert_eq!(
-            Setting::DiracFilter.quiet_changes(None),
-            [
-                Query::ToneControl,
-                Query::Bass,
-                Query::Treble,
-                Query::MultEq,
-                Query::DynamicEq,
-                Query::ReferenceLevel,
-                Query::DynamicVolume,
-            ]
-        );
-    }
-
-    #[test]
-    fn an_audyssey_change_reads_the_values_that_depend_on_it() {
-        assert_eq!(
-            Setting::DynamicEq.quiet_changes(None),
-            [Query::ReferenceLevel]
-        );
-        assert_eq!(
-            Setting::MultiEq.quiet_changes(None),
-            [
-                Query::DynamicEq,
-                Query::ReferenceLevel,
-                Query::DynamicVolume,
-            ]
-        );
-    }
-
-    #[test]
-    fn a_new_main_zone_source_reads_the_digital_codec() {
-        let main = Some(denon_marantz::Zone::Main);
-        assert_eq!(Setting::Source.quiet_changes(main), [Query::DigitalCodec]);
-        for zone in [denon_marantz::Zone::Zone2, denon_marantz::Zone::Zone3] {
-            assert_eq!(Setting::Source.quiet_changes(Some(zone)), []);
-        }
-    }
-
-    #[test]
     fn a_new_source_a_source_list_change_or_a_power_change_end_the_pause() {
         let main = Some(denon_marantz::Zone::Main);
         assert!(ends_pause(Setting::Source, main, false));
@@ -3700,13 +3662,6 @@ mod tests {
         assert!(ends_pause(Setting::NowPlaying, None, true));
         assert!(!ends_pause(Setting::NowPlaying, None, false));
         assert!(!ends_pause(Setting::Volume, None, true));
-    }
-
-    #[test]
-    fn other_settings_are_not_read_again() {
-        for setting in [Setting::Volume, Setting::Dimmer, Setting::NowPlaying] {
-            assert_eq!(setting.quiet_changes(None), [], "{setting:?}");
-        }
     }
 
     #[test]

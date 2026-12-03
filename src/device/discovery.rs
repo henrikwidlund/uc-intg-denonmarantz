@@ -899,9 +899,10 @@ pub async fn read_extra_values(avr: &GatedAvr) {
 }
 
 /// Pass other receiver values than the stored ones to `changed` as soon as the start has checked
-/// them. Then wait for the end of the start and, with telnet, for the answers of its telnet
-/// queries, and run [`read_missing_pages`]. Runs in the background: commands do not wait for it.
-/// The reads wait while a probe runs, see [`ReadGate`].
+/// them. With telnet, it then waits for the end of the start and the answers of its telnet
+/// queries, and runs [`read_missing_pages`]. In HTTP mode it ends after the check and does not
+/// call `synced`. Runs in the background: commands do not wait for it. The reads wait while a
+/// probe runs, see [`ReadGate`].
 pub async fn after_start(
     avr: GatedAvr,
     mut started: Started,

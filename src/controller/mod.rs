@@ -88,8 +88,6 @@ struct R2Session {
     read_all: bool,
     /// Entities that changed while the Remote was in standby, or after it read all states.
     missed: HashSet<String>,
-    /// Flag if the session is in a reconfiguration setup flow.
-    reconfiguring: Option<bool>,
 }
 
 impl R2Session {
@@ -104,7 +102,6 @@ impl R2Session {
             read_states: false,
             read_all: false,
             missed: HashSet::default(),
-            reconfiguring: None,
         }
     }
 

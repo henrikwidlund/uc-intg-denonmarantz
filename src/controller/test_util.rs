@@ -191,23 +191,58 @@ pub(crate) fn test_dir(name: &str) -> PathBuf {
     ))
 }
 
+/// The configuration folder of a test. The folder is removed when this is dropped.
+pub(crate) struct TestDir(PathBuf);
+
+impl TestDir {
+    /// The folder of the test `name`, see [`test_dir`]. It is not created.
+    pub(crate) fn new(name: &str) -> Self {
+        Self(test_dir(name))
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The controller of a test. It removes its configuration folder when it is dropped.
+pub(crate) struct TestController {
+    addr: Addr<Controller>,
+    _dir: TestDir,
+}
+
+impl std::ops::Deref for TestController {
+    type Target = Addr<Controller>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.addr
+    }
+}
+
 /// A controller with a new configuration folder, see [`test_dir`]. `config` is written to
 /// `config.json`.
-pub(crate) fn controller(name: &str, config: Option<&str>) -> Addr<Controller> {
-    let dir = test_dir(name);
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("dir");
+pub(crate) fn controller(name: &str, config: Option<&str>) -> TestController {
+    let dir = TestDir::new(name);
+    let _ = std::fs::remove_dir_all(dir.path());
+    std::fs::create_dir_all(dir.path()).expect("dir");
     if let Some(config) = config {
-        std::fs::write(dir.join("config.json"), config).expect("config");
+        std::fs::write(dir.path().join("config.json"), config).expect("config");
     }
     let settings = Settings {
         interface: "127.0.0.1".into(),
         http_port: 0,
-        config_home: dir,
+        config_home: dir.path().to_path_buf(),
         heartbeat: HeartbeatSettings::default(),
     };
     let metadata = serde_json::from_value(json!({})).expect("metadata");
-    Controller::new(settings, DriverSettings::default(), metadata).start()
+    let addr = Controller::new(settings, DriverSettings::default(), metadata).start();
+    TestController { addr, _dir: dir }
 }
 
 /// Read `config.json` of the test `name`.

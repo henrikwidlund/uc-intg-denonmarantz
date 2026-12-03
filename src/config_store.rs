@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Henrik Widlund
 // SPDX-License-Identifier: MPL-2.0
 
-//! Configured receivers and per-device cache files.
+//! Configured receivers and driver settings.
 //!
 //! Files are written to a temporary file first and then renamed, so a crash never leaves a broken
 //! file. The configuration file is only readable by the owner.
@@ -57,7 +57,10 @@ pub enum BeforeRead {
 ///
 /// The field names are the ones of the Python integration, so its `config.json` loads without
 /// changes. Unknown fields of the file are ignored.
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is one field of `config.json`"
+)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeviceConfig {
     /// MAC address or serial number of the receiver, see `id_kind`. It is also the device key of

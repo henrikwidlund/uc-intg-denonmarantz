@@ -9,7 +9,7 @@ use log::error;
 use std::io::ErrorKind;
 
 /// Errors returned to the Remote as WebSocket error responses.
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ServiceError {
     #[error("Internal server error: {0}")]
     InternalServerError(String),
@@ -148,8 +148,9 @@ impl From<denon_marantz::heos::Error> for ServiceError {
             Error::Failed { .. } => Self::Blocked(e.to_string()),
             // Nothing was sent: the item does not allow it, or the state is not read yet.
             _ if e.is_not_possible() || e.is_state_unknown() => Self::Blocked(e.to_string()),
-            // Also `NotConnected`: the connection can end after the command was written. Only a
-            // command that was surely not sent gets `ServiceError::NotConnected`.
+            // The rest, for example network errors. Also `Disconnected`: the connection ended
+            // after the command was written, so the device may have done it. `NotConnected`
+            // means that nothing was sent: it gets the same answer.
             _ => Self::ServiceUnavailable(e.to_string()),
         }
     }

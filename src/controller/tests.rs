@@ -4,8 +4,9 @@
 //! Tests of the Remote sessions in the controller.
 
 use crate::controller::test_util::{
-    DeviceAddr, DeviceKey, LOOPBACK_CONFIG, LOOPBACK_KEY, Subscribed, SubscribesAll, TestRemote,
-    connect, controller, entity_states, request, settle, use_closed_port,
+    DeviceAddr, DeviceKey, LOOPBACK_CONFIG, LOOPBACK_KEY, Subscribed, SubscribesAll,
+    TestController, TestRemote, connect, controller, entity_states, request, settle,
+    use_closed_port,
 };
 use crate::controller::{Controller, R2EventMsg, R2RequestMsg, R2SessionDisconnect};
 use crate::device::{DenonActor, DeviceEvent, DeviceStatus, Wants};
@@ -342,10 +343,11 @@ async fn standby_does_not_change_a_receiver_that_was_not_asked_to_connect() {
     assert!(!state.keep_state);
 }
 
-#[actix::test]
-async fn a_request_that_ends_standby_sends_the_missed_states_before_its_answer() {
+/// A Remote in standby that subscribed the media player and missed the title "probe". Returns the
+/// controller, the Remote and the entity id.
+async fn standby_with_a_missed_title(name: &str) -> (TestController, TestRemote, String) {
     use_closed_port();
-    let controller = controller("request-wake", Some(LOOPBACK_CONFIG));
+    let controller = controller(name, Some(LOOPBACK_CONFIG));
     let remote = connect(&controller, "a").await;
     let id = format!("media_player.{LOOPBACK_KEY}");
     request(
@@ -360,7 +362,19 @@ async fn a_request_that_ends_standby_sends_the_missed_states_before_its_answer()
     controller.do_send(title_change(device_key(&controller).await, "probe"));
     settle(&controller, &[&remote]).await;
     remote.clear();
+    (controller, remote, id)
+}
 
+/// The index of the first `entity_change` with the title "probe".
+fn probe_change(remote: &TestRemote) -> Option<usize> {
+    remote.position(|m| {
+        m["msg"] == "entity_change" && m["msg_data"]["attributes"]["media_title"] == "probe"
+    })
+}
+
+#[actix::test]
+async fn a_device_state_request_that_ends_standby_comes_before_the_missed_states() {
+    let (controller, remote, _) = standby_with_a_missed_title("request-wake").await;
     let answer = controller
         .send(request_msg(11, R2Request::GetDeviceState))
         .await
@@ -368,15 +382,49 @@ async fn a_request_that_ends_standby_sends_the_missed_states_before_its_answer()
         .expect("ok");
     assert!(answer.is_none(), "the controller sends the answer");
     settle(&controller, &[&remote]).await;
-    let change = remote
-        .position(|m| {
-            m["msg"] == "entity_change" && m["msg_data"]["attributes"]["media_title"] == "probe"
-        })
-        .expect("change");
+    let change = probe_change(&remote).expect("change");
     let answer = remote
         .position(|m| m["msg"] == "device_state")
         .expect("answer");
-    assert!(change < answer, "change {change}, answer {answer}");
+    assert!(answer < change, "answer {answer}, change {change}");
+}
+
+#[actix::test]
+async fn an_entity_states_request_that_ends_standby_sends_no_missed_states() {
+    let (controller, remote, id) = standby_with_a_missed_title("request-wake-states").await;
+    let answer = controller
+        .send(request_msg(12, R2Request::GetEntityStates))
+        .await
+        .expect("send")
+        .expect("ok");
+    assert!(answer.is_none(), "the controller sends the answer");
+    settle(&controller, &[&remote]).await;
+    assert_eq!(None, probe_change(&remote), "the answer holds the state");
+    let states = remote.last("entity_states");
+    let state = states
+        .as_array()
+        .expect("list")
+        .iter()
+        .find(|s| s["entity_id"] == id.as_str())
+        .expect("media player");
+    assert_eq!("probe", state["attributes"]["media_title"]);
+
+    // Another request does not send it either.
+    request(&controller, "a", R2Request::GetDriverVersion, None)
+        .await
+        .expect("version");
+    settle(&controller, &[&remote]).await;
+    assert_eq!(None, probe_change(&remote));
+}
+
+#[actix::test]
+async fn another_request_that_ends_standby_sends_the_missed_states() {
+    let (controller, remote, _) = standby_with_a_missed_title("request-wake-other").await;
+    request(&controller, "a", R2Request::GetDriverVersion, None)
+        .await
+        .expect("version");
+    settle(&controller, &[&remote]).await;
+    assert!(probe_change(&remote).is_some());
 }
 
 #[actix::test]

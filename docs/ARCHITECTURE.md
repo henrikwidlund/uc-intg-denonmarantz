@@ -207,8 +207,11 @@ sequenceDiagram
   entities that the changes can touch, from the library `State` (`View`, `build_changes`).
 - The controller merges the attributes into its cache and sends only the changed ones as
   `entity_change`. A Remote in standby gets the missed entities at `exit_standby`, at `connect`
-  or with its next request.
-- Entity states go out in this order: media players, then remotes, then the other entities.
+  or with its next request. At `exit_standby`, `connect` and `get_device_state` they come after
+  `device_state`. A `get_entity_states` request sends no missed entities: its answer holds the
+  states. Each other request sends them before its answer.
+- Entity states and the `get_available_entities` list go out in this order: media players, then
+  remotes, then the other entities.
 - New names, receiver values and probe results come as `DeviceEvent::Config`. The controller
   saves them in `config.json`. If the receiver can have other entities, it removes the ones that
   are gone and logs that the media player and remote entities must be added again: the Remote

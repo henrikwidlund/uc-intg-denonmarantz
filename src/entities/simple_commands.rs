@@ -75,7 +75,8 @@ static INDEX: LazyLock<HashMap<&str, &Entry>> =
     LazyLock::new(|| ENTRIES.iter().map(|e| (e.name, e)).collect());
 
 impl Entry {
-    /// The typed call of the library for this command. A command without one is sent as raw text.
+    /// The typed call of the library for this command. A command without one and without a
+    /// [`Entry::toggle`] is not supported.
     pub fn typed(&self) -> Option<Run> {
         typed::lookup(self.name)
     }
@@ -359,19 +360,30 @@ mod tests {
         assert!(supported(&cfg(false, true)).len() < 433);
     }
 
+    /// The reader takes an unknown protocol or brand as `all`, so the table must have only the
+    /// known words.
+    #[test]
+    fn each_line_of_the_table_has_known_columns() {
+        for line in TABLE.lines() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            assert!(matches!(fields.len(), 4 | 5), "{line}");
+            assert!(matches!(fields[1], "all" | "telnet"), "{line}");
+            assert!(matches!(fields[2], "all" | "denon" | "marantz"), "{line}");
+        }
+    }
+
     /// A toggle sends the opposite of the current value, so the driver must ask for that value
     /// after the connect: in the start groups of the library or in its own extra queries.
     #[test]
     fn the_value_of_each_toggle_is_asked_after_the_connect() {
         use crate::device::discovery::{EXTRA_QUERIES, OLDER_QUERIES};
         use denon_marantz::Brand;
-        use denon_marantz::proto::telnet::{Query, QueryGroup, queries};
-        let prefix = |query: &'static str| query.trim_end_matches('?').trim_end();
+        use denon_marantz::proto::telnet::{Query, QueryGroup, answer_prefix, queries};
         let known_of = |brand| -> Vec<&str> {
             Query::ALL
                 .iter()
                 .filter_map(|query| query.text(brand))
-                .map(prefix)
+                .map(answer_prefix)
                 .collect()
         };
         for (brand, other, other_brand) in [
@@ -384,7 +396,7 @@ mod tests {
                 .filter_map(|query| query.text(brand));
             let asked: Vec<&str> = queries(brand, QueryGroup::START_ORDER)
                 .chain(driver)
-                .map(prefix)
+                .map(answer_prefix)
                 .collect();
             let known = known_of(brand);
             let other_known = known_of(other_brand);

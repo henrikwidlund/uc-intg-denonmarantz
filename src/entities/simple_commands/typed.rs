@@ -3,7 +3,7 @@
 
 //! Simple commands that use the typed calls of the library. The typed calls check the state of the
 //! receiver, the ranges and the routing (telnet or HTTP). A toggle uses the library toggle, see
-//! `Entry::toggle`. Any other name that is not here is sent as raw text from the table.
+//! `Entry::toggle`. Any other name that is not here is not supported: no table text is sent.
 
 use denon_marantz::{Avr, Error};
 use std::collections::HashMap;

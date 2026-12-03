@@ -91,7 +91,7 @@ pub async fn run_steps(
                 avr.send(Zone::Main, command).await?;
                 values.note(MAIN_POWER, command);
             } else {
-                action_run(target, heos, cfg, expected, action.clone(), None).await?;
+                action_run(target, heos, cfg, expected, action, None).await?;
             }
             sent += 1;
         }
@@ -166,20 +166,91 @@ async fn send_toggle(
     }?)
 }
 
-/// The command does not read the state, so it can run before the start has read it. Next,
-/// previous and stop read it on a receiver that can have HEOS: they go to HEOS while it plays.
-pub fn without_state(
-    cfg: &DeviceConfig,
-    kind: EntityKind,
-    cmd_id: &str,
-    params: Option<&Map<String, Value>>,
-) -> bool {
-    match kind {
-        EntityKind::MediaPlayer => media_player::command(cmd_id, params)
-            .is_ok_and(|action| action_without_state(cfg, &action)),
-        EntityKind::Remote => remote::command(cmd_id, params)
-            .is_ok_and(|run| run.actions.iter().all(|a| action_without_state(cfg, a))),
-        _ => false,
+/// What a parsed command does.
+#[derive(Debug)]
+enum Plan {
+    /// The action of a media player command, or of a remote command with one step.
+    Action(Action),
+    /// A media player command that is not valid. The run gives the error.
+    Invalid(ServiceError),
+    /// A remote command without a step, or a command of another entity. A command of another
+    /// entity is read when it runs.
+    None,
+}
+
+/// An entity command and what it does. The command is parsed one time, see [`Job::parse`].
+#[derive(Debug)]
+pub struct Job {
+    msg: EntityCommand,
+    plan: Plan,
+}
+
+/// The result of [`Job::parse`].
+#[derive(Debug)]
+pub enum Parsed {
+    /// A command for [`run`].
+    Single(Job),
+    /// A remote command with more than one step, for [`run_steps`].
+    Steps(remote::RemoteRun, EntityCommand),
+    /// A remote command that is not valid.
+    Invalid(ServiceError, EntityCommand),
+}
+
+impl Job {
+    /// Parse an entity command.
+    pub fn parse(msg: EntityCommand) -> Parsed {
+        let plan = match msg.kind {
+            EntityKind::MediaPlayer => {
+                match media_player::command(&msg.cmd_id, msg.params.as_ref()) {
+                    Ok(action) => Plan::Action(action),
+                    Err(e) => Plan::Invalid(e),
+                }
+            }
+            EntityKind::Remote => match remote::command(&msg.cmd_id, msg.params.as_ref()) {
+                Err(e) => return Parsed::Invalid(e, msg),
+                Ok(run) if run.steps() > 1 => return Parsed::Steps(run, msg),
+                Ok(run) if run.repeat > 0 => run
+                    .actions
+                    .into_iter()
+                    .next()
+                    .map_or(Plan::None, Plan::Action),
+                Ok(_) => Plan::None,
+            },
+            _ => Plan::None,
+        };
+        Parsed::Single(Self { msg, plan })
+    }
+
+    /// The job of a command for [`run`]. For tests.
+    #[cfg(test)]
+    pub(crate) fn single(msg: EntityCommand) -> Self {
+        match Self::parse(msg) {
+            Parsed::Single(job) => job,
+            other => panic!("not a command for `run`: {other:?}"),
+        }
+    }
+
+    /// The entity command.
+    pub const fn msg(&self) -> &EntityCommand {
+        &self.msg
+    }
+
+    /// The action of a media player command, or of a remote command with one step.
+    pub const fn action(&self) -> Option<&Action> {
+        match &self.plan {
+            Plan::Action(action) => Some(action),
+            Plan::Invalid(_) | Plan::None => None,
+        }
+    }
+
+    /// The command does not read the state, so it can run before the start has read it. Next,
+    /// previous and stop read it on a receiver that can have HEOS: they go to HEOS while it plays.
+    pub fn without_state(&self, cfg: &DeviceConfig) -> bool {
+        match &self.plan {
+            Plan::Action(action) => action_without_state(cfg, action),
+            Plan::Invalid(_) => false,
+            Plan::None => self.msg.kind == EntityKind::Remote,
+        }
     }
 }
 
@@ -217,36 +288,25 @@ fn action_without_state(cfg: &DeviceConfig, action: &Action) -> bool {
     }
 }
 
-/// Run an entity command. A HEOS action ends at the deadline of `msg` at the latest.
+/// Run an entity command. A HEOS action ends at the deadline of the command at the latest.
 pub async fn run(
     target: &GatedAvr,
     heos: Option<&heos::Link>,
     cfg: &DeviceConfig,
     expected: &Expected,
-    msg: &EntityCommand,
+    job: &Job,
 ) -> Result<(), ServiceError> {
     let avr: &Avr = target.avr();
+    let msg = &job.msg;
     let (cmd_id, params, deadline) = (msg.cmd_id.as_str(), msg.params.as_ref(), msg.deadline);
     match msg.kind {
-        EntityKind::MediaPlayer => {
-            let action = media_player::command(cmd_id, params)?;
-            action_run(target, heos, cfg, expected, action, Some(deadline)).await
-        }
-        EntityKind::Remote => {
-            let run = remote::command(cmd_id, params)?;
-            // Each command is repeated before the next one starts, as in the Python integration.
-            let mut first = true;
-            for action in &run.actions {
-                for _ in 0..run.repeat {
-                    if !first && !run.delay.is_zero() {
-                        sleep(run.delay).await;
-                    }
-                    first = false;
-                    action_run(target, heos, cfg, expected, action.clone(), Some(deadline)).await?;
-                }
+        EntityKind::MediaPlayer | EntityKind::Remote => match &job.plan {
+            Plan::Action(action) => {
+                action_run(target, heos, cfg, expected, action, Some(deadline)).await
             }
-            Ok(())
-        }
+            Plan::Invalid(e) => Err(e.clone()),
+            Plan::None => Ok(()),
+        },
         EntityKind::Select(select_kind) => {
             let state = avr.snapshot();
             let view = command_view(&state, cfg);
@@ -433,19 +493,14 @@ fn on_hd_radio(avr: &Avr) -> bool {
 }
 
 /// Run a simple command that does not toggle. The typed call of the library checks the state and
-/// the range. A command without one is sent as the text of the table.
-async fn simple_run(
-    avr: &Avr,
-    cfg: &DeviceConfig,
-    entry: &simple_commands::Entry,
-) -> Result<(), ServiceError> {
+/// the range. A command without one is not supported: the text of the table is not sent.
+async fn simple_run(avr: &Avr, entry: &simple_commands::Entry) -> Result<(), ServiceError> {
     // The text of a toggle has both values: it must go through `send_toggle`.
     debug_assert!(entry.toggle().is_none(), "{}", entry.name);
-    if let Some(run) = entry.typed() {
-        run(avr).await?;
-    } else {
-        send(avr, Command::Raw(entry.text(cfg.is_denon))).await?;
-    }
+    let Some(run) = entry.typed() else {
+        return Err(ServiceError::NotSupported(entry.name.into()));
+    };
+    run(avr).await?;
     Ok(())
 }
 
@@ -454,15 +509,15 @@ async fn action_run(
     heos: Option<&heos::Link>,
     cfg: &DeviceConfig,
     expected: &Expected,
-    action: Action,
+    action: &Action,
     deadline: Option<tokio::time::Instant>,
 ) -> Result<(), ServiceError> {
     let avr: &Avr = target.avr();
     let zone = avr.zone(Zone::Main)?;
-    if let Some(result) = heos_transport(heos, avr, &action, deadline).await {
+    if let Some(result) = heos_transport(heos, avr, action, deadline).await {
         return result;
     }
-    if let Some(toggle) = action_toggle(&action) {
+    if let Some(toggle) = action_toggle(action) {
         send_toggle(avr, None, toggle).await?;
         return Ok(());
     }
@@ -483,7 +538,7 @@ async fn action_run(
         Action::Previous => zone.press(RemoteKey::PreviousTrack).await?,
         Action::Volume(volume) => {
             let scale = avr.info().ranges.zone(Zone::Main).volume;
-            zone.set_volume(media_player::receiver_volume(volume, scale))
+            zone.set_volume(media_player::receiver_volume(*volume, scale))
                 .await?;
         }
         // The receiver steps from its own volume, so the state is not needed.
@@ -497,8 +552,8 @@ async fn action_run(
             store(&expected.mute, !muted);
         }
         Action::Mute(mute) => {
-            zone.set_mute(mute).await?;
-            store(&expected.mute, mute);
+            zone.set_mute(*mute).await?;
+            store(&expected.mute, *mute);
         }
         Action::CursorUp => send(avr, Command::CursorUp).await?,
         Action::CursorDown => send(avr, Command::CursorDown).await?,
@@ -518,16 +573,16 @@ async fn action_run(
             // The select reads the state while it waits for the receiver: it needs a copy.
             let state = avr.snapshot();
             let view = command_view(&state, cfg);
-            select::select_option(avr, &view, SelectKind::InputSource, &name).await?;
+            select::select_option(avr, &view, SelectKind::InputSource, name).await?;
         }
-        Action::Simple(entry) => simple_run(avr, cfg, entry).await?,
+        Action::Simple(entry) => simple_run(avr, entry).await?,
         Action::Raw(text) => {
-            send(avr, Command::Raw(&text)).await?;
+            send(avr, Command::Raw(text)).await?;
             // The receiver does not send a new name by itself. The selects with names need telnet.
             // The read waits while a probe runs: the command does not wait for it.
             if cfg.use_telnet
                 && let Some(names) =
-                    discovery::Names::saved_by(discovery::ExtraReads::new(cfg), &text)
+                    discovery::Names::saved_by(discovery::ExtraReads::new(cfg), text)
             {
                 let target = target.clone();
                 tokio::spawn(async move { target.read_names(names).await });
@@ -536,7 +591,7 @@ async fn action_run(
         Action::SelectSoundMode(name) => {
             let state = avr.snapshot();
             let view = command_view(&state, cfg);
-            select::select_option(avr, &view, SelectKind::SoundMode, &name).await?;
+            select::select_option(avr, &view, SelectKind::SoundMode, name).await?;
         }
         Action::Repeat(_) | Action::Shuffle(_) => {
             return Err(ServiceError::Blocked(
@@ -585,8 +640,10 @@ mod tests {
             }))
             .expect("json")
         };
-        let media =
-            |cmd: &str, heos: bool| without_state(&cfg(heos), EntityKind::MediaPlayer, cmd, None);
+        let without_state = |cfg: &DeviceConfig, kind, cmd: &str| {
+            Job::single(EntityCommand::new(kind, cmd.into(), None)).without_state(cfg)
+        };
+        let media = |cmd: &str, heos: bool| without_state(&cfg(heos), EntityKind::MediaPlayer, cmd);
         for cmd in ["on", "off", "volume_up", "mute", "cursor_up", "MVUP"] {
             assert!(media(cmd, true), "{cmd}");
         }
@@ -605,7 +662,7 @@ mod tests {
         assert!(media("next", false));
         assert!(!media("next", true));
         let select = EntityKind::Select(SelectKind::InputSource);
-        assert!(!without_state(&cfg(false), select, "select_option", None));
+        assert!(!without_state(&cfg(false), select, "select_option"));
     }
 
     #[test]

@@ -4,49 +4,16 @@
 //! Entity commands against a fake receiver: the commands that the library sends.
 
 use super::Command;
-use super::commands::{Expected, run, run_steps};
+use super::commands::{Expected, Job, run, run_steps};
 use crate::config_store::DeviceConfig;
 use crate::entities::{EntityKind, NumberKind, SelectKind, SwitchKind, View, remote, select};
 use crate::errors::ServiceError;
-use crate::test_support::Fake;
+use crate::test_support::{Fake, test_cfg as cfg};
 use denon_marantz::State;
 use denon_marantz::proto::telnet::Message;
 use serde_json::{Map, Value, json};
 use std::time::Duration;
 use tokio::sync::watch;
-
-fn cfg() -> DeviceConfig {
-    DeviceConfig {
-        id: "SERIAL0000001".into(),
-        id_kind: crate::config_store::IdKind::Serial,
-        serial: None,
-        mac: None,
-        name: "AVR".into(),
-        address: "127.0.0.1".into(),
-        host: None,
-        support_sound_mode: true,
-        show_all_inputs: false,
-        use_telnet: true,
-        update_audyssey: false,
-        zone2: false,
-        zone3: false,
-        volume_step: 0.5,
-        timeout: 2000,
-        is_denon: true,
-        is_dirac_supported: Some(true),
-        signal_poll_secs: Some(0),
-        receiver_type: None,
-        update_method: None,
-        comm_api_version: None,
-        has_tuner: None,
-        tuner_presets_lettered: None,
-        tuner: None,
-        tuner_preset_names: Vec::new(),
-        network_favorite_names: Vec::new(),
-        values: crate::config_store::ReceiverValues::default(),
-        missing: denon_marantz::MissingSources::default(),
-    }
-}
 
 type Case<'a> = (EntityKind, &'a str, Option<&'a Map<String, Value>>);
 
@@ -65,7 +32,7 @@ async fn send(
     let fake = Fake::start(power_on).await;
     let avr = crate::device::discovery::GatedAvr::from(fake.avr().await);
     let msg = Command::new(kind, cmd_id.into(), params.cloned());
-    let result = run(&avr, None, &cfg(), &Expected::default(), &msg).await;
+    let result = run(&avr, None, &cfg(), &Expected::default(), &Job::single(msg)).await;
     (result, fake.commands())
 }
 
@@ -108,7 +75,14 @@ async fn stop_without_heos_is_sent_on_marantz() {
     );
     for msg in [stop(EntityKind::MediaPlayer), send_cmd] {
         let known = fake.commands().len();
-        let result = run(&avr, None, &marantz, &Expected::default(), &msg).await;
+        let result = run(
+            &avr,
+            None,
+            &marantz,
+            &Expected::default(),
+            &Job::single(msg),
+        )
+        .await;
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(vec!["NS9C".to_owned()], fake.commands()[known..]);
     }

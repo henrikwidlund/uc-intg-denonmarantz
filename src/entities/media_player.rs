@@ -21,7 +21,7 @@ use uc_api::{
 
 /// Highest volume that the Remote can set: the volume in dB plus 80.
 const MAX_VOLUME: f32 = Volume::MAX.db_above_min();
-/// Longest text for the receiver.
+/// Longest text that is sent to the receiver as it is. The same limit as in the Python integration.
 const MAX_RAW_LEN: usize = 28;
 
 const FEATURES: &[F] = &[
@@ -394,13 +394,13 @@ pub fn command(cmd_id: &str, params: Option<&Map<String, Value>>) -> Result<Acti
     Ok(action)
 }
 
-/// A command of the table, or text for the receiver. The receiver takes up to 28 characters of
+/// A command of the table, or text for the receiver: up to [`MAX_RAW_LEN`] characters of printable
 /// ASCII text.
 fn other_command(cmd_id: &str) -> Result<Action, ServiceError> {
     if let Some(entry) = simple_commands::get(cmd_id) {
         return Ok(Action::Simple(entry));
     }
-    if cmd_id.len() > MAX_RAW_LEN || !cmd_id.bytes().all(|b| (0x20..=0x7f).contains(&b)) {
+    if cmd_id.len() > MAX_RAW_LEN || !cmd_id.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
         return Err(ServiceError::BadRequest(format!(
             "Unknown command: {cmd_id}"
         )));
@@ -486,6 +486,8 @@ mod tests {
         assert!(matches!(command("PWON", None), Ok(Action::Raw(_))));
         assert!(command(&"X".repeat(29), None).is_err());
         assert!(command("caf\u{e9}", None).is_err());
+        assert!(command("PW\u{7f}", None).is_err());
+        assert!(command("PW\rZMOFF", None).is_err());
     }
 
     #[test]
@@ -511,12 +513,13 @@ mod tests {
         assert!(command("shuffle", text.as_object()).is_err());
     }
 
-    /// A media player command name, printable ASCII, or any text.
+    /// A media player command name, printable ASCII, any ASCII, or any text.
     fn cmd_id() -> impl Strategy<Value = String> {
         use strum::VariantNames;
         prop_oneof![
             proptest::sample::select(Cmd::VARIANTS).prop_map(str::to_owned),
             "[ -~]{0,40}",
+            "[\\x00-\\x7f]{0,40}",
             "\\PC{0,40}",
         ]
     }
@@ -531,7 +534,7 @@ mod tests {
                 Ok(Action::Raw(text)) => {
                     prop_assert_eq!(&cmd_id, &text);
                     prop_assert!(text.len() <= MAX_RAW_LEN);
-                    prop_assert!(text.bytes().all(|b| (0x20..=0x7f).contains(&b)));
+                    prop_assert!(text.bytes().all(|b| (0x20..=0x7e).contains(&b)));
                 }
                 Ok(Action::Volume(v)) => prop_assert!(v <= 100),
                 _ => {}
