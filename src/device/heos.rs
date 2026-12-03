@@ -188,6 +188,7 @@ mod tests {
 
     #[test]
     fn only_an_unreachable_receiver_is_asked_again_soon() {
+        // Own limit: a time of the retry rule, not a wait.
         let soon = Instant::now() + Duration::from_secs(10);
         let mut attempt = 0;
         assert_eq!(

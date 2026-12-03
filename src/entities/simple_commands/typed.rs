@@ -274,12 +274,10 @@ mod tests {
         );
         start(&avr, true).await.expect("start");
         // The answers of the fake arrive as events.
-        for _ in 0..100 {
-            if avr.snapshot().device().dirac_filter.is_some() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
+        crate::test_support::until("the Dirac filter", || {
+            avr.snapshot().device().dirac_filter.is_some()
+        })
+        .await;
         let mut refused = Vec::new();
         for entry in typed_entries().filter(|e| e.for_denon()) {
             if NOT_ON_FAKE.contains(&entry.name) {
@@ -333,16 +331,16 @@ mod tests {
         };
         // The fake sends a line only once it has accepted the connection: send until the state
         // has the values.
-        for _ in 0..100 {
+        crate::test_support::until("the reported forms", || {
+            if reported() {
+                return true;
+            }
             telnet.send("CVSW OFF");
             telnet.send("PSMDAX MED");
             telnet.send("PSMDAX LOW");
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            if reported() {
-                break;
-            }
-        }
-        assert!(reported(), "the forms were not reported");
+            false
+        })
+        .await;
         for name in ["SUBWOOFER_ON", "MDAX_MEDIUM"] {
             lookup(name).expect("typed")(&avr).await.expect(name);
         }
@@ -352,13 +350,10 @@ mod tests {
             let sent = telnet.received();
             wanted.iter().all(|line| sent.iter().any(|l| l == line))
         };
-        for _ in 0..40 {
-            if all_sent() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        assert!(all_sent(), "{wanted:?} not in {:?}", telnet.received());
+        crate::test_support::until_with(&format!("{wanted:?}"), all_sent, || {
+            format!("sent: {:?}", telnet.received())
+        })
+        .await;
     }
 
     /// No simple command is sent as raw text: each has a typed library call or a library toggle.

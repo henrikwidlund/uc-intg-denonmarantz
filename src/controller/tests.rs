@@ -14,21 +14,17 @@ use crate::errors::ServiceError;
 use actix::Addr;
 use serde_json::{Map, json};
 use std::sync::Arc;
-use std::time::Duration;
 use uc_api::intg::ws::{R2Event, R2Request};
 use uc_api::ws::WsMessage;
 
 /// The entity states of the Remote `a`, once the receiver has sent them.
 async fn first_states(controller: &Addr<Controller>, remote: &TestRemote) -> Vec<String> {
-    let end = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let states = entity_states(controller, remote).await;
-        if !states.is_empty() {
-            return states;
-        }
-        assert!(std::time::Instant::now() < end, "no entity states");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    crate::test_support::until_async(
+        "entity states",
+        || entity_states(controller, remote),
+        |states| !states.is_empty(),
+    )
+    .await
 }
 
 async fn actor(controller: &Addr<Controller>) -> Addr<DenonActor> {
@@ -283,11 +279,12 @@ async fn an_unsubscribe_answer_reaches_the_remote() {
 
 /// Wait until the actor plans a reconnect.
 async fn until_reconnect(actor: &Addr<DenonActor>) {
-    let end = std::time::Instant::now() + Duration::from_secs(5);
-    while !actor.send(Wants).await.expect("send").reconnect {
-        assert!(std::time::Instant::now() < end, "no reconnect");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    crate::test_support::until_async(
+        "a planned reconnect",
+        || async { actor.send(Wants).await.expect("send") },
+        |wants| wants.reconnect,
+    )
+    .await;
 }
 
 #[actix::test]

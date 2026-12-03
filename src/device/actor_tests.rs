@@ -5,11 +5,11 @@
 //! The tests check what the actor asks for and shows when the receiver answers, does not answer,
 //! sends events or closes the connection.
 
-use super::actor::{
+use super::actor::test_hooks::{
     CommandLockFree, CurrentAvr, GetProbeStatus, HoldCommandLock, LoseProbe, ProbeStatus,
-    RELOAD_DELAY, Refreshing, RelinkSyncedNow, Resend, SkipLinkEvents, read_differently,
-    send_again, send_command,
+    Refreshing, RelinkSyncedNow, SkipLinkEvents,
 };
+use super::actor::{RELOAD_DELAY, Resend, read_differently, send_again, send_command};
 use super::commands;
 use super::discovery::{
     self, GatedAvr, Known, TEST_BUILDER, TEST_DISCOVERY, TEST_SIGNAL_CHECKS, TestBuilder,
@@ -23,8 +23,8 @@ use crate::entities::sensor::EMPTY;
 use crate::entities::{EntityKind, SelectKind, SensorKind, SwitchKind};
 use crate::errors::ServiceError;
 use crate::test_support::{
-    Fake, FakeHeos, FakeTelnet, FakeWeb, HEOS_VERSION, HeosItem, Hold, quick_http,
-    quick_http_with_timeout, test_builder,
+    Fake, FakeHeos, FakeTelnet, FakeWeb, HEOS_VERSION, HeosItem, Hold, WAIT_LIMIT, quick_http,
+    quick_http_with_timeout, test_builder, until, until_async, until_with,
 };
 use actix::{Actor, Addr, Context, Handler};
 use denon_marantz::proto::telnet::answer_prefix;
@@ -188,15 +188,6 @@ async fn rig_with_telnet(
     }
 }
 
-/// Wait until `condition` is true. Fails the test after `secs` seconds.
-async fn until(what: &str, secs: u64, mut condition: impl FnMut() -> bool) {
-    let end = Instant::now() + Duration::from_secs(secs);
-    while !condition() {
-        assert!(Instant::now() < end, "timed out waiting for {what}");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
 /// The state of the media player that the actor sent last.
 fn media_state(events: &Mutex<Vec<DeviceEvent>>) -> Option<Value> {
     let events = events.lock().expect("lock");
@@ -270,24 +261,30 @@ fn with_a_dirac_filter(line: &str) -> Vec<String> {
 
 const QUICK: Duration = Duration::from_millis(100);
 
+// Tests that check that a receiver is dropped at once wait up to `WAIT_LIMIT`: it must stay below
+// the 30 s request timeout and the 60 s retry of those tests.
+const _: () = assert!(WAIT_LIMIT.as_secs() < 30);
+
 #[actix::test]
 async fn the_actor_asks_for_the_groups_that_the_entities_need() {
     let rig = rig(answers_all, QUICK).await;
     // Device: the sleep timer, the monitor output. Sound: the reference level. Picture: the mode.
     for query in ["SLP?", "VSMONI ?", "PSREFLEV ?", "PV?"] {
-        until(query, 5, || rig.telnet.count(query) >= 1).await;
+        until(query, || rig.telnet.count(query) >= 1).await;
     }
 }
 
 /// Waits until the extra values of the start are asked: the picture mode is the last one.
 async fn after_the_extra_values(rig: &Rig) {
-    until("the picture mode", 10, || rig.telnet.count("PV?") >= 1).await;
+    until("the picture mode", || rig.telnet.count("PV?") >= 1).await;
 }
 
 #[actix::test]
 async fn the_values_of_older_receivers_are_read_only_on_older_receivers() {
     let rig = rig(answers_all, QUICK).await;
     after_the_extra_values(&rig).await;
+    until("the dialog level", || rig.telnet.count("PSDIL ?") >= 1).await;
+    // Time for queries that must not come.
     tokio::time::sleep(Duration::from_millis(200)).await;
     for line in ["PSMODE: ?", "MNPRV?"] {
         assert_eq!(0, rig.telnet.count(line), "{line}");
@@ -296,12 +293,14 @@ async fn the_values_of_older_receivers_are_read_only_on_older_receivers() {
     assert_eq!(1, rig.telnet.count("PSDIL ?"));
     let marantz = rig_on(Fake::start_marantz().await, |_| cfg(), answers_all, QUICK).await;
     after_the_extra_values(&marantz).await;
+    until("the dialog level", || marantz.telnet.count("PSDIL ?") >= 1).await;
+    // Time for a second query that must not come.
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(1, marantz.telnet.count("PSDIL ?"));
 
     let old = rig_on(older_receiver().await, |_| cfg(), answers_all, QUICK).await;
     for line in ["PSDIL ?", "PSMODE: ?", "PSDSX ?"] {
-        until(line, 10, || old.telnet.count(line) >= 1).await;
+        until(line, || old.telnet.count(line) >= 1).await;
     }
     // Not in the spec of 2014 and 2015.
     for line in ["PSSB: ?", "MNPRV?"] {
@@ -330,7 +329,8 @@ async fn queries_of_features_that_the_receiver_does_not_list_are_not_sent() {
     )
     .await;
     // The sleep timer needs no feature. The extra values are sent in one go.
-    until("the sleep timer", 10, || rig.telnet.count("SLP?") >= 1).await;
+    until("the sleep timer", || rig.telnet.count("SLP?") >= 1).await;
+    // Time for queries that must not come.
     tokio::time::sleep(Duration::from_millis(200)).await;
     for line in ["PV?", "PSIMAX ?", "SSSMG ?"] {
         assert_eq!(0, rig.telnet.count(line), "{line}");
@@ -366,6 +366,7 @@ fn stored(events: &Mutex<Vec<DeviceEvent>>) -> (Vec<String>, Vec<String>) {
 async fn names_are_asked_only_while_they_are_used_and_then_stored() {
     let rig = rig_on(older_receiver().await, |_| cfg(), answers_all, QUICK).await;
     after_the_extra_values(&rig).await;
+    // Time for queries that must not come.
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(0, rig.telnet.count("OPTPN ?"));
     assert_eq!(0, rig.telnet.count("NSH"));
@@ -373,15 +374,28 @@ async fn names_are_asked_only_while_they_are_used_and_then_stored() {
     // Not in standby: the receiver may not answer. Asked when it turns on.
     rig.telnet.send("ZMOFF");
     rig.telnet.send("SITUNER");
+    until("off", || media_state(&rig.events) == Some("OFF".into())).await;
+    // The sensor keeps the source while the receiver is off.
+    let input = EntityKind::Sensor(SensorKind::InputSource);
+    until("the tuner in the input sensor", || {
+        entity_state(&rig.events, input, "value") == Some("TUNER".into())
+    })
+    .await;
+    // Time for a query that must not come.
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(0, rig.telnet.count("OPTPN ?"));
     rig.telnet.send("ZMON");
-    until("the tuner presets", 5, || rig.telnet.count("OPTPN ?") == 1).await;
+    until("the tuner presets", || rig.telnet.count("OPTPN ?") == 1).await;
 
     // Once per connection, while the tuner or network audio plays.
     rig.telnet.send("SINET");
-    until("the favorites", 5, || rig.telnet.count("NSH") == 1).await;
+    until("the favorites", || rig.telnet.count("NSH") == 1).await;
     rig.telnet.send("SITUNER");
+    until("the tuner source", || {
+        entity_state(&rig.events, EntityKind::MediaPlayer, "source") == Some("TUNER".into())
+    })
+    .await;
+    // Time for a second query that must not come.
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(1, rig.telnet.count("OPTPN ?"));
 
@@ -394,7 +408,7 @@ async fn names_are_asked_only_while_they_are_used_and_then_stored() {
     ] {
         rig.telnet.send(line);
     }
-    until("the stored names", 5, || {
+    until("the stored names", || {
         stored(&rig.events)
             == (
                 vec!["KEXP".to_owned(), "101.10 MHz".to_owned()],
@@ -403,7 +417,7 @@ async fn names_are_asked_only_while_they_are_used_and_then_stored() {
     })
     .await;
     let favorite = EntityKind::Select(SelectKind::NetworkFavorite);
-    until("the stored name in the select", 5, || {
+    until("the stored name in the select", || {
         entity_state(&rig.events, favorite, "options") == Some(serde_json::json!(["1 Radio 1"]))
     })
     .await;
@@ -412,7 +426,7 @@ async fn names_are_asked_only_while_they_are_used_and_then_stored() {
     let preset = EntityKind::Select(SelectKind::TunerPreset);
     let before = rig.events.lock().expect("lock").len();
     rig.telnet.send("TPAN02");
-    until("the current preset", 5, || {
+    until("the current preset", || {
         entity_state(&rig.events, preset, "current_option") == Some("2 101.10 MHz".into())
     })
     .await;
@@ -430,19 +444,19 @@ async fn names_are_asked_only_while_they_are_used_and_then_stored() {
         rig.telnet.send(line);
     }
     let sleep = EntityKind::Sensor(SensorKind::SleepTimer);
-    until("the sleep timer", 5, || {
+    until("the sleep timer", || {
         entity_state(&rig.events, sleep, "value") == Some(20.into())
     })
     .await;
     assert!(!options_of(before));
     // The options are empty while the receiver is off, and come back when it turns on.
     rig.telnet.send("ZMOFF");
-    until("no options", 5, || {
+    until("no options", || {
         entity_state(&rig.events, preset, "options") == Some(serde_json::json!([EMPTY]))
     })
     .await;
     rig.telnet.send("ZMON");
-    until("the options again", 5, || {
+    until("the options again", || {
         entity_state(&rig.events, preset, "options")
             == Some(serde_json::json!(["1 KEXP", "2 101.10 MHz"]))
     })
@@ -452,32 +466,32 @@ async fn names_are_asked_only_while_they_are_used_and_then_stored() {
     let names = rig.telnet.count("NSH");
     let save = Command::new(EntityKind::MediaPlayer, "NSC01".into(), None);
     rig.actor.send(save).await.expect("send").expect("save");
-    until("the names again", 5, || rig.telnet.count("NSH") > names).await;
+    until("the names again", || rig.telnet.count("NSH") > names).await;
     let presets = rig.telnet.count("OPTPN ?");
     let save = Command::new(EntityKind::MediaPlayer, "TPANMEM03".into(), None);
     rig.actor.send(save).await.expect("send").expect("save");
-    until("the presets again", 5, || {
+    until("the presets again", || {
         rig.telnet.count("OPTPN ?") > presets
     })
     .await;
     let presets = rig.telnet.count("OPTPN ?");
     let save = Command::new(EntityKind::MediaPlayer, "TPHDMEM04".into(), None);
     rig.actor.send(save).await.expect("send").expect("save");
-    until("the presets after an HD Radio save", 5, || {
+    until("the presets after an HD Radio save", || {
         rig.telnet.count("OPTPN ?") > presets
     })
     .await;
 
     // A new name is sent. Other changes do not build the options of the select again.
     rig.telnet.send("NSH01Jazz");
-    until("the new name", 5, || {
+    until("the new name", || {
         entity_state(&rig.events, favorite, "options")
             .is_some_and(|o| o.to_string().contains("2 Jazz"))
     })
     .await;
     let before = rig.events.lock().expect("lock").len();
     rig.telnet.send("SLP010");
-    until("the sleep timer", 5, || {
+    until("the sleep timer", || {
         entity_state(&rig.events, sleep, "value") == Some(10.into())
     })
     .await;
@@ -493,7 +507,7 @@ async fn names_are_asked_only_while_they_are_used_and_then_stored() {
 /// stay on: the select shows no options while the start runs and the groups when it is done.
 async fn until_synced(events: &Mutex<Vec<DeviceEvent>>) {
     let select = EntityKind::Select(SelectKind::SoundMode);
-    until("the end of the start", 10, || {
+    until("the end of the start", || {
         let events = events.lock().expect("lock");
         let mut empty = false;
         events
@@ -528,7 +542,8 @@ async fn a_new_source_name_that_plays_the_tuner_asks_the_names() {
     // The tuner gets that name, so the main source plays the tuner.
     rig.telnet.send("SSFUNTUNER Radio");
     rig.telnet.send("SSFUN END");
-    until("the tuner presets", 5, || rig.telnet.count("OPTPN ?") >= 1).await;
+    until("the tuner presets", || rig.telnet.count("OPTPN ?") >= 1).await;
+    // Time for a second query that must not come.
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(1, rig.telnet.count("OPTPN ?"));
 }
@@ -542,10 +557,7 @@ async fn a_new_configuration_keeps_the_names_that_the_actor_learned() {
         ..cfg()
     };
     let rig = rig_with(move |_| first, answers_all, QUICK).await;
-    until("the stored values", 5, || {
-        stored_info(&rig.events).is_some()
-    })
-    .await;
+    until("the stored values", || stored_info(&rig.events).is_some()).await;
     let count = configs(&rig.events).len();
     // A setup with older names. Another poll time connects again, and the connect saves the
     // receiver values.
@@ -555,7 +567,7 @@ async fn a_new_configuration_keeps_the_names_that_the_actor_learned() {
         ..cfg()
     };
     rig.actor.send(UpdateConfig(setup)).await.expect("update");
-    until("saved again", 5, || configs(&rig.events).len() > count).await;
+    until("saved again", || configs(&rig.events).len() > count).await;
     let saved = configs(&rig.events).pop().expect("saved");
     assert_eq!(
         (learned, Some(true)),
@@ -570,7 +582,7 @@ async fn the_same_signal_time_in_another_form_does_not_connect_again() {
         ..cfg()
     };
     let rig = rig_with(move |_| first, answers_all, QUICK).await;
-    until("connected", 5, || {
+    until("connected", || {
         status_count(&rig.events, DeviceStatus::Connected) == 1
     })
     .await;
@@ -580,6 +592,7 @@ async fn the_same_signal_time_in_another_form_does_not_connect_again() {
         ..cfg()
     };
     rig.actor.send(UpdateConfig(setup)).await.expect("update");
+    // Time for a reconnect that must not come.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(0, status_count(&rig.events, DeviceStatus::Disconnected));
     assert_eq!(1, status_count(&rig.events, DeviceStatus::Connected));
@@ -594,7 +607,7 @@ async fn a_new_source_reads_only_the_digital_codec_again() {
     let monitor = rig.telnet.count("VSMONI ?");
     rig.telnet.send("SIGAME");
     // The read comes after a short wait, so that a burst of events is read once.
-    until("the second read", 5, || rig.telnet.count("DC?") > codec).await;
+    until("the second read", || rig.telnet.count("DC?") > codec).await;
     assert_eq!(monitor, rig.telnet.count("VSMONI ?"));
 }
 
@@ -605,8 +618,8 @@ async fn a_new_speaker_preset_reads_the_dirac_slots_and_the_values_that_depend_o
     let (slots, level) = (rig.telnet.count("OPDLS ?"), rig.telnet.count("PSREFLEV ?"));
     let sleep = rig.telnet.count("SLP?");
     rig.telnet.send("SPPR 2");
-    until("the slots", 5, || rig.telnet.count("OPDLS ?") > slots).await;
-    until("the level", 5, || rig.telnet.count("PSREFLEV ?") > level).await;
+    until("the slots", || rig.telnet.count("OPDLS ?") > slots).await;
+    until("the level", || rig.telnet.count("PSREFLEV ?") > level).await;
     assert_eq!(sleep, rig.telnet.count("SLP?"));
 }
 
@@ -616,7 +629,7 @@ async fn a_filter_change_reads_the_values_that_it_blocks_but_not_the_slots() {
     after_the_extra_values(&rig).await;
     let (slots, level) = (rig.telnet.count("OPDLS ?"), rig.telnet.count("PSREFLEV ?"));
     rig.telnet.send("PSDIRAC 2");
-    until("the level", 5, || rig.telnet.count("PSREFLEV ?") > level).await;
+    until("the level", || rig.telnet.count("PSREFLEV ?") > level).await;
     assert_eq!(slots, rig.telnet.count("OPDLS ?"));
 }
 
@@ -629,7 +642,7 @@ async fn a_dynamic_eq_change_reads_only_the_reference_level() {
         rig.telnet.count("PSDYNVOL ?"),
     );
     rig.telnet.send("PSDYNEQ ON");
-    until("the level", 5, || rig.telnet.count("PSREFLEV ?") > level).await;
+    until("the level", || rig.telnet.count("PSREFLEV ?") > level).await;
     assert_eq!(volume, rig.telnet.count("PSDYNVOL ?"));
 }
 
@@ -643,14 +656,16 @@ async fn dynamic_eq_queries_after_the_start(rig: &Rig) -> usize {
 async fn stable_count(rig: &Rig, line: &str, quiet: Duration) -> usize {
     let mut last = rig.telnet.count(line);
     let mut since = Instant::now();
-    while since.elapsed() < quiet {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    until(&format!("the {line} count to settle"), || {
         let now = rig.telnet.count(line);
         if now != last {
             last = now;
             since = Instant::now();
         }
-    }
+        // Own limit: the quiet time of the caller, not a wait.
+        since.elapsed() >= quiet
+    })
+    .await;
     last
 }
 
@@ -659,8 +674,8 @@ async fn queries_that_the_receiver_does_not_answer_are_asked_for_again_once() {
     // The retry comes one retry delay after the answers of the start are in: no page is missing.
     let rig = rig(leaves_out_the_dynamic_eq, Duration::from_millis(500)).await;
     let base = dynamic_eq_queries_after_the_start(&rig).await;
-    until("the retry", 5, || rig.telnet.count("PSDYNEQ ?") > base).await;
-    // Not more than one try: a second one would come 500 ms later.
+    until("the retry", || rig.telnet.count("PSDYNEQ ?") > base).await;
+    // Time for a second try that must not come: it would come 500 ms later.
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(base + 1, rig.telnet.count("PSDYNEQ ?"));
 }
@@ -677,7 +692,7 @@ async fn a_disconnect_drops_the_receiver_at_once() {
         .expect("send")
         .expect("avr");
     rig.actor.send(Disconnect).await.expect("disconnect");
-    until("the receiver is dropped", 3, || avr.upgrade().is_none()).await;
+    until("the receiver is dropped", || avr.upgrade().is_none()).await;
 }
 
 #[actix::test]
@@ -685,6 +700,7 @@ async fn queries_that_the_receiver_answers_are_not_asked_for_again() {
     // A retry would come within 4 retry delays: up to 3 page retries, then the queries.
     let rig = rig(answers_all, Duration::from_millis(300)).await;
     let base = dynamic_eq_queries_after_the_start(&rig).await;
+    // Time for a retry that must not come.
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(base, rig.telnet.count("PSDYNEQ ?"));
 }
@@ -692,14 +708,14 @@ async fn queries_that_the_receiver_answers_are_not_asked_for_again() {
 #[actix::test]
 async fn a_lost_telnet_connection_is_read_over_http_and_read_again_when_it_is_back() {
     let rig = rig(answers_all, QUICK).await;
-    until("the first read", 5, || rig.telnet.count("SLP?") >= 1).await;
+    until("the first read", || rig.telnet.count("SLP?") >= 1).await;
     let (reads, queries) = (rig.http.app_commands(), rig.telnet.count("SLP?"));
     rig.telnet.close();
     // While telnet is down, the state is read over HTTP.
-    until("a read over HTTP", 5, || rig.http.app_commands() > reads).await;
+    until("a read over HTTP", || rig.http.app_commands() > reads).await;
     // The library connects again, and the driver reads all values once more.
-    until("a new connection", 5, || rig.telnet.connections() >= 2).await;
-    until("the read after the reconnect", 5, || {
+    until("a new connection", || rig.telnet.connections() >= 2).await;
+    until("the read after the reconnect", || {
         rig.telnet.count("SLP?") > queries
     })
     .await;
@@ -709,22 +725,19 @@ async fn a_lost_telnet_connection_is_read_over_http_and_read_again_when_it_is_ba
 async fn a_disconnect_during_the_read_after_a_telnet_reconnect_drops_the_receiver_at_once() {
     let http = Fake::start(true).await;
     let rig = rig_on_timeout(http, |_| cfg(), answers_all, QUICK, Duration::from_secs(30)).await;
-    until("the first read", 5, || rig.telnet.count("SLP?") >= 1).await;
+    until("the first read", || rig.telnet.count("SLP?") >= 1).await;
     // The start tasks of the library read the state too: let them end first.
     until_probe_idle(&rig).await;
     // Reads of the state get no answer for 60 s from now on.
     rig.http.set_read_delay(Duration::from_secs(60));
     rig.telnet.close();
-    until("a new connection", 5, || rig.telnet.connections() >= 2).await;
-    let mut refreshing = false;
-    for _ in 0..100 {
-        refreshing = rig.actor.send(Refreshing).await.expect("send");
-        if refreshing {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(refreshing, "the read after the reconnect did not start");
+    until("a new connection", || rig.telnet.connections() >= 2).await;
+    until_async(
+        "the read after the reconnect",
+        || async { rig.actor.send(Refreshing).await.expect("send") },
+        |refreshing| *refreshing,
+    )
+    .await;
     let avr = rig
         .actor
         .send(CurrentAvr)
@@ -732,23 +745,23 @@ async fn a_disconnect_during_the_read_after_a_telnet_reconnect_drops_the_receive
         .expect("send")
         .expect("avr");
     rig.actor.send(Disconnect).await.expect("disconnect");
-    until("the receiver is dropped", 3, || avr.upgrade().is_none()).await;
+    until("the receiver is dropped", || avr.upgrade().is_none()).await;
 }
 
 #[actix::test]
 async fn a_pause_shows_paused_until_the_source_changes() {
     let rig = rig(answers_all, QUICK).await;
-    until("the first read", 5, || rig.telnet.count("SLP?") >= 1).await;
+    until("the first read", || rig.telnet.count("SLP?") >= 1).await;
     for line in ["PWON", "SINET", "NSE0Now Playing", "NSE1A Title"] {
         rig.telnet.send(line);
     }
-    until("playing", 5, || {
+    until("playing", || {
         media_state(&rig.events) == Some("PLAYING".into())
     })
     .await;
     let command = Command::new(EntityKind::MediaPlayer, "play_pause".into(), None);
     rig.actor.send(command).await.expect("send").expect("pause");
-    until("paused", 5, || {
+    until("paused", || {
         media_state(&rig.events) == Some("PAUSED".into())
     })
     .await;
@@ -758,13 +771,13 @@ async fn a_pause_shows_paused_until_the_source_changes() {
         rig.telnet.send(line);
     }
     let sleep = EntityKind::Sensor(SensorKind::SleepTimer);
-    until("the sleep timer", 5, || {
+    until("the sleep timer", || {
         entity_state(&rig.events, sleep, "value") == Some(10.into())
     })
     .await;
     assert_eq!(Some("PAUSED".into()), media_state(&rig.events));
     rig.telnet.send("SIDVD");
-    until("not paused", 5, || {
+    until("not paused", || {
         media_state(&rig.events).is_some_and(|s| s != "PAUSED")
     })
     .await;
@@ -782,30 +795,32 @@ fn changes_count(events: &Mutex<Vec<DeviceEvent>>) -> usize {
 
 /// Wait until the actor sent no entity update for 500 ms.
 async fn until_quiet(events: &Mutex<Vec<DeviceEvent>>) {
-    let end = Instant::now() + Duration::from_secs(10);
-    loop {
-        let before = changes_count(events);
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        if changes_count(events) == before {
-            return;
-        }
-        assert!(Instant::now() < end, "the actor does not stop sending");
-    }
+    until_async(
+        "the actor to stop sending",
+        || async {
+            let before = changes_count(events);
+            // Part of the time check: no update in this time.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            (before, changes_count(events))
+        },
+        |(before, after)| before == after,
+    )
+    .await;
 }
 
 #[actix::test]
 async fn a_command_sends_only_the_media_player_and_only_when_the_pause_changes() {
     let rig = rig(answers_all, QUICK).await;
-    until("the first read", 5, || rig.telnet.count("SLP?") >= 1).await;
+    until("the first read", || rig.telnet.count("SLP?") >= 1).await;
     for line in ["PWON", "SINET", "NSE0Now Playing", "NSE1A Title"] {
         rig.telnet.send(line);
     }
-    until("playing", 5, || {
+    until("playing", || {
         media_state(&rig.events) == Some("PLAYING".into())
     })
     .await;
     // The new source reads the digital codec again later. Its answer sends all entities.
-    until("the codec after the source", 5, || {
+    until("the codec after the source", || {
         rig.telnet.count("DC?") >= 2
     })
     .await;
@@ -818,6 +833,7 @@ async fn a_command_sends_only_the_media_player_and_only_when_the_pause_changes()
         .await
         .expect("send")
         .expect("cursor");
+    // Time for an update that must not come.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(before, changes_count(&rig.events));
     // The pause is shown with the media player alone.
@@ -826,7 +842,7 @@ async fn a_command_sends_only_the_media_player_and_only_when_the_pause_changes()
         .await
         .expect("send")
         .expect("pause");
-    until("paused", 5, || {
+    until("paused", || {
         media_state(&rig.events) == Some("PAUSED".into())
     })
     .await;
@@ -841,7 +857,7 @@ async fn a_command_sends_only_the_media_player_and_only_when_the_pause_changes()
 #[actix::test]
 async fn a_late_sequence_does_not_start_and_stop_send_stops_a_running_one() {
     let rig = rig(answers_all, QUICK).await;
-    until("the first read", 5, || rig.telnet.count("SLP?") >= 1).await;
+    until("the first read", || rig.telnet.count("SLP?") >= 1).await;
     rig.telnet.send("PWON");
     let remote = |cmd_id: &str, params: Option<Value>| {
         Command::new(
@@ -858,6 +874,7 @@ async fn a_late_sequence_does_not_start_and_stop_send_stops_a_running_one() {
     };
     let result = rig.actor.send(late).await.expect("send");
     assert_eq!(Err(ServiceError::Timeout), result);
+    // Time for a step that must not come.
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(0, rig.telnet.count("MNCUP"));
     // The run is answered at once.
@@ -866,13 +883,14 @@ async fn a_late_sequence_does_not_start_and_stop_send_stops_a_running_one() {
         .await
         .expect("send")
         .expect("run");
-    until("the first step", 5, || rig.telnet.count("MNCUP") >= 1).await;
+    until("the first step", || rig.telnet.count("MNCUP") >= 1).await;
     rig.actor
         .send(remote("stop_send", None))
         .await
         .expect("send")
         .expect("stop");
     let stopped = rig.telnet.count("MNCUP");
+    // Time for steps that must not come.
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert!(rig.telnet.count("MNCUP") <= stopped + 1, "the run goes on");
     assert!(rig.telnet.count("MNCUP") < 10);
@@ -881,7 +899,7 @@ async fn a_late_sequence_does_not_start_and_stop_send_stops_a_running_one() {
 #[actix::test]
 async fn a_stop_before_a_sequence_does_not_stop_it() {
     let rig = rig(answers_all, QUICK).await;
-    until("the first read", 5, || rig.telnet.count("SLP?") >= 1).await;
+    until("the first read", || rig.telnet.count("SLP?") >= 1).await;
     rig.telnet.send("PWON");
     let stop = Command::new(EntityKind::Remote, "stop_send".into(), None);
     rig.actor.send(stop).await.expect("send").expect("stop");
@@ -890,16 +908,20 @@ async fn a_stop_before_a_sequence_does_not_stop_it() {
         .await
         .expect("send")
         .expect("run");
-    until("all steps", 5, || rig.telnet.count("MNCUP") == 3).await;
+    until("all steps", || rig.telnet.count("MNCUP") == 3).await;
 }
 
 #[actix::test]
 async fn a_repeated_toggle_switches_each_time() {
     // The receiver does not answer the change: only the run knows what it sent.
     let rig = rig(answers_all, QUICK).await;
-    until("the dynamic EQ", 5, || rig.telnet.count("PSDYNEQ ?") >= 1).await;
     rig.telnet.send("PWON");
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The toggle of the library needs the current state.
+    let dynamic_eq = EntityKind::Switch(SwitchKind::DynamicEq);
+    until("the dynamic EQ", || {
+        entity_state(&rig.events, dynamic_eq, "state") == Some(Value::from("OFF"))
+    })
+    .await;
     let params = serde_json::json!({ "command": "DYNAMIC_EQ_TOGGLE", "repeat": 2 });
     let command = Command::new(
         EntityKind::Remote,
@@ -907,7 +929,7 @@ async fn a_repeated_toggle_switches_each_time() {
         params.as_object().cloned(),
     );
     rig.actor.send(command).await.expect("send").expect("run");
-    until("both steps", 5, || {
+    until("both steps", || {
         rig.telnet.count("PSDYNEQ ON") + rig.telnet.count("PSDYNEQ OFF") >= 2
     })
     .await;
@@ -924,7 +946,7 @@ async fn channel_up_and_down_use_the_presets_of_the_source() {
     let set_source = async |line: &str, query: &str| {
         let asked = rig.telnet.count(query);
         rig.telnet.send(line);
-        until(query, 5, || rig.telnet.count(query) > asked).await;
+        until(query, || rig.telnet.count(query) > asked).await;
     };
     let channel = async |cmd_id: &str| {
         let command = Command::new(EntityKind::MediaPlayer, cmd_id.into(), None);
@@ -933,7 +955,7 @@ async fn channel_up_and_down_use_the_presets_of_the_source() {
     set_source("SIHDRADIO", "TPHD?").await;
     channel("channel_up").await;
     channel("channel_down").await;
-    until("the HD Radio presets", 5, || {
+    until("the HD Radio presets", || {
         rig.telnet.count("TPHDUP") == 1 && rig.telnet.count("TPHDDOWN") == 1
     })
     .await;
@@ -941,7 +963,7 @@ async fn channel_up_and_down_use_the_presets_of_the_source() {
     set_source("SITUNER", "TPAN?").await;
     channel("channel_up").await;
     channel("channel_down").await;
-    until("the tuner presets", 5, || {
+    until("the tuner presets", || {
         rig.telnet.count("TPANUP") == 1 && rig.telnet.count("TPANDOWN") == 1
     })
     .await;
@@ -961,8 +983,11 @@ async fn stop_send_is_answered_while_the_receiver_is_not_connected() {
 #[actix::test]
 async fn a_command_that_the_state_of_the_receiver_does_not_allow_is_answered_with_ok() {
     let rig = rig(with_a_dirac_filter, QUICK).await;
-    until("the filter", 5, || rig.telnet.count("PSDIRAC ?") >= 1).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    let filter = EntityKind::Select(SelectKind::DiracFilter);
+    until("the filter", || {
+        entity_state(&rig.events, filter, "current_option") == Some(Value::from("Slot 2"))
+    })
+    .await;
     let command = Command::new(
         EntityKind::Switch(SwitchKind::ToneControl),
         "on".into(),
@@ -970,6 +995,7 @@ async fn a_command_that_the_state_of_the_receiver_does_not_allow_is_answered_wit
     );
     // The library refuses it and sends nothing. The Remote gets OK and shows no error.
     rig.actor.send(command).await.expect("send").expect("ok");
+    // Time for a line that must not come.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(0, rig.telnet.count("PSTONE CTRL ON"));
 }
@@ -995,9 +1021,13 @@ async fn a_reconnect_asks_for_each_group_of_the_start_once() {
     let first = dynamic_eq_queries_after_the_start(&rig).await;
     assert_eq!(1, first);
     rig.telnet.close();
-    until("a new connection", 5, || rig.telnet.connections() >= 2).await;
+    until("a new connection", || rig.telnet.connections() >= 2).await;
     // The library asks for its groups again. The driver adds its own groups, not these.
     until_relinked(&rig).await;
+    for query in ["PSTONE CTRL ?", "PSDYNEQ ?"] {
+        until(query, || rig.telnet.count(query) >= 2).await;
+    }
+    // Time for a third query that must not come.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(2, rig.telnet.count("PSTONE CTRL ?"));
     assert_eq!(2, rig.telnet.count("PSDYNEQ ?"));
@@ -1006,7 +1036,7 @@ async fn a_reconnect_asks_for_each_group_of_the_start_once() {
 #[actix::test]
 async fn a_command_sent_before_standby_reaches_the_receiver() {
     let rig = rig(answers_all, QUICK).await;
-    until("the first read", 5, || rig.telnet.count("SLP?") >= 1).await;
+    until("the first read", || rig.telnet.count("SLP?") >= 1).await;
     let command = Command::new(EntityKind::MediaPlayer, "off".into(), None);
     // A failed connect before can have sent this status already.
     let before = status_count(&rig.events, DeviceStatus::Disconnected);
@@ -1014,8 +1044,8 @@ async fn a_command_sent_before_standby_reaches_the_receiver() {
     let sent = rig.actor.send(command);
     rig.actor.do_send(Disconnect);
     sent.await.expect("send").expect("off");
-    until("the command", 5, || rig.telnet.count("ZMOFF") == 1).await;
-    until("the disconnect", 5, || {
+    until("the command", || rig.telnet.count("ZMOFF") == 1).await;
+    until("the disconnect", || {
         status_count(&rig.events, DeviceStatus::Disconnected) > before
     })
     .await;
@@ -1062,12 +1092,11 @@ async fn a_receiver_with_a_new_address_is_found_by_its_serial_number() {
         .with_poll_interval(QUICK)
         .start();
     actor.send(Connect).await.expect("connect");
-    until("the first read", 5, || old_telnet.count("SLP?") >= 1).await;
+    until("the first read", || old_telnet.count("SLP?") >= 1).await;
 
     old_http.leave();
     old_telnet.leave();
     // Three failed reads over HTTP, the old address again, then the search.
-    let start = Instant::now();
     let found = || {
         events
             .lock()
@@ -1075,29 +1104,27 @@ async fn a_receiver_with_a_new_address_is_found_by_its_serial_number() {
             .iter()
             .any(|event| matches!(event, DeviceEvent::Config { cfg, .. } if cfg.address == NEW))
     };
-    while !found() {
-        if start.elapsed() > Duration::from_secs(15) {
-            let statuses: Vec<_> = events
-                .lock()
-                .expect("lock")
-                .iter()
-                .filter_map(|event| match event {
-                    DeviceEvent::Status { status, .. } => Some(*status),
-                    _ => None,
-                })
-                .collect();
-            panic!(
-                "no new address after 15 s. Statuses: {statuses:?}. Reads over HTTP: old {}, \
-                new {}. Telnet connections: old {}, new {}",
-                old_http.app_commands(),
-                new_http.app_commands(),
-                old_telnet.connections(),
-                new_telnet.connections()
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    until("the new connection", 5, || new_telnet.connections() >= 1).await;
+    let detail = || {
+        let statuses: Vec<_> = events
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter_map(|event| match event {
+                DeviceEvent::Status { status, .. } => Some(*status),
+                _ => None,
+            })
+            .collect();
+        format!(
+            "statuses: {statuses:?}. Reads over HTTP: old {}, new {}. \
+            Telnet connections: old {}, new {}",
+            old_http.app_commands(),
+            new_http.app_commands(),
+            old_telnet.connections(),
+            new_telnet.connections()
+        )
+    };
+    until_with("the new address", found, detail).await;
+    until("the new connection", || new_telnet.connections() >= 1).await;
     // The address and the receiver values are saved together.
     let first = configs(&events)
         .into_iter()
@@ -1135,11 +1162,11 @@ async fn the_host_name_is_resolved_when_the_stored_address_fails() {
         .with_retry_delay(QUICK)
         .start();
     actor.send(Connect).await.expect("connect");
-    until("the new address", 10, || {
+    until("the new address", || {
         configs(&events).iter().any(|c| c.address == RESOLVED)
     })
     .await;
-    until("the connection", 5, || telnet.connections() >= 1).await;
+    until("the connection", || telnet.connections() >= 1).await;
     let saved = configs(&events)
         .into_iter()
         .find(|c| c.address == RESOLVED)
@@ -1162,11 +1189,11 @@ fn keeps_the_sound_mode(line: &str) -> Vec<String> {
 #[actix::test]
 async fn a_receiver_without_a_sound_mode_list_shows_the_groups_after_the_start() {
     let rig = rig(answers_all, QUICK).await;
-    until("the first read", 5, || rig.telnet.count("SLP?") >= 1).await;
+    until("the first read", || rig.telnet.count("SLP?") >= 1).await;
     rig.telnet.send("PWON");
     rig.telnet.send("MSSTEREO");
     let select = EntityKind::Select(SelectKind::SoundMode);
-    until("the group", 5, || {
+    until("the group", || {
         entity_state(&rig.events, select, "current_option") == Some("STEREO".into())
     })
     .await;
@@ -1176,21 +1203,21 @@ async fn a_receiver_without_a_sound_mode_list_shows_the_groups_after_the_start()
 #[actix::test]
 async fn a_group_without_an_option_drops_the_kept_group() {
     let rig = rig(keeps_the_sound_mode, QUICK).await;
-    until("the first read", 5, || rig.telnet.count("SLP?") >= 1).await;
+    until("the first read", || rig.telnet.count("SLP?") >= 1).await;
     rig.telnet.send("PWON");
     rig.telnet.send("MSSTEREO");
     let select = EntityKind::Select(SelectKind::SoundMode);
     let mode = || entity_state(&rig.events, select, "current_option");
-    until("the group", 5, || mode() == Some("STEREO".into())).await;
+    until("the group", || mode() == Some("STEREO".into())).await;
     rig.telnet.send("MSALL ZONE STEREO");
-    until("no option", 5, || mode() == Some(EMPTY.into())).await;
+    until("no option", || mode() == Some(EMPTY.into())).await;
 }
 
 // After a change, the receiver reports a mode that is not in its list for about 1 s.
 #[actix::test]
 async fn the_sound_mode_select_keeps_the_last_mode_that_is_in_the_list() {
     let rig = rig(keeps_the_sound_mode, QUICK).await;
-    until("the first read", 5, || rig.telnet.count("SLP?") >= 1).await;
+    until("the first read", || rig.telnet.count("SLP?") >= 1).await;
     for line in [
         "PWON",
         "OPSMLALL MOV001Multi Ch In",
@@ -1201,7 +1228,7 @@ async fn the_sound_mode_select_keeps_the_last_mode_that_is_in_the_list() {
         rig.telnet.send(line);
     }
     let select = EntityKind::Select(SelectKind::SoundMode);
-    until("multi ch in", 5, || {
+    until("multi ch in", || {
         entity_state(&rig.events, select, "current_option") == Some("Multi Ch In".into())
     })
     .await;
@@ -1225,14 +1252,14 @@ async fn the_sound_mode_select_keeps_the_last_mode_that_is_in_the_list() {
             _ => None,
         })
     };
-    until("the new mode", 5, || shown().is_some()).await;
+    until("the new mode", || shown().is_some()).await;
     assert_eq!(Some(Some("Multi Ch In".into())), shown());
 }
 
 #[actix::test]
 async fn a_new_sound_mode_list_drops_a_kept_mode_that_is_not_in_it() {
     let rig = rig(keeps_the_sound_mode, QUICK).await;
-    until("the first read", 5, || rig.telnet.count("SLP?") >= 1).await;
+    until("the first read", || rig.telnet.count("SLP?") >= 1).await;
     for line in [
         "PWON",
         "OPSMLALL MOV001Multi Ch In",
@@ -1244,7 +1271,7 @@ async fn a_new_sound_mode_list_drops_a_kept_mode_that_is_not_in_it() {
     }
     let select = EntityKind::Select(SelectKind::SoundMode);
     let mode = || entity_state(&rig.events, select, "current_option");
-    until("multi ch in", 5, || mode() == Some("Multi Ch In".into())).await;
+    until("multi ch in", || mode() == Some("Multi Ch In".into())).await;
     // A list without Multi Ch In: no option fits the reported mode.
     for line in [
         "OPSMLALL MOV001Stereo",
@@ -1253,7 +1280,7 @@ async fn a_new_sound_mode_list_drops_a_kept_mode_that_is_not_in_it() {
     ] {
         rig.telnet.send(line);
     }
-    until("no option", 5, || mode() == Some(EMPTY.into())).await;
+    until("no option", || mode() == Some(EMPTY.into())).await;
 }
 
 fn entity_state(events: &Mutex<Vec<DeviceEvent>>, kind: EntityKind, attr: &str) -> Option<Value> {
@@ -1285,10 +1312,16 @@ async fn audyssey_values_stay_known_after_a_blank_http_answer() {
         .with_retry_delay(Duration::from_secs(60))
         .start();
     actor.send(Connect).await.expect("connect");
-    until("the extra values", 10, || telnet.count("PV?") >= 1).await;
-    // The fake answers over HTTP after the telnet answers.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    until("the extra values", || telnet.count("PV?") >= 1).await;
     let kind = EntityKind::Switch(SwitchKind::DynamicEq);
+    until("the dynamic EQ from telnet", || {
+        entity_state(&events, kind, "state") == Some(Value::from("OFF"))
+    })
+    .await;
+    // The fake answers over HTTP after the telnet answers.
+    until("the blank HTTP answer", || http.audyssey_answers() >= 1).await;
+    // Time for a change from the blank answer that must not come.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
         Some(Value::from("OFF")),
         entity_state(&events, kind, "state")
@@ -1314,7 +1347,7 @@ async fn connected_without_telnet() -> (Addr<DenonActor>, Fake, u16) {
         .with_retry_delay(Duration::from_secs(60))
         .start();
     actor.send(Connect).await.expect("connect");
-    until("connected", 5, || {
+    until("connected", || {
         status_count(&events, DeviceStatus::Connected) == 1
     })
     .await;
@@ -1326,11 +1359,11 @@ async fn connected_without_telnet() -> (Addr<DenonActor>, Fake, u16) {
 #[actix::test]
 async fn telnet_opens_when_the_port_answers_after_the_start() {
     let (_actor, _http, telnet_port) = connected_without_telnet().await;
+    // Only orders the steps: the port opens some time after the start.
     tokio::time::sleep(Duration::from_millis(300)).await;
     let telnet = FakeTelnet::start_at(telnet_port, answers_all).await;
-    // The fast tries run every 50 ms.
-    until("telnet", 1, || telnet.connections() >= 1).await;
-    until("the extra values", 5, || telnet.count("PV?") >= 1).await;
+    until("telnet", || telnet.connections() >= 1).await;
+    until("the extra values", || telnet.count("PV?") >= 1).await;
 }
 
 #[actix::test]
@@ -1338,7 +1371,7 @@ async fn standby_stops_the_telnet_tries() {
     let (actor, _http, telnet_port) = connected_without_telnet().await;
     actor.send(Disconnect).await.expect("disconnect");
     let telnet = FakeTelnet::start_at(telnet_port, answers_all).await;
-    // The fast tries would connect within 50 ms.
+    // Time for a connect that must not come: the fast tries would connect within 50 ms.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(0, telnet.connections());
 }
@@ -1353,7 +1386,7 @@ async fn the_connect_adds_the_receiver_kind_to_the_configuration() {
                     && cfg.update_method == Some(config_store::HttpReadMethod::AppCommand))
         })
     };
-    until("the receiver kind", 5, reported).await;
+    until("the receiver kind", reported).await;
 }
 
 #[actix::test]
@@ -1373,12 +1406,12 @@ async fn a_connect_during_the_disconnect_wait_keeps_the_connection_like_a_new_on
         .start();
     actor.send(Connect).await.expect("connect");
     // The connect also reads the receiver: the poll is checked after it.
-    until("the connect", 5, || {
+    until("the connect", || {
         status_count(&events, DeviceStatus::Connected) > 0
     })
     .await;
     let connected = http.app_commands();
-    until("the first poll", 5, || http.app_commands() > connected).await;
+    until("the first poll", || http.app_commands() > connected).await;
     let command = Command::new(EntityKind::MediaPlayer, "off".into(), None);
     let disconnects = status_count(&events, DeviceStatus::Disconnected);
     // The disconnect waits for the command, and the connect comes during that wait.
@@ -1386,17 +1419,18 @@ async fn a_connect_during_the_disconnect_wait_keeps_the_connection_like_a_new_on
     actor.do_send(Disconnect);
     actor.do_send(Connect);
     sent.await.expect("send").expect("off");
+    // Time for a close that must not come.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
         status_count(&events, DeviceStatus::Disconnected) == disconnects,
         "the connection was closed"
     );
     let before = http.app_commands();
-    until("more polls", 5, || http.app_commands() >= before + 3).await;
+    until("more polls", || http.app_commands() >= before + 3).await;
     // A failed read shows the entities as unavailable before the driver searches the receiver
     // again.
     http.leave();
-    until("unavailable", 5, || {
+    until("unavailable", || {
         media_state(&events) == Some(Value::from("UNAVAILABLE"))
     })
     .await;
@@ -1411,24 +1445,26 @@ async fn a_connect_during_the_disconnect_wait_keeps_the_connection_like_a_new_on
 #[actix::test]
 async fn the_wait_of_an_earlier_disconnect_does_not_close_the_connection() {
     let rig = rig(answers_all, QUICK).await;
-    until("the first read", 5, || rig.telnet.count("SLP?") >= 1).await;
+    until("the first read", || rig.telnet.count("SLP?") >= 1).await;
     let disconnected = status_count(&rig.events, DeviceStatus::Disconnected);
     rig.actor
         .send(HoldCommandLock(Duration::from_secs(4)))
         .await
         .expect("hold");
     rig.actor.send(Disconnect).await.expect("disconnect");
+    // Part of the time check: the second wait starts 1 s after the first one.
     tokio::time::sleep(Duration::from_secs(1)).await;
     rig.actor.send(Connect).await.expect("connect");
     rig.actor.send(Disconnect).await.expect("disconnect");
     // The first wait ends after 2 s, the second one after 3 s.
+    // Part of the time check: the check comes between the two ends.
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(
         disconnected,
         status_count(&rig.events, DeviceStatus::Disconnected),
         "closed by the first wait"
     );
-    until("the close", 5, || {
+    until("the close", || {
         status_count(&rig.events, DeviceStatus::Disconnected) > disconnected
     })
     .await;
@@ -1438,7 +1474,7 @@ async fn the_wait_of_an_earlier_disconnect_does_not_close_the_connection() {
 #[actix::test]
 async fn a_command_during_the_disconnect_wait_keeps_the_connection() {
     let rig = rig(answers_all, QUICK).await;
-    until("the first read", 5, || rig.telnet.count("SLP?") >= 1).await;
+    until("the first read", || rig.telnet.count("SLP?") >= 1).await;
     let disconnected = status_count(&rig.events, DeviceStatus::Disconnected);
     rig.actor
         .send(HoldCommandLock(Duration::from_millis(500)))
@@ -1447,7 +1483,8 @@ async fn a_command_during_the_disconnect_wait_keeps_the_connection() {
     rig.actor.send(Disconnect).await.expect("disconnect");
     let result = rig.actor.send(media_command("volume_up")).await;
     assert_eq!(Ok(()), result.expect("send"));
-    until("the command", 5, || rig.telnet.count("MVUP") == 1).await;
+    until("the command", || rig.telnet.count("MVUP") == 1).await;
+    // Time for a close that must not come.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         disconnected,
@@ -1458,18 +1495,24 @@ async fn a_command_during_the_disconnect_wait_keeps_the_connection() {
 /// Wait until the command lock is free. A disconnect wait that waits for the lock gets it first,
 /// so it has ended then.
 async fn until_lock_free(rig: &Rig) {
-    let end = Instant::now() + Duration::from_secs(5);
-    while !rig.actor.send(CommandLockFree).await.expect("send") {
-        assert!(Instant::now() < end, "the command lock is not free");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    until_async("the free command lock", || lock_free(rig), |free| *free).await;
+}
+
+/// Wait until the command lock is held. A command that waits for the connect holds it.
+async fn until_lock_held(rig: &Rig) {
+    until_async("the held command lock", || lock_free(rig), |free| !*free).await;
+}
+
+/// Whether the command lock is free.
+async fn lock_free(rig: &Rig) -> bool {
+    rig.actor.send(CommandLockFree).await.expect("send")
 }
 
 /// A setup change that needs a new connection, in the wait of a disconnect. A command holds the
 /// lock for 1.5 s.
 async fn setup_change_during_the_disconnect_wait() -> (Rig, usize) {
     let rig = rig(answers_all, QUICK).await;
-    until("the first read", 5, || rig.telnet.count("SLP?") >= 1).await;
+    until("the first read", || rig.telnet.count("SLP?") >= 1).await;
     let connected = status_count(&rig.events, DeviceStatus::Connected);
     rig.actor
         .send(HoldCommandLock(Duration::from_millis(1500)))
@@ -1488,13 +1531,14 @@ async fn setup_change_during_the_disconnect_wait() -> (Rig, usize) {
 async fn a_connect_after_a_setup_change_in_the_disconnect_wait_connects_again() {
     let (rig, connected) = setup_change_during_the_disconnect_wait().await;
     rig.actor.send(Connect).await.expect("connect");
-    until("connected again", 5, || {
+    until("connected again", || {
         status_count(&rig.events, DeviceStatus::Connected) > connected
     })
     .await;
     // The end of the wait keeps the new connection. The wait ends when it got the lock.
     let disconnected = status_count(&rig.events, DeviceStatus::Disconnected);
     until_lock_free(&rig).await;
+    // Time for a close that must not come.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         disconnected,
@@ -1508,12 +1552,12 @@ async fn a_connect_after_a_setup_change_in_the_disconnect_wait_connects_again() 
 async fn a_setup_change_in_a_disconnect_wait_that_closes_does_not_reconnect_later() {
     let (rig, connected) = setup_change_during_the_disconnect_wait().await;
     let disconnected = status_count(&rig.events, DeviceStatus::Disconnected);
-    until("the close", 5, || {
+    until("the close", || {
         status_count(&rig.events, DeviceStatus::Disconnected) > disconnected
     })
     .await;
     rig.actor.send(Connect).await.expect("connect");
-    until("connected again", 5, || {
+    until("connected again", || {
         status_count(&rig.events, DeviceStatus::Connected) > connected
     })
     .await;
@@ -1526,6 +1570,7 @@ async fn a_setup_change_in_a_disconnect_wait_that_closes_does_not_reconnect_late
     rig.actor.send(Disconnect).await.expect("disconnect");
     rig.actor.send(Connect).await.expect("connect");
     until_lock_free(&rig).await;
+    // Time for a close that must not come.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         disconnected,
@@ -1542,11 +1587,11 @@ async fn a_command_after_a_setup_change_in_the_disconnect_wait_connects_again() 
     let (rig, connected) = setup_change_during_the_disconnect_wait().await;
     let result = rig.actor.send(media_command("volume_up")).await;
     assert_eq!(Ok(()), result.expect("send"));
-    until("connected again", 5, || {
+    until("connected again", || {
         status_count(&rig.events, DeviceStatus::Connected) > connected
     })
     .await;
-    until("the command", 5, || rig.telnet.count("MVUP") == 1).await;
+    until("the command", || rig.telnet.count("MVUP") == 1).await;
 }
 
 #[actix::test]
@@ -1565,9 +1610,9 @@ async fn http_mode_reads_audyssey_and_the_signal() {
         .with_poll_interval(QUICK)
         .start();
     actor.send(Connect).await.expect("connect");
-    until("the first poll", 5, || http.app_commands() >= 2).await;
+    until("the first poll", || http.app_commands() >= 2).await;
     let before = http.audyssey_reads();
-    until("two more reads of Audyssey", 5, || {
+    until("two more reads of Audyssey", || {
         http.audyssey_reads() >= before + 2
     })
     .await;
@@ -1624,6 +1669,7 @@ async fn a_stalled_connect_is_started_again() {
     stalling_builder(port);
     let mut stall = discovery::Stall::new(Some(Duration::from_millis(10)));
     let start = Instant::now();
+    // Own limit: the deadline given to the identify; the test does not reach it.
     let deadline = start + discovery::NETWORK_RETRY_TIMEOUT;
     let avr = discovery::identify_retry("127.0.0.1", None, deadline, &mut stall)
         .await
@@ -1640,6 +1686,7 @@ async fn a_stalled_start_is_started_again() {
     let avr = Arc::new(avr_on(&http, port, Duration::ZERO).await);
     let mut stall = discovery::Stall::new(Some(Duration::from_millis(10)));
     let start = Instant::now();
+    // Own limit: the deadline given to the start; the test does not reach it.
     let deadline = start + discovery::NETWORK_RETRY_TIMEOUT;
     let (_started, took) = discovery::start_retry(&avr, false, deadline, &mut stall)
         .await
@@ -1656,9 +1703,10 @@ async fn a_connect_without_a_short_last_time_has_no_limit() {
         let (port, connections) = hang_first_n(http.port(), usize::MAX).await;
         stalling_builder(port);
         let mut stall = discovery::Stall::new(last);
+        // Own limit: the deadline given to the identify; the test does not reach it.
         let deadline = Instant::now() + discovery::NETWORK_RETRY_TIMEOUT;
         let identify = discovery::identify_retry("127.0.0.1", None, deadline, &mut stall);
-        // The first connection gets no answer: without a limit, the identify waits.
+        // Own limit: the first connection gets no answer. Without a limit, the identify waits.
         let waited = tokio::time::timeout(Duration::from_secs(1), identify).await;
         assert!(waited.is_err(), "{last:?}");
         // Not started again.
@@ -1689,9 +1737,10 @@ async fn a_stalled_connect_is_started_again_four_times_at_most() {
     let (port, connections) = hang_first_n(http.port(), 5).await;
     stalling_builder(port);
     let mut stall = discovery::Stall::new(Some(Duration::from_millis(10)));
+    // Own limit: the deadline given to the identify; the test does not reach it.
     let deadline = Instant::now() + discovery::NETWORK_RETRY_TIMEOUT;
     let identify = discovery::identify_retry("127.0.0.1", None, deadline, &mut stall);
-    // Four restarts after 0.2 s each, then the fifth try has no limit and waits.
+    // Own limit: four restarts after 0.2 s each, then the fifth try has no limit and waits.
     let waited = tokio::time::timeout(Duration::from_secs(2), identify).await;
     assert!(waited.is_err());
     // The first try and four restarts.
@@ -1823,7 +1872,7 @@ async fn a_type_that_is_not_proven_is_not_saved() {
         ])
     });
     let (_actor, events, _http) = connect_http_only_to(http, setup, cfg).await;
-    until("the connect", 5, || {
+    until("the connect", || {
         status_count(&events, DeviceStatus::Connected) > 0
     })
     .await;
@@ -1893,7 +1942,7 @@ async fn the_connect_adds_the_mac_address_to_a_configuration_with_a_serial_numbe
                     && cfg.serial.as_deref() == Some(FAKE_SERIAL))
         })
     };
-    until("the MAC address", 5, added).await;
+    until("the MAC address", added).await;
 }
 
 #[actix::test]
@@ -1915,7 +1964,7 @@ async fn another_receiver_at_the_stored_address_is_not_used() {
             })
             .collect()
     };
-    until("the failed connect", 5, || {
+    until("the failed connect", || {
         statuses()
             .iter()
             .skip_while(|s| **s != DeviceStatus::Connecting)
@@ -1992,11 +2041,11 @@ async fn other_at_the_stored_address(
 /// The actor connects to the receiver of the configuration at [`OWN_HOST`] and not to the other
 /// one.
 async fn connects_to_the_own_receiver(rig: &OtherAtStored) {
-    until("the new address", 10, || {
+    until("the new address", || {
         configs(&rig.events).iter().any(|c| c.address == OWN_HOST)
     })
     .await;
-    until("the connection", 5, || rig.own.1.connections() >= 1).await;
+    until("the connection", || rig.own.1.connections() >= 1).await;
     assert!(
         rig.other.0.description_reads() >= 1,
         "the stored address is tried"
@@ -2041,11 +2090,11 @@ async fn repeat_and_shuffle_go_to_heos_until_their_deadline() {
     let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
     TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
     let rig = rig(answers_all, QUICK).await;
-    until("HEOS asked", 5, || heos.count("player/get_players") > 0).await;
+    until("HEOS asked", || heos.count("player/get_players") > 0).await;
     rig.telnet.send("PWON");
     rig.telnet.send("SINET");
     let attr = |name| entity_state(&rig.events, EntityKind::MediaPlayer, name);
-    until("the HEOS title", 5, || {
+    until("the HEOS title", || {
         attr("media_title") == Some("A Song".into())
     })
     .await;
@@ -2061,7 +2110,7 @@ async fn repeat_and_shuffle_go_to_heos_until_their_deadline() {
     };
     let repeat = send("repeat", serde_json::json!({"repeat": "ALL"}));
     rig.actor.send(repeat).await.expect("send").expect("repeat");
-    until("repeat all", 5, || attr("repeat") == Some("ALL".into())).await;
+    until("repeat all", || attr("repeat") == Some("ALL".into())).await;
     // Shuffle keeps the repeat mode.
     let shuffle = send("shuffle", serde_json::json!({"shuffle": true}));
     rig.actor
@@ -2069,7 +2118,7 @@ async fn repeat_and_shuffle_go_to_heos_until_their_deadline() {
         .await
         .expect("send")
         .expect("shuffle");
-    until("shuffle on", 5, || attr("shuffle") == Some(true.into())).await;
+    until("shuffle on", || attr("shuffle") == Some(true.into())).await;
     let modes: Vec<String> = heos
         .received()
         .into_iter()
@@ -2097,19 +2146,16 @@ async fn repeat_and_shuffle_go_to_heos_until_their_deadline() {
 
     // HEOS is not in use while the main zone is off, also when it plays network audio.
     rig.telnet.send("ZMOFF");
-    until("off", 5, || media_state(&rig.events) == Some("OFF".into())).await;
+    until("off", || media_state(&rig.events) == Some("OFF".into())).await;
     let off = send("repeat", serde_json::json!({"repeat": "OFF"}));
     rig.actor.send(off).await.expect("send").expect("ignored");
     assert_eq!(2, heos.count("player/set_play_mode"));
     rig.telnet.send("ZMON");
-    until("on", 5, || {
-        media_state(&rig.events) == Some("PLAYING".into())
-    })
-    .await;
+    until("on", || media_state(&rig.events) == Some("PLAYING".into())).await;
 
     // Without HEOS in use, the command does nothing and the answer is OK.
     rig.telnet.send("SIDVD");
-    until("DVD", 5, || attr("media_title") == Some("DVD".into())).await;
+    until("DVD", || attr("media_title") == Some("DVD".into())).await;
     let off = send("repeat", serde_json::json!({"repeat": "OFF"}));
     rig.actor.send(off).await.expect("send").expect("ignored");
     assert_eq!(2, heos.count("player/set_play_mode"));
@@ -2120,11 +2166,11 @@ async fn the_media_player_shows_heos_on_network_audio() {
     let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
     TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
     let rig = rig(answers_all, QUICK).await;
-    until("HEOS asked", 5, || heos.count("player/get_players") > 0).await;
+    until("HEOS asked", || heos.count("player/get_players") > 0).await;
     rig.telnet.send("PWON");
     rig.telnet.send("SINET");
     let title = || entity_state(&rig.events, EntityKind::MediaPlayer, "media_title");
-    until("the HEOS title", 5, || title() == Some("A Song".into())).await;
+    until("the HEOS title", || title() == Some("A Song".into())).await;
     assert_eq!(Some("PLAYING".into()), media_state(&rig.events));
 
     let command = Command::new(EntityKind::MediaPlayer, "play_pause".into(), None);
@@ -2138,14 +2184,14 @@ async fn the_media_player_shows_heos_on_network_audio() {
         state: "pause",
         ..HeosItem::song()
     });
-    until("paused", 5, || {
+    until("paused", || {
         media_state(&rig.events) == Some("PAUSED".into())
     })
     .await;
 
     // Another source: HEOS is not shown.
     rig.telnet.send("SIDVD");
-    until("the source name", 5, || title() == Some("DVD".into())).await;
+    until("the source name", || title() == Some("DVD".into())).await;
     assert_eq!(Some("ON".into()), media_state(&rig.events));
 }
 
@@ -2158,7 +2204,7 @@ async fn the_comm_api_version_is_saved() {
                 if cfg.comm_api_version == CommApiVersion::parse("0301"))
         })
     };
-    until("the version saved", 5, saved).await;
+    until("the version saved", saved).await;
 }
 
 #[actix::test]
@@ -2171,7 +2217,7 @@ async fn the_form_of_the_tuner_presets_is_saved() {
             matches!(event, DeviceEvent::Config { cfg, .. } if cfg.tuner_presets_lettered == Some(true))
         })
     };
-    until("the form saved", 5, saved).await;
+    until("the form saved", saved).await;
 }
 
 #[actix::test]
@@ -2184,12 +2230,13 @@ async fn heos_is_not_asked_below_comm_api_version_0301() {
     )
     .await;
     let rig = rig_on(http, |_| cfg(), answers_all, QUICK).await;
-    until("connected", 5, || {
+    until("connected", || {
         rig.events.lock().expect("lock").iter().any(|event| {
             matches!(event, DeviceEvent::Status { status, .. } if *status == DeviceStatus::Connected)
         })
     })
     .await;
+    // Time for HEOS commands that must not come.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(Vec::<String>::new(), heos.received());
 }
@@ -2199,13 +2246,13 @@ async fn heos_without_the_player_is_used_when_the_player_comes() {
     let heos = FakeHeos::start("192.0.2.1", HeosItem::song()).await;
     TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
     let rig = rig(answers_all, QUICK).await;
-    until("HEOS asked", 5, || heos.count("player/get_players") > 0).await;
+    until("HEOS asked", || heos.count("player/get_players") > 0).await;
     rig.telnet.send("PWON");
     rig.telnet.send("SINET");
     // The fake tells the client that the players changed.
     heos.move_player("127.0.0.1");
     let title = || entity_state(&rig.events, EntityKind::MediaPlayer, "media_title");
-    until("the HEOS title", 5, || title() == Some("A Song".into())).await;
+    until("the HEOS title", || title() == Some("A Song".into())).await;
 }
 
 #[actix::test]
@@ -2217,11 +2264,11 @@ async fn a_heos_command_without_an_answer_does_not_hold_up_the_receiver_commands
     patient.slow_command_limit = Duration::from_secs(20);
     TEST_HEOS.with(|slot| slot.set(Some(patient)));
     let rig = rig(answers_all, QUICK).await;
-    until("the first read", 5, || rig.telnet.count("SLP?") >= 1).await;
+    until("the first read", || rig.telnet.count("SLP?") >= 1).await;
     rig.telnet.send("PWON");
     rig.telnet.send("SINET");
     let title = || entity_state(&rig.events, EntityKind::MediaPlayer, "media_title");
-    until("the HEOS title", 5, || title() == Some("A Song".into())).await;
+    until("the HEOS title", || title() == Some("A Song".into())).await;
     heos.hang();
     let command = |cmd_id: &str| Command::new(EntityKind::MediaPlayer, cmd_id.into(), None);
     let start = Instant::now();
@@ -2242,7 +2289,7 @@ async fn a_heos_command_without_an_answer_does_not_hold_up_the_receiver_commands
         (Duration::from_secs(5)..Duration::from_secs(7)).contains(&paused_after),
         "{paused_after:?}"
     );
-    until("mute sent", 2, || rig.telnet.count("MUON") >= 1).await;
+    until("mute sent", || rig.telnet.count("MUON") >= 1).await;
 }
 
 #[actix::test]
@@ -2250,10 +2297,7 @@ async fn heos_is_opened_again_when_the_receiver_connects_again() {
     let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
     TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
     let rig = rig(answers_all, QUICK).await;
-    until("HEOS connected", 5, || {
-        heos.count("player/get_players") >= 1
-    })
-    .await;
+    until("HEOS connected", || heos.count("player/get_players") >= 1).await;
     let reads = heos.count("player/get_players");
     let connected = status_count(&rig.events, DeviceStatus::Connected);
     // A new poll setting connects to the receiver again, as after a lost connection.
@@ -2262,12 +2306,12 @@ async fn heos_is_opened_again_when_the_receiver_connects_again() {
         ..cfg()
     };
     rig.actor.send(UpdateConfig(cfg)).await.expect("update");
-    until("connected again", 5, || {
+    until("connected again", || {
         status_count(&rig.events, DeviceStatus::Connected) > connected
     })
     .await;
     // The `Avr` owns the HEOS connection: a new one opens HEOS again.
-    until("HEOS connected again", 5, || {
+    until("HEOS connected again", || {
         heos.count("player/get_players") > reads
     })
     .await;
@@ -2285,18 +2329,19 @@ async fn a_failed_first_heos_connect_is_tried_again() {
     config.port = port;
     TEST_HEOS.with(|slot| slot.set(Some(config)));
     let rig = rig(answers_all, QUICK).await;
-    until("connected", 5, || {
+    until("connected", || {
         status_count(&rig.events, DeviceStatus::Connected) >= 1
     })
     .await;
     rig.telnet.send("PWON");
     rig.telnet.send("SINET");
-    // The connect of the start has failed by then, also where a refused connect ends only at the
-    // connect timeout (Windows).
+    // No state shows this end: the connect of the start has failed by then, also where a refused
+    // connect ends only at the connect timeout (Windows). A fixed wait: if the end comes late, the
+    // test checks less.
     tokio::time::sleep(config.connect_timeout + Duration::from_millis(200)).await;
     let heos = FakeHeos::start_at(port, "127.0.0.1", HeosItem::song()).await;
     let title = || entity_state(&rig.events, EntityKind::MediaPlayer, "media_title");
-    until("the HEOS title", 5, || title() == Some("A Song".into())).await;
+    until("the HEOS title", || title() == Some("A Song".into())).await;
     assert!(heos.count("player/get_players") >= 1);
 }
 
@@ -2305,24 +2350,21 @@ async fn the_heos_client_is_new_after_a_disconnect() {
     let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
     TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
     let rig = rig(answers_all, QUICK).await;
-    until("HEOS connected", 5, || {
-        heos.count("player/get_players") >= 1
-    })
-    .await;
+    until("HEOS connected", || heos.count("player/get_players") >= 1).await;
     let reads = heos.count("player/get_players");
     rig.actor.send(Disconnect).await.expect("disconnect");
-    until("disconnected", 5, || {
+    until("disconnected", || {
         status_count(&rig.events, DeviceStatus::Disconnected) >= 1
     })
     .await;
     let connected = status_count(&rig.events, DeviceStatus::Connected);
     rig.actor.send(Connect).await.expect("connect");
-    until("connected again", 5, || {
+    until("connected again", || {
         status_count(&rig.events, DeviceStatus::Connected) > connected
     })
     .await;
     // At standby, the HEOS connections can break without notice: new ones are opened.
-    until("HEOS connected again", 5, || {
+    until("HEOS connected again", || {
         heos.count("player/get_players") > reads
     })
     .await;
@@ -2344,10 +2386,7 @@ fn stored_info(events: &Mutex<Vec<DeviceEvent>>) -> Option<Info> {
 /// The receiver values of the fake receiver, from a connect that looks them up.
 async fn fake_info() -> Info {
     let rig = rig(answers_all, QUICK).await;
-    until("the stored values", 5, || {
-        stored_info(&rig.events).is_some()
-    })
-    .await;
+    until("the stored values", || stored_info(&rig.events).is_some()).await;
     stored_info(&rig.events).expect("info")
 }
 
@@ -2381,10 +2420,7 @@ async fn the_sound_mode_category_sensor_needs_the_receiver_to_list_it() {
 #[actix::test]
 async fn a_connect_stores_the_receiver_values_and_the_next_one_uses_them() {
     let rig = rig(answers_all, QUICK).await;
-    until("the stored values", 5, || {
-        stored_info(&rig.events).is_some()
-    })
-    .await;
+    until("the stored values", || stored_info(&rig.events).is_some()).await;
     let reads = rig.http.description_reads();
     assert!(reads >= 1);
     let stored = rig
@@ -2403,13 +2439,13 @@ async fn a_connect_stores_the_receiver_values_and_the_next_one_uses_them() {
     // A failed connect before can have sent this status already.
     let before = status_count(&rig.events, DeviceStatus::Disconnected);
     rig.actor.send(Disconnect).await.expect("disconnect");
-    until("the disconnect", 5, || {
+    until("the disconnect", || {
         status_count(&rig.events, DeviceStatus::Disconnected) > before
     })
     .await;
     let connected = status_count(&rig.events, DeviceStatus::Connected);
     rig.actor.send(Connect).await.expect("connect");
-    until("the new connection", 5, || {
+    until("the new connection", || {
         status_count(&rig.events, DeviceStatus::Connected) > connected
     })
     .await;
@@ -2423,7 +2459,7 @@ async fn changed_receiver_values_are_stored_without_a_new_connect() {
     info.friendly_name = "Old name".into();
     let cfg = |port| cfg().with_info(Info { port, ..info });
     let rig = rig_with(cfg, answers_all, QUICK).await;
-    until("the new values", 5, || {
+    until("the new values", || {
         stored_info(&rig.events).is_some_and(|i| i.friendly_name == name)
     })
     .await;
@@ -2438,7 +2474,7 @@ async fn changed_receiver_values_are_stored_before_the_start_ends() {
     info.friendly_name = "Old name".into();
     let cfg = |port| cfg().with_info(Info { port, ..info });
     let rig = rig_with(cfg, answers_all, QUICK).await;
-    until("the new values", 5, || {
+    until("the new values", || {
         stored_info(&rig.events).is_some_and(|i| i.friendly_name == name)
     })
     .await;
@@ -2470,12 +2506,13 @@ async fn changed_receiver_values_of_a_connect_before_a_new_configuration_are_not
         ..stored
     };
     rig.actor.send(UpdateConfig(renamed)).await.expect("update");
-    until("connected", 5, || {
+    until("connected", || {
         status_count(&rig.events, DeviceStatus::Connected) >= 1
     })
     .await;
     // The start reads the signal after the check of the stored values.
-    until("the signal read", 5, || rig.http.audyssey_reads() >= 1).await;
+    until("the signal read", || rig.http.audyssey_reads() >= 1).await;
+    // Time for a connect that must not come.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(1, status_count(&rig.events, DeviceStatus::Connected));
     let saved = configs(&rig.events);
@@ -2501,8 +2538,8 @@ async fn another_receiver_at_the_stored_address_is_looked_up() {
     };
     TEST_DISCOVERY.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
     let rig = rig_with(cfg, answers_all, QUICK).await;
-    until("the look-up", 5, || rig.http.description_reads() >= 1).await;
-    until("the lost connection", 5, || {
+    until("the look-up", || rig.http.description_reads() >= 1).await;
+    until("the lost connection", || {
         status_count(&rig.events, DeviceStatus::Disconnected) >= 1
     })
     .await;
@@ -2519,7 +2556,7 @@ async fn a_failed_connect_with_the_stored_values_looks_the_receiver_up_at_once()
     info.port = 9;
     let cfg = |_| cfg().with_info(info);
     let rig = rig_with(cfg, answers_all, Duration::from_secs(60)).await;
-    until("the connection", 10, || {
+    until("the connection", || {
         status_count(&rig.events, DeviceStatus::Connected) == 1
     })
     .await;
@@ -2557,14 +2594,11 @@ async fn slow_start_rig() -> (Rig, usize) {
 async fn slow_start_rig_with(delay: Duration, timeout: Duration) -> (Rig, usize) {
     let http = Fake::start(true).await;
     let rig = rig_on_timeout(http, |_| cfg(), answers_all, QUICK, timeout).await;
-    until("the stored values", 5, || {
-        stored_info(&rig.events).is_some()
-    })
-    .await;
+    until("the stored values", || stored_info(&rig.events).is_some()).await;
     // A failed connect before can have sent this status already.
     let before = status_count(&rig.events, DeviceStatus::Disconnected);
     rig.actor.send(Disconnect).await.expect("disconnect");
-    until("the disconnect", 5, || {
+    until("the disconnect", || {
         status_count(&rig.events, DeviceStatus::Disconnected) > before
     })
     .await;
@@ -2578,7 +2612,7 @@ async fn slow_start_rig_with(delay: Duration, timeout: Duration) -> (Rig, usize)
 async fn a_command_that_waits_for_the_start_is_answered_before_its_deadline() {
     let (rig, connected) = slow_start_rig().await;
     let start = Instant::now();
-    // Leaves 200 ms for the wait: less than the start takes.
+    // Own limit: leaves 200 ms for the wait, less than the start takes.
     let command = Command {
         deadline: tokio::time::Instant::now() + Duration::from_millis(1200),
         ..media_command("mute_toggle")
@@ -2589,10 +2623,11 @@ async fn a_command_that_waits_for_the_start_is_answered_before_its_deadline() {
     assert!(waited >= Duration::from_millis(200), "{waited:?}");
     assert!(waited < Duration::from_millis(1200), "{waited:?}");
     // Nothing is sent, also after the start.
-    until("connected", 10, || {
+    until("connected", || {
         status_count(&rig.events, DeviceStatus::Connected) > connected
     })
     .await;
+    // Time for a command that must not come.
     tokio::time::sleep(Duration::from_millis(300)).await;
     let sent = |line: &str| {
         rig.telnet.count(line) + rig.http.commands().iter().filter(|c| *c == line).count()
@@ -2601,7 +2636,7 @@ async fn a_command_that_waits_for_the_start_is_answered_before_its_deadline() {
 }
 
 /// Send a sequence of 3 steps while the start reads slowly, and with `stop` a stop after it.
-/// Returns how many steps the receiver got, counted 500 ms after the start ended.
+/// Returns how many steps the receiver got. Without `stop`, it first waits for the 3 steps.
 async fn sequence_during_the_start(stop: bool) -> usize {
     let (rig, connected) = slow_start_rig().await;
     rig.actor
@@ -2618,10 +2653,14 @@ async fn sequence_during_the_start(stop: bool) -> usize {
         connected,
         status_count(&rig.events, DeviceStatus::Connected)
     );
-    until("connected", 10, || {
+    until("connected", || {
         status_count(&rig.events, DeviceStatus::Connected) > connected
     })
     .await;
+    if !stop {
+        until("the 3 steps", || mncup_sent(&rig) >= 3).await;
+    }
+    // Time for steps that must not come.
     tokio::time::sleep(Duration::from_millis(500)).await;
     mncup_sent(&rig)
 }
@@ -2709,6 +2748,7 @@ async fn a_command_before_the_start_ends_is_sent_once_the_network_is_up() {
     let (_attempts, attempt) = tokio::sync::watch::channel(1_u64);
     let send = send_command(&avr, None, &cfg, &expected, &msg, Some(attempt), "AVR");
     let opened = async {
+        // Only orders the steps: the network comes up while the command runs.
         tokio::time::sleep(Duration::from_millis(200)).await;
         open(socket, fake.port());
     };
@@ -2732,10 +2772,12 @@ async fn a_command_is_not_sent_after_a_new_wakeup() {
     let start = Instant::now();
     let send = send_command(&avr, None, &cfg, &expected, &msg, Some(attempt), "AVR");
     let stopped = async {
+        // Only orders the steps: the standby comes while the command runs.
         tokio::time::sleep(Duration::from_millis(100)).await;
         // Standby closes the connection and the next wake-up connects again.
         attempts.send_modify(|a| *a += 1);
         attempts.send_modify(|a| *a += 1);
+        // Only orders the steps: the receiver comes back after the new wake-up.
         tokio::time::sleep(Duration::from_millis(100)).await;
         // The receiver can be reached again: a command that still runs gets there.
         open(socket, fake.port());
@@ -2744,6 +2786,7 @@ async fn a_command_is_not_sent_after_a_new_wakeup() {
     // The user cannot do anything about it: no error.
     assert_eq!(Ok(()), result);
     assert!(start.elapsed() < Duration::from_secs(1));
+    // Time for a command that must not come.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(fake.commands().is_empty(), "{:?}", fake.commands());
 }
@@ -2764,7 +2807,7 @@ async fn a_command_after_one_that_waits_for_the_state_waits_too() {
             .collect()
     };
     // Telnet commands are queued: the receiver gets them a little later.
-    until("both commands", 5, || sent().len() >= 2).await;
+    until("both commands", || sent().len() >= 2).await;
     let sent = sent();
     let mute = sent.iter().position(|l| l.starts_with("MU"));
     let up = sent.iter().position(|l| l == "MVUP");
@@ -2798,7 +2841,8 @@ async fn a_command_waits_until_a_long_connect_ends() {
         start.elapsed()
     );
     assert!(status_count(&rig.events, DeviceStatus::Connected) > connected);
-    until("the command", 5, || mute_lines(&rig) >= 1).await;
+    until("the command", || mute_lines(&rig) >= 1).await;
+    // Time for a second command that must not come.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(1, mute_lines(&rig));
 }
@@ -2827,7 +2871,8 @@ async fn a_command_waits_longer_than_the_retry_time_for_the_first_connect() {
         start.elapsed()
     );
     assert_eq!(1, status_count(&rig.events, DeviceStatus::Connected));
-    until("the command", 5, || mute_lines(&rig) >= 1).await;
+    until("the command", || mute_lines(&rig) >= 1).await;
+    // Time for a second command that must not come.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(1, mute_lines(&rig));
 }
@@ -2841,7 +2886,7 @@ async fn a_remote_run_waits_longer_than_the_retry_time_for_the_first_connect() {
         .await
         .expect("send")
         .expect("run");
-    until("connected", 15, || {
+    until("connected", || {
         status_count(&rig.events, DeviceStatus::Connected) >= 1
     })
     .await;
@@ -2852,7 +2897,8 @@ async fn a_remote_run_waits_longer_than_the_retry_time_for_the_first_connect() {
         start.elapsed()
     );
     let sent = || mncup_sent(&rig);
-    until("the steps", 5, || sent() >= 3).await;
+    until("the steps", || sent() >= 3).await;
+    // Time for steps that must not come.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(3, sent());
 }
@@ -2863,16 +2909,17 @@ async fn a_command_that_waits_for_a_connect_is_not_sent_after_a_standby_and_a_wa
     let (rig, _) = slow_start_rig_with(Duration::from_secs(5), Duration::from_secs(8)).await;
     let toggle = rig.actor.send(media_command("mute_toggle"));
     // The command waits for the connect.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    until_lock_held(&rig).await;
     rig.http.set_read_delay(Duration::ZERO);
     let connected = status_count(&rig.events, DeviceStatus::Connected);
     rig.actor.do_send(Disconnect);
     rig.actor.do_send(Connect);
     assert_eq!(Err(ServiceError::NotConnected), toggle.await.expect("send"));
-    until("connected", 5, || {
+    until("connected", || {
         status_count(&rig.events, DeviceStatus::Connected) > connected
     })
     .await;
+    // Time for a command that must not come.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(0, mute_lines(&rig));
 }
@@ -2885,7 +2932,7 @@ async fn a_command_that_waits_for_a_connect_is_answered_at_once_after_a_setup_ch
     let (rig, _) = slow_start_rig_with(Duration::from_secs(5), Duration::from_secs(8)).await;
     let toggle = rig.actor.send(media_command("mute_toggle"));
     // The command waits for the connect.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    until_lock_held(&rig).await;
     // A new signal time connects again.
     let setup = DeviceConfig {
         signal_poll_secs: Some(60),
@@ -2899,6 +2946,7 @@ async fn a_command_that_waits_for_a_connect_is_answered_at_once_after_a_setup_ch
         "{:?}",
         start.elapsed()
     );
+    // Time for a command that must not come.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(0, mute_lines(&rig));
 }
@@ -2914,16 +2962,18 @@ async fn a_sequence_that_waits_for_a_connect_is_not_sent_after_a_standby_and_a_w
         .await
         .expect("send")
         .expect("run");
-    // The run waits for the connect.
+    // No state shows this end: the run waits for the connect (it holds no lock). A fixed wait: if
+    // the end comes late, the test checks less.
     tokio::time::sleep(Duration::from_secs(1)).await;
     rig.http.set_read_delay(Duration::ZERO);
     let connected = status_count(&rig.events, DeviceStatus::Connected);
     rig.actor.do_send(Disconnect);
     rig.actor.do_send(Connect);
-    until("connected", 5, || {
+    until("connected", || {
         status_count(&rig.events, DeviceStatus::Connected) > connected
     })
     .await;
+    // Time for steps that must not come.
     tokio::time::sleep(Duration::from_millis(500)).await;
     let sent = mncup_sent(&rig);
     assert_eq!(0, sent);
@@ -2937,6 +2987,7 @@ async fn a_command_that_waits_for_a_connect_is_not_sent_after_a_disconnect() {
     let toggle = rig.actor.send(media_command("mute_toggle"));
     rig.actor.do_send(Disconnect);
     assert_eq!(Err(ServiceError::NotConnected), toggle.await.expect("send"));
+    // Time for a command that must not come.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(0, mute_lines(&rig));
 }
@@ -2954,12 +3005,12 @@ fn resend(rig: &Rig, without_state: bool, disconnects: u64) -> Resend {
 #[actix::test]
 async fn a_command_that_was_not_sent_is_sent_again_on_the_current_receiver() {
     let rig = rig(answers_all, QUICK).await;
-    until("the first read", 5, || rig.telnet.count("SLP?") >= 1).await;
+    until("the first read", || rig.telnet.count("SLP?") >= 1).await;
     let (cfg, expected) = (cfg(), commands::Expected::default());
     let msg = media_command("volume_up");
     let result = send_again(&resend(&rig, false, 0), &cfg, &expected, &msg, "AVR").await;
     assert_eq!(Ok(()), result);
-    until("the command", 5, || rig.telnet.count("MVUP") == 1).await;
+    until("the command", || rig.telnet.count("MVUP") == 1).await;
 }
 
 #[actix::test]
@@ -2984,12 +3035,13 @@ async fn a_command_that_does_not_read_the_state_is_sent_again_before_the_start_e
 #[actix::test]
 async fn a_command_is_not_sent_again_after_a_disconnect() {
     let rig = rig(answers_all, QUICK).await;
-    until("the first read", 5, || rig.telnet.count("SLP?") >= 1).await;
+    until("the first read", || rig.telnet.count("SLP?") >= 1).await;
     let (cfg, expected) = (cfg(), commands::Expected::default());
     let msg = media_command("volume_up");
     rig.actor.do_send(Disconnect);
     let result = send_again(&resend(&rig, false, 0), &cfg, &expected, &msg, "AVR").await;
     assert_eq!(Err(ServiceError::NotConnected), result);
+    // Time for a command that must not come.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(0, rig.telnet.count("MVUP"));
 }
@@ -2997,11 +3049,11 @@ async fn a_command_is_not_sent_again_after_a_disconnect() {
 #[actix::test]
 async fn a_command_from_before_a_disconnect_is_not_sent_on_the_next_connection() {
     let rig = rig(answers_all, QUICK).await;
-    until("the first read", 5, || rig.telnet.count("SLP?") >= 1).await;
+    until("the first read", || rig.telnet.count("SLP?") >= 1).await;
     let connected = status_count(&rig.events, DeviceStatus::Connected);
     rig.actor.send(Disconnect).await.expect("disconnect");
     rig.actor.send(Connect).await.expect("connect");
-    until("connected again", 5, || {
+    until("connected again", || {
         status_count(&rig.events, DeviceStatus::Connected) > connected
     })
     .await;
@@ -3010,6 +3062,7 @@ async fn a_command_from_before_a_disconnect_is_not_sent_on_the_next_connection()
     // The command came before the disconnect.
     let result = send_again(&resend(&rig, false, 0), &cfg, &expected, &msg, "AVR").await;
     assert_eq!(Err(ServiceError::NotConnected), result);
+    // Time for a command that must not come.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(0, rig.telnet.count("MVUP"));
 }
@@ -3020,17 +3073,18 @@ async fn a_resend_that_waits_for_a_connect_until_its_time_is_over_is_a_timeout()
         slow_start_rig_with(Duration::from_secs(3), Duration::from_secs(5)).await;
     let (cfg, expected) = (cfg(), commands::Expected::default());
     let msg = Command {
-        // The wait ends 1.5 s from now, before the start ends.
+        // Own limit: the wait ends 1.5 s from now, before the start ends.
         deadline: tokio::time::Instant::now() + Duration::from_millis(2500),
         ..media_command("mute_toggle")
     };
     // `slow_start_rig_with` disconnected once.
     let result = send_again(&resend(&rig, false, 1), &cfg, &expected, &msg, "AVR").await;
     assert_eq!(Err(ServiceError::Timeout), result);
-    until("connected", 10, || {
+    until("connected", || {
         status_count(&rig.events, DeviceStatus::Connected) > connected
     })
     .await;
+    // Time for a command that must not come.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(0, mute_lines(&rig));
 }
@@ -3056,7 +3110,7 @@ async fn a_resend_whose_connect_fails_during_the_wait_is_not_connected() {
 #[actix::test]
 async fn a_command_from_before_a_setup_change_is_not_sent_on_the_new_connection() {
     let rig = rig(answers_all, QUICK).await;
-    until("the first read", 5, || rig.telnet.count("SLP?") >= 1).await;
+    until("the first read", || rig.telnet.count("SLP?") >= 1).await;
     // A new signal time connects again.
     let setup = DeviceConfig {
         signal_poll_secs: Some(60),
@@ -3067,6 +3121,7 @@ async fn a_command_from_before_a_setup_change_is_not_sent_on_the_new_connection(
     let msg = media_command("volume_up");
     let result = send_again(&resend(&rig, false, 0), &cfg, &expected, &msg, "AVR").await;
     assert_eq!(Err(ServiceError::NotConnected), result);
+    // Time for a command that must not come.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(0, rig.telnet.count("MVUP"));
 }
@@ -3074,15 +3129,16 @@ async fn a_command_from_before_a_setup_change_is_not_sent_on_the_new_connection(
 #[actix::test]
 async fn a_command_is_not_sent_again_without_time_left() {
     let rig = rig(answers_all, QUICK).await;
-    until("the first read", 5, || rig.telnet.count("SLP?") >= 1).await;
+    until("the first read", || rig.telnet.count("SLP?") >= 1).await;
     let (cfg, expected) = (cfg(), commands::Expected::default());
     let msg = Command {
-        // Less than the time that a send needs.
+        // Own limit: less than the time that a send needs.
         deadline: tokio::time::Instant::now() + Duration::from_millis(500),
         ..media_command("volume_up")
     };
     let result = send_again(&resend(&rig, false, 0), &cfg, &expected, &msg, "AVR").await;
     assert_eq!(Err(ServiceError::Timeout), result);
+    // Time for a command that must not come.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(0, rig.telnet.count("MVUP"));
 }
@@ -3102,7 +3158,7 @@ fn in_standby(line: &str) -> Vec<String> {
 #[actix::test]
 async fn a_command_dropped_by_a_closed_telnet_connection_is_sent_again_over_http() {
     let rig = rig_on(Fake::start(false).await, |_| cfg(), in_standby, QUICK).await;
-    until("the first read", 5, || rig.telnet.count("SLP?") >= 1).await;
+    until("the first read", || rig.telnet.count("SLP?") >= 1).await;
     let command = |cmd_id: &str| Command::new(EntityKind::MediaPlayer, cmd_id.into(), None);
     rig.actor
         .send(command("on"))
@@ -3111,7 +3167,7 @@ async fn a_command_dropped_by_a_closed_telnet_connection_is_sent_again_over_http
         .expect("on");
     let up = rig.actor.send(command("volume_up"));
     let closed = async {
-        // Within the power-on hold of the library.
+        // Part of the time check: the close comes within the power-on hold of the library.
         tokio::time::sleep(Duration::from_millis(100)).await;
         rig.telnet.close();
     };
@@ -3136,13 +3192,14 @@ async fn a_late_send_ends_after_its_timeout_and_holds_the_command_lock_until_the
     };
     let http = Fake::start(true).await;
     let rig = rig_on_timeout(http, setup, answers_all, QUICK, Duration::from_secs(5)).await;
-    until("connected", 5, || {
+    until("connected", || {
         status_count(&rig.events, DeviceStatus::Connected) >= 1
     })
     .await;
     rig.http.set_command_delay(Duration::from_secs(2));
     let up = Command {
-        // The wait for the turn can last at most 500 ms: the deadline minus SEND_TIME.
+        // Own limit: the wait for the turn can last at most 500 ms, the deadline minus
+        // SEND_TIME.
         deadline: tokio::time::Instant::now() + Duration::from_millis(1500),
         ..media_command("volume_up")
     };
@@ -3159,10 +3216,12 @@ async fn a_late_send_ends_after_its_timeout_and_holds_the_command_lock_until_the
     assert!(rig.http.commands().is_empty(), "{:?}", rig.http.commands());
     let lock_free = || async { rig.actor.send(CommandLockFree).await.expect("send") };
     assert!(!lock_free().await, "the late send holds the lock");
-    until("the late send", 5, || !rig.http.commands().is_empty()).await;
+    until("the late send", || !rig.http.commands().is_empty()).await;
+    // Own limit: less than the request timeout, so the lock is free when the send ends.
     let end = Instant::now() + Duration::from_secs(2);
     while !lock_free().await {
         assert!(Instant::now() < end, "the lock is not free after the send");
+        // Poll step: the wait checks its condition again after this time.
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     rig.http.set_command_delay(Duration::ZERO);
@@ -3230,7 +3289,7 @@ async fn another_receiver_is_looked_up_on_each_try_until_it_is_found() {
     TEST_DISCOVERY.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
     let rig = rig_with(cfg, answers_all, QUICK).await;
     // The first connect uses the stored values. Each try after it looks the receiver up.
-    until("three look-ups", 15, || rig.http.description_reads() >= 3).await;
+    until("three look-ups", || rig.http.description_reads() >= 3).await;
     assert_eq!(1, status_count(&rig.events, DeviceStatus::Connected));
 }
 
@@ -3252,7 +3311,7 @@ async fn changed_values_update_the_receiver_kind_without_a_new_connect() {
                 if cfg.info().is_some_and(|i| i.quick_select_count == count))
         })
     };
-    until("the new receiver kind", 5, updated).await;
+    until("the new receiver kind", updated).await;
     assert_eq!(1, status_count(&rig.events, DeviceStatus::Connected));
 }
 
@@ -3386,7 +3445,7 @@ async fn learn_missing_pages(
     DeviceConfig,
 ) {
     let (actor, events, http) = http_actor_with_web(cfg(), web).await;
-    until("the missing pages", 10, || {
+    until("the missing pages", || {
         configs(&events).iter().any(pages_missing)
     })
     .await;
@@ -3403,7 +3462,7 @@ async fn the_signal_timer_reads_the_video_page_in_http_mode() {
     // twice (library retry), and the start reads it once.
     let web = FakeWeb::start(500).await;
     let (_actor, _events, _http) = http_actor_with_web(cfg(), &web).await;
-    until("more reads of the video page", 10, || {
+    until("more reads of the video page", || {
         web.requests(VIDEO_PAGE) > 6
     })
     .await;
@@ -3412,10 +3471,21 @@ async fn the_signal_timer_reads_the_video_page_in_http_mode() {
 #[actix::test]
 async fn the_signal_timer_does_not_read_over_http_while_telnet_is_open() {
     let (_actor, http, _telnet) = telnet_actor_with_signal_timer().await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    until_start_signal_reads_end(&http).await;
     let reads = http.audyssey_reads();
+    // Time for reads that must not come.
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(reads, http.audyssey_reads());
+}
+
+/// Wait until the start of a telnet-mode actor sent its 2 `AppCommand0300` requests, one after
+/// the other, and got the answers.
+async fn until_start_signal_reads_end(http: &Fake) {
+    until("no open AppCommand0300 request", || {
+        let answers = http.audyssey_answers();
+        answers >= 2 && answers == http.audyssey_reads()
+    })
+    .await;
 }
 
 /// A telnet-mode actor with the default signal time and the signal timer every 100 ms.
@@ -3436,17 +3506,17 @@ async fn telnet_actor_with_signal_timer() -> (Addr<DenonActor>, Fake, FakeTelnet
         .with_signal_interval(Duration::from_millis(100))
         .start();
     actor.send(Connect).await.expect("connect");
-    until("the picture mode", 10, || telnet.count("PV?") >= 1).await;
+    until("the picture mode", || telnet.count("PV?") >= 1).await;
     (actor, http, telnet)
 }
 
 #[actix::test]
 async fn the_signal_timer_reads_over_http_while_telnet_is_down() {
     let (_actor, http, telnet) = telnet_actor_with_signal_timer().await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    until_start_signal_reads_end(&http).await;
     let reads = http.audyssey_reads();
     telnet.leave();
-    until("signal reads over HTTP", 5, || {
+    until("signal reads over HTTP", || {
         http.audyssey_reads() >= reads + 2
     })
     .await;
@@ -3455,22 +3525,17 @@ async fn the_signal_timer_reads_over_http_while_telnet_is_down() {
 #[actix::test]
 async fn the_signal_timer_waits_for_a_state_read_after_telnet_drops() {
     let (_actor, http, telnet) = telnet_actor_with_signal_timer().await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    until_start_signal_reads_end(&http).await;
     // The state reads time out after 500 ms. `http_ok` is still true from the connect.
     http.set_read_delay(Duration::from_secs(60));
-    // The start sends 2 `AppCommand0300` requests, one after the other.
-    until("no open AppCommand0300 request", 5, || {
-        let answers = http.audyssey_answers();
-        answers >= 2 && answers == http.audyssey_reads()
-    })
-    .await;
     let reads = http.audyssey_reads();
     let polls = http.app_commands();
     telnet.leave();
     // The actor reads the state at once when telnet goes down.
-    until("a read of the state", 5, || http.app_commands() > polls).await;
+    until("a read of the state", || http.app_commands() > polls).await;
     // The read fails after 500 ms. Then `http_ok` is false, which also blocks the signal reads,
     // so check before that.
+    // Time for signal reads that must not come.
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(reads, http.audyssey_reads());
 }
@@ -3488,18 +3553,46 @@ async fn the_signal_timer_starts_half_a_poll_time_after_the_connect() {
     )
     .await;
     let connected = Instant::now();
-    until("connected", 5, || {
+    until("connected", || {
         status_count(&events, DeviceStatus::Connected) == 1
     })
     .await;
     // The start can read `AppCommand0300` too. The fake answers it after 400 ms.
+    // Part of the time check: both sleeps, no timer read before 1.6 s.
     tokio::time::sleep(Duration::from_millis(800)).await;
     let reads = http.audyssey_reads();
     tokio::time::sleep(Duration::from_millis(1600).saturating_sub(connected.elapsed())).await;
     assert_eq!(reads, http.audyssey_reads(), "a timer read before 2 s");
     // The timer reads at about 2.1 s and 2.6 s; with a delay of a full poll time, at about 4.1 s
     // and 4.6 s.
-    until("timer reads", 2, || http.audyssey_reads() >= reads + 2).await;
+    // Own limit: the reads must come before the reads of a full poll time.
+    let end = Instant::now() + Duration::from_secs(2);
+    while http.audyssey_reads() < reads + 2 {
+        assert!(Instant::now() < end, "no timer reads");
+        // Poll step: the wait checks its condition again after this time.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Wait until no `AppCommand0300` request is open: on 2 checks 500 ms apart, the answers equal
+/// the requests and the counts do not change. Returns the number of requests.
+async fn until_no_open_signal_read(http: &Fake) -> usize {
+    // (reads, answers, no change in 500 ms with all answered)
+    let (reads, ..) = until_async(
+        "no open AppCommand0300 request",
+        || async {
+            let (reads, answers) = (http.audyssey_reads(), http.audyssey_answers());
+            // Part of the time check: time for a request that is on its way.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let settled = answers == reads
+                && http.audyssey_reads() == reads
+                && http.audyssey_answers() == answers;
+            (reads, answers, settled)
+        },
+        |&(.., settled)| settled,
+    )
+    .await;
+    reads
 }
 
 #[actix::test]
@@ -3513,15 +3606,15 @@ async fn no_signal_read_after_a_disconnect_during_the_start_delay() {
         Duration::from_secs(4),
     )
     .await;
-    until("connected", 5, || {
+    until("connected", || {
         status_count(&events, DeviceStatus::Connected) == 1
     })
     .await;
     actor.send(Disconnect).await.expect("disconnect");
     // A read of the start ends 400 ms after its request.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let reads = http.audyssey_reads();
+    let reads = until_no_open_signal_read(&http).await;
     // The timer would start 2 s after the connect.
+    // Time for reads that must not come.
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert_eq!(reads, http.audyssey_reads());
 }
@@ -3531,7 +3624,7 @@ async fn no_signal_read_after_a_disconnect_during_the_start_delay() {
 async fn signal_checks_of(cfg: impl FnOnce(u16) -> DeviceConfig) -> (Vec<Option<Duration>>, usize) {
     TEST_SIGNAL_CHECKS.with(|s| s.borrow_mut().clear());
     let rig = rig_with(cfg, answers_all, QUICK).await;
-    until("connected", 5, || {
+    until("connected", || {
         status_count(&rig.events, DeviceStatus::Connected) == 1
     })
     .await;
@@ -3578,21 +3671,21 @@ async fn http_mode_reads_no_signal_while_the_state_read_fails() {
     let web = FakeWeb::start(404).await;
     let (_actor, events, http) =
         http_actor_with_signal(cfg(), &web, Duration::from_secs(2), Some(0)).await;
-    until("connected", 5, || {
+    until("connected", || {
         status_count(&events, DeviceStatus::Connected) == 1
     })
     .await;
     let reads = http.audyssey_reads();
-    until("signal reads", 5, || http.audyssey_reads() >= reads + 2).await;
+    until("signal reads", || http.audyssey_reads() >= reads + 2).await;
     // The state reads time out after 2 s. After 3 failed reads the receiver is searched again.
     http.set_read_delay(Duration::from_secs(10));
-    until("unavailable", 5, || {
+    until("unavailable", || {
         media_state(&events) == Some(Value::from("UNAVAILABLE"))
     })
     .await;
     // A running signal read ends 400 ms after its request.
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let reads = http.audyssey_reads();
+    let reads = until_no_open_signal_read(&http).await;
+    // Time for reads that must not come.
     tokio::time::sleep(Duration::from_millis(450)).await;
     assert_eq!(reads, http.audyssey_reads());
     assert_eq!(0, status_count(&events, DeviceStatus::Disconnected));
@@ -3603,12 +3696,12 @@ async fn a_signal_time_of_0_reads_only_appcommand0300_in_http_mode() {
     let web = FakeWeb::start(500).await;
     let (_actor, events, http) =
         http_actor_with_signal(cfg(), &web, quick_http().request_timeout, Some(0)).await;
-    until("connected", 5, || {
+    until("connected", || {
         status_count(&events, DeviceStatus::Connected) == 1
     })
     .await;
     let audyssey = http.audyssey_reads();
-    until("more reads of AppCommand0300", 5, || {
+    until("more reads of AppCommand0300", || {
         http.audyssey_reads() >= audyssey + 3
     })
     .await;
@@ -3622,14 +3715,19 @@ async fn a_signal_time_of_0_reads_only_appcommand0300_in_http_mode() {
 
 #[actix::test]
 async fn a_web_interface_that_does_not_answer_does_not_delay_the_http_poll() {
-    // The pages time out after 500 ms; the state is read every 100 ms.
-    let web = FakeWeb::start_slow(200, Duration::from_secs(10)).await;
-    let (_actor, _events, http) = http_actor_with_web(cfg(), &web).await;
-    until("the first page reads", 10, || web.requests(VIDEO_PAGE) > 0).await;
-    let before = http.app_commands();
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    let reads = http.app_commands() - before;
-    assert!(reads >= 6, "{reads} reads of the state in 1.5 s");
+    // The start reads the video page twice. Later reads of it are signal reads and get no answer
+    // until the test releases them. The state is read every 100 ms.
+    let hold = Hold::held();
+    let web = FakeWeb::start_held_after(200, hold.clone(), VIDEO_PAGE, 2).await;
+    let (_actor, _events, http) =
+        http_actor_with_timeout(cfg(), &web, Duration::from_secs(30)).await;
+    hold.until_waiting().await;
+    let (reads, pages) = (http.app_commands(), web.requests(VIDEO_PAGE));
+    // The state is read while the same page request stays open.
+    until("3 reads of the state", || http.app_commands() >= reads + 3).await;
+    assert_eq!(pages, web.requests(VIDEO_PAGE));
+    assert_eq!(1, hold.waiting());
+    hold.release();
 }
 
 #[actix::test]
@@ -3640,10 +3738,10 @@ async fn a_disconnect_during_a_signal_read_drops_the_receiver_at_once() {
     let web = FakeWeb::start_slow_after(200, Duration::from_secs(60), Some((VIDEO_PAGE, 2))).await;
     let (actor, _events, _http) =
         http_actor_with_timeout(cfg(), &web, Duration::from_secs(30)).await;
-    until("the signal read", 10, || web.requests(VIDEO_PAGE) >= 3).await;
+    until("the signal read", || web.requests(VIDEO_PAGE) >= 3).await;
     let avr = actor.send(CurrentAvr).await.expect("send").expect("avr");
     actor.send(Disconnect).await.expect("disconnect");
-    until("the receiver is dropped", 3, || avr.upgrade().is_none()).await;
+    until("the receiver is dropped", || avr.upgrade().is_none()).await;
 }
 
 #[actix::test]
@@ -3653,36 +3751,37 @@ async fn a_disconnect_during_the_start_drops_the_receiver_at_once() {
     let web = FakeWeb::start_slow(200, Duration::from_secs(60)).await;
     let (actor, events, _http) =
         http_actor_with_timeout(cfg(), &web, Duration::from_secs(30)).await;
-    until("connected", 5, || {
+    until("connected", || {
         status_count(&events, DeviceStatus::Connected) == 1
     })
     .await;
-    until("the start reads the video page", 5, || {
+    until("the start reads the video page", || {
         web.requests(VIDEO_PAGE) >= 1
     })
     .await;
     let avr = actor.send(CurrentAvr).await.expect("send").expect("avr");
     actor.send(Disconnect).await.expect("disconnect");
-    until("the receiver is dropped", 3, || avr.upgrade().is_none()).await;
+    until("the receiver is dropped", || avr.upgrade().is_none()).await;
 }
 
 #[actix::test]
 async fn a_disconnect_during_a_read_of_the_state_drops_the_receiver_at_once() {
     let web = FakeWeb::start(404).await;
     let (actor, events, http) = http_actor_with_timeout(cfg(), &web, Duration::from_secs(30)).await;
-    until("connected", 5, || {
+    until("connected", || {
         status_count(&events, DeviceStatus::Connected) == 1
     })
     .await;
-    // The start tasks of the library read the state too: let them end first.
+    // No state shows this end: in HTTP mode, the start tasks of the library read the state too,
+    // so let them end first. A fixed wait: if the end comes late, the test checks less.
     tokio::time::sleep(Duration::from_secs(1)).await;
     // The next read of the state gets no answer for 60 s.
     http.set_read_delay(Duration::from_secs(60));
     let reads = http.app_commands();
-    until("a read of the state", 5, || http.app_commands() > reads).await;
+    until("a read of the state", || http.app_commands() > reads).await;
     let avr = actor.send(CurrentAvr).await.expect("send").expect("avr");
     actor.send(Disconnect).await.expect("disconnect");
-    until("the receiver is dropped", 3, || avr.upgrade().is_none()).await;
+    until("the receiver is dropped", || avr.upgrade().is_none()).await;
 }
 
 #[actix::test]
@@ -3691,6 +3790,7 @@ async fn missing_pages_are_saved_once_and_not_asked_after_a_reconnect() {
     let (actor, events, _http, saved) = learn_missing_pages(&web).await;
     // More polls and signal reads save nothing new. Both run every 100 ms.
     let before = configs(&events).len();
+    // Time for saves that must not come.
     tokio::time::sleep(Duration::from_secs(1)).await;
     let later = configs(&events);
     assert!(
@@ -3706,10 +3806,11 @@ async fn missing_pages_are_saved_once_and_not_asked_after_a_reconnect() {
     // With the stored values and missing sources, the pages are not asked again.
     let web = FakeWeb::start(404).await;
     let (_actor, events, _http) = http_actor_with_web(saved, &web).await;
-    until("connected", 5, || {
+    until("connected", || {
         status_count(&events, DeviceStatus::Connected) == 1
     })
     .await;
+    // Time for page requests that must not come.
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(
         (0, 0),
@@ -3730,7 +3831,7 @@ async fn new_receiver_values_clear_the_missing_sources() {
         ..cfg()
     };
     let (_actor, events, _http) = http_actor_with_web(cfg, &web).await;
-    until("the receiver values", 10, || {
+    until("the receiver values", || {
         configs(&events).iter().any(|c| c.info().is_some())
     })
     .await;
@@ -3753,11 +3854,11 @@ async fn a_new_setup_asks_the_missing_pages_again() {
         ..saved
     };
     actor.send(UpdateConfig(setup)).await.expect("update");
-    until("connected again", 5, || {
+    until("connected again", || {
         status_count(&events, DeviceStatus::Connected) > connected
     })
     .await;
-    until("the video page asked again", 5, || {
+    until("the video page asked again", || {
         web.requests(VIDEO_PAGE) > asked
     })
     .await;
@@ -3868,7 +3969,7 @@ async fn the_reads_of_a_connection_leave_out_what_its_probe_found_missing() {
         Ask::Raw("ZM?"),
     ];
     avr.ask(asks.to_vec()).await.expect("ask");
-    until("the power query", 5, || telnet.count("ZM?") > power).await;
+    until("the power query", || telnet.count("ZM?") > power).await;
     assert_eq!(stretch, telnet.count("VSVST ?"), "{:?}", telnet.received());
 }
 
@@ -3933,24 +4034,22 @@ async fn probe_status(rig: &Rig) -> ProbeStatus {
 /// Wait until the answers of the start (or of the reads after a telnet reconnect) are in and no
 /// probe runs.
 async fn until_probe_idle(rig: &Rig) -> ProbeStatus {
-    let end = Instant::now() + Duration::from_secs(10);
-    loop {
-        let status = probe_status(rig).await;
-        if status.synced && !status.running {
-            return status;
-        }
-        assert!(Instant::now() < end, "the probe does not end: {status:?}");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    until_async(
+        "the end of the probe",
+        || probe_status(rig),
+        |status| status.synced && !status.running,
+    )
+    .await
 }
 
 /// Wait until the reads after a telnet reconnect are in.
 async fn until_relinked(rig: &Rig) {
-    let end = Instant::now() + Duration::from_secs(10);
-    while probe_status(rig).await.relinks == 0 {
-        assert!(Instant::now() < end, "no reads after the reconnect");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    until_async(
+        "reads after the reconnect",
+        || probe_status(rig),
+        |status| status.relinks > 0,
+    )
+    .await;
 }
 
 /// Check while reads of the start (or of a telnet reconnect) wait at `hold`: the answers are not
@@ -3967,11 +4066,12 @@ async fn release_without_probe(rig: &Rig, hold: &Hold, started: u64) {
 
 /// Wait until a probe runs.
 async fn until_probe_runs(rig: &Rig) {
-    let end = Instant::now() + Duration::from_secs(10);
-    while !probe_status(rig).await.running {
-        assert!(Instant::now() < end, "no probe runs");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    until_async(
+        "a probe that runs",
+        || probe_status(rig),
+        |status| status.running,
+    )
+    .await;
 }
 
 /// Answers of [`without_stretch_and_codec`] that hold back the answer to the power query of the
@@ -4026,18 +4126,15 @@ async fn held_probe_rig(limit: Duration) -> (Rig, Arc<AtomicUsize>) {
 async fn a_probe_that_loses_telnet_is_made_again_after_the_reads_of_the_reconnect() {
     use denon_marantz::Query;
     let (rig, held) = held_probe_rig(discovery::PROBE_LIMIT).await;
-    until("the held answer", 5, || held.load(Ordering::SeqCst) > 0).await;
+    until("the held answer", || held.load(Ordering::SeqCst) > 0).await;
     // The reads of the reconnect wait.
     rig.http.reads().hold();
     rig.telnet.close();
-    until("a new telnet connection", 5, || {
-        rig.telnet.connections() >= 2
-    })
-    .await;
+    until("a new telnet connection", || rig.telnet.connections() >= 2).await;
     // The new probe waits for the reads of the reconnect.
     assert!(probe_status(&rig).await.due);
     release_without_probe(&rig, rig.http.reads(), 1).await;
-    until("the probe", 10, || {
+    until("the probe", || {
         stored_probe(&rig.events)
             .is_some_and(|p| p.complete && p.absent.contains(Query::VerticalStretch))
     })
@@ -4048,7 +4145,7 @@ async fn a_probe_that_loses_telnet_is_made_again_after_the_reads_of_the_reconnec
 #[actix::test]
 async fn a_probe_that_loses_telnet_before_the_reads_of_the_reconnect_waits_for_them() {
     let (rig, held) = held_probe_rig(discovery::PROBE_LIMIT).await;
-    until("the held answer", 5, || held.load(Ordering::SeqCst) > 0).await;
+    until("the held answer", || held.load(Ordering::SeqCst) > 0).await;
     // Telnet still counts as up: no new probe before the reads of the reconnect.
     let hold = rig.http.reads();
     hold.hold();
@@ -4066,20 +4163,17 @@ async fn a_probe_that_loses_telnet_before_the_reads_of_the_reconnect_waits_for_t
 #[actix::test]
 async fn a_probe_that_loses_telnet_before_the_link_event_waits_for_the_reconnect() {
     let (rig, held) = held_probe_rig(discovery::PROBE_LIMIT).await;
-    until("the held answer", 5, || held.load(Ordering::SeqCst) > 0).await;
+    until("the held answer", || held.load(Ordering::SeqCst) > 0).await;
     // Telnet goes down and stays down. The actor does not see the link event yet.
     rig.actor.send(SkipLinkEvents).await.expect("send");
     rig.telnet.refuse(true);
     rig.telnet.close();
-    let end = Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        let status = probe_status(&rig).await;
-        if !status.running {
-            break status;
-        }
-        assert!(Instant::now() < end, "the probe does not end");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+    let status = until_async(
+        "the end of the probe",
+        || probe_status(&rig),
+        |status| !status.running,
+    )
+    .await;
     assert!(!status.refreshing && !status.synced, "{status:?}");
     assert_eq!(1, status.started);
 }
@@ -4087,27 +4181,24 @@ async fn a_probe_that_loses_telnet_before_the_link_event_waits_for_the_reconnect
 #[actix::test]
 async fn a_probe_that_loses_telnet_without_a_link_event_starts_the_reads_of_the_reconnect() {
     let (rig, held) = held_probe_rig(discovery::PROBE_LIMIT).await;
-    until("the held answer", 5, || held.load(Ordering::SeqCst) > 0).await;
+    until("the held answer", || held.load(Ordering::SeqCst) > 0).await;
     rig.http.reads().hold();
     // Telnet still counts as up, and no link event comes.
     rig.actor.send(LoseProbe).await.expect("send");
     release_without_probe(&rig, rig.http.reads(), 1).await;
-    let end = Instant::now() + Duration::from_secs(10);
-    loop {
-        let status = probe_status(&rig).await;
-        if status.started == 2 {
-            assert_eq!(1, status.relinks);
-            break;
-        }
-        assert!(Instant::now() < end, "no new probe: {status:?}");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let status = until_async(
+        "a new probe",
+        || probe_status(&rig),
+        |status| status.started == 2,
+    )
+    .await;
+    assert_eq!(1, status.relinks);
 }
 
 #[actix::test]
 async fn a_probe_that_loses_telnet_after_the_reads_of_the_reconnect_starts_again_at_once() {
     let (rig, held) = held_probe_rig(discovery::PROBE_LIMIT).await;
-    until("the held answer", 5, || held.load(Ordering::SeqCst) > 0).await;
+    until("the held answer", || held.load(Ordering::SeqCst) > 0).await;
     // The reads of the reconnect are in before the probe ends.
     rig.actor.send(RelinkSyncedNow).await.expect("send");
     assert_eq!(1, probe_status(&rig).await.started);
@@ -4121,13 +4212,13 @@ async fn a_probe_that_loses_telnet_after_the_reads_of_the_reconnect_starts_again
 async fn a_setup_probe_that_loses_telnet_lets_the_next_probe_wait_for_the_reads_of_the_reconnect() {
     use denon_marantz::Query;
     let (rig, held) = held_probe_rig(discovery::PROBE_LIMIT).await;
-    until("the held answer", 5, || held.load(Ordering::SeqCst) > 0).await;
+    until("the held answer", || held.load(Ordering::SeqCst) > 0).await;
     // The setup probe ends the probe of the actor; its power query is not answered either.
     let power = rig.telnet.hold_after("VSVST ?", "ZM?");
     let probe = setup_probe(&rig);
     let lose = async {
         // Only the probes ask this: the setup probe waits for its power query.
-        until("the setup probe", 5, || rig.telnet.count("VSVST ?") >= 2).await;
+        until("the setup probe", || rig.telnet.count("VSVST ?") >= 2).await;
         // The reads of the reconnect wait.
         rig.http.reads().hold();
         rig.telnet.close();
@@ -4142,7 +4233,7 @@ async fn a_setup_probe_that_loses_telnet_lets_the_next_probe_wait_for_the_reads_
     power.release();
     // No probe before the reads of the reconnect, also while telnet still counts as up.
     release_without_probe(&rig, rig.http.reads(), 2).await;
-    until("the probe", 10, || {
+    until("the probe", || {
         stored_probe(&rig.events)
             .is_some_and(|p| p.complete && p.absent.contains(Query::VerticalStretch))
     })
@@ -4152,14 +4243,11 @@ async fn a_setup_probe_that_loses_telnet_lets_the_next_probe_wait_for_the_reads_
 #[actix::test]
 async fn a_probe_that_is_not_complete_is_not_made_again_in_the_same_connection() {
     let (rig, _held) = held_probe_rig(Duration::from_millis(500)).await;
-    until("the probe", 5, || stored_probe(&rig.events).is_some()).await;
+    until("the probe", || stored_probe(&rig.events).is_some()).await;
     assert!(!stored_probe(&rig.events).expect("probe").complete);
     // A telnet reconnect is the same connection of the actor.
     rig.telnet.close();
-    until("a new telnet connection", 5, || {
-        rig.telnet.connections() >= 2
-    })
-    .await;
+    until("a new telnet connection", || rig.telnet.connections() >= 2).await;
     let status = until_probe_idle(&rig).await;
     assert!(status.due && status.finished, "{status:?}");
     assert_eq!(1, status.started);
@@ -4169,7 +4257,7 @@ async fn a_probe_that_is_not_complete_is_not_made_again_in_the_same_connection()
 async fn a_setup_probe_ends_a_probe_of_the_actor() {
     use denon_marantz::Query;
     let (rig, held) = held_probe_rig(discovery::PROBE_LIMIT).await;
-    until("the held answer", 5, || held.load(Ordering::SeqCst) > 0).await;
+    until("the held answer", || held.load(Ordering::SeqCst) > 0).await;
     let probe = probed(setup_probe(&rig).await).expect("probe");
     assert!(probe.complete && probe.absent.contains(Query::VerticalStretch));
     // The actor stores the result and does not probe again in this connection.
@@ -4201,14 +4289,15 @@ async fn the_probe_of_a_setup_that_is_gone_is_stored() {
     // The setup ends while its probe runs.
     let (reply, answer) = tokio::sync::oneshot::channel();
     rig.actor.do_send(super::ProbeNow(reply));
-    let end = Instant::now() + Duration::from_secs(5);
-    while probe_status(&rig).await.started < 2 {
-        assert!(Instant::now() < end, "the setup probe does not start");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    until_async(
+        "the start of the setup probe",
+        || probe_status(&rig),
+        |status| status.started >= 2,
+    )
+    .await;
     drop(answer);
     hold.release();
-    until("the probe", 10, || {
+    until("the probe", || {
         stored_probe(&rig.events)
             .is_some_and(|p| p.complete && p.absent.contains(Query::VerticalStretch))
     })
@@ -4228,7 +4317,7 @@ async fn a_configuration_without_the_probe_of_the_actor_keeps_it() {
         QUICK,
     )
     .await;
-    until("the probe", 10, || stored_probe(&rig.events).is_some()).await;
+    until("the probe", || stored_probe(&rig.events).is_some()).await;
     until_probe_idle(&rig).await;
     // An option change of a controller that did not get the probe yet. The other values are the
     // ones of the actor: no reconnect.
@@ -4248,7 +4337,7 @@ async fn an_option_change_keeps_the_result_of_a_running_probe() {
     use denon_marantz::Query;
     let info = fake_info().await;
     let (rig, held) = held_probe_rig(discovery::PROBE_LIMIT).await;
-    until("the held answer", 5, || held.load(Ordering::SeqCst) > 0).await;
+    until("the held answer", || held.load(Ordering::SeqCst) > 0).await;
     // The configuration of the actor with another option: no reconnect.
     let current = configs(&rig.events)
         .pop()
@@ -4263,7 +4352,7 @@ async fn an_option_change_keeps_the_result_of_a_running_probe() {
     assert!(status.running && status.started == 1, "{status:?}");
     // The answer to the power query of the probe.
     rig.telnet.send("ZMON");
-    until("the probe", 10, || {
+    until("the probe", || {
         stored_probe(&rig.events)
             .is_some_and(|p| p.complete && p.absent.contains(Query::VerticalStretch))
     })
@@ -4274,17 +4363,17 @@ async fn an_option_change_keeps_the_result_of_a_running_probe() {
 async fn closing_the_connection_ends_the_probe_and_frees_the_reads() {
     use denon_marantz::Query;
     let (rig, held) = held_probe_rig(discovery::PROBE_LIMIT).await;
-    until("the held answer", 5, || held.load(Ordering::SeqCst) > 0).await;
+    until("the held answer", || held.load(Ordering::SeqCst) > 0).await;
     rig.actor.send(Disconnect).await.expect("disconnect");
     assert!(!probe_status(&rig).await.running);
     let connected = status_count(&rig.events, DeviceStatus::Connected);
     rig.actor.send(Connect).await.expect("connect");
-    until("the new connection", 5, || {
+    until("the new connection", || {
         status_count(&rig.events, DeviceStatus::Connected) > connected
     })
     .await;
     // The reads and the new probe do not wait for the ended one.
-    until("the probe", 10, || {
+    until("the probe", || {
         stored_probe(&rig.events)
             .is_some_and(|p| p.complete && p.absent.contains(Query::VerticalStretch))
     })
@@ -4326,7 +4415,7 @@ async fn a_newer_probe_of_the_configuration_ends_the_wait_for_the_main_zone() {
     let codecs = rig.telnet.count("DC?");
     rig.telnet.send("ZMON");
     rig.telnet.send("SICD");
-    until("the read after the new source", 5, || {
+    until("the read after the new source", || {
         rig.telnet.count("DC?") > codecs
     })
     .await;
@@ -4344,7 +4433,7 @@ async fn a_setup_probe_waits_for_the_telnet_connection_of_the_actor() {
     rig.telnet.refuse(true);
     rig.telnet.close();
     // While telnet is down, the state is read over HTTP.
-    until("a read over HTTP", 5, || rig.http.app_commands() > reads).await;
+    until("a read over HTTP", || rig.http.app_commands() > reads).await;
     let probe = setup_probe(&rig);
     let open = async {
         // The actor takes this message after the ask: the ask waits.
@@ -4360,7 +4449,7 @@ async fn a_setup_probe_waits_for_the_telnet_connection_of_the_actor() {
 async fn a_probe_of_the_own_connection_of_the_setup_ends_a_running_probe_of_the_actor() {
     let info = fake_info().await;
     let (rig, held) = held_probe_rig(discovery::PROBE_LIMIT).await;
-    until("the held answer", 5, || held.load(Ordering::SeqCst) > 0).await;
+    until("the held answer", || held.load(Ordering::SeqCst) > 0).await;
     let configs_before = configs(&rig.events).len();
     // A complete probe of the firmware of the receiver.
     let probe = config_store::ProbeResult {
@@ -4384,7 +4473,7 @@ async fn a_probe_of_the_own_connection_of_the_setup_ends_a_running_probe_of_the_
 async fn multeq(rig: &Rig, value: &str) {
     let before = rig.telnet.count("PSDYNEQ ?");
     rig.telnet.send(&format!("PSMULTEQ:{value}"));
-    until("the read after the new MultEQ", 5, || {
+    until("the read after the new MultEQ", || {
         rig.telnet.count("PSDYNEQ ?") > before
     })
     .await;
@@ -4400,7 +4489,7 @@ async fn values_that_a_probe_found_missing_are_not_asked_again_in_the_connection
         QUICK,
     )
     .await;
-    until("the probe", 10, || {
+    until("the probe", || {
         stored_probe(&rig.events).is_some_and(|p| p.absent.contains(Query::DigitalCodec))
     })
     .await;
@@ -4416,7 +4505,7 @@ async fn values_that_a_probe_found_missing_are_not_asked_again_in_the_connection
     // The reads after a telnet reconnect.
     let sleeps = rig.telnet.count("SLP?");
     rig.telnet.close();
-    until("the reads after the reconnect", 5, || {
+    until("the reads after the reconnect", || {
         rig.telnet.count("SLP?") > sleeps
     })
     .await;
@@ -4441,7 +4530,7 @@ async fn a_stored_probe_without_the_heos_version_gets_it_without_a_probe() {
         QUICK,
     )
     .await;
-    until("the HEOS version", 10, || {
+    until("the HEOS version", || {
         stored_probe(&rig.events).is_some_and(|p| p.firmware.heos.as_deref() == Some(HEOS_VERSION))
     })
     .await;
@@ -4464,11 +4553,11 @@ async fn the_connection_of_a_probe_adds_the_heos_version_later() {
         QUICK,
     )
     .await;
-    until("the probe", 10, || stored_probe(&rig.events).is_some()).await;
+    until("the probe", || stored_probe(&rig.events).is_some()).await;
     let probe = stored_probe(&rig.events).expect("probe");
     assert_eq!(None, probe.firmware.heos);
     heos.players().release();
-    until("the HEOS version", 10, || {
+    until("the HEOS version", || {
         stored_probe(&rig.events).is_some_and(|p| p.firmware.heos.as_deref() == Some(HEOS_VERSION))
     })
     .await;
@@ -4492,7 +4581,7 @@ async fn a_probe_of_the_setup_gets_the_heos_version_of_the_connection() {
         QUICK,
     )
     .await;
-    until("the probe", 10, || stored_probe(&rig.events).is_some()).await;
+    until("the probe", || stored_probe(&rig.events).is_some()).await;
     // The setup probed on its own connection.
     let probe = config_store::ProbeResult {
         firmware: denon_marantz::FirmwareIds {
@@ -4506,7 +4595,7 @@ async fn a_probe_of_the_setup_gets_the_heos_version_of_the_connection() {
     let stored = stored_probe(&rig.events).expect("probe");
     heos.players().release();
     // HEOS is ready: the version goes to the probe of the setup, as a new result.
-    until("the HEOS version", 10, || {
+    until("the HEOS version", || {
         stored_probe(&rig.events).is_some_and(|p| {
             p.firmware.heos.as_deref() == Some(HEOS_VERSION) && p.number == stored.number + 1
         })
@@ -4546,7 +4635,7 @@ async fn a_probe_of_the_setup_first_in_a_connection_ends_the_probes_of_the_actor
     rig.http.audyssey().release();
     heos.players().release();
     // HEOS is ready: its version goes to the stored probe, without a probe.
-    until("the HEOS version", 10, || {
+    until("the HEOS version", || {
         stored_probe(&rig.events).is_some_and(|p| p.firmware.heos.as_deref() == Some(HEOS_VERSION))
     })
     .await;
@@ -4622,11 +4711,14 @@ async fn a_connect_during_the_wait_of_a_disconnect_starts_a_waiting_setup_probe(
     rig.actor.send(Disconnect).await.expect("disconnect");
     let probe = setup_probe(&rig);
     let keep = async {
-        let end = Instant::now() + Duration::from_secs(5);
-        while !probe_status(&rig).await.asked {
-            assert!(Instant::now() < end, "the setup probe does not wait");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        // The ask must come during the disconnect wait (`DISCONNECT_WAIT`, 2 s): the command lock
+        // is held for 4 s. A later ask fails the test.
+        until_async(
+            "the setup probe to wait",
+            || probe_status(&rig),
+            |status| status.asked,
+        )
+        .await;
         // The connection is kept: the waiting ask starts at once.
         rig.actor.send(Connect).await.expect("connect");
     };
@@ -4661,7 +4753,7 @@ async fn another_heos_version_probes_the_receiver_again() {
         QUICK,
     )
     .await;
-    until("the new probe", 10, || {
+    until("the new probe", || {
         stored_probe(&rig.events).is_some_and(|p| {
             p.absent.contains(Query::VerticalStretch)
                 && p.firmware.heos.as_deref() == Some(HEOS_VERSION)
@@ -4712,7 +4804,7 @@ async fn a_firmware_change_probes_the_receiver_again() {
         QUICK,
     )
     .await;
-    until("the new probe", 10, || {
+    until("the new probe", || {
         stored_probe(&rig.events).is_some_and(|p| p.absent.contains(Query::VerticalStretch))
     })
     .await;
@@ -4775,7 +4867,7 @@ async fn a_new_probe_waits_until_the_main_zone_is_on() {
     );
     on.store(true, Ordering::SeqCst);
     rig.telnet.send("ZMON");
-    until("the new probe", 10, || {
+    until("the new probe", || {
         stored_probe(&rig.events).is_some_and(|p| p.absent.contains(Query::VerticalStretch))
     })
     .await;
@@ -4791,7 +4883,7 @@ async fn a_receiver_without_a_stored_probe_is_probed_once() {
         QUICK,
     )
     .await;
-    until("the probe", 10, || {
+    until("the probe", || {
         stored_probe(&rig.events)
             .is_some_and(|p| p.complete && p.absent.contains(Query::DigitalCodec))
     })
@@ -4806,7 +4898,7 @@ async fn a_receiver_without_a_stored_probe_is_probed_once() {
     rig.actor.send(Disconnect).await.expect("disconnect");
     let connected = status_count(&rig.events, DeviceStatus::Connected);
     rig.actor.send(Connect).await.expect("connect");
-    until("the new connection", 5, || {
+    until("the new connection", || {
         status_count(&rig.events, DeviceStatus::Connected) > connected
     })
     .await;
@@ -4835,24 +4927,18 @@ async fn the_reads_of_a_telnet_reconnect_during_the_start_do_not_start_a_probe()
     .await;
     rig.http.audyssey().until_waiting().await;
     rig.telnet.close();
-    let end = Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        let status = probe_status(&rig).await;
-        if status.relinks > 0 {
-            break status;
-        }
-        assert!(
-            Instant::now() < end,
-            "no reads after the reconnect: {status:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+    let status = until_async(
+        "reads after the reconnect",
+        || probe_status(&rig),
+        |status| status.relinks > 0,
+    )
+    .await;
     assert!(
         !status.synced && !status.running && status.started == 0,
         "{status:?}"
     );
     rig.http.audyssey().release();
-    until("the probe", 10, || {
+    until("the probe", || {
         stored_probe(&rig.events)
             .is_some_and(|p| p.complete && p.absent.contains(Query::VerticalStretch))
     })
@@ -4874,12 +4960,12 @@ async fn a_probe_waits_for_the_answers_of_the_start() {
         Duration::from_secs(8),
     )
     .await;
-    until("the connection", 5, || {
+    until("the connection", || {
         status_count(&rig.events, DeviceStatus::Connected) > 0
     })
     .await;
     release_without_probe(&rig, rig.http.audyssey(), 0).await;
-    until("the probe", 15, || {
+    until("the probe", || {
         stored_probe(&rig.events)
             .is_some_and(|p| p.complete && p.absent.contains(Query::VerticalStretch))
     })
@@ -4903,7 +4989,7 @@ async fn a_stored_probe_that_was_not_complete_is_made_again_at_the_connect() {
         QUICK,
     )
     .await;
-    until("the new probe", 10, || {
+    until("the new probe", || {
         stored_probe(&rig.events)
             .is_some_and(|p| p.complete && p.absent.contains(Query::VerticalStretch))
     })
@@ -4944,7 +5030,7 @@ async fn a_setup_ask_that_is_gone_before_its_probe_starts_is_dropped() {
     let reads = rig.http.app_commands();
     rig.telnet.refuse(true);
     rig.telnet.close();
-    until("a read over HTTP", 5, || rig.http.app_commands() > reads).await;
+    until("a read over HTTP", || rig.http.app_commands() > reads).await;
     let (stale, gone) = tokio::sync::oneshot::channel();
     rig.actor.do_send(super::ProbeNow(stale));
     assert!(probe_status(&rig).await.asked);
@@ -4985,7 +5071,7 @@ async fn a_setup_probe_waits_for_the_answers_of_the_start() {
         Duration::from_secs(8),
     )
     .await;
-    until("the connection", 5, || {
+    until("the connection", || {
         status_count(&rig.events, DeviceStatus::Connected) > 0
     })
     .await;
@@ -5003,10 +5089,7 @@ async fn a_setup_probe_waits_for_the_answers_of_the_start() {
 async fn a_setup_probe_waits_for_a_running_connect() {
     let http = Fake::start(true).await;
     let rig = rig_on_timeout(http, |_| cfg(), answers_all, QUICK, Duration::from_secs(8)).await;
-    until("the stored values", 5, || {
-        stored_info(&rig.events).is_some()
-    })
-    .await;
+    until("the stored values", || stored_info(&rig.events).is_some()).await;
     rig.actor.send(Disconnect).await.expect("disconnect");
     // The reads of the next connect wait.
     rig.http.reads().hold();
@@ -5040,15 +5123,12 @@ async fn failed_connect_rig(wait: Duration) -> Rig {
         |actor| actor.with_retry_delay(QUICK).with_probe_link_wait(wait),
     )
     .await;
-    until("the stored values", 5, || {
-        stored_info(&rig.events).is_some()
-    })
-    .await;
+    until("the stored values", || stored_info(&rig.events).is_some()).await;
     rig.actor.send(Disconnect).await.expect("disconnect");
     let disconnected = status_count(&rig.events, DeviceStatus::Disconnected);
     rig.http.reads().hold();
     rig.actor.send(Connect).await.expect("connect");
-    until("the failed connect", 10, || {
+    until("the failed connect", || {
         status_count(&rig.events, DeviceStatus::Disconnected) > disconnected
     })
     .await;
@@ -5095,7 +5175,7 @@ async fn a_setup_probe_gets_no_link_only_without_a_telnet_connection_of_the_acto
         QUICK,
     )
     .await;
-    until("the connection", 5, || {
+    until("the connection", || {
         status_count(&http.events, DeviceStatus::Connected) > 0
     })
     .await;

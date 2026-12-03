@@ -705,8 +705,20 @@ mod tests {
         Controller::new(settings, DriverSettings::default(), metadata)
     }
 
-    async fn settle() {
+    /// Sleep a fixed time. Only for checks that nothing more comes, not to wait for a message.
+    async fn pause() {
+        // Time for messages that must not come. Each call has its own label too.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+
+    /// Wait until the Remote got at least `count` texts.
+    async fn until_sent(texts: &Mutex<Vec<String>>, count: usize) {
+        crate::test_support::until_with(
+            &format!("{count} texts"),
+            || texts.lock().expect("lock").len() >= count,
+            || format!("got: {:?}", sent(texts)),
+        )
+        .await;
     }
 
     #[actix::test]
@@ -730,13 +742,17 @@ mod tests {
             .insert(ids[0].into(), map(json!({ "state": "OFF" })));
         controller.send_changes(kind, ids[0], &["state".into()]);
         controller.subscribe("a", Some(vec![ids[0].into(), ids[1].into()]));
-        settle().await;
+        until_sent(&texts, 1).await;
+        // Time for more texts that must not come.
+        pause().await;
         let sent_now = sent(&texts);
         assert_eq!(1, sent_now.len());
         assert!(sent_now[0].contains(ids[0]), "{}", sent_now[0]);
         // An entity that is added later gets its state.
         controller.subscribe("a", Some(vec![ids[2].into()]));
-        settle().await;
+        until_sent(&texts, 2).await;
+        // Time for more texts that must not come.
+        pause().await;
         assert_eq!(2, sent(&texts).len());
     }
 
@@ -768,7 +784,9 @@ mod tests {
         // Entities that are added later get their state.
         controller.subscribe("a", Some(vec!["number.bass.KEY".into()]));
         controller.subscribe("a", Some(ids.map(str::to_owned).to_vec()));
-        settle().await;
+        until_sent(&texts, 5).await;
+        // Time for more texts that must not come.
+        pause().await;
         let sent_now = sent(&texts);
         assert_eq!(5, sent_now.len());
         assert!(sent_now[0].contains("media_player.KEY"), "{}", sent_now[0]);
@@ -845,7 +863,9 @@ mod tests {
         controller.sessions.insert("b".into(), session_b);
         session(&mut controller, "b").read_states = true;
         controller.subscribe("b", Some(order.iter().rev().cloned().collect()));
-        settle().await;
+        until_sent(&texts, order.len()).await;
+        // Time for more texts that must not come.
+        pause().await;
         check(&texts);
         // The states missed in standby come in the same order.
         let texts = Arc::default();
@@ -856,7 +876,9 @@ mod tests {
             .missed
             .extend(order.iter().cloned());
         controller.send_missed_states("c");
-        settle().await;
+        until_sent(&texts, order.len()).await;
+        // Time for more texts that must not come.
+        pause().await;
         check(&texts);
     }
 
@@ -908,12 +930,16 @@ mod tests {
             .entities
             .insert(id.into(), map(json!({ "state": "OFF" })));
         controller.send_changes(kind, id, &["state".into()]);
-        settle().await;
+        until_sent(&b, 1).await;
+        // Time for more texts that must not come.
+        pause().await;
         assert_eq!(1, sent(&b).len());
         assert_eq!(0, sent(&a).len());
         set_standby(&mut controller, false);
         controller.send_missed_states("a");
-        settle().await;
+        until_sent(&a, 1).await;
+        // Time for more texts that must not come.
+        pause().await;
         let texts = sent(&a);
         assert_eq!(1, texts.len());
         assert!(texts[0].contains(r#""state":"OFF""#), "{}", texts[0]);
@@ -921,7 +947,8 @@ mod tests {
         set_standby(&mut controller, true);
         set_standby(&mut controller, false);
         controller.send_missed_states("a");
-        settle().await;
+        // Time for texts that must not come.
+        pause().await;
         assert_eq!(1, sent(&a).len());
     }
 
@@ -1030,7 +1057,9 @@ mod tests {
             "B",
             vec![(EntityKind::MediaPlayer, map(json!({ "state": "ON" })))],
         );
-        settle().await;
+        until_sent(&texts, 1).await;
+        // Time for more texts that must not come.
+        pause().await;
         let sent_now = sent(&texts);
         assert_eq!(1, sent_now.len());
         assert!(sent_now[0].contains("media_player.B"), "{}", sent_now[0]);
@@ -1089,10 +1118,13 @@ mod tests {
         controller.send_changes(kind, id, &["state".into()]);
         session(&mut controller, "a").standby = false;
         controller.send_missed_states("a");
-        settle().await;
+        // Time for texts that must not come.
+        pause().await;
         assert_eq!(0, sent(&texts).len());
         controller.subscribe("a", Some(vec![id.into()]));
-        settle().await;
+        until_sent(&texts, 1).await;
+        // Time for more texts that must not come.
+        pause().await;
         let texts = sent(&texts);
         assert_eq!(1, texts.len());
         assert!(texts[0].contains(r#""state":"OFF""#), "{}", texts[0]);

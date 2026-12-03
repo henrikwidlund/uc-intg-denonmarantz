@@ -333,9 +333,6 @@ async fn a_sensor_has_no_commands() {
     assert!(matches!(result, Err(ServiceError::NotSupported(_))));
 }
 
-/// A run in these tests ends well before this time. A run that does not end fails the test.
-const RUN_LIMIT: Duration = Duration::from_secs(10);
-
 /// A run of 3 `cursor_up` steps with `delay_ms` between them.
 fn cursor_up_run(delay_ms: u64) -> remote::RemoteRun {
     let p = json!({ "sequence": ["cursor_up"], "repeat": 3, "delay": delay_ms });
@@ -362,9 +359,11 @@ async fn steps_after_wait(
         drop(held);
         kept
     };
-    let (result, _kept) = tokio::time::timeout(RUN_LIMIT, async { tokio::join!(steps, release) })
-        .await
-        .expect("the run ends");
+    let (result, _kept) = tokio::time::timeout(crate::test_support::WAIT_LIMIT, async {
+        tokio::join!(steps, release)
+    })
+    .await
+    .expect("the run ends");
     (result.expect("the run works"), fake.commands())
 }
 
@@ -401,7 +400,7 @@ async fn a_stop_before_the_subscribe_does_not_stop_the_run() {
     let lock = tokio::sync::Mutex::new(());
     let (cfg, expected) = (cfg(), Expected::default());
     let steps = run_steps(&avr, None, &cfg, &expected, &run, &lock, stop);
-    let stopped = tokio::time::timeout(RUN_LIMIT, steps)
+    let stopped = tokio::time::timeout(crate::test_support::WAIT_LIMIT, steps)
         .await
         .expect("the run ends")
         .expect("the run works");
@@ -417,25 +416,22 @@ async fn a_stop_during_the_delay_ends_the_run_at_once() {
     let lock = tokio::sync::Mutex::new(());
     let (stop_tx, stop) = watch::channel(());
     let (cfg, expected) = (cfg(), Expected::default());
-    let start = std::time::Instant::now();
     let steps = run_steps(&avr, None, &cfg, &expected, &run, &lock, stop);
     let stopper = async {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while fake.commands().is_empty() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the first step");
+        crate::test_support::until("the first step", || !fake.commands().is_empty()).await;
         // The first step was received. A stop during the step or the delay ends the run before the
         // next step.
+        let first = std::time::Instant::now();
+        // Only orders the steps: the stop comes in the delay.
         tokio::time::sleep(Duration::from_millis(100)).await;
         stop_tx.send_replace(());
+        first
     };
-    let (result, ()) = tokio::join!(steps, stopper);
+    let (result, first) = tokio::join!(steps, stopper);
     assert_eq!(Some(1), result.expect("the run works"));
     assert_eq!(1, fake.commands().len());
-    assert!(start.elapsed() < Duration::from_secs(4));
+    // The delay after the first step is 5 s.
+    assert!(first.elapsed() < Duration::from_secs(4));
 }
 
 /// The saved form of the tuner presets is used while the receiver has not shown its form.

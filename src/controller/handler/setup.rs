@@ -2305,9 +2305,10 @@ mod tests {
         };
         use crate::controller::test_util::{
             DeviceAddr, FlushStore, Subscribed, SubscribesAll, TestRemote, config_file, connect,
-            controller, settle, test_dir, use_closed_port, wait_stopped,
+            controller, settle, test_dir, until_cached, use_closed_port, wait_stopped,
         };
         use crate::controller::{Controller, R2RequestMsg, R2SessionDisconnect};
+        use crate::test_support::{WAIT_LIMIT, until, until_async, until_with};
         use actix::Addr;
         use serde_json::{Value, json};
         use std::time::Duration;
@@ -2342,22 +2343,54 @@ mod tests {
             events.last("driver_setup_change")
         }
 
+        /// Sleep a fixed time. Only for checks that nothing happens, not to wait for an event.
         async fn pause() {
+            // Time for events that must not come. Each call has its own label too.
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
 
-        /// Wait until the last event has this setup state. The configuration is saved off the
-        /// actix thread, so the end of a setup can take longer than [`pause`] on a slow machine.
+        /// Wait until `done` is true for the setup events. `what` names the condition in the
+        /// message at the time limit.
+        async fn wait_events(events: &TestRemote, what: &str, done: impl Fn(&[Value]) -> bool) {
+            let all = || events.filter("driver_setup_change");
+            until_with(
+                what,
+                || done(&all()),
+                || {
+                    let seen = all();
+                    format!(
+                        "{} setup events, last event: {}",
+                        seen.len(),
+                        seen.last().unwrap_or(&Value::Null)
+                    )
+                },
+            )
+            .await;
+        }
+
+        /// Wait until `done` is true for the last setup event.
+        async fn wait_last(events: &TestRemote, what: &str, done: impl Fn(&Value) -> bool) {
+            wait_events(events, what, |all| done(all.last().unwrap_or(&Value::Null))).await;
+        }
+
+        /// Wait until the last event has this setup state.
         async fn wait_state(events: &TestRemote, state: &str) {
-            let end = std::time::Instant::now() + Duration::from_secs(5);
-            while last(events)["state"] != state {
-                assert!(
-                    std::time::Instant::now() < end,
-                    "state {} instead of {state}",
-                    last(events)["state"]
-                );
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            wait_last(events, &format!("state {state}"), |e| e["state"] == state).await;
+        }
+
+        /// Wait until the last event shows the page again with the error `INVALID_INPUT`.
+        async fn wait_invalid(events: &TestRemote) {
+            wait_last(events, "INVALID_INPUT", |e| e["error"] == "INVALID_INPUT").await;
+        }
+
+        /// Wait until the last setup event is a page with the field `id`.
+        async fn wait_page(events: &TestRemote, id: &str) {
+            wait_last(events, &format!("page with {id}"), |event| {
+                event["require_user_action"]["input"]["settings"]
+                    .as_array()
+                    .is_some_and(|fields| fields.iter().any(|f| f["id"] == id))
+            })
+            .await;
         }
 
         const PYTHON_CONFIG: &str = r#"[{"id": "SERIAL0000001", "name": "AVR", "address": "192.0.2.6", "support_sound_mode": true, "show_all_inputs": false, "use_telnet": true, "update_audyssey": false, "zone2": false, "zone3": false, "volume_step": 1.0, "timeout": 2000, "is_denon": true, "is_dirac_supported": true}]"#;
@@ -2398,13 +2431,13 @@ mod tests {
         async fn entity_requests_work_during_a_setup() {
             use_closed_port();
             let controller = controller("requests-in-setup", Some(PYTHON_CONFIG));
-            connect(&controller, "a").await;
+            let events = connect(&controller, "a").await;
             controller
                 .send(start_setup("a", true))
                 .await
                 .expect("send")
                 .expect("setup started");
-            pause().await;
+            wait_page(&events, "action").await;
             assert_eq!(71, entity_ids(&controller).await.len());
         }
 
@@ -2412,13 +2445,13 @@ mod tests {
         async fn an_aborted_first_setup_keeps_the_receivers() {
             use_closed_port();
             let controller = controller("abort-first-setup", Some(PYTHON_CONFIG));
-            connect(&controller, "a").await;
+            let events = connect(&controller, "a").await;
             controller
                 .send(start_setup("a", false))
                 .await
                 .expect("send")
                 .expect("setup started");
-            pause().await;
+            wait_page(&events, "restore_from_backup").await;
             controller
                 .send(crate::controller::handler::AbortDriverSetup {
                     ws_id: "a".into(),
@@ -2426,6 +2459,7 @@ mod tests {
                 })
                 .await
                 .expect("send");
+            // Time for a removal that must not come.
             pause().await;
             assert_eq!(71, entity_ids(&controller).await.len());
         }
@@ -2508,7 +2542,7 @@ mod tests {
                 .await
                 .expect("send")
                 .expect("setup started");
-            pause().await;
+            wait_page(&events, "restore_from_backup").await;
             assert_eq!(json!("WAIT_USER_ACTION"), last(&events)["state"]);
             assert_eq!(
                 json!("restore_from_backup"),
@@ -2530,7 +2564,7 @@ mod tests {
                 .await
                 .expect("send")
                 .expect("ok");
-            pause().await;
+            wait_page(&events, "address").await;
             assert_eq!(
                 json!("address"),
                 last(&events)["require_user_action"]["input"]["settings"][1]["id"]
@@ -2542,7 +2576,7 @@ mod tests {
                 .await
                 .expect("send")
                 .expect("ok");
-            pause().await;
+            wait_invalid(&events).await;
             let event = last(&events);
             assert_eq!(json!("WAIT_USER_ACTION"), event["state"]);
             assert_eq!(json!("INVALID_INPUT"), event["error"]);
@@ -2576,14 +2610,14 @@ mod tests {
                 .await
                 .expect("send")
                 .expect("setup started");
-            pause().await;
+            wait_page(&events, "restore_from_backup").await;
 
             controller
                 .send(values("a", &[("restore_from_backup", "true")]))
                 .await
                 .expect("send")
                 .expect("ok");
-            pause().await;
+            wait_page(&events, "restore_data").await;
             assert_eq!(
                 json!("restore_data"),
                 last(&events)["require_user_action"]["input"]["settings"][1]["id"]
@@ -2594,7 +2628,7 @@ mod tests {
                 .await
                 .expect("send")
                 .expect("ok");
-            pause().await;
+            wait_invalid(&events).await;
             let event = last(&events);
             assert_eq!(json!("INVALID_INPUT"), event["error"]);
             assert!(!event.to_string().contains("secret-not-a-backup"));
@@ -2616,13 +2650,13 @@ mod tests {
                 .await
                 .expect("send")
                 .expect("setup started");
-            pause().await;
+            wait_page(&events, "restore_from_backup").await;
             controller
                 .send(values("a", &[("restore_from_backup", "true")]))
                 .await
                 .expect("send")
                 .expect("ok");
-            pause().await;
+            wait_page(&events, "restore_data").await;
             controller
                 .send(values("a", &[("restore_data", &backup)]))
                 .await
@@ -2642,14 +2676,14 @@ mod tests {
             use_closed_port();
             let controller = controller("purge", Some(PYTHON_CONFIG));
             let events = connect(&controller, "a").await;
-            pause().await;
+            until_cached(&controller, 71).await;
             assert_eq!(71, entity_states(&controller, &events).await.len());
             controller
                 .send(start_setup("a", true))
                 .await
                 .expect("send")
                 .expect("setup started");
-            pause().await;
+            wait_page(&events, "action").await;
             controller
                 .send(values(
                     "a",
@@ -2673,20 +2707,6 @@ mod tests {
                 .expect("ok");
             wait_state(&events, "OK").await;
             assert_eq!(15, entity_states(&controller, &events).await.len());
-        }
-
-        /// Wait until the last setup event is a page with the field `id`.
-        async fn wait_page(events: &TestRemote, id: &str) {
-            let end = std::time::Instant::now() + Duration::from_secs(5);
-            let has_field = |event: &Value| {
-                event["require_user_action"]["input"]["settings"]
-                    .as_array()
-                    .is_some_and(|fields| fields.iter().any(|f| f["id"] == id))
-            };
-            while !has_field(&last(events)) {
-                assert!(std::time::Instant::now() < end, "no page with {id}");
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
         }
 
         /// The answer `req_id` comes before the first setup event.
@@ -2805,7 +2825,7 @@ mod tests {
             use_closed_port();
             let controller = controller("subscribe", Some(PYTHON_CONFIG));
             let changes = connect(&controller, "a").await;
-            pause().await;
+            until_cached(&controller, 71).await;
             let (rest, first): (Vec<String>, Vec<String>) = entity_ids(&controller)
                 .await
                 .into_iter()
@@ -2838,7 +2858,7 @@ mod tests {
                 .await
                 .expect("send")
                 .expect("setup started");
-            pause().await;
+            wait_page(&events, "action").await;
             // The page lists the receiver with its serial number.
             assert_eq!(
                 json!("SERIAL0000001"),
@@ -2879,7 +2899,7 @@ mod tests {
                 .await
                 .expect("send")
                 .expect("setup started");
-            pause().await;
+            wait_page(&events, "action").await;
             controller
                 .send(values(
                     "a",
@@ -2915,7 +2935,7 @@ mod tests {
                 .await
                 .expect("send")
                 .expect("setup started");
-            pause().await;
+            wait_page(&events, "action").await;
             controller
                 .send(values(
                     "a",
@@ -2959,7 +2979,7 @@ mod tests {
                 .await
                 .expect("send")
                 .expect("setup started");
-            pause().await;
+            wait_page(events, "action").await;
             controller
                 .send(values(
                     "a",
@@ -3131,17 +3151,12 @@ mod tests {
             key: &'static str,
             done: impl Fn(Option<&DeviceConfig>) -> bool,
         ) {
-            let end = std::time::Instant::now() + Duration::from_secs(5);
-            while !done(
-                controller
-                    .send(DeviceCfg(key))
-                    .await
-                    .expect("send")
-                    .as_ref(),
-            ) {
-                assert!(std::time::Instant::now() < end, "configuration not changed");
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            until_async(
+                "the configuration change",
+                || async { controller.send(DeviceCfg(key)).await.expect("send") },
+                |cfg| done(cfg.as_ref()),
+            )
+            .await;
             controller.send(FlushStore).await.expect("send");
         }
 
@@ -3195,15 +3210,15 @@ mod tests {
                 .expect("send");
             // The file has the receiver until the change is applied and the file is written
             // again.
-            let end = std::time::Instant::now() + Duration::from_secs(5);
-            loop {
-                controller.send(FlushStore).await.expect("send");
-                if config_file(name) == json!([]) {
-                    break;
-                }
-                assert!(std::time::Instant::now() < end, "file not written again");
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            until_async(
+                "the file written again",
+                || async {
+                    controller.send(FlushStore).await.expect("send");
+                    config_file(name)
+                },
+                |file| *file == json!([]),
+            )
+            .await;
             assert!(
                 controller
                     .send(DeviceCfg("SERIAL0000001"))
@@ -3236,15 +3251,15 @@ mod tests {
                 .expect("send");
             // The file has the updated receiver until the change is applied and the file is
             // written again.
-            let end = std::time::Instant::now() + Duration::from_secs(5);
-            loop {
-                controller.send(FlushStore).await.expect("send");
-                if config_file(name) == json!([]) {
-                    break;
-                }
-                assert!(std::time::Instant::now() < end, "file not written again");
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            until_async(
+                "the file written again",
+                || async {
+                    controller.send(FlushStore).await.expect("send");
+                    config_file(name)
+                },
+                |file| *file == json!([]),
+            )
+            .await;
             assert!(controller_cfg(&controller, "SERIAL0000001").await.is_none());
         }
 
@@ -3259,7 +3274,7 @@ mod tests {
                 .await
                 .expect("send")
                 .expect("setup started");
-            pause().await;
+            wait_page(&events, "action").await;
             controller
                 .send(ChangeDuringWrite {
                     change: DeviceChange::Remove("SERIAL0000001".into()),
@@ -3270,7 +3285,7 @@ mod tests {
             wait_cfg(&controller, "SERIAL0000001", |cfg| cfg.is_none()).await;
             assert_eq!(json!([]), config_file(name));
             assert_eq!(0, entity_ids(&controller).await.len());
-            // The aborted flow gets no end event.
+            // Time for an end event that must not come: the aborted flow gets none.
             pause().await;
             assert_eq!(json!("WAIT_USER_ACTION"), last(&events)["state"]);
         }
@@ -3286,7 +3301,7 @@ mod tests {
                 .await
                 .expect("send")
                 .expect("setup started");
-            pause().await;
+            wait_page(&events, "action").await;
             controller
                 .send(ChangeDuringWrite {
                     change: DeviceChange::Remove("SERIAL0000001".into()),
@@ -3299,6 +3314,15 @@ mod tests {
                 .await
                 .expect("send");
             wait_cfg(&controller, "SERIAL0000001", |cfg| cfg.is_none()).await;
+            // The page of the new flow.
+            wait_events(&events, "second page", |all| {
+                all.iter()
+                    .filter(|e| e["state"] == "WAIT_USER_ACTION")
+                    .count()
+                    >= 2
+            })
+            .await;
+            // Time for an end event that must not come.
             pause().await;
             let states: Vec<Value> = events
                 .filter("driver_setup_change")
@@ -3349,13 +3373,13 @@ mod tests {
             use_closed_port();
             let name = "add-after-abort";
             let controller = controller(name, None);
-            connect(&controller, "a").await;
+            let events = connect(&controller, "a").await;
             controller
                 .send(start_setup("a", false))
                 .await
                 .expect("send")
                 .expect("setup started");
-            pause().await;
+            wait_page(&events, "restore_from_backup").await;
             controller
                 .send(ChangeDuringWrite {
                     change: DeviceChange::Add {
@@ -3391,13 +3415,13 @@ mod tests {
                 .await
                 .expect("send")
                 .expect("setup started");
-            pause().await;
+            wait_page(&events, "restore_from_backup").await;
             controller
                 .send(values("a", &[("restore_from_backup", "true")]))
                 .await
                 .expect("send")
                 .expect("ok");
-            pause().await;
+            wait_page(&events, "restore_data").await;
             controller
                 .send(values("a", &[("restore_data", &backup)]))
                 .await
@@ -3494,7 +3518,15 @@ mod tests {
                 .await
                 .expect("send")
                 .expect("setup started");
-            pause().await;
+            wait_page(
+                events,
+                if reconfigure {
+                    "action"
+                } else {
+                    "restore_from_backup"
+                },
+            )
+            .await;
             let first = if reconfigure {
                 ("action", "add")
             } else {
@@ -3505,20 +3537,19 @@ mod tests {
                 .await
                 .expect("send")
                 .expect("ok");
-            pause().await;
+            wait_page(events, "address").await;
             controller
                 .send(values("a", &[("address", address)]))
                 .await
                 .expect("send")
                 .expect("ok");
-            let end = std::time::Instant::now() + Duration::from_secs(5);
             let address_page = |event: &Value| {
                 event["require_user_action"]["input"]["settings"][1]["id"] == "address"
             };
-            while last(events)["state"] == "SETUP" || address_page(&last(events)) {
-                assert!(std::time::Instant::now() < end, "no answer to the address");
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            wait_last(events, "an answer to the address", |event| {
+                event["state"] != "SETUP" && !address_page(event)
+            })
+            .await;
         }
 
         /// A fake receiver at [`FAKE_HOST`] with a telnet port. The main zone is on while `on`
@@ -3589,19 +3620,15 @@ mod tests {
         /// Wait until the saved configuration has a probe with the number `number`. The device
         /// actor stores the probe of the own connection of the setup after the change.
         async fn until_saved_probe(controller: &Addr<Controller>, name: &str, number: u64) {
-            let end = std::time::Instant::now() + Duration::from_secs(10);
-            loop {
-                controller.send(FlushStore).await.expect("send");
-                let saved = config_file(name)[0]["probe"]["number"].as_u64();
-                if saved == Some(number) {
-                    return;
-                }
-                assert!(
-                    std::time::Instant::now() < end,
-                    "saved probe number {saved:?}, not {number}"
-                );
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            until_async(
+                &format!("saved probe number {number}"),
+                || async {
+                    controller.send(FlushStore).await.expect("send");
+                    config_file(name)[0]["probe"]["number"].as_u64()
+                },
+                |saved| *saved == Some(number),
+            )
+            .await;
         }
 
         #[actix::test]
@@ -3649,18 +3676,17 @@ mod tests {
                 .expect("send")
                 .expect("actor");
             subscribe(&controller, "a", &[format!("media_player.{key}")]).await;
-            let end = std::time::Instant::now() + Duration::from_secs(10);
-            let status = loop {
-                let status = actor
-                    .send(crate::device::GetProbeStatus)
-                    .await
-                    .expect("send");
-                if status.synced {
-                    break status;
-                }
-                assert!(std::time::Instant::now() < end, "no start: {status:?}");
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            };
+            let status = until_async(
+                "the start",
+                || async {
+                    actor
+                        .send(crate::device::GetProbeStatus)
+                        .await
+                        .expect("send")
+                },
+                |status| status.synced,
+            )
+            .await;
             assert!(!status.due && status.started == 0, "{status:?}");
             assert_eq!(Some(1), config_file(name)[0]["probe"]["number"].as_u64());
         }
@@ -3713,7 +3739,7 @@ mod tests {
                 .await
                 .expect("send")
                 .expect("setup started");
-            pause().await;
+            wait_page(&events, "action").await;
             controller
                 .send(values("a", &[("choice", key), ("action", "configure")]))
                 .await
@@ -3726,16 +3752,17 @@ mod tests {
                 .expect("send")
                 .expect("ok");
             // The setup asks the actor, which waits for its connect.
-            let end = std::time::Instant::now() + Duration::from_secs(10);
-            while !actor
-                .send(crate::device::GetProbeStatus)
-                .await
-                .expect("send")
-                .asked
-            {
-                assert!(std::time::Instant::now() < end, "the setup does not ask");
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            until_async(
+                "the ask of the setup",
+                || async {
+                    actor
+                        .send(crate::device::GetProbeStatus)
+                        .await
+                        .expect("send")
+                },
+                |status| status.asked,
+            )
+            .await;
             http.reads().release();
             wait_state(&events, "OK").await;
             until_saved_probe(&controller, name, 1).await;
@@ -3760,7 +3787,7 @@ mod tests {
                 .await
                 .expect("send")
                 .expect("setup started");
-            pause().await;
+            wait_page(&events, "action").await;
             controller
                 .send(values("a", &[("choice", &key), ("action", "configure")]))
                 .await
@@ -3851,7 +3878,7 @@ mod tests {
                 .await
                 .expect("send")
                 .expect("setup started");
-            pause().await;
+            wait_page(&events, "action").await;
             controller
                 .send(values("a", &[("choice", &key), ("action", "configure")]))
                 .await
@@ -3907,7 +3934,7 @@ mod tests {
             let events = connect(&controller, "a").await;
             setup_fake(&controller, &events, false).await;
             choose_with_telnet(&controller).await;
-            tokio::time::timeout(Duration::from_secs(10), started.notified())
+            tokio::time::timeout(WAIT_LIMIT, started.notified())
                 .await
                 .expect("the probe does not run");
             controller
@@ -3917,14 +3944,10 @@ mod tests {
                 })
                 .await
                 .expect("send");
-            let end = std::time::Instant::now() + Duration::from_secs(20);
-            while telnet.open_connections() > 0 {
-                assert!(
-                    std::time::Instant::now() < end,
-                    "the probe connection stays open"
-                );
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            until("the close of the probe connection", || {
+                telnet.open_connections() == 0
+            })
+            .await;
             // The first try ended with the probe task: no more tries.
             assert_eq!(1, telnet.count("VSVST ?"));
         }
@@ -3949,7 +3972,7 @@ mod tests {
                 .await
                 .expect("send")
                 .expect("setup started");
-            pause().await;
+            wait_page(&events, "action").await;
             controller
                 .send(values("a", &[("choice", &key), ("action", "configure")]))
                 .await
@@ -4033,7 +4056,11 @@ mod tests {
                 .await
                 .expect("send")
                 .expect("ok");
-            pause().await;
+            wait_last(&events, "options page", |e| {
+                e["require_user_action"]["input"]["title"]["en"]
+                    == format!("Options for N (M - {FAKE_HOST})")
+            })
+            .await;
             let page = &last(&events)["require_user_action"]["input"];
             assert_eq!(
                 json!(format!("Options for N (M - {FAKE_HOST})")),
@@ -4053,7 +4080,7 @@ mod tests {
                 .await
                 .expect("send")
                 .expect("ok");
-            pause().await;
+            wait_invalid(&events).await;
             let event = last(&events);
             assert_eq!(json!("INVALID_INPUT"), event["error"]);
             assert!(
@@ -4097,7 +4124,7 @@ mod tests {
                 .await
                 .expect("send")
                 .expect("ok");
-            pause().await;
+            wait_invalid(&events).await;
             let event = last(&events);
             assert_eq!(json!("INVALID_INPUT"), event["error"]);
             assert!(
@@ -4468,9 +4495,8 @@ mod tests {
             // Another receiver answers at the first address, and nothing at the second one.
             ports_by_address(other.port(), 1);
             resolve_to(&[FIRST_IP, SECOND_IP]);
-            let limit = Duration::from_secs(5);
             let entered =
-                Entered::resolve(HOST_NAME.into(), ids_of_another_receiver(), limit).await;
+                Entered::resolve(HOST_NAME.into(), ids_of_another_receiver(), WAIT_LIMIT).await;
             assert_eq!(
                 Entered {
                     address: SECOND_IP.into(),
@@ -4528,9 +4554,8 @@ mod tests {
             let other = crate::test_support::Fake::start(true).await;
             ports_by_address(other.port(), other.port());
             resolve_to(&[FIRST_IP, SECOND_IP]);
-            let limit = Duration::from_secs(5);
             let entered =
-                Entered::resolve(HOST_NAME.into(), ids_of_another_receiver(), limit).await;
+                Entered::resolve(HOST_NAME.into(), ids_of_another_receiver(), WAIT_LIMIT).await;
             assert_eq!(
                 Entered {
                     address: HOST_NAME.into(),

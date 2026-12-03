@@ -653,6 +653,7 @@ mod tests {
     #[test]
     fn invalid_window_starts_at_the_first_invalid_message() {
         let mut invalid = InvalidMessages::new();
+        // Own limit: a time in the window, not a wait.
         let first = Instant::now() + Duration::from_secs(50);
         assert!(!invalid.add(first));
         let later = first + Duration::from_secs(15);
@@ -675,7 +676,6 @@ mod tests {
     mod raw {
         use std::io::{Read, Write};
         use std::net::{Shutdown, SocketAddr, TcpStream};
-        use std::time::Duration;
 
         const UPGRADE: &[u8] = b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n\
             Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
@@ -689,7 +689,7 @@ mod tests {
         /// request, then end the write side before the response is read.
         pub fn connect_with(addr: SocketAddr, frames: Option<&[u8]>) -> TcpStream {
             let mut s = TcpStream::connect(addr).expect("connect");
-            s.set_read_timeout(Some(Duration::from_secs(5)))
+            s.set_read_timeout(Some(crate::test_support::WAIT_LIMIT))
                 .expect("timeout");
             if let Some(frames) = frames {
                 s.write_all(&[UPGRADE, frames].concat()).expect("write");

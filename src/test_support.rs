@@ -2,17 +2,81 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! A fake receiver for the tests: a small HTTP server. It answers like a receiver of the AVR-X
-//! family and records the commands that it gets.
+//! family and records the commands that it gets. Also fake telnet, HEOS and web servers, and the
+//! wait helpers of the tests, see [`WAIT_LIMIT`].
 
 use denon_marantz::{Avr, HttpConfig, Pacing, ReceiverType, TelnetConfig};
+use std::fmt::Debug;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::AbortHandle;
+
+/// Time limit of the wait-until loops of the tests: [`until`], [`until_with`] and [`until_async`].
+/// Also for `timeout(WAIT_LIMIT, ..)` and `set_read_timeout(Some(WAIT_LIMIT))` where no loop is
+/// needed, and as a limit given to the code under test that the test does not expect it to
+/// reach. A loaded CI machine with coverage can be many times slower than a local run. Any other
+/// limit in a `timeout`, a deadline, a read timeout or an `elapsed() >` check outside an `assert`
+/// (a limit that the test checks, a time given to the code under test, or a limit of a fake) has
+/// its own value and a `// Own limit: <reason>` comment, see `wait_limit_tests.rs`. A time check
+/// in an `assert` needs no comment.
+pub const WAIT_LIMIT: Duration = Duration::from_secs(15);
+
+/// How often [`until`], [`until_with`] and [`until_async`] check their condition.
+const POLL: Duration = Duration::from_millis(20);
+
+/// Wait until `cond` is true. Fails the test after [`WAIT_LIMIT`] with
+/// "timed out waiting for {what}".
+pub async fn until(what: &str, mut cond: impl FnMut() -> bool) {
+    let end = Instant::now() + WAIT_LIMIT;
+    while !cond() {
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        // Poll step: the wait checks its condition again after this time.
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// Like [`until`]. At the time limit, the message also has the text from `detail`, for example
+/// what the test saw.
+pub async fn until_with(what: &str, mut cond: impl FnMut() -> bool, detail: impl Fn() -> String) {
+    let end = Instant::now() + WAIT_LIMIT;
+    while !cond() {
+        assert!(
+            Instant::now() < end,
+            "timed out waiting for {what}: {}",
+            detail()
+        );
+        // Poll step: the wait checks its condition again after this time.
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// Wait until `done` is true for the value from `read`, for a value that needs `.await`, for
+/// example the answer of an actor. Returns that value. Fails the test after [`WAIT_LIMIT`]; the
+/// message has the last value. A `read` that does not end is not stopped.
+pub async fn until_async<T: Debug, F: Future<Output = T>>(
+    what: &str,
+    mut read: impl FnMut() -> F,
+    mut done: impl FnMut(&T) -> bool,
+) -> T {
+    let end = Instant::now() + WAIT_LIMIT;
+    loop {
+        let value = read().await;
+        if done(&value) {
+            return value;
+        }
+        assert!(
+            Instant::now() < end,
+            "timed out waiting for {what}, last value: {value:?}"
+        );
+        // Poll step: the wait checks its condition again after this time.
+        tokio::time::sleep(POLL).await;
+    }
+}
 
 /// Holds answers of a fake back until the test releases them. A test waits for events, not for a
 /// time: [`Hold::until_waiting`] ends when an answer waits.
@@ -25,7 +89,6 @@ struct HoldState {
     released: Notify,
     /// The answers that wait now.
     waiting: AtomicUsize,
-    arrived: Notify,
 }
 
 impl Hold {
@@ -52,22 +115,17 @@ impl Hold {
         self.0.released.notify_waiters();
     }
 
-    /// Wait until an answer waits. Fails after 10 seconds.
+    /// Wait until an answer waits. Fails after [`WAIT_LIMIT`].
     pub async fn until_waiting(&self) {
-        let wait = async {
-            loop {
-                let arrived = self.0.arrived.notified();
-                tokio::pin!(arrived);
-                arrived.as_mut().enable();
-                if self.0.waiting.load(Ordering::SeqCst) > 0 {
-                    return;
-                }
-                arrived.await;
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(10), wait)
-            .await
-            .expect("no answer waits at the hold");
+        until("an answer that waits at the hold", || {
+            self.0.waiting.load(Ordering::SeqCst) > 0
+        })
+        .await;
+    }
+
+    /// The answers that wait now.
+    pub fn waiting(&self) -> usize {
+        self.0.waiting.load(Ordering::SeqCst)
     }
 
     /// Wait while the hold holds answers back.
@@ -80,7 +138,6 @@ impl Hold {
                 return;
             }
             self.0.waiting.fetch_add(1, Ordering::SeqCst);
-            self.0.arrived.notify_waiters();
             released.await;
             self.0.waiting.fetch_sub(1, Ordering::SeqCst);
         }
@@ -499,6 +556,7 @@ async fn serve(
             ("GET", path) if path.starts_with(COMMAND) => {
                 let delay = pages.command_delay_ms.load(Ordering::SeqCst);
                 if delay > 0 {
+                    // Fake delay: a slow answer to a command, set by the test.
                     tokio::time::sleep(Duration::from_millis(delay)).await;
                 }
                 commands
@@ -512,6 +570,7 @@ async fn serve(
                 pages.reads.pass().await;
                 let delay = pages.read_delay_ms.load(Ordering::SeqCst);
                 if delay > 0 {
+                    // Fake delay: a slow read of the state, set by the test.
                     tokio::time::sleep(Duration::from_millis(delay)).await;
                 }
                 let source = *pages.main_source.lock().expect("lock");
@@ -520,10 +579,11 @@ async fn serve(
             }
             // Every receiver that is read with `AppCommand` is asked. A receiver with Dirac Live
             // answers the Audyssey values blank.
-            // It answers late, like a busy receiver: after the telnet answers of the start.
             ("POST", "/goform/AppCommand0300.xml") => {
                 audyssey_reads.fetch_add(1, Ordering::SeqCst);
                 pages.audyssey.pass().await;
+                // Fake delay: it answers late, like a busy receiver: after the telnet answers of
+                // the start.
                 tokio::time::sleep(Duration::from_millis(400)).await;
                 pages.audyssey_answers.fetch_add(1, Ordering::SeqCst);
                 Some(APPCOMMAND0300.to_vec())
@@ -582,7 +642,7 @@ async fn read_head(
 
 /// A fake web interface (port 11080 of a receiver). It answers every page with one status and
 /// records the paths. `start_slow` answers after a delay, `start_slow_after` only for later
-/// requests of one page.
+/// requests of one page. `start_held_after` holds later requests of one page at a [`Hold`].
 pub struct FakeWeb {
     port: u16,
     paths: Arc<Mutex<Vec<String>>>,
@@ -605,6 +665,25 @@ impl FakeWeb {
         delay: Duration,
         slow_after: Option<(&'static str, usize)>,
     ) -> Self {
+        Self::serve(status, Slow::Delay(delay), slow_after).await
+    }
+
+    /// Answers the first `fast` requests of `page` and other pages at once. Its later requests
+    /// wait at `hold` before the answer.
+    pub async fn start_held_after(
+        status: u16,
+        hold: Hold,
+        page: &'static str,
+        fast: usize,
+    ) -> Self {
+        Self::serve(status, Slow::Hold(hold), Some((page, fast))).await
+    }
+
+    async fn serve(
+        status: u16,
+        slow_wait: Slow,
+        slow_after: Option<(&'static str, usize)>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind the fake web interface");
@@ -616,6 +695,7 @@ impl FakeWeb {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let seen = seen.clone();
                 let page_requests = page_requests.clone();
+                let slow_wait = slow_wait.clone();
                 tokio::spawn(async move {
                     let mut buffer = Vec::new();
                     while let Some((_, path, _)) = read_head(&mut socket, &mut buffer).await {
@@ -626,8 +706,15 @@ impl FakeWeb {
                             }
                         };
                         seen.lock().expect("lock").push(path);
-                        if !delay.is_zero() && slow {
-                            tokio::time::sleep(delay).await;
+                        if slow {
+                            match &slow_wait {
+                                Slow::Delay(delay) if !delay.is_zero() => {
+                                    // Fake delay: a slow page, set by the test.
+                                    tokio::time::sleep(*delay).await;
+                                }
+                                Slow::Delay(_) => {}
+                                Slow::Hold(hold) => hold.pass().await,
+                            }
                         }
                         let head = format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\n\r\n");
                         if socket.write_all(head.as_bytes()).await.is_err() {
@@ -653,6 +740,13 @@ impl FakeWeb {
             .filter(|p| *p == path)
             .count()
     }
+}
+
+/// How [`FakeWeb`] waits before a slow answer.
+#[derive(Clone)]
+enum Slow {
+    Delay(Duration),
+    Hold(Hold),
 }
 
 impl Fake {
@@ -946,6 +1040,7 @@ async fn close_gracefully(
     received: &Mutex<Vec<String>>,
 ) {
     let mut chunk = [0_u8; 1024];
+    // Own limit: how long the fake drains, not a wait of a test.
     let _ = tokio::time::timeout(DRAIN_WAIT, async {
         if writer.shutdown().await.is_err() {
             return;

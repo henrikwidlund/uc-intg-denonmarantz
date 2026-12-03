@@ -13,7 +13,6 @@ use actix::{Actor, Addr, Context, Handler, Message};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use uc_api::intg::ws::R2Request;
 use uc_api::ws::WsMessage;
 
@@ -103,6 +102,28 @@ impl Handler<SubscribesAll> for Controller {
     }
 }
 
+/// The number of entities in the state cache of the controller. Has no side effect.
+#[derive(Message)]
+#[rtype(result = "usize")]
+pub(crate) struct CachedEntities;
+
+impl Handler<CachedEntities> for Controller {
+    type Result = usize;
+    fn handle(&mut self, _: CachedEntities, _: &mut Context<Self>) -> usize {
+        self.entities.len()
+    }
+}
+
+/// Wait until the state cache of the controller has at least `count` entities.
+pub(crate) async fn until_cached(controller: &Addr<Controller>, count: usize) {
+    crate::test_support::until_async(
+        &format!("{count} cached entities"),
+        || async { controller.send(CachedEntities).await.expect("send") },
+        |cached| *cached >= count,
+    )
+    .await;
+}
+
 /// Answers when the store has done all queued file writes.
 #[derive(Message)]
 #[rtype(result = "()")]
@@ -117,13 +138,7 @@ impl Handler<FlushStore> for Controller {
 
 /// Wait until the actor has stopped, then until the store has done all queued file writes.
 pub(crate) async fn wait_stopped(controller: &Addr<Controller>, actor: &Addr<DenonActor>) {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while actor.connected() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("actor stopped");
+    crate::test_support::until("the actor to stop", || !actor.connected()).await;
     controller.send(FlushStore).await.expect("send");
 }
 

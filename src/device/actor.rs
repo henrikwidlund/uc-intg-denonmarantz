@@ -254,51 +254,6 @@ fn position_moved(old: Option<&HeosPosition>, new: Option<&HeosPosition>) -> boo
 /// every few seconds: a smaller difference is the Remote's own count.
 const POSITION_JUMP: u64 = 2;
 
-/// The receiver of the current connection, for the tests.
-#[cfg(test)]
-#[derive(Message)]
-#[rtype(result = "Option<std::sync::Weak<Avr>>")]
-pub struct CurrentAvr;
-
-/// True while the read after a telnet reconnect runs, for the tests.
-#[cfg(test)]
-#[derive(Message)]
-#[rtype(result = "bool")]
-pub struct Refreshing;
-
-/// Holds the command lock for this time, like a command that runs, for the tests. The lock must
-/// be free.
-#[cfg(test)]
-#[derive(Message)]
-#[rtype(result = "()")]
-pub struct HoldCommandLock(pub Duration);
-
-/// Asks if the command lock is free, for the tests.
-#[cfg(test)]
-#[derive(Message)]
-#[rtype(result = "bool")]
-pub struct CommandLockFree;
-
-/// Asks for [`WantState`], for the tests.
-#[cfg(test)]
-#[derive(Message)]
-#[rtype(result = "WantState")]
-pub struct Wants;
-
-/// The connection state of the actor, for the tests.
-#[cfg(test)]
-#[derive(Debug, Clone, Copy)]
-pub struct WantState {
-    /// The controller wants a connection.
-    pub want: bool,
-    /// A reconnect is planned.
-    pub reconnect: bool,
-    /// The status of the actor.
-    pub status: DeviceStatus,
-    /// The entities keep their state while not connected.
-    pub keep_state: bool,
-}
-
 /// Result of a connect: the receiver, its changes and its address.
 struct Connected {
     avr: Arc<Avr>,
@@ -457,41 +412,6 @@ pub struct DenonActor {
 }
 
 impl DenonActor {
-    /// Set the time before a page or a telnet query that failed is tried again. For tests.
-    #[cfg(test)]
-    pub const fn with_retry_delay(mut self, delay: Duration) -> Self {
-        self.page_retry_delay = delay;
-        self
-    }
-
-    /// Set the longest wait of a probe of the setup for the telnet connection. For tests.
-    #[cfg(test)]
-    pub const fn with_probe_link_wait(mut self, wait: Duration) -> Self {
-        self.probe_link_wait = wait;
-        self
-    }
-
-    /// Set the time limit of a probe. For tests.
-    #[cfg(test)]
-    pub const fn with_probe_limit(mut self, limit: Duration) -> Self {
-        self.probe_limit = limit;
-        self
-    }
-
-    /// Set the time between reads over HTTP. For tests.
-    #[cfg(test)]
-    pub const fn with_poll_interval(mut self, interval: Duration) -> Self {
-        self.poll_interval = interval;
-        self
-    }
-
-    /// Set the time between signal reads. For tests.
-    #[cfg(test)]
-    pub const fn with_signal_interval(mut self, interval: Duration) -> Self {
-        self.signal_interval = Some(interval);
-        self
-    }
-
     /// `key` is shared with the controller, which uses it to tell this actor from an older one.
     pub fn new(key: Arc<str>, cfg: DeviceConfig, controller: Recipient<DeviceEvent>) -> Self {
         let gate = discovery::ReadGate::new();
@@ -2642,100 +2562,6 @@ impl Handler<StoreProbe> for DenonActor {
     }
 }
 
-/// The state of the probe of an actor. For tests.
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(clippy::struct_excessive_bools, reason = "test status flags")]
-pub struct ProbeStatus {
-    /// How often the reads after a telnet reconnect were in.
-    pub relinks: u64,
-    /// The number of probes that were started.
-    pub started: u64,
-    pub due: bool,
-    pub running: bool,
-    pub finished: bool,
-    pub synced: bool,
-    /// A probe of the setup waits.
-    pub asked: bool,
-    /// The reads after a telnet reconnect run.
-    pub refreshing: bool,
-}
-
-/// Ask for the [`ProbeStatus`]. For tests.
-#[cfg(test)]
-#[derive(Message)]
-#[rtype(result = "ProbeStatus")]
-pub struct GetProbeStatus;
-
-#[cfg(test)]
-impl Handler<GetProbeStatus> for DenonActor {
-    type Result = MessageResult<GetProbeStatus>;
-
-    fn handle(&mut self, _: GetProbeStatus, _: &mut Self::Context) -> Self::Result {
-        let p = &self.probe;
-        MessageResult(ProbeStatus {
-            relinks: p.relinks,
-            started: p.last_id,
-            due: p.due.is_some(),
-            running: p.running.is_some(),
-            finished: p.finished,
-            synced: p.synced,
-            asked: p.asked.is_some(),
-            refreshing: self.refreshing,
-        })
-    }
-}
-
-/// End the running probe as if its telnet connection was lost. For tests.
-#[cfg(test)]
-#[derive(Message)]
-#[rtype(result = "()")]
-pub struct LoseProbe;
-
-#[cfg(test)]
-impl Handler<LoseProbe> for DenonActor {
-    type Result = ();
-
-    fn handle(&mut self, _: LoseProbe, ctx: &mut Self::Context) {
-        let Some(running) = &self.probe.running else {
-            return;
-        };
-        ctx.cancel_future(running.handle);
-        let id = running.id;
-        self.on_probe(ProbeEvent::Done(id, Err(AvrError::NotConnected)), ctx);
-    }
-}
-
-/// Ignore the telnet link events from now on, as if they were not handled yet. For tests.
-#[cfg(test)]
-#[derive(Message)]
-#[rtype(result = "()")]
-pub struct SkipLinkEvents;
-
-#[cfg(test)]
-impl Handler<SkipLinkEvents> for DenonActor {
-    type Result = ();
-
-    fn handle(&mut self, _: SkipLinkEvents, _: &mut Self::Context) {
-        self.probe.skip_links = true;
-    }
-}
-
-/// Take the event that the reads after a telnet reconnect are in. For tests.
-#[cfg(test)]
-#[derive(Message)]
-#[rtype(result = "()")]
-pub struct RelinkSyncedNow;
-
-#[cfg(test)]
-impl Handler<RelinkSyncedNow> for DenonActor {
-    type Result = ();
-
-    fn handle(&mut self, _: RelinkSyncedNow, ctx: &mut Self::Context) {
-        self.on_probe(ProbeEvent::RelinkSynced, ctx);
-    }
-}
-
 impl Handler<Connect> for DenonActor {
     type Result = ();
 
@@ -2791,64 +2617,6 @@ impl Handler<Disconnect> for DenonActor {
                     }
                 }),
         );
-    }
-}
-
-#[cfg(test)]
-impl Handler<CurrentAvr> for DenonActor {
-    type Result = Option<std::sync::Weak<Avr>>;
-
-    fn handle(&mut self, _: CurrentAvr, _: &mut Self::Context) -> Self::Result {
-        self.avr.as_ref().map(Arc::downgrade)
-    }
-}
-
-#[cfg(test)]
-impl Handler<CommandLockFree> for DenonActor {
-    type Result = bool;
-
-    fn handle(&mut self, _: CommandLockFree, _: &mut Self::Context) -> bool {
-        self.cmd_lock.try_lock().is_ok()
-    }
-}
-
-#[cfg(test)]
-impl Handler<HoldCommandLock> for DenonActor {
-    type Result = ();
-
-    fn handle(&mut self, msg: HoldCommandLock, _: &mut Self::Context) {
-        let guard = self
-            .cmd_lock
-            .clone()
-            .try_lock_owned()
-            .expect("free command lock");
-        actix::spawn(async move {
-            tokio::time::sleep(msg.0).await;
-            drop(guard);
-        });
-    }
-}
-
-#[cfg(test)]
-impl Handler<Refreshing> for DenonActor {
-    type Result = bool;
-
-    fn handle(&mut self, _: Refreshing, _: &mut Self::Context) -> Self::Result {
-        self.timers.refresh.is_some()
-    }
-}
-
-#[cfg(test)]
-impl Handler<Wants> for DenonActor {
-    type Result = MessageResult<Wants>;
-
-    fn handle(&mut self, _: Wants, _: &mut Self::Context) -> Self::Result {
-        MessageResult(WantState {
-            want: self.want,
-            reconnect: self.timers.reconnect.is_some(),
-            status: self.status,
-            keep_state: self.keep_state,
-        })
     }
 }
 
@@ -3275,6 +3043,222 @@ fn signal_every(cfg: &DeviceConfig, poll: Duration) -> Option<Duration> {
     Some(Duration::from_millis(steps.saturating_mul(poll_ms)))
 }
 
+/// Messages and settings of the actor that only the tests use.
+#[cfg(test)]
+pub(super) mod test_hooks {
+    use super::*;
+
+    /// The receiver of the current connection, for the tests.
+    #[derive(Message)]
+    #[rtype(result = "Option<std::sync::Weak<Avr>>")]
+    pub struct CurrentAvr;
+
+    /// True while the read after a telnet reconnect runs, for the tests.
+    #[derive(Message)]
+    #[rtype(result = "bool")]
+    pub struct Refreshing;
+
+    /// Holds the command lock for this time, like a command that runs, for the tests. The lock
+    /// must be free.
+    #[derive(Message)]
+    #[rtype(result = "()")]
+    pub struct HoldCommandLock(pub Duration);
+
+    /// Asks if the command lock is free, for the tests.
+    #[derive(Message)]
+    #[rtype(result = "bool")]
+    pub struct CommandLockFree;
+
+    /// Asks for [`WantState`], for the tests.
+    #[derive(Message)]
+    #[rtype(result = "WantState")]
+    pub struct Wants;
+
+    /// The connection state of the actor, for the tests.
+    #[derive(Debug, Clone, Copy)]
+    pub struct WantState {
+        /// The controller wants a connection.
+        pub want: bool,
+        /// A reconnect is planned.
+        pub reconnect: bool,
+        /// The status of the actor.
+        pub status: DeviceStatus,
+        /// The entities keep their state while not connected.
+        pub keep_state: bool,
+    }
+
+    impl DenonActor {
+        /// Set the time before a page or a telnet query that failed is tried again. For tests.
+        pub const fn with_retry_delay(mut self, delay: Duration) -> Self {
+            self.page_retry_delay = delay;
+            self
+        }
+
+        /// Set the longest wait of a probe of the setup for the telnet connection. For tests.
+        pub const fn with_probe_link_wait(mut self, wait: Duration) -> Self {
+            self.probe_link_wait = wait;
+            self
+        }
+
+        /// Set the time limit of a probe. For tests.
+        pub const fn with_probe_limit(mut self, limit: Duration) -> Self {
+            self.probe_limit = limit;
+            self
+        }
+
+        /// Set the time between reads over HTTP. For tests.
+        pub const fn with_poll_interval(mut self, interval: Duration) -> Self {
+            self.poll_interval = interval;
+            self
+        }
+
+        /// Set the time between signal reads. For tests.
+        pub const fn with_signal_interval(mut self, interval: Duration) -> Self {
+            self.signal_interval = Some(interval);
+            self
+        }
+    }
+
+    /// The state of the probe of an actor. For tests.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[expect(clippy::struct_excessive_bools, reason = "test status flags")]
+    pub struct ProbeStatus {
+        /// How often the reads after a telnet reconnect were in.
+        pub relinks: u64,
+        /// The number of probes that were started.
+        pub started: u64,
+        pub due: bool,
+        pub running: bool,
+        pub finished: bool,
+        pub synced: bool,
+        /// A probe of the setup waits.
+        pub asked: bool,
+        /// The reads after a telnet reconnect run.
+        pub refreshing: bool,
+    }
+
+    /// Ask for the [`ProbeStatus`]. For tests.
+    #[derive(Message)]
+    #[rtype(result = "ProbeStatus")]
+    pub struct GetProbeStatus;
+
+    impl Handler<GetProbeStatus> for DenonActor {
+        type Result = MessageResult<GetProbeStatus>;
+
+        fn handle(&mut self, _: GetProbeStatus, _: &mut Self::Context) -> Self::Result {
+            let p = &self.probe;
+            MessageResult(ProbeStatus {
+                relinks: p.relinks,
+                started: p.last_id,
+                due: p.due.is_some(),
+                running: p.running.is_some(),
+                finished: p.finished,
+                synced: p.synced,
+                asked: p.asked.is_some(),
+                refreshing: self.refreshing,
+            })
+        }
+    }
+
+    /// End the running probe as if its telnet connection was lost. For tests.
+    #[derive(Message)]
+    #[rtype(result = "()")]
+    pub struct LoseProbe;
+
+    impl Handler<LoseProbe> for DenonActor {
+        type Result = ();
+
+        fn handle(&mut self, _: LoseProbe, ctx: &mut Self::Context) {
+            let Some(running) = &self.probe.running else {
+                return;
+            };
+            ctx.cancel_future(running.handle);
+            let id = running.id;
+            self.on_probe(ProbeEvent::Done(id, Err(AvrError::NotConnected)), ctx);
+        }
+    }
+
+    /// Ignore the telnet link events from now on, as if they were not handled yet. For tests.
+    #[derive(Message)]
+    #[rtype(result = "()")]
+    pub struct SkipLinkEvents;
+
+    impl Handler<SkipLinkEvents> for DenonActor {
+        type Result = ();
+
+        fn handle(&mut self, _: SkipLinkEvents, _: &mut Self::Context) {
+            self.probe.skip_links = true;
+        }
+    }
+
+    /// Take the event that the reads after a telnet reconnect are in. For tests.
+    #[derive(Message)]
+    #[rtype(result = "()")]
+    pub struct RelinkSyncedNow;
+
+    impl Handler<RelinkSyncedNow> for DenonActor {
+        type Result = ();
+
+        fn handle(&mut self, _: RelinkSyncedNow, ctx: &mut Self::Context) {
+            self.on_probe(ProbeEvent::RelinkSynced, ctx);
+        }
+    }
+
+    impl Handler<CurrentAvr> for DenonActor {
+        type Result = Option<std::sync::Weak<Avr>>;
+
+        fn handle(&mut self, _: CurrentAvr, _: &mut Self::Context) -> Self::Result {
+            self.avr.as_ref().map(Arc::downgrade)
+        }
+    }
+
+    impl Handler<CommandLockFree> for DenonActor {
+        type Result = bool;
+
+        fn handle(&mut self, _: CommandLockFree, _: &mut Self::Context) -> bool {
+            self.cmd_lock.try_lock().is_ok()
+        }
+    }
+
+    impl Handler<HoldCommandLock> for DenonActor {
+        type Result = ();
+
+        fn handle(&mut self, msg: HoldCommandLock, _: &mut Self::Context) {
+            let guard = self
+                .cmd_lock
+                .clone()
+                .try_lock_owned()
+                .expect("free command lock");
+            actix::spawn(async move {
+                // Part of the time check: the test holds the command lock this long.
+                tokio::time::sleep(msg.0).await;
+                drop(guard);
+            });
+        }
+    }
+
+    impl Handler<Refreshing> for DenonActor {
+        type Result = bool;
+
+        fn handle(&mut self, _: Refreshing, _: &mut Self::Context) -> Self::Result {
+            self.timers.refresh.is_some()
+        }
+    }
+
+    impl Handler<Wants> for DenonActor {
+        type Result = MessageResult<Wants>;
+
+        fn handle(&mut self, _: Wants, _: &mut Self::Context) -> Self::Result {
+            MessageResult(WantState {
+                want: self.want,
+                reconnect: self.timers.reconnect.is_some(),
+                status: self.status,
+                keep_state: self.keep_state,
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3282,6 +3266,7 @@ mod tests {
 
     /// A deadline that leaves `wait` for the wait before the send.
     fn deadline_after(wait: Duration) -> tokio::time::Instant {
+        // Own limit: the deadline of the send that the test checks.
         tokio::time::Instant::now() + SEND_TIME + wait
     }
 
@@ -3332,7 +3317,7 @@ mod tests {
         );
         attempt_tx.send_modify(|a| *a += 1);
         let both = async { tokio::join!(usable, ended) };
-        timeout(Duration::from_millis(500), both)
+        timeout(crate::test_support::WAIT_LIMIT, both)
             .await
             .expect("the waits end");
     }
@@ -3365,6 +3350,7 @@ mod tests {
         let lock = Arc::new(tokio::sync::Mutex::new(()));
         let _held = lock.clone().lock_owned().await;
         let start = Instant::now();
+        // Own limit: the deadline of the wait that the test checks.
         let deadline = tokio::time::Instant::now() + SEND_TIME / 2;
         let result = wait_turn(lock, None, no_receiver(), false, deadline).await;
         assert!(matches!(result, Err(ServiceError::Timeout)));
@@ -3380,11 +3366,13 @@ mod tests {
         let send_done = done.clone();
         let send = async move {
             let _guard = guard;
+            // Part of the time check: the send takes longer than its deadline.
             tokio::time::sleep(Duration::from_millis(500)).await;
             send_done.store(true, Ordering::SeqCst);
             Ok(())
         };
         let start = Instant::now();
+        // Own limit: the deadline of the send that the test checks.
         let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
         let (late_tx, late_rx) = oneshot::channel();
         let finish = move |result, late| {
@@ -3400,7 +3388,7 @@ mod tests {
         assert!(waited < Duration::from_millis(400), "{waited:?}");
         // The send goes on and keeps the lock: the next command waits for it.
         assert!(lock.try_lock().is_err());
-        let _next = timeout(Duration::from_secs(2), lock.lock())
+        let _next = timeout(crate::test_support::WAIT_LIMIT, lock.lock())
             .await
             .expect("the send ends");
         assert!(done.load(Ordering::SeqCst));
@@ -3409,6 +3397,7 @@ mod tests {
 
     #[actix::test]
     async fn a_send_before_the_deadline_gives_its_result() {
+        // Own limit: the deadline of the send that the test checks.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         let failed = async { Err(ServiceError::NotConnected) };
         assert_eq!(

@@ -1294,13 +1294,14 @@ mod page_tests {
     #[tokio::test(start_paused = true)]
     async fn the_tries_of_a_probe_share_the_time_limit() {
         let limit = Duration::from_millis(600);
+        // Own limit: the time limit of the probe that the test checks.
         let end = || tokio::time::Instant::now() + limit;
         let step = Duration::from_millis(200);
         let mut rests = Vec::new();
         let probe = probe_tries(end(), "AVR", |rest| {
             rests.push(rest);
             async move {
-                // Each try that is not complete takes a third of the limit.
+                // Part of the time check: each try that is not complete takes a third of the limit.
                 sleep(step).await;
                 Ok(Probe::default())
             }
@@ -1318,6 +1319,7 @@ mod page_tests {
         let probe = probe_tries(end(), "AVR", |rest| {
             tries += 1;
             async move {
+                // Part of the time check: the try takes all the time that is left.
                 sleep(rest).await;
                 Ok(Probe::default())
             }

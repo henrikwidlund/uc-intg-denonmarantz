@@ -19,6 +19,8 @@ mod startup;
 #[cfg(test)]
 mod test_support;
 mod util;
+#[cfg(test)]
+mod wait_limit_tests;
 
 use crate::configuration::{ENV_DISABLE_MDNS_PUBLISH, Settings};
 use crate::controller::Controller;
