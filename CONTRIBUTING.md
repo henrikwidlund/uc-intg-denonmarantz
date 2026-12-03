@@ -3,11 +3,11 @@ This template is based on https://github.com/dotnet/runtime/blob/main/CONTRIBUTI
 
 # Contributing to `uc-intg-denonmarantz`
 
-You can contribute with issues and PRs. Filing an issue for a problem you find is a great way to contribute. Code contributions are welcome.
+You can contribute with issues and PRs. File an issue for a problem you find. Code contributions are welcome.
 
 Please follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
-## Contribution "Bar"
+## What is merged
 
 Maintainers merge changes that improve the project.
 

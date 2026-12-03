@@ -66,7 +66,7 @@ Bluetooth or with zone 2. Please report problems as
     reports: `CVSW` on some stereo receivers, `PSMDAX MED` on some Marantz receivers. The form is read at
     the telnet connect. Before that answer, they send `PSSWR` and `PSMDAX MID`, and `SUBWOOFER_TOGGLE`
     sends nothing.
-  - Text of up to 28 characters is sent to the receiver as it is.
+  - Text of up to 28 printable ASCII characters is sent to the receiver as it is.
   - `volume`, `select_source` and `select_sound_mode` are not simple commands: they need a parameter.
 - **Selects**: sound mode, input source, reference level, dynamic volume, dimmer, eco mode. With telnet also
   monitor output, speaker preset, picture mode, digital codec and, if the receiver has Dirac, the Dirac filter
@@ -182,8 +182,9 @@ For each receiver, when you add it or choose _Configure selected device_:
 - _Receiver has an AM/FM tuner_: see [Which entities a receiver gets](#which-entities-a-receiver-gets).
 - Signal check (_Check the signal info every N seconds_): receivers from about 2016 and later are asked for the
   signal info every 5 seconds while they are on, because they do not report every change. This option sets the
-  time; 0 turns the check off. While telnet is down, the signal is read over HTTP at this time, rounded up to a
-  step of 10 seconds. Older receivers have no such check, and the setup does not show the option for them.
+  time; 0 turns the check off, else 3 to 3600. While telnet is down, the signal is read over HTTP at this time,
+  rounded up to a step of 10 seconds. Older receivers have no such check, and the setup does not show the option
+  for them.
 
 When the search gives more than one receiver to choose from, these options come on the page after the choice,
 with the defaults of the chosen receiver.
@@ -268,7 +269,8 @@ Files in the configuration folder:
 
 ### Docker
 
-Tags publish the image `henrikwidlund/uc-intg-denonmarantz` on Docker Hub, for amd64 and arm64.
+Tags publish the image `henrikwidlund/uc-intg-denonmarantz` on Docker Hub, for amd64 and arm64. The tag commit
+must be on `main`.
 
 ```shell
 docker run -d --network host -v uc-intg-denonmarantz:/data henrikwidlund/uc-intg-denonmarantz
@@ -516,11 +518,16 @@ Needs Rust 1.100 or later.
 cargo build --release
 ```
 
+On an arm64 Linux host, set `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc` for a plain `cargo build`:
+`.cargo/config.toml` sets the linker of the Remote toolchain for that target. The same file sets
+`-C target-cpu=cortex-a55` for that target. On an older arm64 CPU, build with
+`--target aarch64-unknown-linux-musl`, as CI does.
+
 The release build for the Remote uses the [UCR2 toolchain](https://github.com/unfoldedcircle/ucr2-toolchain).
 See `.github/workflows/build.yml`. A version tag, for example `v1.2.0`, creates a GitHub release with the archive
 for the Remote and binaries for Linux, macOS and Windows, for amd64 and arm64. A tag with `-`, for example
 `v1.2.0-beta.1`, creates a pre-release. The release notes are the section of the tag in `CHANGELOG.md`. The
-build fails when the section is missing.
+build fails when the section is missing. The tag commit must be on `main`: push `main` before the tag.
 
 The version comes from the git tag, and the release date is the build date. A build without git data, for
 example in Docker, takes them from `UC_VERSION` and `UC_RELEASE_DATE` (`YYYY-MM-DD`).

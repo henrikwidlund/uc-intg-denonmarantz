@@ -46,6 +46,14 @@ so add the section before you push the tag.
 - `config.json` is moved away on any read error except a missing file.
 - `stop_send` also stops remote command runs that wait for the command lock, the delay or the
   connect.
+- `get_available_entities` lists the entities of all receivers in one order: media players, then
+  remotes, then the rest.
+- When a request of the Remote ends standby, `device_state` comes before the states that changed
+  during standby. A `get_entity_states` request sends no extra `entity_change` events: its answer
+  holds the states.
+- Two quick selects with the same name get their slot in the option text, so each one can be
+  selected.
+- A remote command that cannot be read is written to the log.
 - Dependency updates.
 
 ### Removed
@@ -61,6 +69,13 @@ so add the section before you push the tag.
 - Without a sound mode list from the receiver, the media player and the sound mode select show
   Neural, Multi In + Neural:X and Multi In + Virtual:X as DTS Surround. Unknown modes with Neural or
   Virtual:X in the name are DTS Surround too, unless the name has Dolby.
+- Entities of a receiver that was not connected stay unavailable after standby of the Remote. They
+  do not show old values.
+- The setup page keeps the Dirac and tuner values that the receiver reported when it is shown again
+  after invalid input.
+- The receiver is searched again after three failed reads in a row of one connection. Failed reads
+  of an earlier connection do not count.
+- Text for the receiver with the DEL character is refused.
 
 ### Development
 
@@ -69,6 +84,10 @@ so add the section before you push the tag.
   coverage, and runs `cargo deny` and `cargo audit` for `tools/remote-sim` too.
 - Property tests for the parsers of untrusted input.
 - The release notes come from this file.
+- A release needs a tag on `main`. The version of a release comes from the pushed tag. The build
+  provenance is attested in its own job before the release is made.
+- `tools/remote-sim` handles Ctrl-C: it stops the checks and sets back power, mute and volume.
+- `tools/manual_test.sh` starts the driver without `sudo`.
 
 ## [0.0.1-pre13] - 2026-11-23
 

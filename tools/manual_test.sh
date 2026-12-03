@@ -15,7 +15,7 @@
 # answers are saved to a results file.
 #
 # The driver runs in one of two ways:
-# - script: the script starts the driver with sudo (mDNS needs it) and writes the log to a file.
+# - script: the script starts the driver as the current user and writes the log to a file.
 # - IDE: the driver runs in RustRover (or another IDE). The script asks for the log file.
 #
 # Usage: tools/manual_test.sh [steps]
@@ -64,7 +64,14 @@ else
     CONFIG_DIR="${CONFIG_DIR:-${UC_CONFIG_HOME:-$PWD}}"
     LOG="$CONFIG_DIR/driver.log"
     mkdir -p "$CONFIG_DIR"
-    touch "$LOG"
+    # The driver runs as the current user and must be able to write these files.
+    for f in "$CONFIG_DIR" "$LOG" "$CONFIG_DIR"/config.json* "$CONFIG_DIR/settings.json"; do
+        if [[ -e "$f" ]] && [[ ! -w "$f" ]]; then
+            echo "Cannot write $f. Check its owner (it may be root), fix it and run the script again."
+            exit 1
+        fi
+    done
+    touch "$LOG" || exit 1
 fi
 # recent_log shows only lines written after this point.
 LOG_START=0
@@ -86,20 +93,13 @@ selected() {
     return 1
 }
 
-# The driver needs root for mDNS. Files that it wrote as root are given back to the user.
-give_files_back() {
-    sudo chown "$(id -u):$(id -g)" "$CONFIG_DIR"/config.json* "$CONFIG_DIR/settings.json" "$LOG" 2>/dev/null
-    return 0
-}
-
 stop_driver() {
-    if [[ -n "$DRIVER_PID" ]] && sudo kill -0 "$DRIVER_PID" 2>/dev/null; then
-        sudo kill "$DRIVER_PID"
+    if [[ -n "$DRIVER_PID" ]] && kill -0 "$DRIVER_PID" 2>/dev/null; then
+        kill "$DRIVER_PID"
         wait "$DRIVER_PID" 2>/dev/null
         echo "Driver stopped."
     fi
     DRIVER_PID=""
-    give_files_back
 }
 
 start_driver() {
@@ -108,15 +108,12 @@ start_driver() {
         return
     fi
     stop_driver
-    echo "The driver starts with sudo (mDNS needs it). Enter your password if asked."
-    sudo -v || return
-    # No terminal for sudo (stdin, stdout and stderr are not a terminal): sudo then does not take
-    # over the terminal of the script.
-    sudo -n env UC_CONFIG_HOME="$CONFIG_DIR" RUST_LOG="${RUST_LOG:-$DRIVER_LOG_LEVEL}" "$BIN" \
+    # A RUST_LOG of the caller is added after the default filter.
+    UC_CONFIG_HOME="$CONFIG_DIR" RUST_LOG="$DRIVER_LOG_LEVEL${RUST_LOG:+,$RUST_LOG}" "$BIN" \
         </dev/null >>"$LOG" 2>&1 &
     DRIVER_PID=$!
     sleep 1
-    if sudo kill -0 "$DRIVER_PID" 2>/dev/null; then
+    if kill -0 "$DRIVER_PID" 2>/dev/null; then
         echo "Driver started (pid $DRIVER_PID). Log: $LOG"
         grep "Listening on" "$LOG" | tail -n 1
     else
@@ -220,21 +217,21 @@ echo "  - Steps that can make sound or change the volume say so. Press s + Enter
 echo
 # The answers are kept for the next run. Enter keeps the last answer.
 SETUP_FILE="$PWD/.manual-test-setup"
-avr="" remote="" address=""
+avr="" remote=""
 if [[ -f "$SETUP_FILE" ]]; then
-    { read -r avr; read -r remote; read -r address; } <"$SETUP_FILE"
+    { read -r avr; read -r remote; } <"$SETUP_FILE"
 fi
 read -r -p "Receiver model, Enter = '${avr:-unknown}': " answer
 avr="${answer:-${avr:-unknown}}"
 read -r -p "Remote model and firmware version, Enter = '${remote:-unknown}': " answer
 remote="${answer:-${remote:-unknown}}"
-read -r -p "Receiver IP address, Enter = '${address:-unknown}': " answer
-address="${answer:-${address:-unknown}}"
-printf '%s\n' "$avr" "$remote" "$address" >"$SETUP_FILE"
+printf '%s\n' "$avr" "$remote" >"$SETUP_FILE"
+# Empty when Cargo.lock has no git rev of the library.
+library_rev=$(awk '/^name = "denon-marantz"$/ { f = 1 } /^$/ { f = 0 } f && /^source/ { if (sub(/.*rev=/, "")) { sub(/#.*/, ""); print } exit }' Cargo.lock 2>/dev/null)
 
 save "# Manual test $(date '+%Y-%m-%d %H:%M')" "" \
     "- Driver: $(git describe --always --dirty 2>/dev/null || echo unknown)" \
-    "- Library: $(awk '/^name = "denon-marantz"$/ { f = 1 } f && /^source/ { sub(/.*rev=/, ""); sub(/#.*/, ""); print; exit }' Cargo.lock 2>/dev/null || echo unknown)" \
+    "- Library: ${library_rev:-unknown}" \
     "- Receiver: $avr" \
     "- Remote: $remote"
 
