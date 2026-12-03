@@ -149,23 +149,41 @@ pub fn test_line(level: &str, target: &str, message: &str) -> String {
 }
 
 /// The part of `src` before the first inline test module: a `#[cfg(test)]` line with a
-/// `mod <name> {` line after it, with or without `pub`. Source checks use it, so text that is
-/// only in test modules does not count.
+/// `mod <name> {` line right after it, see [`is_inline_mod`]. The `#[cfg(test)]` line starts at
+/// column 0 and the `mod` line has no comment after `{`. A `mod name;` file module does not
+/// count. Source checks use it, so text that is only in test modules does not count.
 #[cfg(test)]
 pub fn code_part(src: &str) -> &str {
     const CFG_TEST: &str = "\n#[cfg(test)]\n";
     src.match_indices(CFG_TEST)
         .find(|&(at, _)| {
-            let line = src[at + CFG_TEST.len()..]
+            src[at + CFG_TEST.len()..]
                 .lines()
                 .next()
-                .unwrap_or_default();
-            let item = line.strip_prefix("pub").map_or(line, |rest| {
-                rest.split_once(' ').map_or("", |(_, item)| item)
-            });
-            item.starts_with("mod ") && line.ends_with('{')
+                .is_some_and(is_inline_mod)
         })
         .map_or(src, |(at, _)| &src[..at])
+}
+
+/// Whether `line` starts an inline module: `mod name {` after optional spaces and an optional
+/// `pub` or `pub(...)`.
+#[cfg(test)]
+fn is_inline_mod(line: &str) -> bool {
+    let line = line.trim_start();
+    let item = match line.strip_prefix("pub") {
+        Some(rest) => match rest.strip_prefix('(') {
+            Some(scope) => scope.split_once(')').map_or("", |(_, item)| item),
+            None => rest,
+        },
+        None => line,
+    };
+    item.trim_start()
+        .strip_prefix("mod ")
+        .and_then(|rest| rest.strip_suffix('{'))
+        .map(str::trim)
+        .is_some_and(|name| {
+            !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+        })
 }
 
 #[cfg(test)]
@@ -315,14 +333,58 @@ mod tests {
 
     #[test]
     fn code_part_ends_at_the_first_test_module() {
-        let src = "fn a() {}\n#[cfg(test)]\nfn helper() {}\n#[cfg(test)]\nmod page_tests {\n}\n";
-        assert_eq!("fn a() {}\n#[cfg(test)]\nfn helper() {}", code_part(src));
-        let src = "fn a() {}\n#[cfg(test)]\npub(super) mod hooks {\n}\n";
-        assert_eq!("fn a() {}", code_part(src));
-        let src = "fn a() {}\n#[cfg(test)]\npub mod hooks {\n}\n";
-        assert_eq!("fn a() {}", code_part(src));
-        let src = "fn a() {}\n#[cfg(test)]\nmod wait_limit_tests;\n";
-        assert_eq!(src, code_part(src));
-        assert_eq!("x", code_part("x"));
+        let code = "fn a() {}";
+        for module in [
+            "mod tests {",
+            "mod page_tests {",
+            "pub mod hooks {",
+            "pub(super) mod hooks {",
+            "pub(in crate::device) mod tests {",
+            "    mod tests {",
+            "    pub mod tests {",
+        ] {
+            let src = format!("{code}\n#[cfg(test)]\n{module}\n    fn t() {{}}\n}}\n");
+            assert_eq!(code, code_part(&src), "{module}");
+        }
+        for before in [
+            "fn a() {}\n#[cfg(test)]\nfn helper() {}",
+            "fn a() {}\n#[cfg(test)]\nmod wait_limit_tests;\nfn b() {}",
+        ] {
+            let src = format!("{before}\n#[cfg(test)]\nmod tests {{\n}}\n");
+            assert_eq!(before, code_part(&src), "{before:?}");
+        }
+        for src in [
+            "fn a() {}\n#[cfg(test)]\nmod tests;\n",
+            "fn a() {}\n#[cfg(test)]\npub(crate) mod tests;\n",
+            "fn a() {}\n#[cfg(test)]\nmodule_tests {\n",
+            "fn a() {}\n#[cfg(test)]\n",
+            "x",
+            "",
+        ] {
+            assert_eq!(src, code_part(src), "{src:?}");
+        }
+    }
+
+    /// The driver and remote-sim use the same library rev, so the library texts that the checks
+    /// read are the texts in the driver log.
+    #[test]
+    fn driver_and_sim_use_the_same_library_rev() {
+        fn rev<'a>(manifest: &'a str, dep: &str) -> &'a str {
+            let start = format!("{dep} = {{");
+            let line = manifest
+                .lines()
+                .find(|l| l.starts_with(&start))
+                .unwrap_or_else(|| panic!("no {dep} line"));
+            line.split_once("rev = \"")
+                .and_then(|(_, rest)| rest.split_once('"'))
+                .map(|(rev, _)| rev)
+                .unwrap_or_else(|| panic!("no rev in {line}"))
+        }
+        let library = LIBRARY_TARGET.replace('_', "-");
+        let driver = rev(include_str!("../../../../Cargo.toml"), &library);
+        let sim = include_str!("../../Cargo.toml");
+        assert_eq!(driver, rev(sim, &library), "{library}");
+        let heos = format!("{library}-heos");
+        assert_eq!(driver, rev(sim, &heos), "{heos}");
     }
 }

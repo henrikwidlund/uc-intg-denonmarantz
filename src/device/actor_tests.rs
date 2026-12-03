@@ -2398,6 +2398,32 @@ async fn a_disconnect_closes_heos_gracefully() {
     assert_eq!(0, heos.other_closes());
 }
 
+#[actix::test]
+async fn a_disconnect_closes_telnet_gracefully() {
+    let rig = rig(answers_all, QUICK).await;
+    let telnet = &rig.telnet;
+    until("telnet connected", || {
+        telnet.open_connections() >= 1 && !telnet.received().is_empty()
+    })
+    .await;
+    let open = telnet.connections();
+    rig.actor.send(Disconnect).await.expect("disconnect");
+    // The actor drops the `Avr`, and the library closes telnet gracefully in the background.
+    until_with(
+        "telnet closed",
+        || telnet.graceful_closes() + telnet.other_closes() >= open,
+        || {
+            format!(
+                "{open} open, {} graceful, {} other",
+                telnet.graceful_closes(),
+                telnet.other_closes()
+            )
+        },
+    )
+    .await;
+    assert_eq!(0, telnet.other_closes());
+}
+
 /// The receiver values that the actor stored last.
 fn stored_info(events: &Mutex<Vec<DeviceEvent>>) -> Option<Info> {
     events

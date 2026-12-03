@@ -801,7 +801,8 @@ pub struct FakeTelnet {
     control: Arc<Mutex<Option<mpsc::UnboundedSender<Control>>>>,
     /// The older connections. They stay open: a receiver allows several connections.
     older: Arc<Mutex<Vec<mpsc::UnboundedSender<Control>>>>,
-    connections: Arc<AtomicUsize>,
+    /// How the client opened and closed its connections.
+    closes: Arc<Closes>,
     /// The connections that are open now.
     open: Arc<AtomicUsize>,
     /// The lines whose answers wait, see [`FakeTelnet::hold_after`].
@@ -827,22 +828,22 @@ impl FakeTelnet {
         let received = Arc::new(Mutex::new(Vec::new()));
         let control = Arc::new(Mutex::new(None));
         let older = Arc::new(Mutex::new(Vec::new()));
-        let connections = Arc::new(AtomicUsize::new(0));
+        let closes = Arc::new(Closes::default());
         let open = Arc::new(AtomicUsize::new(0));
         let gone = Arc::new(AtomicBool::new(false));
         let holds: Holds = Arc::default();
         let answers: Answers = Arc::new(answers);
         let mut accepts = Vec::with_capacity(listeners.len());
         for listener in listeners {
-            let (seen, slot, count) = (received.clone(), control.clone(), connections.clone());
+            let (seen, slot, counts) = (received.clone(), control.clone(), closes.clone());
             let (kept, open, held) = (older.clone(), open.clone(), holds.clone());
-            let (closed, answers) = (gone.clone(), answers.clone());
+            let (left, answers) = (gone.clone(), answers.clone());
             let task = tokio::spawn(async move {
                 while let Ok((socket, _)) = listener.accept().await {
-                    if closed.load(Ordering::SeqCst) {
+                    if left.load(Ordering::SeqCst) {
                         continue;
                     }
-                    count.fetch_add(1, Ordering::SeqCst);
+                    counts.accepted.fetch_add(1, Ordering::SeqCst);
                     let (tx, rx) = mpsc::unbounded_channel();
                     let own = tx.clone();
                     let old = slot.lock().expect("lock").replace(tx);
@@ -855,6 +856,7 @@ impl FakeTelnet {
                         received: seen.clone(),
                         holds: held.clone(),
                         own,
+                        closes: counts.clone(),
                     };
                     let serve = serve_telnet(socket, link, rx);
                     let open = open.clone();
@@ -871,7 +873,7 @@ impl FakeTelnet {
             received,
             control,
             older,
-            connections,
+            closes,
             open,
             holds,
             gone,
@@ -918,9 +920,21 @@ impl FakeTelnet {
         self.gone.store(on, Ordering::SeqCst);
     }
 
-    /// The number of connections that the client opened.
+    /// How many connections the client opened.
     pub fn connections(&self) -> usize {
-        self.connections.load(Ordering::SeqCst)
+        self.closes.accepted.load(Ordering::SeqCst)
+    }
+
+    /// How many connections the client closed gracefully: it closed its side and still read
+    /// what the fake sent after that.
+    pub fn graceful_closes(&self) -> usize {
+        self.closes.graceful.load(Ordering::SeqCst)
+    }
+
+    /// How many connections the client ended in another way, for example with a reset, or with
+    /// a socket that it dropped without a wait. A close by the fake does not count.
+    pub fn other_closes(&self) -> usize {
+        self.closes.other.load(Ordering::SeqCst)
     }
 
     /// The number of connections that are open now.
@@ -962,6 +976,7 @@ struct Link {
     holds: Holds,
     /// The control of this connection: held answers go out through it.
     own: mpsc::UnboundedSender<Control>,
+    closes: Arc<Closes>,
 }
 
 async fn serve_telnet(
@@ -974,6 +989,7 @@ async fn serve_telnet(
         received,
         holds,
         own,
+        closes,
     } = fake;
     let (mut reader, mut writer) = socket.into_split();
     let mut buffer = Vec::new();
@@ -981,8 +997,17 @@ async fn serve_telnet(
     loop {
         tokio::select! {
             read = reader.read(&mut chunk) => {
-                let Ok(read) = read else { return };
+                let Ok(read) = read else {
+                    closes.other.fetch_add(1, Ordering::SeqCst);
+                    return;
+                };
                 if read == 0 {
+                    let count = if still_reads(&mut writer).await {
+                        &closes.graceful
+                    } else {
+                        &closes.other
+                    };
+                    count.fetch_add(1, Ordering::SeqCst);
                     return;
                 }
                 buffer.extend_from_slice(&chunk[..read]);
@@ -1007,6 +1032,7 @@ async fn serve_telnet(
                     }
                     for answer in answers(&line) {
                         if writer.write_all(format!("{answer}\r").as_bytes()).await.is_err() {
+                            closes.other.fetch_add(1, Ordering::SeqCst);
                             return;
                         }
                     }
@@ -1016,6 +1042,7 @@ async fn serve_telnet(
             order = control.recv() => match order {
                 Some(Control::Send(text)) => {
                     if writer.write_all(text.as_bytes()).await.is_err() {
+                        closes.other.fetch_add(1, Ordering::SeqCst);
                         return;
                     }
                 }
@@ -1167,12 +1194,13 @@ pub struct FakeHeos {
     ip: Arc<Mutex<&'static str>>,
     /// Holds the answer to `player/get_players` back, see [`FakeHeos::players`].
     players: Hold,
-    closes: Arc<HeosCloses>,
+    /// How the client opened and closed its connections.
+    closes: Arc<Closes>,
 }
 
-/// How the client closed the connections of a [`FakeHeos`].
+/// How the client opened and closed the connections of a [`FakeTelnet`] or a [`FakeHeos`].
 #[derive(Default)]
-struct HeosCloses {
+struct Closes {
     /// The connections that the client opened.
     accepted: AtomicUsize,
     /// The client closed its side and still read, as a close that waits for the device does.
@@ -1198,7 +1226,7 @@ impl FakeHeos {
         let hang = Arc::new(AtomicBool::new(false));
         let ip = Arc::new(Mutex::new(ip));
         let players = Hold::default();
-        let closes = Arc::new(HeosCloses::default());
+        let closes = Arc::new(Closes::default());
         let (state, seen, sender) = (item.clone(), received.clone(), events.clone());
         let (silent, address, list) = (hang.clone(), ip.clone(), players.clone());
         let counts = closes.clone();
@@ -1240,8 +1268,8 @@ impl FakeHeos {
         self.closes.graceful.load(Ordering::SeqCst)
     }
 
-    /// How many connections ended in another way, for example with a reset, or with a socket
-    /// that the client dropped without a wait.
+    /// How many connections the client ended in another way, for example with a reset, or with
+    /// a socket that it dropped without a wait.
     pub fn other_closes(&self) -> usize {
         self.closes.other.load(Ordering::SeqCst)
     }
@@ -1281,7 +1309,9 @@ impl FakeHeos {
         config.write_timeout = Duration::from_millis(500);
         config.command_timeout = Duration::from_millis(500);
         config.slow_command_limit = Duration::from_millis(1000);
-        config.keep_alive = Duration::from_secs(10);
+        // Above `WAIT_LIMIT`, so that a test sees a closed connection by the close and not by
+        // the keep-alive.
+        config.keep_alive = Duration::from_secs(30);
         config.reconnect_min = Duration::from_millis(50);
         config.reconnect_max = Duration::from_millis(200);
         config.now_playing_delay = Duration::from_millis(10);
@@ -1318,7 +1348,7 @@ struct HeosLink {
     events: tokio::sync::broadcast::Sender<String>,
     hang: Arc<AtomicBool>,
     players: Hold,
-    closes: Arc<HeosCloses>,
+    closes: Arc<Closes>,
 }
 
 async fn serve_heos(socket: TcpStream, fake: HeosLink) {

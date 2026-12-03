@@ -4,22 +4,24 @@
 //! Checks that the waits of the tests use [`WAIT_LIMIT`] through the shared helpers, and that
 //! each fixed sleep in the tests has a label.
 //!
-//! The check finds a limit only in a `timeout`, a deadline from `Instant::now() +`, a read timeout
-//! or an `elapsed() >` check. A wait-until loop uses [`until`], [`until_with`] or
-//! [`until_async`]: only `test_support.rs` may build a deadline from `WAIT_LIMIT`. Other files use
-//! `WAIT_LIMIT` only in `timeout(WAIT_LIMIT, ..)` and `set_read_timeout(Some(WAIT_LIMIT))`, for a
-//! wait that needs no loop, and as a limit given to the code under test that the test does not
-//! expect it to reach (not checked).
+//! The check finds a limit only in a `timeout`, a `timeout_at`, a deadline from
+//! `Instant::now() +`, a read timeout or an `elapsed() >` check. A wait-until loop uses
+//! [`until`], [`until_with`] or [`until_async`]: only `test_support.rs` may build a deadline from
+//! `WAIT_LIMIT`. Other files use `WAIT_LIMIT` only in `timeout(WAIT_LIMIT, ..)` and
+//! `set_read_timeout(Some(WAIT_LIMIT))`, for a wait that needs no loop, and as a limit given to
+//! the code under test that the test does not expect it to reach (not checked).
 //!
 //! Each `sleep(` call and each call of the `pause(` helper has one of the [`SLEEP_LABELS`] as the
 //! first words of a comment on its line or on the 3 lines above it. The check finds only the
 //! label: it does not know whether the sleep is of the class that the label names.
 //!
 //! It reads the code as text, so it has limits. Not known: a limit in a variable or given to a
-//! helper, a deadline from a saved `Instant`, a loop in a `timeout`, strings over lines, block
-//! comments, a `'"'` char, attributes over lines between `#[cfg(test)]` and `mod`, a loop on
-//! `elapsed() <`, a limit before `elapsed()` (`x <= t.elapsed()`), `sleep_until(`, a helper
-//! other than `pause(` that sleeps, and `#[cfg(test)]` items outside a test `mod`.
+//! helper, a deadline from a saved `Instant` or from an alias of `Instant` (`use .. as`), a loop
+//! in a `timeout`, strings over lines, raw strings, block comments, a `'"'` char, attributes over
+//! lines between `#[cfg(test)]` and `mod`, a loop on `elapsed() <`, a limit before `elapsed()`
+//! (`x <= t.elapsed()`), `sleep_until(`, a helper other than `pause(` that sleeps, other calls
+//! with a limit (`recv_timeout(`, `set_write_timeout(`), and `#[cfg(test)]` items outside a test
+//! `mod`. The kind of a file comes from its name only, and one label can cover two sleeps.
 //! Some of these give a wrong hit (the test fails), others a miss.
 //!
 //! [`WAIT_LIMIT`]: crate::test_support::WAIT_LIMIT
@@ -50,7 +52,8 @@ const SHARED_LIMITS: [&str; 2] = ["WAIT_LIMIT", "crate::test_support::WAIT_LIMIT
 const SHARED_TAKERS: [&str; 2] = ["timeout(", "set_read_timeout(Some("];
 
 /// Calls that sleep a fixed time. They must start a name, as the [`LIMIT_TAKERS`]. `pause(` is a
-/// test helper that sleeps. A definition (`fn pause(`) is no call.
+/// test helper that sleeps. A definition (`fn pause(`), a method call (`.pause(`) and a path
+/// call (`::pause(`) other than `self::pause(` and `super::pause(` are no call of it.
 const SLEEPERS: [&str; 2] = ["sleep(", "pause("];
 
 /// The label of a sleep that gives time for a check that nothing more comes. Its reason on the
@@ -290,8 +293,12 @@ impl<'a> TestCode<'a> {
             for pos in self.calls(sleeper) {
                 let (line, gap) = self.bytes[pos];
                 let line = line as usize;
-                let is_fn = gap && self.squeezed[..pos].ends_with("fn") && self.bytes[pos - 2].1;
-                if !is_fn && !self.labeled(line, &SLEEP_LABELS) {
+                let before = &self.squeezed[..pos];
+                let is_fn = gap && before.ends_with("fn") && self.bytes[pos - 2].1;
+                let own_path = before.ends_with("self::") || before.ends_with("super::");
+                let other_pause = sleeper == "pause("
+                    && (before.ends_with('.') || (before.ends_with("::") && !own_path));
+                if !is_fn && !other_pause && !self.labeled(line, &SLEEP_LABELS) {
                     found.push(format!("{}: {}", line + 1, self.lines[line].trim()));
                 }
             }
@@ -537,4 +544,10 @@ fn sleep_hits_need_a_label() {
         count("async fn pause() {\n    // Fake delay: a reason.\n    sleep(D).await;\n}")
     );
     assert_eq!(1, count("fn pause() {\n    sleep(D);\n}"));
+    // A path or method call named `pause` is not the helper.
+    assert_eq!(0, count("tokio::time::pause();"));
+    assert_eq!(0, count("player.pause().await;"));
+    assert_eq!(0, count("player\n    .pause()\n    .await;"));
+    assert_eq!(1, count("super::pause().await;"));
+    assert_eq!(1, count("self::pause().await;"));
 }
