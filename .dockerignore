@@ -10,8 +10,8 @@ tools/
 docs/
 test-results/
 driver.log
-config.json
-config.json.before-link-test
+**/config.json*
+**/*.json.tmp
 settings.json
 remote-sim-restore.txt
 .manual-test-setup

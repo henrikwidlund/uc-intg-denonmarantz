@@ -11,7 +11,7 @@ use actix::{Actor, ActorFutureExt, Addr, AsyncContext, Handler, WrapFuture};
 use actix_ws::{AggregatedMessage, CloseCode, CloseReason, ProtocolError, Session};
 use futures::{Stream, StreamExt};
 use log::{Level, debug, error, info, log, warn};
-use std::borrow::Cow;
+use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::time::timeout;
@@ -214,8 +214,8 @@ impl WsConn {
                         break;
                     }
                     // Also ends the loop if the session was closed.
-                    if !matches!(timeout(SEND_TIMEOUT, session.ping(b"")).await, Ok(Ok(()))) {
-                        info!("[{}] Closing connection: Remote does not read", self.id);
+                    if let Some(why) = not_sent(&timeout(SEND_TIMEOUT, session.ping(b"")).await) {
+                        info!("[{}] Closing connection: {why}", self.id);
                         close(session, None).await;
                         break;
                     }
@@ -296,11 +296,8 @@ impl WsConn {
             }
             AggregatedMessage::Ping(bytes) => {
                 // Also ends the loop if the session was closed.
-                if !matches!(
-                    timeout(SEND_TIMEOUT, session.pong(&bytes)).await,
-                    Ok(Ok(()))
-                ) {
-                    info!("[{}] Closing connection: Remote does not read", self.id);
+                if let Some(why) = not_sent(&timeout(SEND_TIMEOUT, session.pong(&bytes)).await) {
+                    info!("[{}] Closing connection: {why}", self.id);
                     return Err(None);
                 }
                 Ok(())
@@ -476,24 +473,54 @@ fn route(msg: &WsMessage) -> Route<'_> {
     }
 }
 
+/// Why a ping or pong was not sent, for the log: the session is closed, or the send did not end
+/// in time. `None` if it was sent.
+const fn not_sent<E, T>(result: &Result<Result<(), E>, T>) -> Option<&'static str> {
+    match result {
+        Ok(Ok(())) => None,
+        Ok(Err(_)) => Some("session is closed"),
+        Err(_) => Some("Remote does not read"),
+    }
+}
+
 /// The id of a message that `WsMessage` cannot parse, if it is a request with a readable id.
 fn invalid_request_id(text: &str) -> Option<u32> {
     match serde_json::from_str(text) {
         Ok(RequestId {
-            kind,
+            is_req: true,
             id: Some(req_id),
-        }) if kind.as_deref() == Some("req") => Some(req_id),
+        }) => Some(req_id),
         _ => None,
     }
 }
 
 /// The fields of a request that an error response needs.
 #[derive(serde::Deserialize)]
-struct RequestId<'a> {
-    /// Borrowed unless the text has escapes.
-    #[serde(borrow)]
-    kind: Option<Cow<'a, str>>,
+struct RequestId {
+    /// `true` if `kind` is `"req"`. `false` for another string or a missing `kind`.
+    #[serde(default, rename = "kind", deserialize_with = "is_req")]
+    is_req: bool,
     id: Option<u32>,
+}
+
+/// Reads a string and compares it with `"req"`. A string without escapes is not copied. Fails on
+/// a value that is not a string.
+fn is_req<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    struct IsReq;
+
+    impl serde::de::Visitor<'_> for IsReq {
+        type Value = bool;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a string")
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<bool, E> {
+            Ok(v == "req")
+        }
+    }
+
+    deserializer.deserialize_str(IsReq)
 }
 
 /// Returns `true` for a setup message with backup data. The backup text is not logged.
@@ -566,10 +593,18 @@ fn service_error_to_ws_message(id: &str, req_id: u32, error: ServiceError) -> Ws
 mod tests {
     use super::{
         INVALID_LIMIT, INVALID_WINDOW, InvalidMessages, RequestId, Route, invalid_request_id,
-        is_backup_message, route,
+        is_backup_message, not_sent, route,
     };
     use std::time::{Duration, Instant};
     use uc_api::ws::WsMessage;
+
+    #[test]
+    fn not_sent_gives_the_reason_for_the_log() {
+        type Sent = Result<Result<(), ()>, ()>;
+        assert_eq!(None, not_sent(&Sent::Ok(Ok(()))));
+        assert_eq!(Some("session is closed"), not_sent(&Sent::Ok(Err(()))));
+        assert_eq!(Some("Remote does not read"), not_sent(&Sent::Err(())));
+    }
 
     #[test]
     fn only_a_message_with_an_id_gets_a_response() {
@@ -612,12 +647,27 @@ mod tests {
         // `cat` is not a valid event category, so `WsMessage` cannot read it.
         let text = r#"{"kind":"req","id":5,"msg":"get_version","cat":"x"}"#;
         assert!(serde_json::from_str::<WsMessage>(text).is_err());
-        let id: RequestId<'_> = serde_json::from_str(text).expect("id");
-        assert_eq!((Some("req"), Some(5)), (id.kind.as_deref(), id.id));
+        let id: RequestId = serde_json::from_str(text).expect("id");
+        assert_eq!((true, Some(5)), (id.is_req, id.id));
         // An escaped kind is read too.
         assert_eq!(
             Some(6),
             invalid_request_id(r#"{"kind":"r\u0065q","id":6,"cat":"x"}"#)
+        );
+        let id: RequestId = serde_json::from_str(r#"{"kind":"r\u0065q"}"#).expect("id");
+        assert_eq!((true, None), (id.is_req, id.id));
+        let id: RequestId = serde_json::from_str(r#"{"kind":"\u0065vent","id":5}"#).expect("id");
+        assert_eq!((false, Some(5)), (id.is_req, id.id));
+        // A missing kind is not a request.
+        let id: RequestId = serde_json::from_str(r#"{"id":5}"#).expect("id");
+        assert_eq!((false, Some(5)), (id.is_req, id.id));
+        // A kind that is not a string is an error.
+        assert!(serde_json::from_str::<RequestId>(r#"{"kind":5,"id":5}"#).is_err());
+        assert!(serde_json::from_str::<RequestId>(r#"{"kind":null,"id":5}"#).is_err());
+        assert_eq!(None, invalid_request_id(r#"{"kind":5,"id":5,"cat":"x"}"#));
+        assert_eq!(
+            None,
+            invalid_request_id(r#"{"kind":null,"id":5,"cat":"x"}"#)
         );
         assert_eq!(Some(5), invalid_request_id(text));
         // An array can match: the caller checks for a JSON object first.

@@ -3,8 +3,8 @@
 /test-results/
 /.manual-test-setup
 /.config-backup-*/
-/config.json.before-link-test
-/config.json
+/config.json*
+*.json.tmp
 /driver.log
 /tools/remote-sim/target
 /settings.json
