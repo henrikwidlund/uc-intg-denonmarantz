@@ -565,7 +565,9 @@ The release build for the Remote uses the [UCR2 toolchain](https://github.com/un
 See `.github/workflows/build.yml`. A version tag, for example `v1.2.0`, creates a GitHub release with the archive
 for the Remote and binaries for Linux, macOS and Windows, for amd64 and arm64. A tag with `-`, for example
 `v1.2.0-beta.1`, creates a pre-release. The release notes are the section of the tag in `CHANGELOG.md`. The
-build fails when the section is missing. The tag commit must be on `main`: push `main` before the tag.
+build fails when the section is missing. The tag commit must be on `main`: push `main` before the tag. The
+release is a draft until all files are uploaded, then it is published. This works with immutable releases. If the
+job fails before the release is published, run it again: it uses the same draft.
 
 The version comes from the git tag. A build without git data, for example in Docker, takes it from
 `UC_VERSION`. The release date comes from `UC_RELEASE_DATE` (`YYYY-MM-DD`). The release and Docker workflows
