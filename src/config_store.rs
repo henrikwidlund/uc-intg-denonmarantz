@@ -263,13 +263,24 @@ impl ReceiverValues {
                 return false;
             }
         }
-        let mut info = info.clone();
-        self.stored_form(&mut info);
+        let info = self.in_stored_form(info);
         if self.info.as_ref() == Some(&info) {
             return false;
         }
         self.info = Some(info);
         true
+    }
+
+    /// A copy of `info` in the stored form, see [`Self::stored_form`].
+    fn in_stored_form(&self, info: &denon_marantz::Info) -> denon_marantz::Info {
+        let mut info = info.clone();
+        self.stored_form(&mut info);
+        info
+    }
+
+    /// Returns true if [`Self::take_info`] would store `info`. It clones `info`.
+    fn differs(&self, info: &denon_marantz::Info) -> bool {
+        self.info.as_ref() != Some(&self.in_stored_form(info))
     }
 
     /// Store the result of a probe, and its absent values in the receiver values.
@@ -545,20 +556,36 @@ impl DeviceConfig {
         }
     }
 
+    /// The ids of `ids` that [`Self::add_ids`] adds: the ones that are not stored yet. A blank
+    /// serial number and a text that is not a MAC address are not added.
+    fn ids_to_add<'a>(&self, ids: ReceiverIds<'a>) -> (Option<&'a str>, Option<MacAddress>) {
+        (
+            ids.serial_number
+                .filter(|s| self.serial.is_none() && !s.trim().is_empty()),
+            ids.mac_address
+                .filter(|_| self.mac.is_none())
+                .and_then(MacAddress::parse),
+        )
+    }
+
+    /// Returns true if [`Self::add_ids`] would add an id.
+    pub fn adds_ids(&self, ids: ReceiverIds<'_>) -> bool {
+        let (serial, mac) = self.ids_to_add(ids);
+        serial.is_some() || mac.is_some()
+    }
+
     /// Store the serial number and the MAC address if they are not stored yet. Returns true if one
     /// was added.
     pub fn add_ids(&mut self, ids: ReceiverIds<'_>) -> bool {
-        let before = (self.serial.is_some(), self.mac.is_some());
-        if self.serial.is_none() {
-            self.serial = ids
-                .serial_number
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned);
+        let (serial, mac) = self.ids_to_add(ids);
+        let added = serial.is_some() || mac.is_some();
+        if let Some(serial) = serial {
+            self.serial = Some(serial.to_owned());
         }
-        if self.mac.is_none() {
-            self.mac = ids.mac_address.and_then(mac_text);
+        if let Some(mac) = mac {
+            self.mac = Some(mac.to_string());
         }
-        before != (self.serial.is_some(), self.mac.is_some())
+        added
     }
 
     pub const fn has_dirac(&self) -> bool {
@@ -711,6 +738,11 @@ impl DeviceConfig {
         self.values.take_info(info)
     }
 
+    /// Returns true if [`Self::take_info`] would store `info`. It clones `info`.
+    pub fn info_differs(&self, info: &denon_marantz::Info) -> bool {
+        self.values.differs(info)
+    }
+
     /// This configuration with the receiver values `info`, see [`Self::set_info`].
     #[cfg(test)]
     #[must_use]
@@ -742,6 +774,14 @@ impl DeviceConfig {
             edit(&mut info);
             self.values.set_info(info);
         }
+    }
+
+    /// Returns true if [`Self::add_heos_version`] would store the HEOS version of `now`.
+    pub fn lacks_heos_version(&self, now: &FirmwareIds) -> bool {
+        self.values
+            .probe
+            .as_ref()
+            .is_some_and(|probe| probe.lacks_heos_version(now))
     }
 
     /// Store the HEOS version of `now` in the probe, see [`ProbeResult::add_heos_version`]. The
@@ -1618,6 +1658,10 @@ mod tests {
             heos: Some("3.1".into()),
             description: Some("1.0".into()),
         };
+        // Without a probe, no version is stored.
+        let mut without = device();
+        assert!(!without.lacks_heos_version(&now));
+        assert!(!without.add_heos_version(&now));
         let mut cfg = DeviceConfig {
             use_telnet: true,
             ..device()
@@ -1625,7 +1669,9 @@ mod tests {
         cfg.add_probe(stretch_probe("1.0"));
         // The version is added without a probe.
         assert_eq!(None, cfg.probe_due(&now));
+        assert!(cfg.lacks_heos_version(&now));
         assert!(cfg.add_heos_version(&now));
+        assert!(!cfg.lacks_heos_version(&now));
         assert_eq!(Some(2), cfg.probe().map(|p| p.number));
         assert_eq!(None, cfg.probe_due(&now));
         // Another HEOS version is a firmware change.
@@ -1741,6 +1787,53 @@ mod tests {
         new.id_kind = IdKind::Mac;
         assert!(!new.add_ids(serial(" ")));
         assert_eq!(None, new.serial);
+    }
+
+    #[test]
+    fn adds_ids_tells_what_add_ids_does() {
+        let texts = [
+            None,
+            Some(" "),
+            Some("S1"),
+            Some("0123456789ab"),
+            Some("01:23:45:67:89:AB"),
+            Some("01-23-45-67-89-ab"),
+            Some("not a MAC"),
+        ];
+        let stored = [
+            (None, None),
+            (Some("S0"), None),
+            (None, Some("AABBCCDDEEFF")),
+            (Some("S0"), Some("AABBCCDDEEFF")),
+        ];
+        for (serial, mac) in stored {
+            for serial_number in texts {
+                for mac_address in texts {
+                    let mut d = device();
+                    d.serial = serial.map(str::to_owned);
+                    d.mac = mac.map(str::to_owned);
+                    let ids = ReceiverIds {
+                        serial_number,
+                        mac_address,
+                    };
+                    let adds = d.adds_ids(ids);
+                    assert_eq!(adds, d.add_ids(ids), "{serial:?} {mac:?} {ids:?}");
+                    // A stored id is kept. A blank serial number and a text that is not a MAC
+                    // address are not added.
+                    let serial_after = serial
+                        .or_else(|| serial_number.filter(|s| !s.trim().is_empty()))
+                        .map(str::to_owned);
+                    let mac_after = mac
+                        .map(str::to_owned)
+                        .or_else(|| mac_address.and_then(mac_text));
+                    assert_eq!(
+                        (serial_after, mac_after),
+                        (d.serial, d.mac),
+                        "{serial:?} {mac:?} {ids:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -2242,14 +2335,17 @@ mod tests {
         };
         let mut cfg = device().with_probe(Some(probe.clone()));
         let info = Info::new("192.0.2.10".to_owned(), ReceiverType::AvrX2016, 8080);
+        assert!(cfg.info_differs(&info));
         assert!(cfg.take_info(&info));
         let stored = cfg.info().expect("info");
         assert_eq!("", stored.host);
         assert_eq!(probe.absent, stored.absent);
         // The same values from another address, with and without the absent values of the probe.
         let mut again = Info::new("192.0.2.11".to_owned(), ReceiverType::AvrX2016, 8080);
+        assert!(!cfg.info_differs(&again));
         assert!(!cfg.take_info(&again));
         again.absent = probe.absent;
+        assert!(!cfg.info_differs(&again));
         assert!(!cfg.take_info(&again));
         assert_eq!("", cfg.info().expect("info").host);
         // The file gives the same stored values.
@@ -2258,6 +2354,7 @@ mod tests {
         assert_eq!(cfg.info(), read.info());
         let mut other = again;
         other.port = 80;
+        assert!(cfg.info_differs(&other));
         assert!(cfg.take_info(&other));
     }
 

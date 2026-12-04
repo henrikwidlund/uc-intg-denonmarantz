@@ -1066,7 +1066,11 @@ impl DenonActor {
             info!("[{}] probe due: {reason}", self.cfg.name);
         }
         self.probe.due = due;
-        if due.is_none() && Arc::make_mut(&mut self.cfg).add_heos_version(&now) {
+        // The check comes first: `make_mut` clones a configuration that is shared.
+        if due.is_none()
+            && self.cfg.lacks_heos_version(&now)
+            && Arc::make_mut(&mut self.cfg).add_heos_version(&now)
+        {
             debug!("[{}] HEOS version stored for the probe", self.cfg.name);
             self.send_config();
         }
@@ -1405,18 +1409,27 @@ impl DenonActor {
         if self.cfg_version != version {
             return false;
         }
+        let proven = info.type_proof.is_proven();
         let kind = discovery::receiver_kind(info);
-        let new_kind = info.type_proof.is_proven() && kind != self.cfg.kind();
-        if !info.type_proof.is_proven() {
+        let new_kind = proven && kind != self.cfg.kind();
+        if !proven {
             debug!(
                 "[{}] receiver type not proven, kind not saved",
                 self.cfg.name
             );
         }
+        // A configuration that is shared, for example with a running command, is cloned only
+        // when it changes.
+        let unique = Arc::get_mut(&mut self.cfg).is_some();
+        let changes =
+            || new_kind || self.cfg.adds_ids(info.ids()) || (proven && self.cfg.info_differs(info));
+        if !(unique || changes()) {
+            return false;
+        }
         let cfg = Arc::make_mut(&mut self.cfg);
         let new_ids = cfg.add_ids(info.ids());
         // Values with a type that is not proven are not stored: the next connect would keep them.
-        let new_info = info.type_proof.is_proven() && cfg.take_info(info);
+        let new_info = proven && cfg.take_info(info);
         if new_info {
             // New values can come with other sources. At a connect, only a look-up connect can
             // give new values: it did not use the missing sources and asks them again.
