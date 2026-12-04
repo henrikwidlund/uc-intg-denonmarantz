@@ -310,7 +310,37 @@ pub(crate) async fn request(
         request,
         msg_data,
     };
-    controller.send(msg).await.expect("send")
+    let text = controller.send(msg).await.expect("send")?;
+    Ok(text.map(|text| serde_json::from_str(&text).expect("json")))
+}
+
+/// The `msg_data` of the `get_available_entities` answer that `remote` gets.
+pub(crate) async fn available_entities(
+    controller: &Addr<Controller>,
+    remote: &TestRemote,
+    filter: Option<Value>,
+) -> Value {
+    let ws_id = remote.id.as_ref();
+    let response = request(controller, ws_id, R2Request::GetAvailableEntities, filter)
+        .await
+        .expect("ok");
+    assert!(response.is_none(), "the controller sends the answer");
+    settle(controller, &[remote]).await;
+    remote.last("available_entities")
+}
+
+/// The ids of the available entities, in the order of the `get_available_entities` answer. Has
+/// no side effect.
+#[derive(Message)]
+#[rtype(result = "Vec<String>")]
+pub(crate) struct AvailableEntityIds;
+
+impl Handler<AvailableEntityIds> for Controller {
+    type Result = actix::MessageResult<AvailableEntityIds>;
+    fn handle(&mut self, _: AvailableEntityIds, _: &mut Context<Self>) -> Self::Result {
+        let entities = self.available_entities(None);
+        actix::MessageResult(entities.into_iter().map(|e| e.entity_id).collect())
+    }
 }
 
 /// The entity ids in the `get_entity_states` answer that `remote` gets.

@@ -16,7 +16,7 @@ pub use ws::{Authentication, ws_index};
 #[cfg(not(feature = "mdns-sd"))]
 #[allow(clippy::unnecessary_wraps)]
 pub fn publish_service(
-    _instance_name: impl Into<String>,
+    _instance_name: impl AsRef<str>,
     _service_name: impl AsRef<str>,
     _protocol: impl AsRef<str>,
     _port: u16,

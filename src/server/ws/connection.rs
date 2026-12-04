@@ -6,6 +6,7 @@
 
 use crate::controller::{NewR2Session, R2SessionDisconnect, SendWsMessage};
 use crate::errors::ServiceError;
+use crate::logging::{RemoteError, RemoteText};
 use crate::server::ws::WsConn;
 use actix::{Actor, ActorFutureExt, Addr, AsyncContext, Handler, WrapFuture};
 use actix_ws::{AggregatedMessage, CloseCode, CloseReason, ProtocolError, Session};
@@ -74,11 +75,7 @@ impl Handler<SendWsMessage> for WsSender {
                         }
                         SendWsMessage::Text(text) => {
                             if msg_tracing_out {
-                                if is_backup_message(&text) {
-                                    debug!("[{id}] <- <backup data hidden>");
-                                } else {
-                                    debug!("[{id}] <- {text}");
-                                }
+                                trace(&id, "<-", &text);
                             }
                             session.text(text).await.map_err(|_| None)
                         }
@@ -282,11 +279,7 @@ impl WsConn {
         match msg {
             AggregatedMessage::Text(text) => {
                 if self.msg_tracing_in {
-                    if is_backup_message(&text) {
-                        debug!("[{}] -> <backup data hidden>", self.id);
-                    } else {
-                        debug!("[{}] -> {text}", self.id);
-                    }
+                    trace(&self.id, "->", &text);
                 }
                 self.handle_text_message(&text, sender)
             }
@@ -329,7 +322,9 @@ impl WsConn {
         };
         let json = text.trim_start().starts_with('{')
             && serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok();
-        // The error text does not contain values from `msg_data`.
+        // The error text does not contain values from `msg_data`. It can hold other text of the
+        // message.
+        let e = RemoteError(&e);
         if !json && self.invalid.add(Instant::now()) {
             warn!(
                 "[{}] {INVALID_LIMIT} invalid messages, closing the connection: {e}",
@@ -355,9 +350,9 @@ impl WsConn {
     /// Process a received Integration-API request, response or event message.
     ///
     /// A request runs in its own task, so a slow request does not stop reading the next
-    /// messages. The responses are sent with `sender` and can come in a different order. A
-    /// response that must keep its order with the events is sent by the controller, and the
-    /// task gets `None`.
+    /// messages. The controller sends the response itself, so that it keeps its order with the
+    /// events, and the task gets `None`. The task sends the answer to an entity command when the
+    /// command is done, and each error response. These can come in a different order.
     fn process_intg_api_message(&self, mut msg: WsMessage, sender: &Addr<WsSender>) {
         match route(&msg) {
             Route::Request(req_id) => {
@@ -370,7 +365,7 @@ impl WsConn {
                         Err(e) => Err(e),
                     };
                     match result {
-                        Ok(Some(response)) => sender.do_send(SendWsMessage::Msg(response)),
+                        Ok(Some(response)) => sender.do_send(SendWsMessage::Text(response)),
                         Ok(None) => {}
                         Err(e) => {
                             // A refusal is not a fault of the driver, so it is logged at info.
@@ -381,8 +376,8 @@ impl WsConn {
                             };
                             log!(
                                 level,
-                                "[{id}] Error processing received message '{}': {e}",
-                                msg.msg.as_deref().unwrap_or_default()
+                                "[{id}] Error processing received message {}: {e}",
+                                RemoteText(msg.msg.as_deref().unwrap_or_default())
                             );
                             send_error_response(&id, req_id, e, &sender);
                         }
@@ -401,6 +396,7 @@ impl WsConn {
             }
             Route::RequestWithoutId => warn!("[{}] Request without id, skipped", self.id),
             Route::UnknownKind { kind, req_id } => {
+                let kind = RemoteText(kind);
                 warn!("[{}] Unsupported message kind: {kind}", self.id);
                 if let Some(req_id) = req_id {
                     let e = ServiceError::BadRequest(format!("Unsupported message kind: {kind}"));
@@ -427,11 +423,7 @@ impl WsConn {
         match serde_json::to_string(msg) {
             Ok(text) => {
                 if msg_tracing_out {
-                    if is_backup_message(&text) {
-                        debug!("[{id}] <- <backup data hidden>");
-                    } else {
-                        debug!("[{id}] <- {text}");
-                    }
+                    trace(id, "<-", &text);
                 }
                 // The only error is a closed session. The caller logs it once.
                 session.text(text).await.map_err(|_| None)
@@ -528,6 +520,16 @@ fn is_backup_message(text: &str) -> bool {
     text.contains("\"backup_data\"") || text.contains("\"restore_data\"")
 }
 
+/// Log the text of a message for the message tracing. `direction` is `->` for a message from the
+/// Remote and `<-` for a message to it. The text of a message with backup data is not logged.
+fn trace(id: &str, direction: &str, text: &str) {
+    if is_backup_message(text) {
+        debug!("[{id}] {direction} <backup data hidden>");
+    } else {
+        debug!("[{id}] {direction} {text}");
+    }
+}
+
 /// The close frame that the Remote sent just before the connection ended, if any.
 ///
 /// When a close frame and the end of the connection arrive together, actix-ws returns the read
@@ -593,9 +595,15 @@ fn service_error_to_ws_message(id: &str, req_id: u32, error: ServiceError) -> Ws
 mod tests {
     use super::{
         INVALID_LIMIT, INVALID_WINDOW, InvalidMessages, RequestId, Route, invalid_request_id,
-        is_backup_message, not_sent, route,
+        is_backup_message, not_sent, route, service_error_to_ws_message,
     };
+    use crate::controller::R2RequestMsg;
+    use crate::errors::ServiceError;
+    use crate::util::DeserializeMsgData;
+    use serde_json::json;
     use std::time::{Duration, Instant};
+    use uc_api::intg::EntityCommand;
+    use uc_api::intg::ws::R2Request;
     use uc_api::ws::WsMessage;
 
     #[test]
@@ -679,6 +687,39 @@ mod tests {
         assert_eq!(None, invalid_request_id(r#"{"kind":"req","cat":"x"}"#));
         assert_eq!(None, invalid_request_id(r#"{"id":5,"cat":"x"}"#));
         assert_eq!(None, invalid_request_id("{not json"));
+    }
+
+    #[test]
+    fn a_serde_error_with_text_of_the_remote_is_short_and_on_one_line() {
+        let entity_type = format!("a\nb\r{}", "x".repeat(60_000));
+        let msg = R2RequestMsg {
+            ws_id: "a".into(),
+            req_id: 5,
+            request: R2Request::EntityCommand,
+            msg_data: Some(json!({
+                "entity_type": entity_type,
+                "entity_id": "media_player.a",
+                "cmd_id": "on",
+            })),
+        };
+        let e = msg
+            .deserialize::<EntityCommand>()
+            .expect_err("unknown entity type");
+        let error = ServiceError::from(e);
+        let ServiceError::SerializationError(text) = &error else {
+            panic!("{error:?}");
+        };
+        assert!(text.starts_with(r"unknown variant `a\nb\rxxx"), "{text}");
+        assert!(text.ends_with("x..."), "{text}");
+        // 100 characters, two of them escaped, and `...`.
+        assert_eq!(100 + 2 + 3, text.chars().count(), "{text}");
+        assert!(!text.contains(char::is_control), "{text}");
+        let text = text.clone();
+
+        let answer = service_error_to_ws_message("a", 5, error);
+        assert_eq!(Some(400), answer.code);
+        let message = answer.msg_data.map(|data| data["message"].clone());
+        assert_eq!(Some(json!(text)), message);
     }
 
     #[test]
@@ -932,6 +973,40 @@ mod tests {
         let error = answers.iter().find(|a| a["req_id"] == 8).expect("error");
         assert_eq!(400, error["code"]);
         assert_eq!("Unknown message", error["msg_data"]["message"]);
+    }
+
+    #[actix::test]
+    async fn text_of_the_remote_in_an_error_answer_stays_on_one_line() {
+        let (addr, handle, _controller) = server("ws-escape");
+
+        let answers = tokio::task::spawn_blocking(move || {
+            let mut s = raw::connect(addr);
+            // The JSON texts have a line break in `msg` and in `kind`.
+            raw::send_text(&mut s, r#"{"kind":"req","id":3,"msg":"a\nb"}"#);
+            raw::send_text(&mut s, r#"{"kind":"k\nk","id":4}"#);
+            let mut answers = Vec::new();
+            while answers.len() < 2 {
+                let (opcode, payload) = raw::read(&mut s);
+                if opcode != 1 {
+                    continue;
+                }
+                let value: serde_json::Value = serde_json::from_slice(&payload).expect("json");
+                if value["kind"] == "resp" && value["code"] == 400 {
+                    answers.push(value);
+                }
+            }
+            answers
+        })
+        .await
+        .expect("client");
+        handle.stop(false).await;
+
+        let message = |id: u64| {
+            let answer = answers.iter().find(|a| a["req_id"] == id).expect("answer");
+            answer["msg_data"]["message"].clone()
+        };
+        assert_eq!(r#"Unknown message: "a\nb""#, message(3));
+        assert_eq!(r#"Unsupported message kind: "k\nk""#, message(4));
     }
 
     #[actix::test]

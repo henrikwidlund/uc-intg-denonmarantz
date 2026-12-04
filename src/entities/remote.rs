@@ -8,8 +8,10 @@
 use crate::config_store::DeviceConfig;
 use crate::entities::View;
 use crate::entities::media_player::{self, Action};
-use crate::entities::{is_off, simple_commands};
+use crate::entities::simple_commands;
 use crate::errors::ServiceError;
+use denon_marantz::Zone;
+use denon_marantz::proto::Power;
 use serde_json::{Map, Value, json};
 use std::str::FromStr;
 use std::sync::LazyLock;
@@ -107,14 +109,13 @@ fn pages_for(pages: &Value, cfg: &DeviceConfig) -> Value {
     )
 }
 
-/// Entity state of the remote.
+/// Entity state of the remote. `UNKNOWN` while the power of the main zone is not known.
 pub const fn state(v: &View<'_>) -> &'static str {
-    if !v.connected {
-        "UNAVAILABLE"
-    } else if is_off(v) {
-        "OFF"
-    } else {
-        "ON"
+    match v.state.zone(Zone::Main).power {
+        _ if !v.connected => "UNAVAILABLE",
+        Some(Power::On) => "ON",
+        Some(_) => "OFF",
+        None => "UNKNOWN",
     }
 }
 
@@ -157,7 +158,7 @@ pub fn command(
         delay: Duration::ZERO,
     };
     let Ok(cmd) = IntgRemoteCommand::from_str(cmd_id) else {
-        // Other commands go to the receiver as they are.
+        // Other names use the mapping of the media player commands.
         return media_player::command(cmd_id, params).map(single);
     };
     match cmd {
@@ -206,7 +207,8 @@ pub fn command(
     }
 }
 
-/// Map a command name. The names of the media player commands are in lower case.
+/// Map a command name. The names of the media player commands are in lower case. A command name
+/// of the remote entity that the media player mapping does not have is `Blocked`.
 fn map_command(command: &str) -> Result<Action, ServiceError> {
     if command.is_empty() {
         return Err(ServiceError::BadRequest(
@@ -218,7 +220,17 @@ fn map_command(command: &str) -> Result<Action, ServiceError> {
             "Unsupported command: {command}"
         )));
     }
-    media_player::command(command, None)
+    match IntgRemoteCommand::from_str(command) {
+        // Nothing is sent, and the answer is OK, see `ServiceError::answers_ok`.
+        Ok(
+            IntgRemoteCommand::SendCmd
+            | IntgRemoteCommand::SendCmdSequence
+            | IntgRemoteCommand::StopSend,
+        ) => Err(media_player::no_command(command)),
+        Ok(IntgRemoteCommand::On | IntgRemoteCommand::Off | IntgRemoteCommand::Toggle) | Err(_) => {
+            media_player::command(command, None)
+        }
+    }
 }
 
 /// Repeat count. The Remote sends 4 for a held button: this is changed to 1 until the
@@ -393,6 +405,56 @@ mod tests {
         assert!(matches!(run.actions.as_slice(), [Action::CursorUp]));
         assert_eq!(3, run.repeat);
         assert_eq!(Duration::from_millis(100), run.delay);
+    }
+
+    /// A command name of the Remote that the receiver has no command for.
+    #[test]
+    fn send_cmd_without_a_receiver_command_is_blocked() {
+        let p = params(json!({ "command": "fast_forward" }));
+        let result = command("send_cmd", Some(&p));
+        assert!(
+            matches!(result, Err(ServiceError::Blocked(_))),
+            "{result:?}"
+        );
+    }
+
+    /// One name without a receiver command: no command of the sequence runs.
+    #[test]
+    fn a_sequence_with_a_name_without_a_receiver_command_is_blocked() {
+        let p = params(json!({ "sequence": ["cursor_up", "fast_forward", "cursor_down"] }));
+        let result = command("send_cmd_sequence", Some(&p));
+        assert!(
+            matches!(result, Err(ServiceError::Blocked(_))),
+            "{result:?}"
+        );
+    }
+
+    /// A command name of the remote entity is not text for the receiver. The upper-case form is.
+    #[test]
+    fn a_remote_entity_command_name_as_a_command_is_blocked() {
+        for name in ["send_cmd", "send_cmd_sequence", "stop_send"] {
+            let p = params(json!({ "command": name }));
+            let result = command("send_cmd", Some(&p));
+            assert!(
+                matches!(result, Err(ServiceError::Blocked(_))),
+                "{name}: {result:?}"
+            );
+            let p = params(json!({ "sequence": ["cursor_up", name] }));
+            let result = command("send_cmd_sequence", Some(&p));
+            assert!(
+                matches!(result, Err(ServiceError::Blocked(_))),
+                "{name}: {result:?}"
+            );
+        }
+        let p = params(json!({ "sequence": ["on", "off", "toggle"] }));
+        let run = command("send_cmd_sequence", Some(&p)).expect("ok");
+        assert!(matches!(
+            run.actions.as_slice(),
+            [Action::On, Action::Off, Action::Toggle]
+        ));
+        let p = params(json!({ "command": "STOP_SEND" }));
+        let run = command("send_cmd", Some(&p)).expect("ok");
+        assert!(matches!(run.actions.as_slice(), [Action::Raw(_)]));
     }
 
     #[test]

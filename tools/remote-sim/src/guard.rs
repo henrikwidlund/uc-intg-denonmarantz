@@ -411,9 +411,9 @@ pub enum Sent<V> {
 pub enum RefusalIs {
     /// The try failed: the guard tries again, and after the last try the select failed.
     FailedTry,
-    /// The command is done without a send, for example a command that the driver does not take
-    /// now. Only on the first try: the guard reads no levels, selects nothing back, and only
-    /// unmutes if it muted.
+    /// The command is done without a send, for example a command that the driver does not
+    /// support (code 501). Only on the first try: the guard reads no levels, selects nothing
+    /// back, and only unmutes if it muted.
     Done,
 }
 

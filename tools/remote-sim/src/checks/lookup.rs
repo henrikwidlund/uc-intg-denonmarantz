@@ -5,7 +5,7 @@
 
 use super::parts::{EMPTY, combine};
 use super::{
-    CONNECTED_LINE, UNUSED_ADDRESS, config_back, config_device, connect_ms, first_error,
+    CONNECTED_LINE, UNUSED_ADDRESS, config_back, config_device, connect_ms, first_error, not_done,
     read_config, restart, wait_available,
 };
 use crate::driver::LogMark;
@@ -100,8 +100,9 @@ async fn search_part(ctx: &mut Ctx, config: &Value, address: &str, option: Optio
 }
 
 /// Send the current dimmer option again while the driver still connects. The answer must be OK
-/// and come in less than 10 s. Skips if the connect line of the driver starts before the command
-/// was sent.
+/// and come in less than 10 s, and the driver log must have no line that the command was not
+/// done, see [`not_done`]. Skips if the connect line of the driver starts before the command was
+/// sent.
 async fn command_during_connect(ctx: &mut Ctx, from: LogMark, option: Option<&str>) -> Check {
     const ENDED: &str = "the connect ended before the command";
     let option = option.ok_or_else(|| Fail::skip("no dimmer option"))?;
@@ -123,6 +124,12 @@ async fn command_during_connect(ctx: &mut Ctx, from: LogMark, option: Option<&st
     let (log, _) = ctx.driver.log_lines(from).await;
     if connected_before(&log, sent) {
         return Err(Fail::skip(ENDED));
+    }
+    // A command that was not done is answered OK too.
+    if let Some(reason) = not_done(&log, &dimmer, sent) {
+        return Err(Fail::new(format!(
+            "dimmer {option} not done during the connect, answer in {ms} ms: {reason}"
+        )));
     }
     Ok(format!(
         "dimmer {option} sent during the connect, answer in {ms} ms"

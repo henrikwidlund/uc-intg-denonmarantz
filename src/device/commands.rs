@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio::time::sleep;
 
-/// A mute value from a command is used for the next toggle until the receiver reports it.
+/// A mute value from a command is used for the next toggle for this long.
 const EXPECTED_MAX_AGE: Duration = Duration::from_secs(3);
 
 /// Values set by the last commands. Only mute uses it. The library toggles read the state of the
@@ -30,20 +30,22 @@ pub struct Expected {
     mute: Mutex<Option<(Instant, bool)>>,
 }
 
-fn fresh<T: Copy>(slot: &Mutex<Option<(Instant, T)>>) -> Option<T> {
-    let guard = slot.lock().ok()?;
-    guard
-        .filter(|(at, _)| at.elapsed() < EXPECTED_MAX_AGE)
-        .map(|(_, v)| v)
-}
-
-fn store<T>(slot: &Mutex<Option<(Instant, T)>>, value: T) {
-    if let Ok(mut guard) = slot.lock() {
-        *guard = Some((Instant::now(), value));
-    }
-}
-
 impl Expected {
+    /// The mute value of the last command, if it is not older than [`EXPECTED_MAX_AGE`].
+    fn mute(&self) -> Option<bool> {
+        let guard = self.mute.lock().ok()?;
+        guard
+            .filter(|(at, _)| at.elapsed() < EXPECTED_MAX_AGE)
+            .map(|(_, muted)| muted)
+    }
+
+    /// Keep the mute value that a command has set.
+    fn set_mute(&self, muted: bool) {
+        if let Ok(mut guard) = self.mute.lock() {
+            *guard = Some((Instant::now(), muted));
+        }
+    }
+
     /// Forget the values, for example after a new connect.
     pub fn clear(&self) {
         if let Ok(mut guard) = self.mute.lock() {
@@ -171,8 +173,6 @@ async fn send_toggle(
 enum Plan {
     /// The action of a media player command, or of a remote command with one step.
     Action(Action),
-    /// A media player command that is not valid. The run gives the error.
-    Invalid(ServiceError),
     /// A remote command without a step, or a command of another entity. A command of another
     /// entity is read when it runs.
     None,
@@ -192,19 +192,24 @@ pub enum Parsed {
     Single(Job),
     /// A remote command with more than one step, for [`run_steps`].
     Steps(remote::RemoteRun, EntityCommand),
-    /// A remote command that is not valid.
+    /// A command that is not valid, a command for an entity without commands, or a command that
+    /// is `Blocked`.
     Invalid(ServiceError, EntityCommand),
 }
 
 impl Job {
-    /// Parse an entity command.
+    /// Parse an entity command. It needs no receiver.
     pub fn parse(msg: EntityCommand) -> Parsed {
         let plan = match msg.kind {
             EntityKind::MediaPlayer => {
                 match media_player::command(&msg.cmd_id, msg.params.as_ref()) {
                     Ok(action) => Plan::Action(action),
-                    Err(e) => Plan::Invalid(e),
+                    Err(e) => return Parsed::Invalid(e, msg),
                 }
+            }
+            EntityKind::Sensor(_) => {
+                let e = ServiceError::NotSupported(msg.cmd_id.clone());
+                return Parsed::Invalid(e, msg);
             }
             EntityKind::Remote => match remote::command(&msg.cmd_id, msg.params.as_ref()) {
                 Err(e) => return Parsed::Invalid(e, msg),
@@ -239,7 +244,7 @@ impl Job {
     pub const fn action(&self) -> Option<&Action> {
         match &self.plan {
             Plan::Action(action) => Some(action),
-            Plan::Invalid(_) | Plan::None => None,
+            Plan::None => None,
         }
     }
 
@@ -248,7 +253,6 @@ impl Job {
     pub fn without_state(&self, cfg: &DeviceConfig) -> bool {
         match &self.plan {
             Plan::Action(action) => action_without_state(cfg, action),
-            Plan::Invalid(_) => false,
             Plan::None => self.msg.kind == EntityKind::Remote,
         }
     }
@@ -304,7 +308,6 @@ pub async fn run(
             Plan::Action(action) => {
                 action_run(target, heos, cfg, expected, action, Some(deadline)).await
             }
-            Plan::Invalid(e) => Err(e.clone()),
             Plan::None => Ok(()),
         },
         EntityKind::Select(select_kind) => {
@@ -316,6 +319,7 @@ pub async fn run(
             }
             select_command(avr, &view, select_kind, cmd_id, params).await
         }
+        // `Job::parse` gives no job for a sensor.
         EntityKind::Sensor(_) => Err(ServiceError::NotSupported(cmd_id.into())),
         EntityKind::Switch(switch_kind) => {
             // The receiver ignores most settings while it is off.
@@ -351,20 +355,25 @@ async fn select_command(
     let choices = select::choices(view, kind);
     let option = match cmd_id {
         "select_option" => option_param(params)?,
-        "select_first" => choices.options.first().cloned().unwrap_or_default(),
-        "select_last" => choices.options.last().cloned().unwrap_or_default(),
+        "select_first" => choices.options.first().cloned().ok_or_else(no_option)?,
+        "select_last" => choices.options.last().cloned().ok_or_else(no_option)?,
         "select_next" | "select_previous" => {
             let cycle = params
                 .and_then(|p| p.get("cycle"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let forward = cmd_id == "select_next";
-            step(&choices, forward, cycle)
-                .ok_or_else(|| ServiceError::BadRequest("No option to select".into()))?
+            step(&choices, forward, cycle).ok_or_else(no_option)?
         }
         _ => return Err(ServiceError::NotSupported(cmd_id.into())),
     };
     select::select_option(avr, view, kind, &option).await
+}
+
+/// The error of a select command that finds no option to select: the list is empty, or a step
+/// without `cycle` is at the end of the list. The answer is OK, see `ServiceError::answers_ok`.
+fn no_option() -> ServiceError {
+    ServiceError::Blocked("no option to select".into())
 }
 
 /// The option of a select command. The speaker preset has numbers.
@@ -547,15 +556,16 @@ async fn action_run(
         Action::VolumeUp => zone.volume_up().await?,
         Action::VolumeDown => zone.volume_down().await?,
         Action::MuteToggle => {
-            let muted = fresh(&expected.mute)
+            let muted = expected
+                .mute()
                 .or_else(|| read(avr, |s| s.zone(Zone::Main).muted))
                 .unwrap_or(false);
             zone.set_mute(!muted).await?;
-            store(&expected.mute, !muted);
+            expected.set_mute(!muted);
         }
         Action::Mute(mute) => {
             zone.set_mute(*mute).await?;
-            store(&expected.mute, *mute);
+            expected.set_mute(*mute);
         }
         Action::CursorUp => send(avr, Command::CursorUp).await?,
         Action::CursorDown => send(avr, Command::CursorDown).await?,
@@ -570,12 +580,15 @@ async fn action_run(
         Action::ChannelUp => avr.tuner().preset_up().await?,
         Action::ChannelDown => avr.tuner().preset_down().await?,
         Action::SelectSource(name) => {
-            // The input switch works only if the receiver is on.
-            zone.power_on().await?;
-            // The select reads the state while it waits for the receiver: it needs a copy.
+            // The source is read from the state and used after the wait for the power on: it
+            // needs a copy.
             let state = avr.snapshot();
             let view = command_view(&state, cfg);
-            select::select_option(avr, &view, SelectKind::InputSource, name).await?;
+            // A name that is not in the list sends nothing, also no power on.
+            let source = select::find_source(&view, name)?;
+            // The input switch works only if the receiver is on.
+            zone.power_on().await?;
+            zone.select_source(source).await?;
         }
         Action::Simple(entry) => simple_run(avr, entry).await?,
         Action::Raw(text) => {
@@ -633,6 +646,30 @@ mod tests {
         assert_eq!(Some("c".into()), step(&choices(Some("a")), false, true));
     }
 
+    /// The Eco mode select has On first and Off last.
+    #[tokio::test]
+    async fn a_step_past_the_end_without_cycle_sends_nothing() {
+        use denon_marantz::proto::telnet::Message;
+        let fake = crate::test_support::Fake::start(true).await;
+        let avr = fake.avr().await;
+        let cfg = crate::test_support::test_cfg();
+        let known = fake.commands().len();
+        for (line, cmd) in [("ECOOFF", "select_next"), ("ECOON", "select_previous")] {
+            let mut state = State::new(true);
+            for line in ["PWON", line] {
+                state.apply_message(&Message::parse(line).expect("message"));
+            }
+            let view = command_view(&state, &cfg);
+            let result = select_command(&avr, &view, SelectKind::EcoMode, cmd, None).await;
+            assert_eq!(
+                Err(ServiceError::Blocked("no option to select".into())),
+                result,
+                "{line} {cmd}"
+            );
+        }
+        assert_eq!(known, fake.commands().len());
+    }
+
     #[test]
     fn only_commands_that_do_not_read_the_state_run_before_the_start_ends() {
         let cfg = |heos: bool| -> DeviceConfig {
@@ -668,14 +705,42 @@ mod tests {
     }
 
     #[test]
+    fn a_command_that_is_not_valid_gives_no_job() {
+        let invalid = |kind, cmd: &str| match Job::parse(EntityCommand::new(kind, cmd.into(), None))
+        {
+            Parsed::Invalid(e, msg) => {
+                assert_eq!(cmd, msg.cmd_id);
+                e
+            }
+            other => panic!("{cmd}: {other:?}"),
+        };
+        // The volume and the command to send are missing.
+        for (kind, cmd) in [
+            (EntityKind::MediaPlayer, "volume"),
+            (EntityKind::Remote, "volume"),
+            (EntityKind::Remote, "send_cmd"),
+        ] {
+            let e = invalid(kind, cmd);
+            assert!(matches!(e, ServiceError::BadRequest(_)), "{cmd}: {e:?}");
+        }
+        let sensor = EntityKind::Sensor(crate::entities::SensorKind::SleepTimer);
+        assert_eq!(
+            ServiceError::NotSupported("on".into()),
+            invalid(sensor, "on")
+        );
+    }
+
+    #[test]
     fn expected_values_expire() {
-        let slot = Mutex::new(None);
-        assert_eq!(None, fresh::<f32>(&slot));
-        store(&slot, 1.5_f32);
-        assert_eq!(Some(1.5), fresh(&slot));
-        *slot.lock().expect("lock") = Instant::now()
+        let expected = Expected::default();
+        assert_eq!(None, expected.mute());
+        expected.set_mute(true);
+        assert_eq!(Some(true), expected.mute());
+        expected.clear();
+        assert_eq!(None, expected.mute());
+        *expected.mute.lock().expect("lock") = Instant::now()
             .checked_sub(EXPECTED_MAX_AGE * 2)
-            .map(|at| (at, 2.0_f32));
-        assert_eq!(None, fresh(&slot));
+            .map(|at| (at, true));
+        assert_eq!(None, expected.mute());
     }
 }

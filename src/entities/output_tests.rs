@@ -112,7 +112,8 @@ fn volume_sensors_show_db_and_the_remote_scale() {
 
 #[test]
 fn values_are_empty_while_the_receiver_is_off() {
-    let (cfg, state) = (cfg(), state(&["PWSTANDBY", "MV45", "MUON", "SIGAME"]));
+    let lines = ["PWSTANDBY", "MV45", "MUON", "SIGAME", "SSFUNGAME Console"];
+    let (cfg, state) = (cfg(), state(&lines));
     let v = view(&state, &cfg);
     // The mute sensor is binary: it shows `off`. Most sensors show `--`.
     assert_eq!(json!("off"), sensor(&v, SensorKind::Mute)["value"]);
@@ -128,6 +129,13 @@ fn values_are_empty_while_the_receiver_is_off() {
     let eco = select(&v, SelectKind::EcoMode);
     assert_eq!(json!(["--"]), eco["options"]);
     assert_eq!(json!("--"), eco["current_option"]);
+    let preset = select(&v, SelectKind::SpeakerPreset);
+    assert_eq!(json!(["--"]), preset["options"]);
+    let source = select(&v, SelectKind::InputSource);
+    let options = source["options"].as_array().expect("list");
+    assert!(options.contains(&json!("Console")), "{options:?}");
+    assert!(!options.contains(&json!("--")), "{options:?}");
+    assert_eq!(json!("--"), source["current_option"]);
     let player = attrs(&v, EntityKind::MediaPlayer);
     assert_eq!(json!("OFF"), player["state"]);
     assert_eq!(json!(""), player["source"]);
@@ -149,6 +157,24 @@ fn entities_are_unavailable_without_a_connection() {
         attrs(&v, EntityKind::MediaPlayer)["state"]
     );
     assert_eq!(json!("UNAVAILABLE"), attrs(&v, EntityKind::Remote)["state"]);
+}
+
+#[test]
+fn the_remote_is_unknown_while_the_power_is_not_known() {
+    let (cfg, state) = (cfg(), state(&["MV45"]));
+    let mut v = view(&state, &cfg);
+    assert_eq!(json!("UNKNOWN"), attrs(&v, EntityKind::Remote)["state"]);
+    assert_eq!(
+        json!("UNKNOWN"),
+        attrs(&v, EntityKind::MediaPlayer)["state"]
+    );
+    v.connected = false;
+    assert_eq!(json!("UNAVAILABLE"), attrs(&v, EntityKind::Remote)["state"]);
+    let on = self::state(ON);
+    assert_eq!(
+        json!("ON"),
+        attrs(&view(&on, &cfg), EntityKind::Remote)["state"]
+    );
 }
 
 #[test]

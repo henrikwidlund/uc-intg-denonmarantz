@@ -723,8 +723,10 @@ fn mv_command(target: f64) -> Option<String> {
 enum VolumePlan {
     /// A volume command of the media player.
     Volume(f64),
-    /// A telnet command through the remote entity. If the driver refuses it, `fallback`, the next
-    /// lower whole number, goes as a volume command of the media player.
+    /// A telnet command through the remote entity. If the answer is an error (code 400, 404, 500
+    /// or 501) or no answer comes, `fallback`, the next lower whole number, goes as a volume
+    /// command of the media player. A command that was not done and that can be sent again is
+    /// answered OK: `fallback` is not sent, and the caller sees it in the wait that follows.
     Raw { command: String, fallback: f64 },
 }
 
@@ -2642,8 +2644,10 @@ async fn driver_select(
     .await
 }
 
-/// The codes with which the driver refuses a command: it sent nothing to the receiver.
-const REFUSED_CODES: [u64; 3] = [409, 503, 501];
+/// The codes with which the driver refuses a command: it sent nothing to the receiver. A command
+/// that the receiver state does not allow, or that came while the receiver was not connected, is
+/// answered OK.
+const REFUSED_CODES: [u64; 1] = [501];
 
 /// The driver refused the command of the answer `answer`, see [`REFUSED_CODES`].
 fn driver_refused(answer: &Value) -> bool {
@@ -4753,8 +4757,8 @@ pub async fn ws_idle(ctx: &mut Ctx) -> Check {
 /// driver must answer with the same code and reason, log the close and end the session.
 pub async fn ws_close(ctx: &mut Ctx) -> Check {
     let client = Client::connect(ctx.driver.port).await?;
-    // The driver logs lines of a session with the peer address as `[id]`.
-    let id = format!("[{}]", client.local_addr());
+    // The driver logs lines of a session with `[<peer address>#<number>]` at the start.
+    let peer = client.local_addr().to_string();
     let mark = ctx.driver.log_size().await;
     let frame = client
         .close(CLOSE_CODE, CLOSE_REASON, Duration::from_secs(3))
@@ -4762,15 +4766,15 @@ pub async fn ws_close(ctx: &mut Ctx) -> Check {
     close_echo(frame.as_ref(), CLOSE_CODE, CLOSE_REASON).map_err(Fail::new)?;
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        let (closed, stopped) = session_end(&ctx.driver.log_from(mark).await, &id);
+        let (closed, stopped) = session_end(&ctx.driver.log_from(mark).await, &peer);
         if closed && stopped {
             return Ok(format!(
-                "close {CLOSE_CODE} {CLOSE_REASON:?} answered, session {id} stopped"
+                "close {CLOSE_CODE} {CLOSE_REASON:?} answered, session of {peer} stopped"
             ));
         }
         ensure!(
             Instant::now() < deadline,
-            "in 3 s the driver log has: close line {closed}, {id} stopped {stopped}"
+            "in 3 s the driver log has: close line {closed}, session of {peer} stopped {stopped}"
         );
         sleep(Duration::from_millis(100)).await;
     }
@@ -4831,13 +4835,24 @@ const CLOSE_LINE: &str = " Remote closed connection";
 /// Driver line of a session after its id when the session stopped.
 const STOP_LINE: &str = " stopped";
 
-/// Whether `log` has the close line and the stop line of the session `id` (`[ip:port]`). The
-/// message of a driver line must start with `id`.
-fn session_end(log: &LogText, id: &str) -> (bool, bool) {
+/// The rest of a driver message after the session id of the peer `peer` (`ip:port`). The id is
+/// `[ip:port#number]` and must be at the start of the message.
+fn after_session_id<'a>(message: &'a str, peer: &str) -> Option<&'a str> {
+    let number = message
+        .strip_prefix('[')?
+        .strip_prefix(peer)?
+        .strip_prefix('#')?;
+    let (number, rest) = number.split_once(']')?;
+    (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some(rest)
+}
+
+/// Whether `log` has the close line and the stop line of the session of the peer `peer`
+/// (`ip:port`), see [`after_session_id`].
+fn session_end(log: &LogText, peer: &str) -> (bool, bool) {
     let (mut closed, mut stopped) = (false, false);
     let rests = log
         .driver_lines()
-        .filter_map(|l| l.message.strip_prefix(id));
+        .filter_map(|l| after_session_id(l.message, peer));
     for rest in rests {
         closed |= rest.starts_with(CLOSE_LINE);
         stopped |= rest == STOP_LINE;
@@ -4845,10 +4860,11 @@ fn session_end(log: &LogText, id: &str) -> (bool, bool) {
     (closed, stopped)
 }
 
-/// Configure an address that does not answer: the receiver must become unavailable, and a dimmer
-/// command must fail fast, unless the driver finds the receiver again by its id. Then the address
-/// is configured again, and the dimmer is set back to its start option. Without a known start
-/// option no dimmer command is sent, so nothing needs a set back.
+/// Configure an address that does not answer: the receiver must become unavailable. Then a dimmer
+/// command is sent. The driver must answer OK in less than 10 s and log that the command was not
+/// done, see [`not_done`], unless the driver finds the receiver again by its id. An error answer
+/// fails the check. Then the address is configured again, and the dimmer is set back to its start
+/// option. Without a known start option no dimmer command is sent, so nothing needs a set back.
 pub async fn unreachable(ctx: &mut Ctx) -> Check {
     ensure_on(ctx).await?;
     let mp = ctx.mp();
@@ -4875,6 +4891,7 @@ pub async fn unreachable(ctx: &mut Ctx) -> Check {
         }
         let select = ctx.select("dimmer");
         dim_sent = true;
+        let sent = ctx.driver.log_size().await;
         let (response, took) = ctx
             .client
             .command(
@@ -4884,25 +4901,34 @@ pub async fn unreachable(ctx: &mut Ctx) -> Check {
                 json!({ "option": "Dim" }),
             )
             .await?;
-        if response["code"] == 200 {
-            // The driver can find the receiver by its id while the command waits. It saves the
-            // address a moment after the answer.
+        // Without a connection the driver answers OK and logs that the command was not done.
+        ensure!(
+            response["code"] == 200,
+            "code {}, {}",
+            response["code"],
+            response["msg_data"]
+        );
+        let log = ctx.driver.log_from(sent).await;
+        if not_done(&log, &select, sent).is_some() {
             ensure!(
-                address_saved(ctx, &address).await?,
-                "a command worked without a connection"
+                took < Duration::from_secs(10),
+                "the command took {} ms",
+                took.as_millis()
             );
             return Ok(format!(
-                "the driver found the receiver again by its id while the command waited {} ms",
+                "unavailable, a command was not done after {} ms",
                 took.as_millis()
             ));
         }
+        // The driver can find the receiver by its id while the command waits. It saves the
+        // address a moment after the answer.
         ensure!(
-            took < Duration::from_secs(10),
-            "the command took {} ms",
-            took.as_millis()
+            address_saved(ctx, &address).await?,
+            "a command was answered OK without a connection, and the driver log has no line \
+             that it was not done"
         );
         Ok(format!(
-            "unavailable, a command failed after {} ms",
+            "the driver found the receiver again by its id while the command waited {} ms",
             took.as_millis()
         ))
     }
@@ -5196,8 +5222,9 @@ impl Good {
 /// or with a changed configuration file or device key, and on systems other than unix a Ctrl-C
 /// on a terminal goes to the driver process too. So the driver is stopped, the device key and the
 /// configuration file of [`Ctx::good`] are set back (they are left as they are after a stop in
-/// the base steps), and the driver is started with a new Remote connection. Then it waits until
-/// the media player shows the power of the receiver. Nothing is sent to the receiver here.
+/// the base steps), and the driver is started with a new Remote connection. If a device key is
+/// known, it then reads the entity states and waits until the receiver is available and the media
+/// player shows the power of the receiver. Nothing is sent to the receiver here.
 pub async fn after_stop(ctx: &mut Ctx) -> Result<(), Fail> {
     ctx.driver.stop().await;
     let file = match &ctx.good {
@@ -5969,9 +5996,10 @@ pub async fn log(ctx: &mut Ctx) -> Check {
         )));
     }
     ensure!(errors.is_empty(), "{} ERROR lines in the log", errors.len());
-    // The unreachable and broken file checks cause some warnings. Without an answer, without a
-    // terminal, or after an error of the prompt (for example a closed WebSocket), the warnings do
-    // not fail the check.
+    // The unreachable and broken file checks cause some warnings. A command that is sent while
+    // the receiver is not connected, or that gets no answer in time, also gives a warning line.
+    // Without an answer, without a terminal, or after an error of the prompt (for example a
+    // closed WebSocket), the warnings do not fail the check.
     let mut unasked = String::new();
     if !warnings.is_empty() {
         let kind = Ask::Question {
@@ -6041,8 +6069,8 @@ enum Outcome {
     Verified,
     /// The driver refused the option with a reason: a rule of the receiver.
     Refused(String),
-    /// The command was accepted, but the receiver did not change, and the driver shows what the
-    /// receiver has.
+    /// The command was answered OK, but the receiver did not change, and the driver shows what
+    /// the receiver has. The driver may have sent nothing.
     Ignored,
     /// There is no value of the receiver to compare with. False if the select did not show the
     /// option.
@@ -6055,7 +6083,7 @@ struct Tally {
     verified: usize,
     refused: Vec<String>,
     ignored: usize,
-    /// The options that the receiver ignored, and the ones without a value to compare.
+    /// The options that did not change, and the ones without a value to compare.
     detail: Vec<String>,
     unverifiable: usize,
     /// Unverifiable options that the select did not show.
@@ -6089,7 +6117,7 @@ impl Tally {
         }
         if self.ignored > 0 {
             parts.push(format!(
-                "{} ignored by the receiver: {}",
+                "{} did not change (see the driver log): {}",
                 self.ignored,
                 self.detail.join(", ")
             ));
@@ -6461,7 +6489,7 @@ const SWEEP_KINDS: [&str; 9] = [
 fn outcome_problem(what: &str, outcome: &Outcome, not_shown: bool) -> Option<String> {
     match outcome {
         Outcome::Refused(reason) => Some(format!("{what}: refused: {reason}")),
-        Outcome::Ignored => Some(format!("{what}: ignored by the receiver")),
+        Outcome::Ignored => Some(format!("{what}: did not change (see the driver log)")),
         Outcome::Unverifiable(false) if not_shown => {
             Some(format!("{what}: not shown by the select"))
         }
@@ -6549,6 +6577,26 @@ async fn sweep_back(
 /// Part of the driver line when a select option is not run because of the receiver state. The
 /// reason follows.
 const IGNORED_LINE: &str = "select_option ignored: ";
+
+/// Parts of the driver line when a command was not done and the answer is OK. The entity id goes
+/// between them, the reason follows.
+const NOT_DONE_HEAD: &str = "command for ";
+const NOT_DONE_LINE: &str = " not done, the answer is OK: ";
+
+/// The reason in the first driver line of `log` that starts at `since` or later and says that a
+/// command for `entity_id` was not done. The driver writes the line before it sends the OK
+/// answer. The line is a warning, or a debug line for a command that the receiver state does not
+/// allow, so the log level of the driver must show these levels.
+fn not_done<'a>(log: &'a LogText, entity_id: &str, since: LogMark) -> Option<&'a str> {
+    log.driver_lines()
+        .filter(|l| l.mark() >= since)
+        .find_map(|l| {
+            l.message
+                .strip_prefix(NOT_DONE_HEAD)?
+                .strip_prefix(entity_id)?
+                .strip_prefix(NOT_DONE_LINE)
+        })
+}
 
 /// Set one option, wait for the select and its sensor, then compare with the receiver.
 async fn sweep_one(ctx: &mut Ctx, kind: &str, option: &Value) -> Result<Outcome, Fail> {
@@ -7374,6 +7422,8 @@ async fn send_commands(
                 .command("remote", &remote, "send_cmd", json!({ "command": name }))
                 .await?
         };
+        // A command that the driver did not do is answered OK too, for example when the receiver
+        // state does not allow it: it is counted like a command that was done.
         if driver_refused(&response) {
             let reason = response["msg_data"]["message"]
                 .as_str()
@@ -7481,7 +7531,7 @@ async fn send_commands(
         // The effect of one command is not checked: only that the entities showed the values of
         // the receiver after each group of 10 commands.
         Ok(format!(
-            "{sent} of {} commands sent, {} accepted ({} refused with a reason: {refused:?}){source_note}, the effect of each is not verified, entities matched the receiver after every 10 commands{start_note}",
+            "{sent} of {} commands sent, {} answered OK ({} refused with a reason: {refused:?}){source_note}, the effect of each is not verified, entities matched the receiver after every 10 commands{start_note}",
             names.len(),
             sent - refused.len(),
             refused.len()
@@ -7690,8 +7740,9 @@ impl SourcePlan {
     }
 }
 
-/// After a Dirac filter command, wait until the receiver has the filter: the driver refuses tone
-/// control commands until it sees the new filter. False if the receiver did not select it.
+/// After a Dirac filter command, wait until the receiver has the filter: until the driver sees
+/// the new filter, it can block a tone control command. It answers such a command OK and the
+/// value does not change. False if the receiver did not select it.
 async fn wait_for_filter(ctx: &mut Ctx, name: &str) -> Result<bool, Fail> {
     let Some(filter) = dirac_filter(name) else {
         return Ok(true);
@@ -7798,8 +7849,9 @@ pub async fn extra_entities(ctx: &mut Ctx) -> Check {
                     .await?;
                 if driver_refused(&response) {
                     tone_changed = false;
-                    // The driver refuses it, for example when a Dirac filter blocks the tone
-                    // control.
+                    // Only a command that the driver does not support is refused (code 501). A
+                    // command that is blocked, for example by a Dirac filter, is answered OK and
+                    // the value does not change.
                     notes.push(format!(
                         "tone control refused: {}",
                         response["msg_data"]["message"]
@@ -7814,10 +7866,11 @@ pub async fn extra_entities(ctx: &mut Ctx) -> Check {
                         .await
                         .is_err()
                     {
-                        // The receiver can ignore it, for example in a direct sound mode. The
-                        // driver is right if it shows what the receiver has.
+                        // The receiver can ignore it, for example in a direct sound mode, or
+                        // the driver blocked it and sent nothing. The driver is right if it
+                        // shows what the receiver has.
                         verify_all(ctx, 3).await?;
-                        notes.push("tone control: the receiver did not change it".to_owned());
+                        notes.push("tone control: did not change (see the driver log)".to_owned());
                     } else {
                         verify_all(ctx, 6).await?;
                         ctx.client
@@ -7852,8 +7905,9 @@ pub async fn extra_entities(ctx: &mut Ctx) -> Check {
                         .await?;
                     if driver_refused(&response) {
                         bass_start = None;
-                        // The driver refuses it, for example when a Dirac filter blocks the tone
-                        // control.
+                        // Only a command that the driver does not support is refused (code
+                        // 501). A command that is blocked, for example by a Dirac filter, is
+                        // answered OK and the value does not change.
                         notes.push(format!(
                             "bass refused: {}",
                             response["msg_data"]["message"]
@@ -7873,7 +7927,7 @@ pub async fn extra_entities(ctx: &mut Ctx) -> Check {
                         .await;
                     if moved_to.is_err() {
                         verify_all(ctx, 3).await?;
-                        notes.push("bass: the receiver did not change it".to_owned());
+                        notes.push("bass: did not change (see the driver log)".to_owned());
                     } else {
                         verify_all(ctx, 6).await?;
                         ctx.client
@@ -8762,7 +8816,7 @@ mod tests {
         );
         assert_eq!(
             problem(Outcome::Ignored, false).as_deref(),
-            Some("x: ignored by the receiver")
+            Some("x: did not change (see the driver log)")
         );
         assert_eq!(
             problem(Outcome::Unverifiable(false), true).as_deref(),
@@ -8840,6 +8894,10 @@ mod tests {
         let (abort_from, abort_to) = abort_states.split_once(" -> ").unwrap();
         let debug_log = DEBUG_ON_LINE.strip_suffix(" on").unwrap();
         assert_eq!(Some(debug_log), DEBUG_OFF_LINE.strip_suffix(" off"));
+        let devices = (
+            "src/controller/devices.rs",
+            include_str!("../../../src/controller/devices.rs"),
+        );
         let (command, ignored) = IGNORED_LINE.split_once(' ').unwrap();
         let ignored = ignored.strip_suffix(": ").unwrap();
         let mut texts = vec![
@@ -8905,10 +8963,12 @@ mod tests {
             (
                 "NOT_IN_USE_LINE",
                 format!("\"[{{}}{NOT_IN_USE_LINE}\""),
-                (
-                    "src/controller/devices.rs",
-                    include_str!("../../../src/controller/devices.rs"),
-                ),
+                devices,
+            ),
+            (
+                "NOT_DONE_LINE",
+                format!("\"{NOT_DONE_HEAD}{{entity_id}}{NOT_DONE_LINE}{{e}}\""),
+                devices,
             ),
             (
                 "IGNORED_LINE",
@@ -8954,6 +9014,59 @@ mod tests {
             variants,
             "STATUSES: not the DeviceStatus variants of {}",
             device.0
+        );
+    }
+
+    #[test]
+    fn not_done_finds_the_line_of_the_entity_after_the_mark() {
+        const DEVICES: &str = "uc_intg_denonmarantz::controller::devices";
+        let line = |level, id: &str, reason: &str| {
+            let message = format!("{NOT_DONE_HEAD}{id}{NOT_DONE_LINE}{reason}");
+            test_line(level, DEVICES, &message)
+        };
+        let other = line("WARN", "select.A.eco_mode", "Timeout");
+        let first = line("WARN", "select.A.dimmer", "Not connected");
+        let second = line("DEBUG", "select.A.dimmer", "Blocked");
+        let log = LogText::at(100, &format!("{other}{first}{second}"));
+        let at = 100 + other.len() as u64;
+        assert_eq!(
+            not_done(&log, "select.A.dimmer", LogMark::at(100)),
+            Some("Not connected")
+        );
+        assert_eq!(
+            not_done(&log, "select.A.dimmer", LogMark::at(at)),
+            Some("Not connected")
+        );
+        // A line that starts before the mark does not count.
+        assert_eq!(
+            not_done(&log, "select.A.dimmer", LogMark::at(at + 1)),
+            Some("Blocked")
+        );
+        let end = at + (first.len() + second.len()) as u64;
+        assert_eq!(
+            not_done(&log, "select.A.dimmer", LogMark::at(end - 1)),
+            None
+        );
+        assert_eq!(
+            not_done(&log, "select.A.eco_mode", LogMark::START),
+            Some("Timeout")
+        );
+        assert_eq!(not_done(&log, "select.A.eco", LogMark::START), None);
+        assert_eq!(not_done(&log, "select.B.dimmer", LogMark::START), None);
+        let library = test_line(
+            "WARN",
+            "denon_marantz::telnet",
+            &format!("{NOT_DONE_HEAD}select.A.dimmer{NOT_DONE_LINE}x"),
+        );
+        assert_eq!(
+            not_done(&LogText::of(&library), "select.A.dimmer", LogMark::START),
+            None,
+            "a library line"
+        );
+        let done = test_line("INFO", DEVICES, "command for select.A.dimmer done");
+        assert_eq!(
+            not_done(&LogText::of(&done), "select.A.dimmer", LogMark::START),
+            None
         );
     }
 
@@ -10340,42 +10453,45 @@ mod tests {
             .map(|(_, rest)| rest.split_once("R2Event::").map_or(rest, |(arm, _)| arm))
             .expect("abort event arm");
         assert!(
-            abort.contains("timeout: false"),
+            abort.contains("self.abort_setup(&msg.ws_id, false, ctx)"),
             "the abort event is not a timeout"
         );
     }
 
     #[test]
     fn session_end_finds_the_lines_of_one_session() {
-        let session_end = |text: &str, id| super::session_end(&LogText::of(text), id);
-        let id = "[127.0.0.1:5000]";
-        assert_eq!((false, false), session_end("", id));
-        let log = "[ts INFO  uc_intg_denonmarantz::server::ws::connection] [127.0.0.1:5000] \
+        let session_end = |text: &str, peer| super::session_end(&LogText::of(text), peer);
+        let peer = "127.0.0.1:5000";
+        assert_eq!((false, false), session_end("", peer));
+        let log = "[ts INFO  uc_intg_denonmarantz::server::ws::connection] [127.0.0.1:5000#12] \
                    Remote closed connection. Reason: Some(CloseReason { code: Other(4001), \
                    description: Some(\"bye\") })\n\
-                   [ts DEBUG uc_intg_denonmarantz::server::ws::connection] [127.0.0.1:5000] stopped\n";
-        assert_eq!((true, true), session_end(log, id));
+                   [ts DEBUG uc_intg_denonmarantz::server::ws::connection] [127.0.0.1:5000#12] stopped\n";
+        assert_eq!((true, true), session_end(log, peer));
         assert_eq!(
             (false, false),
-            session_end(log, "[127.0.0.1:500]"),
+            session_end(log, "127.0.0.1:500"),
             "another port"
         );
-        let other = "[ts DEBUG uc_intg_denonmarantz] [127.0.0.1:50001] stopped\n\
-                     [ts DEBUG uc_intg_denonmarantz] [127.0.0.1:5000] stopped later\n\
+        let other = "[ts DEBUG uc_intg_denonmarantz] [127.0.0.1:50001#1] stopped\n\
+                     [ts DEBUG uc_intg_denonmarantz] [127.0.0.1:5000#1] stopped later\n\
+                     [ts DEBUG uc_intg_denonmarantz] [127.0.0.1:5000] stopped\n\
+                     [ts DEBUG uc_intg_denonmarantz] [127.0.0.1:5000#] stopped\n\
+                     [ts DEBUG uc_intg_denonmarantz] [127.0.0.1:5000#x] stopped\n\
                      [ts DEBUG uc_intg_denonmarantz] [A] title: \
-                     [127.0.0.1:5000] Remote closed connection\n\
-                     [ts DEBUG denon_marantz] [127.0.0.1:5000] stopped\n\
-                     [127.0.0.1:5000] stopped\n";
+                     [127.0.0.1:5000#1] Remote closed connection\n\
+                     [ts DEBUG denon_marantz] [127.0.0.1:5000#1] stopped\n\
+                     [127.0.0.1:5000#1] stopped\n";
         assert_eq!(
             (false, false),
-            session_end(other, id),
-            "other sessions, a library line and a line without a start"
+            session_end(other, peer),
+            "other sessions, ids without a number, a library line and a line without a start"
         );
         assert_eq!(
             (false, true),
             session_end(
-                "[ts DEBUG uc_intg_denonmarantz] [127.0.0.1:5000] stopped\n",
-                id
+                "[ts DEBUG uc_intg_denonmarantz] [127.0.0.1:5000#1] stopped\n",
+                peer
             )
         );
     }
@@ -10388,7 +10504,10 @@ mod tests {
             src.contains(r#"info!("[{}] Remote closed connection. Reason: {reason:?}", self.id);"#)
         );
         let index = code_part(include_str!("../../../src/server/ws/mod.rs"));
-        assert!(index.contains("|addr| addr.to_string()"), "id is ip:port");
+        assert!(
+            index.contains(r#"|addr| format!("{addr}#{number}")"#),
+            "id is ip:port#number"
+        );
     }
 
     #[test]
@@ -11121,10 +11240,9 @@ mod tests {
                 guard::Sent::Sent(_)
             )
         };
-        for code in [409, 503, 501] {
-            assert!(!sent(code), "{code}");
-        }
-        for code in [200, 400, 500, 504] {
+        assert!(!sent(501));
+        // The answer codes of the driver other than 501.
+        for code in [200, 400, 404, 408, 409, 500, 503] {
             assert!(sent(code), "{code}");
         }
         assert!(
@@ -11134,6 +11252,28 @@ mod tests {
             ),
             "no code"
         );
+    }
+
+    #[test]
+    fn refused_codes_match_the_driver_source() {
+        assert_eq!(REFUSED_CODES, [501]);
+        let src = code_part(include_str!("../../../src/server/ws/connection.rs"));
+        assert!(src.contains(
+            r#"ServiceError::NotSupported(e) => (501, WsResultMsgData::new("NOT_IMPLEMENTED", e)),"#
+        ));
+        // The errors that the driver answers with OK. White space is left out: the test does not
+        // depend on the line breaks.
+        let mut errors = code_part(include_str!("../../../src/errors.rs")).to_owned();
+        errors.retain(|c| !c.is_whitespace());
+        let (_, answers_ok) = errors.split_once("fnanswers_ok(").expect("answers_ok");
+        let (_, value) = answers_ok
+            .split_once(
+                "Self::Blocked(_)|Self::NotConnected|Self::ServiceUnavailable(_)|Self::Timeout=>",
+            )
+            .expect("the arm");
+        assert!(value.trim_start_matches('{').starts_with("true"));
+        let devices = code_part(include_str!("../../../src/controller/devices.rs"));
+        assert!(devices.contains("Err(e) if e.answers_ok() =>"));
     }
 
     #[test]

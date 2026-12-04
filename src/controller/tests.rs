@@ -5,8 +5,8 @@
 
 use crate::controller::test_util::{
     DeviceAddr, DeviceKey, LOOPBACK_CONFIG, LOOPBACK_KEY, Subscribed, SubscribesAll,
-    TestController, TestRemote, connect, controller, entity_states, request, settle,
-    use_closed_port,
+    TestController, TestRemote, available_entities, connect, controller, entity_states, request,
+    settle, use_closed_port,
 };
 use crate::controller::{Controller, R2EventMsg, R2RequestMsg, R2SessionDisconnect};
 use crate::device::{DenonActor, DeviceEvent, DeviceStatus, Wants};
@@ -278,6 +278,89 @@ async fn an_unsubscribe_answer_reaches_the_remote() {
     );
 }
 
+/// The controller sends these answers itself, so they use the same queue as the events.
+#[actix::test]
+async fn answers_without_a_receiver_come_before_a_later_change() {
+    use_closed_port();
+    let controller = controller("sync-order", Some(LOOPBACK_CONFIG));
+    let remote = connect(&controller, "a").await;
+    let ids = json!({ "entity_ids": [format!("media_player.{LOOPBACK_KEY}")] });
+    request(&controller, "a", R2Request::SubscribeEvents, Some(ids))
+        .await
+        .expect("subscribe");
+    let key = device_key(&controller).await;
+    let requests = [
+        (21, R2Request::GetDriverVersion, "driver_version"),
+        (22, R2Request::GetDriverMetadata, "driver_metadata"),
+        (23, R2Request::GetAvailableEntities, "available_entities"),
+    ];
+    for (req_id, request, name) in requests {
+        let title = format!("probe {req_id}");
+        // Both are in the mailbox of the controller before it handles the request.
+        let answer = controller.send(request_msg(req_id, request));
+        controller.do_send(title_change(Arc::clone(&key), &title));
+        let answer = answer.await.expect("send").expect("ok");
+        assert!(answer.is_none(), "the controller sends the answer");
+        settle(&controller, &[&remote]).await;
+
+        let answer = remote
+            .position(|m| {
+                m["kind"] == "resp" && m["req_id"] == req_id && m["code"] == 200 && m["msg"] == name
+            })
+            .unwrap_or_else(|| panic!("answer {name}"));
+        let change = remote
+            .position(|m| {
+                m["msg"] == "entity_change"
+                    && m["msg_data"]["attributes"]["media_title"] == title.as_str()
+            })
+            .expect("change");
+        assert!(answer < change, "{name}: answer {answer}, change {change}");
+    }
+    assert_eq!(
+        json!(crate::APP_VERSION),
+        remote.last("driver_version")["version"]["driver"]
+    );
+    assert!(remote.last("available_entities")["available_entities"].is_array());
+}
+
+/// The abort event is handled when it comes, so a setup request that the Remote sends right
+/// after it starts a new setup flow.
+#[actix::test]
+async fn an_abort_event_is_handled_before_a_later_setup_request() {
+    use_closed_port();
+    let controller = controller("abort-order", None);
+    let remote = connect(&controller, "a").await;
+    let start = |req_id| R2RequestMsg {
+        msg_data: Some(json!({ "reconfigure": false, "setup_data": {} })),
+        ..request_msg(req_id, R2Request::SetupDriver)
+    };
+    controller
+        .send(start(31))
+        .await
+        .expect("send")
+        .expect("first setup");
+
+    // Both are in the mailbox of the controller before it handles the event.
+    controller.do_send(R2EventMsg {
+        ws_id: "a".into(),
+        event: R2Event::AbortDriverSetup,
+    });
+    let second = controller.send(start(32));
+    second.await.expect("send").expect("setup after the abort");
+    settle(&controller, &[&remote]).await;
+    assert!(
+        remote
+            .position(|m| m["kind"] == "resp" && m["req_id"] == 32 && m["code"] == 200)
+            .is_some()
+    );
+    // The second setup flow is active: the abort did not end it.
+    let third = controller.send(start(33)).await.expect("send");
+    assert!(
+        matches!(third, Err(ServiceError::BadRequest(_))),
+        "{third:?}"
+    );
+}
+
 /// Wait until the actor plans a reconnect.
 async fn until_reconnect(actor: &Addr<DenonActor>) {
     crate::test_support::until_async(
@@ -309,8 +392,13 @@ async fn retries_of_an_unused_receiver_end(name: &str, end_session: bool) {
         "entity_id": format!("media_player.{LOOPBACK_KEY}"),
         "cmd_id": "on",
     });
-    // The connect fails, so the command fails too.
-    let _ = request(&controller, "a", R2Request::EntityCommand, Some(command)).await;
+    // The connect fails, so the command is not done. The answer is OK.
+    let answer = request(&controller, "a", R2Request::EntityCommand, Some(command))
+        .await
+        .expect("an OK answer")
+        .expect("an answer text");
+    assert_eq!(Some(200), answer.code);
+    assert_eq!(Some(1), answer.req_id);
     let actor = actor(&controller).await;
     until_reconnect(&actor).await;
     let state = actor.send(Wants).await.expect("send");
@@ -464,12 +552,8 @@ async fn requests_without_a_configuration_get_normal_answers() {
     use_closed_port();
     let controller = controller("no-config", None);
     let remote = connect(&controller, "a").await;
-    let available = request(&controller, "a", R2Request::GetAvailableEntities, None)
-        .await
-        .expect("available entities")
-        .expect("answer");
-    let data = serde_json::to_value(available).expect("json");
-    assert_eq!(json!([]), data["msg_data"]["available_entities"]);
+    let data = available_entities(&controller, &remote, None).await;
+    assert_eq!(json!([]), data["available_entities"]);
     assert_eq!(
         Vec::<String>::new(),
         entity_states(&controller, &remote).await

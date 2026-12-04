@@ -10,11 +10,12 @@ use crate::device::{
 };
 use crate::entities::{self, EntityKind, media_player};
 use crate::errors::ServiceError;
+use crate::logging::RemoteText;
 use crate::util::{DeserializeMsgData, return_fut_err};
 use actix::{Actor, Addr, AsyncContext, Context, Handler, ResponseFuture};
 use bytestring::ByteString;
 use denon_marantz::ReceiverIds;
-use log::{debug, info, warn};
+use log::{Level, debug, info, log, warn};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::cmp::Ordering;
@@ -22,7 +23,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use uc_api::EntityType;
 use uc_api::intg::{AvailableIntgEntity, EntityCommand};
-use uc_api::ws::{EventCategory, WsMessage, WsResultMsgData};
+use uc_api::ws::EventCategory;
 
 /// Attribute that changes with each new position.
 const POSITION_UPDATED_AT: &str = "media_position_updated_at";
@@ -35,26 +36,7 @@ pub(super) struct EntityChangeRef<'a, A = &'a Map<String, Value>> {
     attributes: A,
 }
 
-/// The attributes of `keys`, read from the cache.
-struct Picked<'a> {
-    cache: &'a Map<String, Value>,
-    keys: &'a [String],
-}
-
-impl Serialize for Picked<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        let mut map = serializer.serialize_map(Some(self.keys.len()))?;
-        for key in self.keys {
-            if let Some(value) = self.cache.get(key) {
-                map.serialize_entry(key, value)?;
-            }
-        }
-        map.end()
-    }
-}
-
-/// `entity_change` event, the same as [`WsMessage::event`] gives.
+/// `entity_change` event, the same as [`uc_api::ws::WsMessage::event`] gives.
 #[derive(Serialize)]
 struct EntityChangeEvent<T> {
     kind: &'static str,
@@ -388,7 +370,7 @@ impl Controller {
     pub(super) fn entity_command(
         &self,
         msg: R2RequestMsg,
-    ) -> ResponseFuture<Result<Option<WsMessage>, ServiceError>> {
+    ) -> ResponseFuture<Result<Option<ByteString>, ServiceError>> {
         let req_id = msg.req_id;
         let command: EntityCommand = match msg.deserialize() {
             Ok(c) => c,
@@ -417,25 +399,23 @@ impl Controller {
         }
         // The deadline starts here. The actor answers by then, so this wait needs no timeout.
         let request = addr.send(Command::new(kind, command.cmd_id, command.params));
+        let entity_id = command.entity_id;
         Box::pin(async move {
-            request
+            let result = request
                 .await
-                .unwrap_or_else(|e| Err(ServiceError::from_device_mailbox(e)))?;
-            Ok(Some(WsMessage::response(
-                req_id,
-                "result",
-                WsResultMsgData::new("OK", "Command sent"),
-            )))
+                .unwrap_or_else(|e| Err(ServiceError::from_device_mailbox(e)));
+            command_answer(&entity_id, result)?;
+            Ok(Some(command_ok_text(req_id)))
         })
     }
 
+    /// The actor and the entity kind of an entity id. The id is text from the Remote. An id that
+    /// is found here has only known parts and the key of a configured receiver.
     fn device_for(&self, entity_id: &str) -> Result<(Addr<DenonActor>, EntityKind), ServiceError> {
-        let (key, kind) = EntityKind::parse(entity_id)
-            .ok_or_else(|| ServiceError::NotFound(format!("Unknown entity: {entity_id}")))?;
-        let device = self
-            .devices
-            .get(key)
-            .ok_or_else(|| ServiceError::NotFound(format!("Unknown entity: {entity_id}")))?;
+        let unknown =
+            || ServiceError::NotFound(format!("Unknown entity: {}", RemoteText(entity_id)));
+        let (key, kind) = EntityKind::parse(entity_id).ok_or_else(unknown)?;
+        let device = self.devices.get(key).ok_or_else(unknown)?;
         Ok((device.addr.clone(), kind))
     }
 
@@ -452,7 +432,7 @@ impl Controller {
             return;
         }
         let mut entity_id = String::new();
-        for (kind, attrs) in updates {
+        for (kind, mut attrs) in updates {
             entity_id.clear();
             kind.write_entity_id(key, &mut entity_id);
             // A Remote that read all states and did not subscribe yet also needs the changes.
@@ -460,28 +440,29 @@ impl Controller {
                 .sessions
                 .values()
                 .any(|s| s.read_all || s.subscribed(&entity_id));
-            let changed = if let Some(cache) = self.entities.get_mut(&entity_id) {
-                diff(cache, attrs, wanted)
+            let known = if let Some(cache) = self.entities.get(&entity_id) {
+                keep_changes(cache, &mut attrs);
+                true
             } else {
-                let mut attrs = attrs;
                 stamp_first_position(&mut attrs);
-                let changed = if wanted {
-                    attrs.keys().cloned().collect()
-                } else {
-                    Vec::new()
-                };
-                self.entities.insert(entity_id.clone(), attrs);
-                changed
+                false
             };
-            if !changed.is_empty() {
-                self.send_changes(kind, &entity_id, &changed);
+            if wanted && !attrs.is_empty() {
+                self.send_changes(kind, &entity_id, &attrs);
+            }
+            if !known {
+                self.entities.insert(entity_id.clone(), attrs);
+            } else if !attrs.is_empty()
+                && let Some(cache) = self.entities.get_mut(&entity_id)
+            {
+                cache.append(&mut attrs);
             }
         }
     }
 
-    /// Send `entity_change` with the attributes of `keys` to the Remotes that subscribed the
-    /// entity. The message is serialized once.
-    fn send_changes(&mut self, kind: EntityKind, entity_id: &str, keys: &[String]) {
+    /// Send `entity_change` with the changed attributes `attrs` to the Remotes that subscribed
+    /// the entity. The message is serialized once.
+    fn send_changes(&mut self, kind: EntityKind, entity_id: &str, attrs: &Map<String, Value>) {
         // A Remote in standby gets the state when it wakes up. A Remote that read all states and
         // did not subscribe yet gets it when it subscribes.
         for session in self.sessions.values_mut() {
@@ -498,16 +479,13 @@ impl Controller {
             .filter(|(_, s)| !s.standby && s.subscribed(entity_id))
             .map(|(ws_id, _)| &**ws_id)
             .peekable();
-        let Some(cache) = self.entities.get(entity_id) else {
-            return;
-        };
         if targets.peek().is_none() {
             return;
         }
         let Some(text) = entity_change_text(EntityChangeRef {
             entity_type: kind.entity_type(),
             entity_id,
-            attributes: Picked { cache, keys },
+            attributes: attrs,
         }) else {
             return;
         };
@@ -517,37 +495,60 @@ impl Controller {
     }
 }
 
-/// Merge new attributes into the cache. Returns the names of the attributes that changed if
-/// `collect` is set.
-fn diff(cache: &mut Map<String, Value>, attrs: Map<String, Value>, collect: bool) -> Vec<String> {
-    let mut changed = Vec::new();
-    let mut updated_at = false;
+/// The answer to an entity command. A command that was not done and that the user can send again
+/// is answered OK, with a line in the log, see [`ServiceError::answers_ok`]. The line is a
+/// warning, or a debug line for [`ServiceError::Blocked`]: the actor logged the reason at info.
+fn command_answer(entity_id: &str, result: Result<(), ServiceError>) -> Result<(), ServiceError> {
+    match result {
+        Err(e) if e.answers_ok() => {
+            let level = if matches!(e, ServiceError::Blocked(_)) {
+                Level::Debug
+            } else {
+                Level::Warn
+            };
+            log!(
+                level,
+                "command for {entity_id} not done, the answer is OK: {e}"
+            );
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+/// The text of the OK answer to an entity command, the same as
+/// [`uc_api::ws::WsMessage::response`] gives with `WsResultMsgData::new("OK", "Command sent")`.
+/// It is written as text, so no JSON value tree is built.
+fn command_ok_text(req_id: u32) -> ByteString {
+    format!(
+        r#"{{"kind":"resp","req_id":{req_id},"msg":"result","code":200,"msg_data":{{"code":"OK","message":"Command sent"}}}}"#
+    )
+    .into()
+}
+
+/// Keep only the attributes in `attrs` that differ from the cache. The caller sends them and
+/// then moves them into the cache.
+fn keep_changes(cache: &Map<String, Value>, attrs: &mut Map<String, Value>) {
     let mut new_position = false;
-    for (name, value) in attrs {
+    attrs.retain(|name, value| {
+        // Decided below.
         if name == POSITION_UPDATED_AT {
-            updated_at = true;
-            continue;
+            return true;
         }
-        if cache.get(&name) != Some(&value) {
-            // The Remote counts on from the time while playing, so a resume needs a new one.
-            new_position |= matches!(name.as_str(), "media_position" | "media_duration" | "state");
-            if collect {
-                changed.push(name.clone());
-            }
-            cache.insert(name, value);
-        }
-    }
+        let changed = cache.get(name.as_str()) != Some(&*value);
+        // The Remote counts on from the time while playing, so a resume needs a new one.
+        new_position |=
+            changed && matches!(name.as_str(), "media_position" | "media_duration" | "state");
+        changed
+    });
     // The time is only sent with a new position or state.
-    if updated_at && new_position {
-        if collect {
-            changed.push(POSITION_UPDATED_AT.into());
+    if new_position {
+        if let Some(updated_at) = attrs.get_mut(POSITION_UPDATED_AT) {
+            *updated_at = media_player::position_timestamp().into();
         }
-        cache.insert(
-            POSITION_UPDATED_AT.into(),
-            media_player::position_timestamp().into(),
-        );
+    } else {
+        attrs.remove(POSITION_UPDATED_AT);
     }
-    changed
 }
 
 /// The first attributes of an entity: a position gets its time, so that the Remote counts on
@@ -756,7 +757,7 @@ mod tests {
         controller
             .entities
             .insert(ids[0].into(), map(json!({ "state": "OFF" })));
-        controller.send_changes(kind, ids[0], &["state".into()]);
+        controller.send_changes(kind, ids[0], &map(json!({ "state": "OFF" })));
         controller.subscribe("a", Some(vec![ids[0].into(), ids[1].into()]));
         until_sent(&texts, 1).await;
         // Time for more texts that must not come.
@@ -979,7 +980,7 @@ mod tests {
         controller
             .entities
             .insert(id.into(), map(json!({ "state": "OFF" })));
-        controller.send_changes(kind, id, &["state".into()]);
+        controller.send_changes(kind, id, &map(json!({ "state": "OFF" })));
         until_sent(&b, 1).await;
         // Time for more texts that must not come.
         pause().await;
@@ -1185,7 +1186,7 @@ mod tests {
         controller
             .entities
             .insert(id.into(), map(json!({ "state": "OFF" })));
-        controller.send_changes(kind, id, &["state".into()]);
+        controller.send_changes(kind, id, &map(json!({ "state": "OFF" })));
         session(&mut controller, "a").standby = false;
         controller.send_missed_states("a");
         // Time for texts that must not come.
@@ -1234,16 +1235,27 @@ mod tests {
         v.as_object().cloned().expect("object")
     }
 
+    /// The attributes of `attrs` that differ from the cache. They are moved into the cache, as
+    /// `apply_changes` does.
+    fn changes(
+        cache: &mut Map<String, Value>,
+        mut attrs: Map<String, Value>,
+    ) -> Map<String, Value> {
+        keep_changes(cache, &mut attrs);
+        cache.append(&mut attrs.clone());
+        attrs
+    }
+
     #[test]
-    fn diff_keeps_only_changes() {
+    fn keep_changes_keeps_only_changes() {
         let mut cache = map(json!({ "state": "ON", "media_position": 1 }));
-        let changed = diff(
+        let changed = changes(
             &mut cache,
             map(json!({ "state": "ON", "media_title": "Song" })),
-            true,
         );
-        assert_eq!(vec!["media_title"], changed);
+        assert_eq!(vec!["media_title"], keys(&changed));
         assert_eq!(Some(&json!("Song")), cache.get("media_title"));
+        assert_eq!(vec!["media_position", "media_title", "state"], keys(&cache));
     }
 
     fn keys(m: &Map<String, Value>) -> Vec<&str> {
@@ -1258,21 +1270,24 @@ mod tests {
             || map(json!({ "state": "PLAYING", "media_position": 10, POSITION_UPDATED_AT: null }));
         let mut cache = at();
         // Same position and state: nothing, also no new time.
-        assert_eq!(Vec::<String>::new(), diff(&mut cache, at(), true));
+        assert!(changes(&mut cache, at()).is_empty());
+        assert!(cache[POSITION_UPDATED_AT].is_null());
         let moved =
             map(json!({ "state": "PLAYING", "media_position": 30, POSITION_UPDATED_AT: null }));
-        let mut changed = diff(&mut cache, moved, true);
-        changed.sort_unstable();
-        assert_eq!(vec!["media_position", POSITION_UPDATED_AT], changed);
+        let changed = changes(&mut cache, moved);
+        assert_eq!(vec!["media_position", POSITION_UPDATED_AT], keys(&changed));
+        assert!(changed[POSITION_UPDATED_AT].is_string());
         assert!(cache[POSITION_UPDATED_AT].is_string());
         let paused =
             map(json!({ "state": "PAUSED", "media_position": 30, POSITION_UPDATED_AT: null }));
-        let mut changed = diff(&mut cache, paused, true);
-        changed.sort_unstable();
-        assert_eq!(vec![POSITION_UPDATED_AT, "state"], changed);
+        let changed = changes(&mut cache, paused);
+        assert_eq!(vec![POSITION_UPDATED_AT, "state"], keys(&changed));
         // Another attribute alone does not change the time.
         let titled = map(json!({ "media_title": "Song", POSITION_UPDATED_AT: null }));
-        assert_eq!(vec!["media_title"], diff(&mut cache, titled, true));
+        assert_eq!(vec!["media_title"], keys(&changes(&mut cache, titled)));
+        // A new position without the time attribute adds no time.
+        let no_time = changes(&mut cache, map(json!({ "media_position": 40 })));
+        assert_eq!(vec!["media_position"], keys(&no_time));
     }
 
     #[test]
@@ -1286,12 +1301,58 @@ mod tests {
         assert_eq!(None, other.get(POSITION_UPDATED_AT));
     }
 
-    #[test]
-    fn diff_without_collect_updates_cache_only() {
-        let mut cache = map(json!({ "media_position": 1 }));
-        let changed = diff(&mut cache, map(json!({ "media_position": 2 })), false);
-        assert_eq!(Vec::<String>::new(), changed);
-        assert_eq!(vec!["media_position"], keys(&cache));
+    #[actix::test]
+    async fn a_change_that_no_remote_wants_updates_the_cache_only() {
+        let (mut controller, _dir) = new_controller();
+        add_idle_device(&mut controller, "A");
+        let texts = Arc::default();
+        let session = R2Session::new(Remote(Arc::clone(&texts)).start().recipient());
+        controller.sessions.insert("a".into(), session);
+        for position in [1, 2] {
+            let attrs = map(json!({ "media_position": position, "state": "PLAYING" }));
+            controller.apply_changes("A", vec![(EntityKind::MediaPlayer, attrs)]);
+        }
+        let cache = &controller.entities["media_player.A"];
+        assert_eq!(Some(&json!(2)), cache.get("media_position"));
+        assert_eq!(vec!["media_position", "state"], keys(cache));
+        // Time for a text that must not come.
+        pause().await;
+        assert_eq!(0, sent(&texts).len());
+    }
+
+    #[actix::test]
+    async fn a_subscribed_remote_gets_only_the_changed_attributes() {
+        let (mut controller, _dir) = new_controller();
+        add_idle_device(&mut controller, "A");
+        let texts = Arc::default();
+        let mut session = R2Session::new(Remote(Arc::clone(&texts)).start().recipient());
+        session.subscribed_entities.insert("media_player.A".into());
+        controller.sessions.insert("a".into(), session);
+        for volume in [1, 2, 2] {
+            let attrs = map(json!({ "state": "ON", "volume": volume }));
+            controller.apply_changes("A", vec![(EntityKind::MediaPlayer, attrs)]);
+        }
+        until_sent(&texts, 2).await;
+        // Time for more texts that must not come.
+        pause().await;
+        let attributes: Vec<Value> = sent(&texts)
+            .iter()
+            .map(|text| {
+                let event: Value = serde_json::from_str(text).expect("json");
+                event["msg_data"]["attributes"].clone()
+            })
+            .collect();
+        assert_eq!(
+            vec![
+                json!({ "state": "ON", "volume": 1 }),
+                json!({ "volume": 2 })
+            ],
+            attributes
+        );
+        assert_eq!(
+            map(json!({ "state": "ON", "volume": 2 })),
+            controller.entities["media_player.A"]
+        );
     }
 
     /// The text of a volume event and of an event with a new title: the buffer and the shared
@@ -1300,39 +1361,26 @@ mod tests {
     /// allocate a little more.
     #[test]
     fn alloc_entity_change_text() {
-        let cache = map(json!({
-            "state": "PLAYING",
-            "volume": 45,
-            "muted": false,
-            "source": "Media Player",
-            "sound_mode": "DOLBY ATMOS",
+        let volume = map(json!({ "volume": 45 }));
+        let title = map(json!({
             "media_title": "A title of a song with a long name",
             "media_artist": "An artist",
             "media_album": "An album",
             "media_image_url": "http://192.0.2.1/img/album%20art_S_.jpg",
         }));
-        let volume = ["volume".to_string()];
-        let title = [
-            "media_title".to_string(),
-            "media_artist".to_string(),
-            "media_album".to_string(),
-            "media_image_url".to_string(),
-        ];
-        let text = |keys: &[String]| {
+        let text = |attributes: &Map<String, Value>| {
             entity_change_text(EntityChangeRef {
                 entity_type: EntityType::MediaPlayer,
                 entity_id: "media_player.SERIAL0000001",
-                attributes: Picked {
-                    cache: &cache,
-                    keys,
-                },
+                attributes,
             })
             .expect("text")
         };
         text(&volume);
-        for (name, keys) in [("volume", &volume[..]), ("title", &title[..])] {
+        for (name, attrs) in [("volume", &volume), ("title", &title)] {
             let mut len = 0;
-            let info = allocation_counter::measure(|| len = std::hint::black_box(text(keys)).len());
+            let info =
+                allocation_counter::measure(|| len = std::hint::black_box(text(attrs)).len());
             println!(
                 "{name} event, {len} bytes of text: {} allocations, {} bytes",
                 info.count_total, info.bytes_total
@@ -1345,16 +1393,12 @@ mod tests {
     }
 
     #[test]
-    fn entity_change_text_has_only_the_keys() {
-        let cache = map(json!({ "state": "ON", "media_title": "Song" }));
-        let keys = ["media_title".to_string()];
+    fn entity_change_text_has_the_attributes() {
+        let attrs = map(json!({ "media_title": "Song" }));
         let text = entity_change_text(EntityChangeRef {
             entity_type: EntityType::MediaPlayer,
             entity_id: "media_player.x",
-            attributes: Picked {
-                cache: &cache,
-                keys: &keys,
-            },
+            attributes: &attrs,
         })
         .expect("text");
         let v: Value = serde_json::from_str(&text).expect("json");
@@ -1366,5 +1410,70 @@ mod tests {
             json!({ "entity_type": "media_player", "entity_id": "media_player.x", "attributes": { "media_title": "Song" } }),
             v["msg_data"]
         );
+    }
+
+    #[test]
+    fn command_ok_text_is_the_same_as_a_ws_message_response() {
+        use uc_api::ws::{WsMessage, WsResultMsgData};
+        for req_id in [0, 7, u32::MAX] {
+            let data = WsResultMsgData::new("OK", "Command sent");
+            let expected =
+                serde_json::to_value(WsMessage::response(req_id, "result", data)).expect("json");
+            let text = command_ok_text(req_id);
+            assert_eq!(
+                expected,
+                serde_json::from_str::<Value>(&text).expect("json")
+            );
+        }
+    }
+
+    /// The text of the OK answer to an entity command: the text and its shared handle.
+    #[test]
+    fn alloc_command_ok_text() {
+        command_ok_text(1);
+        let info = allocation_counter::measure(|| {
+            std::hint::black_box(command_ok_text(std::hint::black_box(u32::MAX)));
+        });
+        println!(
+            "command answer: {} allocations, {} bytes",
+            info.count_total, info.bytes_total
+        );
+        assert!(info.count_total <= 2, "{info:?}");
+    }
+
+    #[actix::test]
+    async fn an_unknown_entity_id_is_named_in_quotes_on_one_line() {
+        let (controller, _dir) = new_controller();
+        let e = controller.device_for("media_player.a\nb").err();
+        assert_eq!(
+            Some(ServiceError::NotFound(
+                r#"Unknown entity: "media_player.a\nb""#.into()
+            )),
+            e
+        );
+    }
+
+    #[test]
+    fn a_command_the_user_can_send_again_is_answered_ok() {
+        let again = [
+            ServiceError::Blocked("x".into()),
+            ServiceError::NotConnected,
+            ServiceError::ServiceUnavailable("x".into()),
+            ServiceError::Timeout,
+        ];
+        for e in again {
+            assert_eq!(Ok(()), command_answer("media_player.a", Err(e)));
+        }
+        let errors: [fn() -> ServiceError; 5] = [
+            || ServiceError::BadRequest("x".into()),
+            || ServiceError::SerializationError("x".into()),
+            || ServiceError::NotFound("x".into()),
+            || ServiceError::NotSupported("x".into()),
+            || ServiceError::InternalServerError("x".into()),
+        ];
+        for e in errors {
+            assert_eq!(Err(e()), command_answer("media_player.a", Err(e())));
+        }
+        assert_eq!(Ok(()), command_answer("media_player.a", Ok(())));
     }
 }

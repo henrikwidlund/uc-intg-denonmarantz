@@ -26,7 +26,26 @@ so add the section before you push the tag.
 - Auro settings are only sent in an Auro sound mode.
 - Stop is offered on all receivers, also on Marantz receivers.
 - Pause state, codec reads and the tuner preset and favorite lists follow only main zone changes.
-- Entity commands get an answer within 9 s. A command that timed out gets 408 "Command timed out".
+- A remote command run (a sequence or a repeated command) ends when the connection to the
+  receiver is closed, for example at standby or when the connection is lost. A new run ends
+  the run in progress: one run at a time for each receiver.
+- A media player, remote or sensor command that is not valid is refused at once and does not
+  connect to the receiver.
+- Entity commands get an answer within 9 s. A command that timed out, or that came while the
+  receiver was not connected, gets the answer OK and the log has a warning: the user can send it
+  again, and the Remote shows no error that must be closed.
+- A select option that is not in the list gets the answer OK and a line in the log. Nothing is
+  sent. A media player source that is not in the list also sends no power on.
+- `select_next` and `select_previous` at the end of the list without `cycle`, and the select step
+  commands on an empty list, get the answer OK and a line in the log. Nothing is sent.
+- A command name of the Remote that the receiver has no command for, for example `fast_forward`
+  or `stop_send` inside `send_cmd`, is not sent to the receiver as text: the answer is OK, with a
+  line in the log. A sequence with such a name sends none of its commands.
+- A switch toggle sends nothing while the state of the switch is not known: the answer is OK, with
+  a line in the log.
+- Bass and treble: an increment or decrement with a step of 1 lets the receiver count the step. A
+  larger step sends nothing while the level is not known.
+- The remote entity shows `UNKNOWN` while the power of the receiver is not known.
 - A HEOS command that the device refuses because it is busy is sent once more after 0.25 seconds. A
   later HEOS command waits until it is done, so HEOS commands keep their order. If the device is
   still busy, the answer is OK and the log has a warning.
@@ -36,7 +55,15 @@ so add the section before you push the tag.
   connection. Unknown JSON messages are skipped, and a request with an id gets 400 "Unknown message".
 - Connect, standby and disconnect of the Remote decide which receivers stay connected. The driver
   does not change subscriptions.
-- Answers to requests are sent before later events.
+- Answers to requests are sent before later events. The answer to an entity command and error
+  answers are sent when they are ready, so they can come after a later event.
+- The id of a Remote connection in the log is `ip:port#number`, so each connection has its own id.
+- Text of the Remote in a log line or in an error answer is cut and its control characters are
+  escaped: the name of a message, request, event or entity id that the driver does not know (in
+  quotes, at most 100 characters), the text of a JSON error (at most 100 characters), and a
+  refused setup address (in quotes, at most 60 characters).
+- The log has the version data of the Remote at each connect.
+- A start error, for example a port that is in use, is also in the log.
 - The setup writes `config.json` first and changes the running values only after a good write.
 - A command is sent once more when it was surely not sent.
 - A command in the wait before a disconnect keeps the connection.
@@ -59,6 +86,15 @@ so add the section before you push the tag.
 - Two quick selects with the same name get their slot in the option text, so each one can be
   selected.
 - A remote command that cannot be read is written to the log.
+- The first setup page says when the setup replaces configured receivers.
+- The setup shows the page again for an address with a port, a URL or more than 253 bytes.
+- A changed IP address of a configured receiver is checked once, for at most 2 seconds. If another
+  receiver answers there, the setup shows the page again.
+- `config.json`: a receiver with an empty id, or with the id of a receiver before it, is skipped
+  with a log line. A wrong value in `host`, `is_dirac_supported`, `signal_poll_secs`,
+  `tuner_preset_names` or `network_favorite_names` reads as not set, and the file still loads.
+- A value of `UC_INTEGRATION_HTTP_PORT` that is not a port is logged. An empty value, or one of
+  only white space, counts as not set.
 - Dependency updates.
 
 ### Removed
@@ -78,6 +114,8 @@ so add the section before you push the tag.
   do not show old values.
 - The setup page keeps the Dirac and tuner values that the receiver reported when it is shown again
   after invalid input.
+- A write of `config.json` is good when the file is in place. A failed sync of its folder is only
+  logged, so the setup and the file agree.
 - The receiver is searched again after three failed reads in a row of one connection. Failed reads
   of an earlier connection do not count.
 - Text for the receiver with the DEL character is refused.
@@ -86,6 +124,7 @@ so add the section before you push the tag.
 - Without a sound mode list from the receiver, the media player and the sound mode select show
   `PL DSX` as Dolby Digital, `PL2 M DSX` and `NEO:6 M DSX` as Music, `NEO:6 C DSX` as Movie and
   `PL2 G DSX` as Game.
+- A setup that the Remote starts right after it aborted a setup is not aborted.
 
 ### Development
 

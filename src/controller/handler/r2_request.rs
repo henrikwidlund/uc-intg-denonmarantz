@@ -11,13 +11,13 @@ use crate::errors::ServiceError;
 use crate::util::{DeserializeMsgData, return_fut_err, return_fut_ok};
 use crate::{APP_VERSION, built_info};
 use actix::{Handler, ResponseFuture};
+use bytestring::ByteString;
 use log::{debug, warn};
 use serde::Deserialize;
 use strum::EnumMessage;
 use uc_api::intg::ws::AvailableEntitiesFilter;
 use uc_api::intg::ws::{AvailableEntitiesMsgData, DriverVersionMsgData, R2Request};
 use uc_api::intg::{IntegrationDriverUpdate, IntegrationVersion};
-use uc_api::ws::WsMessage;
 
 /// Integration-API version from the `uc_api` dependency.
 fn api_version() -> &'static str {
@@ -62,7 +62,7 @@ pub(crate) fn driver_version(metadata: &IntegrationDriverUpdate) -> DriverVersio
 }
 
 impl Handler<R2RequestMsg> for Controller {
-    type Result = ResponseFuture<Result<Option<WsMessage>, ServiceError>>;
+    type Result = ResponseFuture<Result<Option<ByteString>, ServiceError>>;
 
     #[allow(clippy::too_many_lines)]
     fn handle(&mut self, msg: R2RequestMsg, ctx: &mut Self::Context) -> Self::Result {
@@ -107,18 +107,17 @@ impl Handler<R2RequestMsg> for Controller {
         // Requests that do not need the receivers.
         match msg.request {
             R2Request::GetDriverVersion => {
-                return_fut_ok!(Some(WsMessage::response(
-                    req_id,
-                    resp_msg,
-                    driver_version(&self.drv_metadata),
-                )));
+                let version = driver_version(&self.drv_metadata);
+                if let Err(e) = self.respond(&msg.ws_id, req_id, resp_msg, version) {
+                    return_fut_err!(e);
+                }
+                return_fut_ok!(None);
             }
             R2Request::GetDriverMetadata => {
-                return_fut_ok!(Some(WsMessage::response(
-                    req_id,
-                    resp_msg,
-                    &self.drv_metadata
-                )));
+                if let Err(e) = self.respond(&msg.ws_id, req_id, resp_msg, &self.drv_metadata) {
+                    return_fut_err!(e);
+                }
+                return_fut_ok!(None);
             }
             // The setup messages are handled here and not sent to the mailbox again, so a later
             // event (for example abort_driver_setup) cannot be handled first.
@@ -165,7 +164,10 @@ impl Handler<R2RequestMsg> for Controller {
                     available_entities: self.available_entities(entity_type),
                     filter,
                 };
-                return_fut_ok!(Some(WsMessage::response(req_id, resp_msg, msg_data)));
+                if let Err(e) = self.respond(&msg.ws_id, req_id, resp_msg, &msg_data) {
+                    return_fut_err!(e);
+                }
+                return_fut_ok!(None);
             }
             R2Request::GetEntityStates => {
                 // Sent from here, so that a later `entity_change` event cannot come first.

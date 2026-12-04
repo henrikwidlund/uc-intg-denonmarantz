@@ -62,11 +62,15 @@ Bluetooth or with zone 2. Please report problems as
   `TACTILE_CHANNEL_*` (the channel of the tactile transducer, `CVTTR`), `SUBWOOFER_LEVEL_ADJUST_*` (`PSSWL ON`
   and `OFF`), commands of older receivers (see [Older receivers](#older-receivers)), up to 15 UI pages, button
   mapping, repeat and button sequences.
+  - A command repeats up to 20 times, a sequence has up to 100 commands, and the delay between commands is
+    up to 5 seconds. A repeat of 4 counts as 1: the Remote sends 4 for a held button.
   - `SUBWOOFER_ON`, `SUBWOOFER_OFF`, `SUBWOOFER_TOGGLE` and `MDAX_MEDIUM` send the form that the receiver
     reports: `CVSW` on some stereo receivers, `PSMDAX MED` on some Marantz receivers. The form is read at
     the telnet connect. Before that answer, they send `PSSWR` and `PSMDAX MID`, and `SUBWOOFER_TOGGLE`
     sends nothing.
-  - Text of up to 28 printable ASCII characters is sent to the receiver as it is.
+  - Text of up to 28 printable ASCII characters is sent to the receiver as it is. A command name of the
+    Remote that the receiver has no command for, for example `fast_forward`, is not sent: the driver answers
+    OK and writes a line to the log. A sequence with such a name sends none of its commands.
   - `volume`, `select_source` and `select_sound_mode` are not simple commands: they need a parameter.
 - **Selects**: sound mode, input source, reference level, dynamic volume, dimmer, eco mode. With telnet also
   monitor output, speaker preset, picture mode, digital codec and, if the receiver has Dirac, the Dirac filter
@@ -106,8 +110,15 @@ Bluetooth or with zone 2. Please report problems as
 - A setting that the receiver does not accept in its current state, for example the reference level without
   Dynamic EQ, the tone control with a Dirac filter, or the Auro settings outside the Auro sound modes, is
   ignored. The driver answers OK, so the Remote shows no error, and writes a line to the log that says why.
+- A select option that is not in the list, a select step past the end of the list without `cycle`, a switch
+  toggle while the state of the switch is not known, and a bass or treble step above 1 while the level is not
+  known are not sent. The driver answers OK and writes a line to the log.
 - A HEOS command that HEOS refuses because it is busy is sent once more after 0.25 seconds. If HEOS is still
   busy, the command is not done: the driver answers OK and writes a warning to the log.
+- A command that is not done because the receiver is not connected or did not answer in time also gets the
+  answer OK, and the log has a warning. The Remote shows an error that must be closed for each answer that is
+  not OK. The command can be sent again. After a timeout the receiver can still run the command. An activity
+  does not see that such a command failed.
 
 ## Compared to the Python integration
 
@@ -150,6 +161,10 @@ Bluetooth or with zone 2. Please report problems as
    was added with the Python integration, add it again to get the position, length, repeat and shuffle.
 
 Run the setup again to add, remove or configure a receiver, make a backup, or restore one.
+
+A first setup replaces the configured receivers when it adds a receiver or restores a backup, for example
+after the integration was removed from the Remote and added again. The _Restore_ page says how many receivers
+are configured. A setup that is cancelled keeps them.
 
 ### Update
 
@@ -424,6 +439,10 @@ command.
 - The device id in the entity ids is the MAC address of the receiver. Receivers from about 2011 and older do not
   give it: they use the serial number. Receivers that are set up with the Python integration keep the serial
   number (`id_kind` in `config.json`).
+- A receiver with an empty `id`, or with the `id` of a receiver before it in the file, is skipped with a line
+  in the log. The next save writes the file without it.
+- A value that cannot be read in `host`, `is_dirac_supported`, `signal_poll_secs`, `missing`, `info`, `probe`
+  or one of the tuner, favorite, receiver type, read method and `CommApiVers` values reads as not set.
 
 ### Connections
 
@@ -445,7 +464,8 @@ command.
 
 ### Address and host name
 
-The setup accepts an IP address or a host name. For a host name:
+The setup accepts an IP address or a host name, without a port and not a URL. It shows the page again for
+other text. For a host name:
 
 - The driver saves the name (`host` in `config.json`) and its IP address (`address`). It connects to the IP
   address, so a normal connect does not look up the name. It uses the first IP address where the receiver
@@ -459,6 +479,10 @@ The setup accepts an IP address or a host name. For a host name:
   receivers answer at all IP addresses or if it cannot look up the name.
 - If `address` in `config.json` is a host name and `host` is not set, the driver moves the name to `host` when
   it saves a new address.
+
+When you change the address of a configured receiver to an IP address, the setup asks that address once and
+waits at most 2 seconds. If another receiver answers, it shows the page again and saves nothing. Without an
+answer it saves the address: the receiver can be off.
 
 ### Wake-up and lost connections
 

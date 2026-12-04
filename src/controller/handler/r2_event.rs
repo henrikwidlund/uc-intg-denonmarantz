@@ -5,9 +5,8 @@
 //! Handler for [`R2EventMsg`].
 
 use crate::controller::devices::ConnectTrigger;
-use crate::controller::handler::AbortDriverSetup;
 use crate::controller::{Controller, R2EventMsg};
-use actix::{AsyncContext, Handler};
+use actix::Handler;
 use log::warn;
 use uc_api::intg::ws::R2Event;
 
@@ -38,12 +37,9 @@ impl Handler<R2EventMsg> for Controller {
                 session.standby = true;
                 self.update_connections(ConnectTrigger::Sleep);
             }
-            R2Event::AbortDriverSetup => {
-                ctx.notify(AbortDriverSetup {
-                    ws_id: msg.ws_id.to_string(),
-                    timeout: false,
-                });
-            }
+            // Handled here and not sent to the mailbox again, so a later setup request cannot be
+            // handled first.
+            R2Event::AbortDriverSetup => self.abort_setup(&msg.ws_id, false, ctx),
             R2Event::Oauth2Authorization | R2Event::Oauth2Refreshed => {
                 // Not used by this driver.
             }

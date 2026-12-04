@@ -196,29 +196,24 @@ const fn before_read(kind: SelectKind) -> BeforeRead {
 /// Insert the attributes of a select.
 pub fn attributes(v: &View<'_>, kind: SelectKind, out: &mut Map<String, Value>) {
     out.insert("state".into(), availability(v).into());
-    let choices = choices(v, kind);
+    let off = is_off(v);
     // While the receiver is off, only the input source keeps its options.
-    let (options, current): (Vec<String>, String) = if is_off(v) {
-        let options = if kind == SelectKind::InputSource {
-            choices.options
-        } else {
-            vec![EMPTY.to_owned()]
-        };
-        (options, EMPTY.to_owned())
-    } else {
-        (
-            choices.options,
-            choices.current.unwrap_or_else(|| EMPTY.to_owned()),
-        )
-    };
-    let numeric = choices.numeric && !is_off(v);
+    if off && kind != SelectKind::InputSource {
+        out.insert("options".into(), Value::Array(vec![EMPTY.into()]));
+        out.insert("current_option".into(), EMPTY.into());
+        return;
+    }
+    let choices = choices(v, kind);
+    let current = choices
+        .current
+        .filter(|_| !off)
+        .unwrap_or_else(|| EMPTY.to_owned());
+    let numeric = choices.numeric && !off;
     if numeric {
-        out.insert(
-            "options".into(),
-            options.iter().map(|o| number(o)).collect::<Vec<_>>().into(),
-        );
-    } else {
+        let options: Vec<Value> = choices.options.iter().map(|o| number(o)).collect();
         out.insert("options".into(), options.into());
+    } else {
+        out.insert("options".into(), choices.options.into());
     }
     out.insert("current_option".into(), option_value(current, numeric));
 }
@@ -438,6 +433,7 @@ fn quick_select_labels(v: &View<'_>) -> Vec<String> {
 /// gets its slot in parentheses, for example `Movie (Quick Select 2)`. This step runs again while
 /// two names are equal, so all names differ in the end.
 fn slot_labels(names: &[Option<String>], count: usize, kind: &str) -> Vec<String> {
+    debug_assert!(count <= 32, "{count} slots do not fit in the bits");
     let mut labels: Vec<String> = (0..count)
         .map(|i| {
             names
@@ -557,6 +553,15 @@ pub fn source_options<'a>(v: &'a View<'_>) -> impl Iterator<Item = (&'a Source, 
     shown_sources(v).map(move |s| (&s.source, shown_source_label(v, s)))
 }
 
+/// The shown source with the name `name`. A name that is not in the list gives the error of
+/// [`unknown_option`].
+pub fn find_source<'a>(v: &'a View<'_>, name: &str) -> Result<&'a Source, ServiceError> {
+    source_options(v)
+        .find(|(_, label)| label == name)
+        .map(|(source, _)| source)
+        .ok_or_else(|| unknown_option(name))
+}
+
 fn shown_sources<'a>(v: &'a View<'_>) -> impl Iterator<Item = &'a SourceInfo> {
     v.state
         .device()
@@ -610,7 +615,13 @@ fn find<T: Copy>(all: &[T], label: fn(T) -> &'static str, option: &str) -> Optio
     all.iter().copied().find(|v| label(*v) == option)
 }
 
-/// Select an option. Setters return when the line is written.
+/// The error for an option that is not in the list.
+fn unknown_option(option: &str) -> ServiceError {
+    ServiceError::Blocked(format!("Unknown option: {option}"))
+}
+
+/// Select an option. Setters return when the line is written. An option that is not in the list
+/// is `Blocked`, and nothing is sent.
 #[allow(clippy::too_many_lines)]
 pub async fn select_option(
     avr: &Avr,
@@ -618,7 +629,9 @@ pub async fn select_option(
     kind: SelectKind,
     option: &str,
 ) -> Result<(), ServiceError> {
-    let invalid = || ServiceError::BadRequest(format!("Unknown option: {option}"));
+    // The Remote can send a name of an older list, for example from an activity. The answer is
+    // OK, see `ServiceError::answers_ok`.
+    let invalid = || unknown_option(option);
     match kind {
         SelectKind::SoundMode => {
             let main = avr.zone(Zone::Main)?;
@@ -629,9 +642,7 @@ pub async fn select_option(
             }
         }
         SelectKind::InputSource => {
-            let (source, _) = source_options(v)
-                .find(|(_, label)| label == option)
-                .ok_or_else(invalid)?;
+            let source = find_source(v, option)?;
             avr.zone(Zone::Main)?.select_source(source).await?;
         }
         SelectKind::DiracFilter => {

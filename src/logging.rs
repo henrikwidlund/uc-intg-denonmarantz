@@ -205,6 +205,81 @@ where
     }
 }
 
+/// Longest text from the Remote in a log line or in an error answer, in characters.
+const REMOTE_TEXT_CHARS: usize = 100;
+
+/// The start of `text`: at most `max` characters.
+pub fn cut(text: &str, max: usize) -> &str {
+    text.char_indices()
+        .nth(max)
+        .map_or(text, |(end, _)| &text[..end])
+}
+
+/// Text from the Remote for a log line or an error answer. It is written in quotes with at most
+/// [`REMOTE_TEXT_CHARS`] characters, and control characters are escaped, so it stays on one
+/// line. `...` follows a text that was cut.
+pub struct RemoteText<'a>(pub &'a str);
+
+impl fmt::Display for RemoteText<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let start = cut(self.0, REMOTE_TEXT_CHARS);
+        write!(f, "{start:?}")?;
+        if start.len() < self.0.len() {
+            f.write_str("...")?;
+        }
+        Ok(())
+    }
+}
+
+/// An error text that can hold text from the Remote, for a log line or an error answer. It is
+/// written with at most [`REMOTE_TEXT_CHARS`] characters, and control characters and the line
+/// separators U+2028 and U+2029 are escaped, so it stays on one line. `...` follows a text that
+/// was cut. The full text is not built first.
+pub struct RemoteError<'a, T>(pub &'a T);
+
+impl<T: fmt::Display> fmt::Display for RemoteError<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut line = OneLine {
+            out: f,
+            left: REMOTE_TEXT_CHARS,
+            cut: false,
+        };
+        let result = fmt::Write::write_fmt(&mut line, format_args!("{}", self.0));
+        // At the limit the writer returns `Err` to stop the text. This is not a failure.
+        if line.cut { f.write_str("...") } else { result }
+    }
+}
+
+/// Writes at most `left` characters to `out` and escapes control characters and the line and
+/// paragraph separators (U+2028, U+2029).
+struct OneLine<'a, 'b> {
+    out: &'a mut fmt::Formatter<'b>,
+    left: usize,
+    /// True if text was left out.
+    cut: bool,
+}
+
+impl fmt::Write for OneLine<'_, '_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        // Start of the text that is not written yet.
+        let mut plain = 0;
+        for (at, c) in s.char_indices() {
+            if self.left == 0 {
+                self.cut = true;
+                self.out.write_str(&s[plain..at])?;
+                return Err(fmt::Error);
+            }
+            self.left -= 1;
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                self.out.write_str(&s[plain..at])?;
+                write!(self.out, "{}", c.escape_default())?;
+                plain = at + c.len_utf8();
+            }
+        }
+        self.out.write_str(&s[plain..])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -490,5 +565,54 @@ mod tests {
             "{lines:?}"
         );
         assert!(!lines.iter().any(|l| l.contains("avr;")), "{lines:?}");
+    }
+
+    #[test]
+    fn remote_text_is_short_and_on_one_line() {
+        assert_eq!(r#""get_x""#, RemoteText("get_x").to_string());
+        assert_eq!(
+            r#""a\nb\r\"c\"\u{1b}""#,
+            RemoteText("a\nb\r\"c\"\u{1b}").to_string()
+        );
+        let limit = "x".repeat(REMOTE_TEXT_CHARS);
+        assert_eq!(format!("\"{limit}\""), RemoteText(&limit).to_string());
+        let long = "x".repeat(REMOTE_TEXT_CHARS + 1);
+        assert_eq!(format!("\"{limit}\"..."), RemoteText(&long).to_string());
+    }
+
+    #[test]
+    fn remote_error_is_short_and_on_one_line() {
+        assert_eq!("", RemoteError(&"").to_string());
+        assert_eq!("no `x`", RemoteError(&"no `x`").to_string());
+        assert_eq!(
+            "a\\nb\\r\\u{1b}\u{e5}",
+            RemoteError(&"a\nb\r\u{1b}\u{e5}").to_string()
+        );
+        assert_eq!(
+            "a\\u{2028}b\\u{2029}",
+            RemoteError(&"a\u{2028}b\u{2029}").to_string()
+        );
+        // The text comes in parts.
+        assert_eq!(
+            "a\\nb c",
+            RemoteError(&format_args!("{}{} {}", "a\n", "b", "c")).to_string()
+        );
+        let limit = "\u{e5}".repeat(REMOTE_TEXT_CHARS);
+        assert_eq!(limit, RemoteError(&limit).to_string());
+        let long = "\u{e5}".repeat(REMOTE_TEXT_CHARS + 1);
+        assert_eq!(format!("{limit}..."), RemoteError(&long).to_string());
+        // The limit can be in a later part.
+        let parts = format_args!("{limit}{}", "\n");
+        assert_eq!(format!("{limit}..."), RemoteError(&parts).to_string());
+    }
+
+    #[test]
+    fn cut_counts_characters() {
+        assert_eq!("", cut("", 3));
+        assert_eq!("ab", cut("ab", 3));
+        assert_eq!("abc", cut("abcd", 3));
+        // Each character has two bytes.
+        assert_eq!("\u{e5}\u{e4}", cut("\u{e5}\u{e4}\u{f6}", 2));
+        assert_eq!("", cut("abc", 0));
     }
 }

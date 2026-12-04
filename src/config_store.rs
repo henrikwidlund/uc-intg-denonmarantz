@@ -14,7 +14,7 @@ use denon_marantz::{
     Brand, FirmwareIds, HttpReads, MacAddress, MissingSources, Probe, Query, QuerySet, ReceiverIds,
     ReceiverType, SpecFeature, SpecGeneration, Toggle,
 };
-use log::{error, info};
+use log::{error, info, warn};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fs;
@@ -94,7 +94,11 @@ pub struct DeviceConfig {
     pub address: String,
     /// The host name from the setup, or an old `address` that was a host name. A connect resolves it
     /// when the receiver does not answer at `address`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "none_if_unknown"
+    )]
     pub host: Option<String>,
     #[serde(default = "default_true", deserialize_with = "true_if_null")]
     pub support_sound_mode: bool,
@@ -120,11 +124,15 @@ pub struct DeviceConfig {
     pub timeout: u32,
     #[serde(default = "default_true", deserialize_with = "true_if_null")]
     pub is_denon: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "none_if_unknown")]
     pub is_dirac_supported: Option<bool>,
     /// Seconds between signal checks. `None`: `DEFAULT_SIGNAL_SECS`. Use `signal_secs` to read or
     /// compare it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "none_if_unknown"
+    )]
     pub signal_poll_secs: Option<u16>,
     /// The receiver generation. It is found at the setup and checked at each connect.
     #[serde(
@@ -174,10 +182,18 @@ pub struct DeviceConfig {
     pub tuner_presets_lettered: Option<bool>,
     /// The tuner presets as the select shows them: the name, or the frequency for a preset without
     /// a name. The first is preset 1. Kept, so the select shows them before the receiver is asked.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "default_if_unknown"
+    )]
     pub tuner_preset_names: Vec<String>,
     /// The names of the network favorites. The first is favorite 1, empty if it has no name.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "default_if_unknown"
+    )]
     pub network_favorite_names: Vec<String>,
     /// The receiver values and the result of the last telnet probe (`info` and `probe` in the
     /// file).
@@ -615,7 +631,7 @@ impl DeviceConfig {
     }
 
     /// The brand of the brand setting (`is_denon`).
-    const fn setting_brand(&self) -> Brand {
+    pub(crate) const fn setting_brand(&self) -> Brand {
         if self.is_denon {
             Brand::Denon
         } else {
@@ -1077,12 +1093,17 @@ impl ConfigStore {
     /// Load the configured devices. A missing file gives an empty list.
     ///
     /// A file that cannot be read or parsed is moved to `config.json.bad-<unix time>`, so the next
-    /// save does not overwrite it.
+    /// save does not overwrite it. A device with an empty id, or with the id of a device before
+    /// it in the file, is skipped: the next save writes the file without it.
     pub fn load_devices(&self) -> Vec<DeviceConfig> {
         self.writer.flush();
         let path = self.dir.join(CONFIG_FILE);
         let e = match read_json(&path) {
-            Ok(devices) => return devices.unwrap_or_default(),
+            Ok(devices) => {
+                let mut devices: Vec<DeviceConfig> = devices.unwrap_or_default();
+                skip_bad_ids(&mut devices, &path);
+                return devices;
+            }
             Err(e) => e,
         };
         let secs = SystemTime::now()
@@ -1272,6 +1293,32 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
     }
 }
 
+/// Remove each device with an empty id, or with the id of a device before it. The order of the
+/// other devices stays. `path` is for the log.
+fn skip_bad_ids(devices: &mut Vec<DeviceConfig>, path: &Path) {
+    let mut kept = 0;
+    for i in 0..devices.len() {
+        let id = devices[i].id.as_str();
+        if id.is_empty() {
+            warn!(
+                "{}: device {} skipped: its id is empty",
+                path.display(),
+                i + 1
+            );
+        } else if devices[..kept].iter().any(|d| d.id == id) {
+            warn!(
+                "{}: device {} skipped: the id {id} is in the file twice",
+                path.display(),
+                i + 1
+            );
+        } else {
+            devices.swap(kept, i);
+            kept += 1;
+        }
+    }
+    devices.truncate(kept);
+}
+
 /// Text of a failed read. A parse error gives only its class and position, because serde
 /// messages can quote values of the file.
 fn read_error_text(path: &Path, e: &io::Error) -> String {
@@ -1317,14 +1364,17 @@ fn write_file(
         file.sync_all()?;
     }
     fs::rename(&tmp, path)?;
-    // Make the rename durable.
+    // Make the rename durable. The file has the new data, so the write is good also when this
+    // fails.
     #[cfg(unix)]
     {
         let dir = path
             .parent()
             .filter(|d| !d.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        fs::File::open(dir)?.sync_all()?;
+        if let Err(e) = fs::File::open(dir).and_then(|d| d.sync_all()) {
+            warn!("Could not sync the folder {}: {e}", dir.display());
+        }
     }
     Ok(())
 }
@@ -1348,11 +1398,7 @@ pub(crate) fn read_with_version(cfg: DeviceConfig, version: &str) -> DeviceConfi
         port: 8080,
         type_proof: TypeProof::Read,
         update_method: UpdateMethod::AppCommand,
-        brand: if cfg.is_denon {
-            Brand::Denon
-        } else {
-            Brand::Marantz
-        },
+        brand: cfg.setting_brand(),
         manufacturer: None,
         model_name: None,
         serial_number: None,
@@ -1869,6 +1915,32 @@ mod tests {
     }
 
     #[test]
+    fn a_wrong_value_of_an_optional_field_reads_as_not_set() {
+        let d: DeviceConfig = serde_json::from_str(
+            r#"{"id":"A","name":"C","address":"h","host":7,"is_dirac_supported":"yes","signal_poll_secs":70000,"tuner_preset_names":"P1","network_favorite_names":[1,2]}"#,
+        )
+        .expect("json");
+        assert_eq!(None, d.host);
+        assert_eq!(None, d.is_dirac_supported);
+        assert_eq!(None, d.signal_poll_secs);
+        assert_eq!(Vec::<String>::new(), d.tuner_preset_names);
+        assert_eq!(Vec::<String>::new(), d.network_favorite_names);
+
+        let d: DeviceConfig = serde_json::from_str(
+            r#"{"id":"A","name":"C","address":"h","host":"avr.test","is_dirac_supported":true,"signal_poll_secs":10,"tuner_preset_names":["P1"],"network_favorite_names":["F1",""]}"#,
+        )
+        .expect("json");
+        assert_eq!(Some("avr.test"), d.host.as_deref());
+        assert_eq!(Some(true), d.is_dirac_supported);
+        assert_eq!(Some(10), d.signal_poll_secs);
+        assert_eq!(vec!["P1".to_owned()], d.tuner_preset_names);
+        assert_eq!(
+            vec!["F1".to_owned(), String::new()],
+            d.network_favorite_names
+        );
+    }
+
+    #[test]
     fn old_http_fields_load_and_are_not_saved() {
         let d: DeviceConfig = serde_json::from_str(
             r#"{"id":"A","name":"C","address":"h","receiver_type":"avr_x2016","hdmi_output_over_http":true,"listed_queries":{"audyssey":true}}"#,
@@ -2278,6 +2350,37 @@ mod tests {
         let one = serde_json::to_string(&device()).expect("device");
         let twice = format!(r#"{{"version":1,"devices":[{one},{one}]}}"#);
         assert_eq!(None, parse_backup(&twice));
+    }
+
+    #[test]
+    fn the_load_skips_an_empty_id_and_an_id_that_is_there_twice() {
+        let dir = std::env::temp_dir().join(format!(
+            "uc-intg-denonmarantz-test-ids-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("dir");
+        let device_with = |id: &str, name: &str| DeviceConfig {
+            id: id.into(),
+            name: name.into(),
+            ..device()
+        };
+        let devices = [
+            device_with("", "empty"),
+            device_with("A", "first A"),
+            device_with("B", "first B"),
+            device_with("A", "second A"),
+            device_with("", "empty too"),
+            device_with("C", "first C"),
+            device_with("B", "second B"),
+        ];
+        let text = serde_json::to_vec(&devices).expect("json");
+        fs::write(dir.join(CONFIG_FILE), text).expect("write");
+        let loaded = ConfigStore::new(&dir).load_devices();
+        let names: Vec<&str> = loaded.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(vec!["first A", "first B", "first C"], names);
+        // The file is not moved.
+        assert!(dir.join(CONFIG_FILE).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

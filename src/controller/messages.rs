@@ -47,9 +47,10 @@ pub struct R2SessionDisconnect {
 
 /// Request message from a Remote.
 ///
-/// The controller returns the response, or `None` if it sends the response itself.
+/// The controller sends the response itself and returns `None`. Only an entity command returns
+/// the text of its response, when the command is done.
 #[derive(Debug, Message)]
-#[rtype(result = "Result<Option<WsMessage>, ServiceError>")]
+#[rtype(result = "Result<Option<ByteString>, ServiceError>")]
 pub struct R2RequestMsg {
     pub ws_id: Arc<str>,
     pub req_id: u32,

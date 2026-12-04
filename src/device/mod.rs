@@ -85,7 +85,10 @@ pub struct UpdateConfig(pub DeviceConfig);
 #[derive(Debug)]
 pub enum ProbeAnswer {
     /// The actor probed on its connection, and stored the result. `Error::NotConnected` if the
-    /// telnet connection did not come in time or was lost, or if a newer probe ask came.
+    /// telnet connection did not come in time, if a newer probe ask came before the probe
+    /// started, or if telnet dropped during the probe while the actor kept its connection. A probe
+    /// that has started and is ended by a closed connection or by a newer probe ask gives no
+    /// answer: the sender of the answer is dropped.
     Probed(Result<ProbeResult, denon_marantz::Error>),
     /// The actor has no telnet connection and none comes: the sender may open its own.
     NoLink,

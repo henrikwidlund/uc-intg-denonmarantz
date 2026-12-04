@@ -19,6 +19,7 @@ use denon_marantz::{Avr, Error as AvrError, ReceiverIds, TunerInfo};
 use log::{debug, info, warn};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -588,7 +589,7 @@ impl Handler<SetupDriverMsg> for Controller {
             ctx.run_later(ACK_DELAY, move |act, ctx| {
                 if act.is_setup_flow(flow, &ws_id) {
                     act.setup = Some(SetupState::RestoreChoice);
-                    let page = restore_choice_page(act.driver_settings);
+                    let page = restore_choice_page(act.driver_settings, act.devices.len());
                     act.request_input(&ws_id, page, ctx);
                 }
             });
@@ -829,7 +830,28 @@ impl Controller {
                     }
                 }));
             }
-            address => self.configure(ws_id, key, address.map(Entered::ip), options, probe, ctx),
+            Some(ip) => {
+                let ids = StoredIds::of(&device.cfg);
+                let check = async move {
+                    let other = other_receiver_at(&ip, &ids).await;
+                    (ip, other)
+                };
+                ctx.spawn(check.into_actor(self).map(move |(ip, other), act, ctx| {
+                    if !act.is_setup_flow(flow, &ws_id) {
+                        return;
+                    }
+                    if other {
+                        info!("[{ws_id}] another receiver answers at {ip}");
+                        // Show the same page again.
+                        act.setup = Some(SetupState::Configure { key, shown });
+                        let message = format!("Another receiver answers at {ip}");
+                        act.request_input_again(&ws_id, &message, ctx);
+                    } else {
+                        act.configure(ws_id, key, Some(Entered::ip(ip)), options, probe, ctx);
+                    }
+                }));
+            }
+            None => self.configure(ws_id, key, None, options, probe, ctx),
         }
         Ok(())
     }
@@ -1580,11 +1602,11 @@ impl Controller {
     fn request_input_again(&mut self, ws_id: &str, message: &str, ctx: &mut Context<Self>) {
         let page = match &self.setup {
             Some(SetupState::Discover) => Some(discover_page()),
-            Some(SetupState::RestoreChoice) => Some(restore_choice_page(self.driver_settings)),
+            Some(SetupState::RestoreChoice) => Some(restore_choice_page(
+                self.driver_settings,
+                self.devices.len(),
+            )),
             Some(SetupState::Restore) => Some(restore_page()),
-            Some(SetupState::Backup) => backup_json(&sorted_configs(&self.devices))
-                .as_deref()
-                .map(backup_page),
             Some(SetupState::ConfigMode) => Some(self.config_mode_page()),
             Some(SetupState::ChooseDevice { found }) => Some(choose_device_page(found)),
             Some(SetupState::DeviceOptions { found }) => Some(device_options_page(found)),
@@ -1593,7 +1615,8 @@ impl Controller {
                 .contains_key(key.as_str())
                 .then(|| configure_page(shown)),
             Some(SetupState::TurnOn { probed }) => Some(self.turn_on_page(probed)),
-            None => None,
+            // The backup page has no input that can be invalid.
+            Some(SetupState::Backup) | None => None,
         };
         match page {
             Some(page) => self.send_input_request(ws_id, page, Some(message), ctx),
@@ -1718,14 +1741,30 @@ impl Controller {
 /// Shown for invalid restore data. It must not contain the data.
 const RESTORE_FAILED: &str = "Restore failed or invalid backup data. Please try again.";
 
-fn restore_choice_page(settings: DriverSettings) -> Value {
+/// The first page of a first setup. With `configured` devices, it says that the setup replaces
+/// them.
+fn restore_choice_page(settings: DriverSettings, configured: usize) -> Value {
+    let mut text = String::from(
+        "Do you have a configuration backup? Restore it now. Otherwise, continue to add a new device.",
+    );
+    if configured > 0 {
+        let devices = if configured == 1 { "device" } else { "devices" };
+        // A write to a `String` gives no error.
+        let _ = write!(
+            text,
+            "\n\n**Attention:** this setup replaces the {configured} configured {devices} when it adds a device or restores a backup."
+        );
+    }
+    text.push_str(
+        "\n\nYou can make a backup later: run the setup again and choose _Backup configuration_.",
+    );
     json!({
         "title": { "en": "Restore" },
         "settings": [
             {
                 "id": "info",
                 "label": { "en": "Integration upgrade" },
-                "field": { "label": { "value": { "en": "Do you have a configuration backup? Restore it now. Otherwise, continue to add a new device.\n\nYou can make a backup later: run the setup again and choose _Backup configuration_." } } }
+                "field": { "label": { "value": { "en": text } } }
             },
             {
                 "id": "restore_from_backup",
@@ -1959,8 +1998,27 @@ fn no_answer(entered: &str, limit: Duration) -> AvrError {
     }
 }
 
-/// Time to wait for the answer of a receiver to the Dirac question.
+/// Time to wait for the answer of a receiver to the Dirac question, and for the receiver at a
+/// changed IP address of a configured receiver.
 const DETECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Whether a receiver that is not the one with `ids` answers at `ip` within [`DETECT_TIMEOUT`].
+/// No answer is not another receiver: the receiver can be off.
+async fn other_receiver_at(ip: &str, ids: &StoredIds) -> bool {
+    match tokio::time::timeout(DETECT_TIMEOUT, discovery::identify(ip, None)).await {
+        Ok(Ok(avr)) => ids.same(&avr.info()) == Some(false),
+        Ok(Err(e)) => {
+            debug!("[{ip}] identify failed, the address is saved without a check: {e}");
+            false
+        }
+        Err(_) => {
+            info!(
+                "[{ip}] no answer within {DETECT_TIMEOUT:?}, the address is saved without a check"
+            );
+            false
+        }
+    }
+}
 
 /// What the setup asks the receiver for its option defaults.
 #[derive(Debug, Clone, Copy)]
@@ -2033,18 +2091,43 @@ async fn identify_host(host: &str) -> Result<discovery::Identified, IntegrationS
     })
 }
 
+/// Longest address of a setup page in bytes: the longest host name.
+const MAX_ADDRESS_LEN: usize = 253;
+/// The number of characters of a refused address in the error message, before the escape of
+/// control characters.
+const ADDRESS_ECHO_LEN: usize = 60;
+
 /// Address of a setup page. An empty text is no address. An IPv6 address is stored without
 /// brackets, as `Info::host` gives it: a connect compares the stored address with it.
+///
+/// Refused: white space, more than [`MAX_ADDRESS_LEN`] bytes, `/` (a URL or a prefix length), and
+/// `:` in a text that is not an IP address (a port after the address).
 fn parse_address(value: Option<&str>) -> Result<Option<String>, String> {
-    match value.map(str::trim) {
-        None | Some("") => Ok(None),
-        Some(v) if v.contains(char::is_whitespace) => Err(format!("Invalid address: {v}")),
-        Some(v) => match v.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
-            Some("") => Err(format!("Invalid address: {v}")),
-            Some(bare) => Ok(Some(bare.to_owned())),
-            None => Ok(Some(v.to_owned())),
-        },
+    let v = match value.map(str::trim) {
+        None | Some("") => return Ok(None),
+        Some(v) => v,
+    };
+    let bare = v
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .unwrap_or(v);
+    if v.len() > MAX_ADDRESS_LEN || bare.is_empty() || v.contains(char::is_whitespace) {
+        return Err(format!("Invalid address: {}", echo(v)));
     }
+    if bare.contains('/') || (bare.contains(':') && !is_ip(bare)) {
+        return Err(format!(
+            "Enter only an IP address or a host name, without a port or a path: {}",
+            echo(v)
+        ));
+    }
+    Ok(Some(bare.to_owned()))
+}
+
+/// The start of a refused address for the error message and the log: in quotes, on one line.
+/// The text is cut to [`ADDRESS_ECHO_LEN`] characters first, so the `...` mark of `RemoteText`
+/// does not show.
+fn echo(address: &str) -> logging::RemoteText<'_> {
+    logging::RemoteText(logging::cut(address, ADDRESS_ECHO_LEN))
 }
 
 fn parse_bool(values: &HashMap<String, String>, key: &str, default: bool) -> bool {
@@ -2088,6 +2171,60 @@ mod tests {
             parse_address(Some("fe80::1")).expect("ok")
         );
         assert!(parse_address(Some("[]")).is_err());
+        assert_eq!(
+            Some("fe80::1%eth0".to_owned()),
+            parse_address(Some("[fe80::1%eth0]")).expect("ok")
+        );
+        for refused in [
+            "192.0.2.6:8080",
+            "avr.local:23",
+            "http://192.0.2.6",
+            "avr.local/",
+            "[fe80::1]:80",
+            "[avr.local:80]",
+            "fe80::1%eth0/24",
+        ] {
+            let message = parse_address(Some(refused)).expect_err(refused);
+            assert!(message.ends_with(&format!("{refused:?}")), "{message}");
+        }
+        let name = "a".repeat(MAX_ADDRESS_LEN);
+        assert_eq!(Some(name.clone()), parse_address(Some(&name)).expect("ok"));
+        let long = "a".repeat(MAX_ADDRESS_LEN + 1);
+        let message = parse_address(Some(&long)).expect_err("too long");
+        // The message shows only the start of the text.
+        assert_eq!(
+            format!("Invalid address: {:?}", "a".repeat(ADDRESS_ECHO_LEN)),
+            message
+        );
+        // A line break or another control character is escaped: the message is on one line.
+        assert_eq!(
+            r#"Invalid address: "avr\nlocal\r\n2""#,
+            parse_address(Some("avr\nlocal\r\n2")).expect_err("line break")
+        );
+        let message = parse_address(Some("avr\u{7}:23")).expect_err("control character");
+        assert!(message.ends_with(r#": "avr\u{7}:23""#), "{message}");
+    }
+
+    #[test]
+    fn the_first_page_says_that_the_setup_replaces_the_configured_devices() {
+        let text = |configured| {
+            let page = restore_choice_page(DriverSettings::default(), configured);
+            page["settings"][0]["field"]["label"]["value"]["en"]
+                .as_str()
+                .expect("text")
+                .to_owned()
+        };
+        assert!(!text(0).contains("replaces"), "{}", text(0));
+        assert!(
+            text(1).contains("replaces the 1 configured device when"),
+            "{}",
+            text(1)
+        );
+        assert!(
+            text(2).contains("replaces the 2 configured devices when"),
+            "{}",
+            text(2)
+        );
     }
 
     fn options() -> Options {
@@ -2308,8 +2445,9 @@ mod tests {
             SetupState, StoredIds, TEST_RESOLVE, identify_entered,
         };
         use crate::controller::test_util::{
-            DeviceAddr, FlushStore, Subscribed, SubscribesAll, TestRemote, config_file, connect,
-            controller, settle, test_dir, until_cached, use_closed_port, wait_stopped,
+            AvailableEntityIds, DeviceAddr, FlushStore, Subscribed, SubscribesAll, TestRemote,
+            available_entities, config_file, connect, controller, settle, test_dir, until_cached,
+            use_closed_port, wait_stopped,
         };
         use crate::controller::{Controller, R2RequestMsg, R2SessionDisconnect};
         use crate::test_support::{WAIT_LIMIT, until, until_async, until_with};
@@ -2397,28 +2535,14 @@ mod tests {
             .await;
         }
 
+        /// The number of entities of the receiver of [`PYTHON_CONFIG`], which is in telnet mode.
+        const PYTHON_ENTITIES: usize = 71;
+
         const PYTHON_CONFIG: &str = r#"[{"id": "SERIAL0000001", "name": "AVR", "address": "192.0.2.6", "support_sound_mode": true, "show_all_inputs": false, "use_telnet": true, "update_audyssey": false, "zone2": false, "zone3": false, "volume_step": 1.0, "timeout": 2000, "is_denon": true, "is_dirac_supported": true}]"#;
 
         /// The ids of the available entities.
         async fn entity_ids(controller: &Addr<Controller>) -> Vec<String> {
-            let msg = R2RequestMsg {
-                ws_id: "a".into(),
-                req_id: 1,
-                request: R2Request::GetAvailableEntities,
-                msg_data: None,
-            };
-            let response = controller
-                .send(msg)
-                .await
-                .expect("send")
-                .expect("ok")
-                .expect("response");
-            response.msg_data.expect("data")["available_entities"]
-                .as_array()
-                .expect("list")
-                .iter()
-                .filter_map(|e| e["entity_id"].as_str().map(str::to_owned))
-                .collect()
+            controller.send(AvailableEntityIds).await.expect("send")
         }
 
         /// Send a request of the Remote `a` and give its response. `None` if the controller sent
@@ -2442,7 +2566,33 @@ mod tests {
                 .expect("send")
                 .expect("setup started");
             wait_page(&events, "action").await;
-            assert_eq!(71, entity_ids(&controller).await.len());
+            let data = available_entities(&controller, &events, None).await;
+            assert_eq!(
+                PYTHON_ENTITIES,
+                data["available_entities"].as_array().expect("list").len()
+            );
+        }
+
+        #[actix::test]
+        async fn the_first_page_has_the_number_of_configured_devices() {
+            use_closed_port();
+            let controller = controller("first-page-count", Some(PYTHON_CONFIG));
+            let events = connect(&controller, "a").await;
+            controller
+                .send(start_setup("a", false))
+                .await
+                .expect("send")
+                .expect("setup started");
+            wait_page(&events, "restore_from_backup").await;
+            let event = last(&events);
+            let text = event["require_user_action"]["input"]["settings"][0]["field"]["label"]
+                ["value"]["en"]
+                .as_str()
+                .expect("text");
+            assert!(
+                text.contains("replaces the 1 configured device when"),
+                "{text}"
+            );
         }
 
         #[actix::test]
@@ -2465,20 +2615,16 @@ mod tests {
                 .expect("send");
             // Time for a removal that must not come.
             pause().await;
-            assert_eq!(71, entity_ids(&controller).await.len());
+            assert_eq!(PYTHON_ENTITIES, entity_ids(&controller).await.len());
         }
 
         #[actix::test]
         async fn the_filter_gives_only_one_entity_type() {
             use_closed_port();
             let controller = controller("filter", Some(PYTHON_CONFIG));
-            connect(&controller, "a").await;
+            let events = connect(&controller, "a").await;
             let filter = json!({ "filter": { "entity_type": "media_player" } });
-            let response = request(&controller, R2Request::GetAvailableEntities, Some(filter))
-                .await
-                .expect("ok")
-                .expect("response");
-            let data = response.msg_data.expect("data");
+            let data = available_entities(&controller, &events, Some(filter)).await;
             assert_eq!(json!("media_player"), data["filter"]["entity_type"]);
             assert_eq!(
                 1,
@@ -2525,7 +2671,7 @@ mod tests {
             // sensors), and 29 more: 6 selects, 6 switches, 2 numbers and 15 sensors. Before the
             // first connect `CommApiVers` and the tuner are not known, so the 12 sensors of older
             // receivers and the network favorite and tuner preset selects are there too.
-            assert_eq!(71, ids.len());
+            assert_eq!(PYTHON_ENTITIES, ids.len());
             for id in [
                 "media_player.SERIAL0000001",
                 "remote.SERIAL0000001",
@@ -2667,7 +2813,7 @@ mod tests {
                 .expect("send")
                 .expect("ok");
             wait_state(&events, "OK").await;
-            assert_eq!(71, entity_ids(&controller).await.len());
+            assert_eq!(PYTHON_ENTITIES, entity_ids(&controller).await.len());
         }
 
         /// The states that the Remote `a` gets when it asks for them.
@@ -2680,8 +2826,11 @@ mod tests {
             use_closed_port();
             let controller = controller("purge", Some(PYTHON_CONFIG));
             let events = connect(&controller, "a").await;
-            until_cached(&controller, 71).await;
-            assert_eq!(71, entity_states(&controller, &events).await.len());
+            until_cached(&controller, PYTHON_ENTITIES).await;
+            assert_eq!(
+                PYTHON_ENTITIES,
+                entity_states(&controller, &events).await.len()
+            );
             controller
                 .send(start_setup("a", true))
                 .await
@@ -2829,7 +2978,7 @@ mod tests {
             use_closed_port();
             let controller = controller("subscribe", Some(PYTHON_CONFIG));
             let changes = connect(&controller, "a").await;
-            until_cached(&controller, 71).await;
+            until_cached(&controller, PYTHON_ENTITIES).await;
             let (rest, first): (Vec<String>, Vec<String>) = entity_ids(&controller)
                 .await
                 .into_iter()
@@ -2914,7 +3063,7 @@ mod tests {
                 .expect("ok");
             wait_state(&events, "ERROR").await;
             assert_eq!(json!("OTHER"), last(&events)["error"]);
-            assert_eq!(71, entity_ids(&controller).await.len());
+            assert_eq!(PYTHON_ENTITIES, entity_ids(&controller).await.len());
             let actor = controller
                 .send(DeviceAddr("SERIAL0000001"))
                 .await
@@ -2960,7 +3109,7 @@ mod tests {
             wait_state(&events, "ERROR").await;
             assert_eq!(json!("OTHER"), last(&events)["error"]);
             // HTTP mode would have 15 entities.
-            assert_eq!(71, entity_ids(&controller).await.len());
+            assert_eq!(PYTHON_ENTITIES, entity_ids(&controller).await.len());
             let cfg = controller
                 .send(DeviceCfg("SERIAL0000001"))
                 .await
@@ -3018,6 +3167,7 @@ mod tests {
             let name = "configure-host-name";
             let controller = controller(name, Some(PYTHON_CONFIG));
             let events = connect(&controller, "a").await;
+            resolve_to(&["127.0.0.1"]);
             let (shown, cfg) = configure_address(&controller, &events, "localhost").await;
             assert_eq!(json!("192.0.2.6"), shown);
             assert_eq!(
@@ -3034,6 +3184,7 @@ mod tests {
                 (cfg.address.as_str(), cfg.host.as_deref())
             );
             // A host name that cannot be resolved is stored as the address too.
+            resolve_to(&[]);
             let (_, cfg) = configure_address(&controller, &events, "receiver.invalid").await;
             assert_eq!(
                 ("receiver.invalid", Some("receiver.invalid")),
@@ -3551,7 +3702,7 @@ mod tests {
                 event["require_user_action"]["input"]["settings"][1]["id"] == "address"
             };
             wait_last(events, "an answer to the address", |event| {
-                event["state"] != "SETUP" && !address_page(event)
+                !address_page(event)
             })
             .await;
         }
@@ -4521,6 +4672,8 @@ mod tests {
         const FIRST_IP: &str = "192.0.2.1";
         /// The second IP address of [`HOST_NAME`].
         const SECOND_IP: &str = "192.0.2.2";
+        /// The third IP address of [`HOST_NAME`].
+        const THIRD_IP: &str = "192.0.2.3";
 
         /// Each host name resolves to these IP addresses on this thread. Empty: no name can be
         /// resolved.
@@ -4591,6 +4744,149 @@ mod tests {
                 (SECOND_IP, Some(HOST_NAME)),
                 (cfg.address.as_str(), cfg.host.as_deref())
             );
+        }
+
+        #[actix::test]
+        async fn the_options_refuse_an_ip_address_where_another_receiver_answers() {
+            let receiver = crate::test_support::Fake::start(true).await;
+            let other = crate::test_support::Fake::start_with_info(
+                b"<Device_Info><CommApiVers>0301</CommApiVers><ModelName>AVC-X3700H</ModelName>\
+                <DeviceZones>2</DeviceZones><MacAddress>0123456789AC</MacAddress></Device_Info>",
+            )
+            .await;
+            ports_by_address(other.port(), receiver.port());
+            // The MAC address of `receiver`.
+            let config = PYTHON_CONFIG.replace(r#""name""#, r#""mac": "0123456789AB", "name""#);
+            let name = "configure-other-at-ip";
+            let controller = controller(name, Some(&config));
+            let events = connect(&controller, "a").await;
+            controller
+                .send(start_setup("a", true))
+                .await
+                .expect("send")
+                .expect("setup started");
+            wait_page(&events, "action").await;
+            controller
+                .send(values(
+                    "a",
+                    &[("choice", "SERIAL0000001"), ("action", "configure")],
+                ))
+                .await
+                .expect("send")
+                .expect("ok");
+            wait_page(&events, "connection_mode").await;
+
+            // Another receiver answers: the page comes again and nothing is saved.
+            controller
+                .send(values("a", &[("address", FIRST_IP)]))
+                .await
+                .expect("send")
+                .expect("ok");
+            wait_invalid(&events).await;
+            let event = last(&events);
+            assert_eq!(
+                json!(format!("Another receiver answers at {FIRST_IP}")),
+                event["error_message"]["en"]
+            );
+            let settings = &event["require_user_action"]["input"]["settings"];
+            assert_eq!(json!("address"), settings[0]["id"]);
+            assert_eq!(json!("192.0.2.6"), settings[0]["field"]["text"]["value"]);
+            let cfg = controller
+                .send(DeviceCfg("SERIAL0000001"))
+                .await
+                .expect("send")
+                .expect("device");
+            assert_eq!("192.0.2.6", cfg.address);
+
+            // The receiver itself answers: the address is saved.
+            controller
+                .send(values("a", &[("address", SECOND_IP)]))
+                .await
+                .expect("send")
+                .expect("ok");
+            wait_state(&events, "OK").await;
+            controller.send(FlushStore).await.expect("send");
+            let cfg = controller
+                .send(DeviceCfg("SERIAL0000001"))
+                .await
+                .expect("send")
+                .expect("device");
+            assert_eq!(
+                (SECOND_IP, None),
+                (cfg.address.as_str(), cfg.host.as_deref())
+            );
+            assert_eq!(json!(SECOND_IP), config_file(name)[0]["address"]);
+        }
+
+        #[actix::test]
+        async fn the_options_keep_the_address_if_the_setup_ends_during_the_check() {
+            let receiver = crate::test_support::Fake::start(true).await;
+            let (port, connected, release, task) = held_port().await;
+            ports_by_address(port, receiver.port());
+            let name = "configure-abort-at-ip";
+            let controller = controller(name, Some(PYTHON_CONFIG));
+            let events = connect(&controller, "a").await;
+            controller
+                .send(start_setup("a", true))
+                .await
+                .expect("send")
+                .expect("setup started");
+            wait_page(&events, "action").await;
+            controller
+                .send(values(
+                    "a",
+                    &[("choice", "SERIAL0000001"), ("action", "configure")],
+                ))
+                .await
+                .expect("send")
+                .expect("ok");
+            wait_page(&events, "connection_mode").await;
+            controller
+                .send(values("a", &[("address", FIRST_IP)]))
+                .await
+                .expect("send")
+                .expect("ok");
+            tokio::time::timeout(WAIT_LIMIT, connected.notified())
+                .await
+                .expect("the check does not run");
+            controller
+                .send(crate::controller::handler::AbortDriverSetup {
+                    ws_id: "a".into(),
+                    timeout: false,
+                })
+                .await
+                .expect("send");
+            // The check ends without an answer, which saves the address in a running setup.
+            release.notify_one();
+            // Time for a save that must not come.
+            pause().await;
+            controller.send(FlushStore).await.expect("send");
+            let cfg = controller
+                .send(DeviceCfg("SERIAL0000001"))
+                .await
+                .expect("send")
+                .expect("device");
+            assert_eq!("192.0.2.6", cfg.address);
+            assert_eq!(json!("192.0.2.6"), config_file(name)[0]["address"]);
+            task.abort();
+        }
+
+        #[actix::test]
+        async fn the_options_save_an_ip_address_of_a_receiver_that_cannot_be_compared() {
+            // The fake receiver gives only a MAC address.
+            let receiver = crate::test_support::Fake::start_with_empty_serial().await;
+            ports_by_address(receiver.port(), receiver.port());
+            let name = "configure-unknown-at-ip";
+            // Only a serial number is stored.
+            let controller = controller(name, Some(PYTHON_CONFIG));
+            let events = connect(&controller, "a").await;
+            let (_, cfg) = configure_address(&controller, &events, FIRST_IP).await;
+            assert_eq!(None, cfg.mac());
+            assert_eq!(
+                (FIRST_IP, None),
+                (cfg.address.as_str(), cfg.host.as_deref())
+            );
+            assert_eq!(json!(FIRST_IP), config_file(name)[0]["address"]);
         }
 
         #[actix::test]
@@ -4728,6 +5024,42 @@ mod tests {
             (port, task)
         }
 
+        /// A port of the loopback address that takes connections and does not answer. The first
+        /// `Notify` tells each connection. After a call of `notify_one` on the second one the
+        /// port closes each connection at once. Abort the task to close the port.
+        async fn held_port() -> (
+            u16,
+            std::sync::Arc<tokio::sync::Notify>,
+            std::sync::Arc<tokio::sync::Notify>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let listener = tokio::net::TcpListener::bind((FAKE_HOST, 0))
+                .await
+                .expect("bind");
+            let port = listener.local_addr().expect("address").port();
+            let connected = std::sync::Arc::new(tokio::sync::Notify::new());
+            let release = std::sync::Arc::new(tokio::sync::Notify::new());
+            let (first, released) = (connected.clone(), release.clone());
+            let task = tokio::spawn(async move {
+                let mut open = Vec::new();
+                let hold = async {
+                    while let Ok((socket, _)) = listener.accept().await {
+                        open.push(socket);
+                        first.notify_one();
+                    }
+                };
+                tokio::select! {
+                    () = hold => return,
+                    () = released.notified() => {}
+                }
+                drop(open);
+                while let Ok((socket, _)) = listener.accept().await {
+                    drop(socket);
+                }
+            });
+            (port, connected, release, task)
+        }
+
         /// A port of the loopback address that closes each connection at once, so a request
         /// fails at once on all systems. A closed port does not do this on Windows, where a
         /// refused connect is tried again. Abort the task to close it.
@@ -4775,15 +5107,19 @@ mod tests {
                 error.request(),
                 "{error}"
             );
-            ports_by_address(port, port);
-
-            // Three addresses: a limit for each address would take at least 1.5 s.
-            resolve_to(&[FIRST_IP, SECOND_IP, "192.0.2.3"]);
+            // Three addresses: a limit for each address would also try the third one.
+            let tried = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let hosts = tried.clone();
+            let setup: crate::device::discovery::TestBuilder = std::rc::Rc::new(move |host, _| {
+                hosts.borrow_mut().push(host.to_owned());
+                crate::test_support::test_builder(port, 1, denon_marantz::Avr::builder(FAKE_HOST))
+            });
+            crate::device::discovery::TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
+            resolve_to(&[FIRST_IP, SECOND_IP, THIRD_IP]);
             let ids = StoredIds {
                 serial: None,
                 mac: None,
             };
-            let start = std::time::Instant::now();
             let limit = Duration::from_millis(600);
             let entered = Entered::resolve(HOST_NAME.into(), ids, limit).await;
             // The same as when no address answers: the first one.
@@ -4794,8 +5130,9 @@ mod tests {
                 },
                 entered
             );
-            let elapsed = start.elapsed();
-            assert!(elapsed < Duration::from_millis(1200), "{elapsed:?}");
+            let tried = tried.borrow();
+            assert!(tried.iter().any(|host| host == FIRST_IP), "{tried:?}");
+            assert!(!tried.iter().any(|host| host == THIRD_IP), "{tried:?}");
             task.abort();
         }
     }
@@ -4803,12 +5140,76 @@ mod tests {
     /// Text of white space around an address.
     const PAD: &str = "[ \\t\\r\\n]{0,2}";
 
+    /// A name of an option field of a setup page, or a name that no page has.
+    fn option_name() -> impl Strategy<Value = String> {
+        prop_oneof![
+            Just("show_all_inputs"),
+            Just("manufacturer"),
+            Just("connection_mode"),
+            Just("is_dirac_supported"),
+            Just("has_tuner"),
+            Just("signal_poll_secs"),
+            Just("other"),
+        ]
+        .prop_map(str::to_owned)
+    }
+
     proptest! {
         #[test]
-        fn parse_address_never_panics(value in proptest::option::of("\\PC{0,40}")) {
-            if let Ok(Some(address)) = parse_address(value.as_deref()) {
-                prop_assert!(!address.is_empty());
-                prop_assert!(!address.contains(char::is_whitespace));
+        fn parse_address_never_panics(
+            value in proptest::option::of(prop_oneof!["\\PC{0,40}", "[a-z0-9.:/%\\[\\] ]{0,300}"]),
+        ) {
+            match parse_address(value.as_deref()) {
+                Ok(Some(address)) => {
+                    prop_assert!(!address.is_empty());
+                    prop_assert!(address.len() <= MAX_ADDRESS_LEN);
+                    prop_assert!(!address.contains(char::is_whitespace));
+                    prop_assert!(!address.contains('/'));
+                    prop_assert!(!address.contains(':') || is_ip(&address));
+                }
+                Ok(None) => {}
+                // Some text before the echo, and the cut text of the echo in quotes. An
+                // escaped character takes at most 10 characters.
+                Err(message) => {
+                    prop_assert!(message.chars().count() <= 80 + 2 + 10 * ADDRESS_ECHO_LEN);
+                    prop_assert!(!message.contains(char::is_control));
+                }
+            }
+        }
+
+        #[test]
+        fn options_read_never_panics_and_keeps_the_signal_time_in_range(
+            values in proptest::collection::hash_map(
+                option_name(),
+                prop_oneof!["\\PC{0,12}", "[ 0-9]{0,6}", "true|false|denon|use_telnet"],
+                0..7,
+            ),
+            flags in any::<[bool; 7]>(),
+            secs in prop_oneof![Just(0), MIN_SIGNAL_SECS..=MAX_SIGNAL_POLL_SECS],
+        ) {
+            let shown = Options {
+                show_all_inputs: flags[0],
+                is_denon: flags[1],
+                use_telnet: flags[2],
+                is_dirac_supported: flags[3],
+                has_tuner: flags[4],
+                tuner_unknown: flags[5],
+                signal_poll_secs: secs,
+                signal_check: flags[6],
+            };
+            match shown.read(&values) {
+                Ok(read) => {
+                    let secs_read = read.signal_poll_secs;
+                    prop_assert!(
+                        secs_read == 0
+                            || (MIN_SIGNAL_SECS..=MAX_SIGNAL_POLL_SECS).contains(&secs_read)
+                    );
+                    if !values.contains_key("signal_poll_secs") {
+                        prop_assert_eq!(secs, secs_read);
+                    }
+                }
+                // Only the signal time can be refused.
+                Err(message) => prop_assert!(values.contains_key("signal_poll_secs"), "{}", message),
             }
         }
 

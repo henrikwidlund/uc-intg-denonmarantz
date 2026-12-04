@@ -75,12 +75,15 @@ pub fn attributes(v: &View<'_>, kind: SwitchKind, out: &mut Map<String, Value>) 
     out.insert("state".into(), state.into());
 }
 
-/// The new state for a command: `on`, `off` or `toggle`.
+/// The new state for a command: `on`, `off` or `toggle`. A toggle of an unknown state is
+/// `Blocked`: nothing is sent.
 fn target(cmd_id: &str, current: Option<bool>) -> Result<bool, ServiceError> {
     match SwitchCommand::from_str(cmd_id) {
         Ok(SwitchCommand::On) => Ok(true),
         Ok(SwitchCommand::Off) => Ok(false),
-        Ok(SwitchCommand::Toggle) => Ok(!current.unwrap_or(false)),
+        Ok(SwitchCommand::Toggle) => current
+            .map(|on| !on)
+            .ok_or_else(|| ServiceError::Blocked("the state of the switch is not known".into())),
         Err(_) => Err(ServiceError::NotSupported(cmd_id.into())),
     }
 }
@@ -116,8 +119,14 @@ mod tests {
     fn toggle_turns_the_state_around() {
         assert!(!target("toggle", Some(true)).expect("toggle"));
         assert!(target("toggle", Some(false)).expect("toggle"));
-        // An unknown state counts as off.
-        assert!(target("toggle", None).expect("toggle"));
+    }
+
+    #[test]
+    fn toggle_of_an_unknown_state_is_blocked() {
+        assert!(matches!(
+            target("toggle", None),
+            Err(ServiceError::Blocked(_))
+        ));
     }
 
     #[test]

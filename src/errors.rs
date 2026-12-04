@@ -4,6 +4,7 @@
 
 //! Service error with conversions from common errors.
 
+use crate::logging::RemoteError;
 use actix::MailboxError;
 use log::error;
 use std::io::ErrorKind;
@@ -31,8 +32,9 @@ pub enum ServiceError {
     #[error("Not supported: {0}")]
     NotSupported(String),
     /// The state of the receiver does not allow the command, for example a Dirac filter blocks the
-    /// tone control. The text says why. For the receiver, nothing was sent. HEOS can have got the
-    /// command and refused it.
+    /// tone control. Also an option that is not in the list, a select with no option to step to,
+    /// and a command name without a receiver command. The text says why. For the receiver, nothing
+    /// was sent. HEOS can have got the command and refused it.
     #[error("Not possible now: {0}")]
     Blocked(String),
 }
@@ -86,6 +88,25 @@ impl ServiceError {
         }
     }
 
+    /// True if the command was not done and the user can send it again: it is `Blocked`
+    /// (see the variant), the receiver is not connected, it is `ServiceUnavailable`, or the time
+    /// was over. The Remote shows an error for each answer that is not OK, and the user must close
+    /// it. So the answer to such a command is OK, and the log says why it was not done. After
+    /// `Timeout` the command can still run.
+    pub const fn answers_ok(&self) -> bool {
+        // No `_` arm: a new variant must be added to one of the two arms.
+        match self {
+            Self::Blocked(_) | Self::NotConnected | Self::ServiceUnavailable(_) | Self::Timeout => {
+                true
+            }
+            Self::NotSupported(_)
+            | Self::BadRequest(_)
+            | Self::NotFound(_)
+            | Self::InternalServerError(_)
+            | Self::SerializationError(_) => false,
+        }
+    }
+
     /// Error for a message to a receiver actor that was not handled.
     pub fn from_device_mailbox(e: MailboxError) -> Self {
         match e {
@@ -98,13 +119,8 @@ impl ServiceError {
 
 impl From<serde_json::Error> for ServiceError {
     fn from(e: serde_json::Error) -> Self {
-        Self::SerializationError(e.to_string())
-    }
-}
-
-impl From<strum::ParseError> for ServiceError {
-    fn from(e: strum::ParseError) -> Self {
-        Self::BadRequest(e.to_string())
+        // The text can hold text from the Remote.
+        Self::SerializationError(RemoteError(&e).to_string())
     }
 }
 

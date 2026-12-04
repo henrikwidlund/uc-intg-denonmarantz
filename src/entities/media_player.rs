@@ -126,15 +126,20 @@ pub fn state(v: &View<'_>) -> &'static str {
     }
 }
 
-/// Insert all attributes.
-pub fn attributes(v: &View<'_>, out: &mut Map<String, Value>) {
+/// Insert the volume and mute attributes only. They need no list and no text.
+pub fn level_attributes(v: &View<'_>, out: &mut Map<String, Value>) {
     let zone = v.state.zone(Zone::Main);
-    let device = v.state.device();
-    let off = is_off(v);
-    set(out, Attr::State, state(v).into());
     // An unknown value is sent as null, so the Remote does not keep an old one.
     set(out, Attr::Volume, zone.volume.map(absolute_volume).into());
     set(out, Attr::Muted, zone.muted.into());
+}
+
+/// Insert all attributes.
+pub fn attributes(v: &View<'_>, out: &mut Map<String, Value>) {
+    let device = v.state.device();
+    let off = is_off(v);
+    set(out, Attr::State, state(v).into());
+    level_attributes(v, out);
 
     let choices = select::choices(v, crate::entities::SelectKind::InputSource);
     set(out, Attr::SourceList, Value::from(choices.options));
@@ -297,7 +302,8 @@ pub enum Action {
     Stop,
     Next,
     Previous,
-    /// Volume as the Remote shows it: 0 to 98.
+    /// Volume of the Remote: 0 to 100. See [`receiver_volume`] for a volume above the receiver
+    /// range.
     Volume(u8),
     VolumeUp,
     VolumeDown,
@@ -335,7 +341,8 @@ pub fn receiver_volume(volume: u8, scale: Option<ValueRange>) -> Volume {
     scale.map_or(volume, |range| volume.clamped_to(range))
 }
 
-/// Map a media player command to an action.
+/// Map a media player command to an action. A name that is not a command of the Remote is a
+/// command of the table or text for the receiver, see [`other_command`].
 pub fn command(cmd_id: &str, params: Option<&Map<String, Value>>) -> Result<Action, ServiceError> {
     let Ok(cmd) = Cmd::from_str(cmd_id) else {
         return other_command(cmd_id);
@@ -389,9 +396,16 @@ pub fn command(cmd_id: &str, params: Option<&Map<String, Value>>) -> Result<Acti
                 .and_then(Value::as_bool)
                 .ok_or_else(|| ServiceError::BadRequest("Missing parameter: shuffle".into()))?,
         ),
-        _ => return other_command(cmd_id),
+        // A command of the Remote that the receiver does not have, for example `fast_forward`:
+        // nothing is sent, and the answer is OK, see `ServiceError::answers_ok`.
+        _ => return Err(no_command(cmd_id)),
     };
     Ok(action)
+}
+
+/// The error for a command name of the Remote that the receiver has no command for.
+pub fn no_command(name: &str) -> ServiceError {
+    ServiceError::Blocked(format!("the receiver has no command for {name}"))
 }
 
 /// A command of the table, or text for the receiver: up to [`MAX_RAW_LEN`] characters of printable
@@ -484,10 +498,80 @@ mod tests {
         assert!(matches!(command("OUTPUT_1", None), Ok(Action::Simple(_))));
         // Unknown text goes to the receiver, if it can take it.
         assert!(matches!(command("PWON", None), Ok(Action::Raw(_))));
+        // A command of the Remote without a receiver command is not sent as text.
+        for name in [
+            "fast_forward",
+            "rewind",
+            "seek",
+            "digit_0",
+            "function_red",
+            "home",
+        ] {
+            assert!(
+                matches!(command(name, None), Err(ServiceError::Blocked(_))),
+                "{name}"
+            );
+        }
         assert!(command(&"X".repeat(29), None).is_err());
         assert!(command("caf\u{e9}", None).is_err());
         assert!(command("PW\u{7f}", None).is_err());
         assert!(command("PW\rZMOFF", None).is_err());
+    }
+
+    /// A command name of the Remote is never sent to the receiver as text.
+    #[test]
+    fn a_command_of_the_remote_is_an_action_or_blocked() {
+        use strum::VariantNames;
+        const WITH_ACTION: &[&str] = &[
+            "on",
+            "off",
+            "toggle",
+            "play_pause",
+            "stop",
+            "previous",
+            "next",
+            "volume",
+            "volume_up",
+            "volume_down",
+            "mute_toggle",
+            "mute",
+            "unmute",
+            "cursor_up",
+            "cursor_down",
+            "cursor_left",
+            "cursor_right",
+            "cursor_enter",
+            "back",
+            "menu",
+            "context_menu",
+            "info",
+            "channel_up",
+            "channel_down",
+            "select_source",
+            "select_sound_mode",
+            "repeat",
+            "shuffle",
+        ];
+        for name in WITH_ACTION {
+            assert!(Cmd::VARIANTS.contains(name), "{name}");
+        }
+        let params = json!({
+            "volume": 40, "source": "CD", "mode": "STEREO", "repeat": "ALL", "shuffle": true
+        });
+        for name in Cmd::VARIANTS {
+            let result = command(name, params.as_object());
+            if WITH_ACTION.contains(name) {
+                assert!(
+                    matches!(result, Ok(ref a) if !matches!(a, Action::Raw(_) | Action::Simple(_))),
+                    "{name}: {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(ServiceError::Blocked(_))),
+                    "{name}: {result:?}"
+                );
+            }
+        }
     }
 
     #[test]

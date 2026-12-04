@@ -214,8 +214,14 @@ pub fn absolute_volume(volume: Volume) -> f64 {
     f64::from(volume.db_above_min())
 }
 
-fn text<T: ToString>(v: Option<T>) -> Value {
-    json!(v.map_or_else(|| EMPTY.to_owned(), |v| v.to_string()))
+/// A text value, or [`EMPTY`] without one. A `String` is moved, not copied.
+fn text<T: Into<String>>(v: Option<T>) -> Value {
+    Value::String(v.map_or_else(|| EMPTY.to_owned(), Into::into))
+}
+
+/// The sampling rate in kHz, without a unit.
+fn khz(rate: Option<SamplingRate>) -> Value {
+    text(rate.map(|rate| rate.khz_text().to_string()))
 }
 
 fn on_off(v: Option<bool>) -> Value {
@@ -277,7 +283,7 @@ fn value(v: &View<'_>, kind: SensorKind) -> (Value, Option<&'static str>) {
             .audio_delay
             .map_or_else(|| EMPTY.into(), |ms| json!(ms)),
         SensorKind::AudioSignal => text(signal.audio_signal.as_deref()),
-        SensorKind::AudioSamplingRate => text(signal.sampling_rate.map(SamplingRate::khz_text)),
+        SensorKind::AudioSamplingRate => khz(signal.sampling_rate),
         SensorKind::MonitorOutput => text(device.video_settings.hdmi_output.map(|x| x.label())),
         SensorKind::VideoHdmiSignalIn => text(pick(&signal.video, true, Clone::clone)),
         SensorKind::VideoHdmiSignalOut => text(pick(&signal.video, false, Clone::clone)),
@@ -297,8 +303,8 @@ fn value(v: &View<'_>, kind: SensorKind) -> (Value, Option<&'static str>) {
         SensorKind::MaxFrlInput => text(pick(&signal.max_frl, true, Clone::clone)),
         SensorKind::MaxFrlOutput => text(pick(&signal.max_frl, false, Clone::clone)),
         // The color space with BT.2020, for example `4:2:2/BT.2020`.
-        SensorKind::ColorspaceInput => text(signal.video_color().input),
-        SensorKind::ColorspaceOutput => text(signal.video_color().output),
+        SensorKind::ColorspaceInput => text(signal.video_color().input.map(|x| x.to_string())),
+        SensorKind::ColorspaceOutput => text(signal.video_color().output.map(|x| x.to_string())),
         SensorKind::PictureMode => text(device.picture_settings.mode.map(|x| x.label())),
         SensorKind::TunerFrequency => text(tuner_text(device)),
         SensorKind::AllZoneStereo => on_off(device.all_zone_stereo),
@@ -353,12 +359,9 @@ mod tests {
             (22_050, "22.05"),
         ] {
             let rate = Some(SamplingRate::from_hz(hz));
-            assert_eq!(text(rate.map(SamplingRate::khz_text)), json!(khz));
+            assert_eq!(super::khz(rate), json!(khz));
         }
-        assert_eq!(
-            text(None::<SamplingRate>.map(SamplingRate::khz_text)),
-            json!(EMPTY)
-        );
+        assert_eq!(khz(None), json!(EMPTY));
     }
 
     #[test]

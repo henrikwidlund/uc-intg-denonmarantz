@@ -42,7 +42,6 @@ strum = { version = "0.28", features = ["derive"] }
 thiserror = "2.0"
 jiff = { version = "1.0", default-features = false, features = ["serde", "std"] }
 bytestring = "1.6"
-uuid = { version = "1.29", features = ["v4"] }
 
 # Logging. The library logs with tracing. The driver and other crates log with `log`: tracing-log
 # forwards these records to the tracing subscriber.

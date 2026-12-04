@@ -28,7 +28,7 @@ use crate::server::publish_service;
 use crate::util::bool_from_env;
 use actix::Actor;
 use actix_web::{App, HttpServer, web};
-use log::{error, info};
+use log::{error, info, warn};
 use startup::{APP_VERSION, built_info};
 use std::io;
 use std::net::TcpListener;
@@ -45,12 +45,22 @@ async fn main() -> io::Result<()> {
     if let Err(e) = &loaded {
         error!("{e}. Using the default settings");
     }
+    if let Some(value) = configuration::bad_http_port() {
+        warn!(
+            "UC_INTEGRATION_HTTP_PORT is not a port: {value:?}. Using port {}",
+            settings.http_port
+        );
+    }
     if driver_settings.debug_log && !logging::rust_log_sets_filter() {
         info!("Debug log is on");
     }
-    let driver_metadata = configuration::get_driver_metadata()?;
+    // A start error is also logged: the log line has the time and the level. The line of the
+    // listener also has the address.
+    let driver_metadata = configuration::get_driver_metadata()
+        .inspect_err(|e| error!("Cannot read the driver metadata: {e}"))?;
     let address = format!("{}:{}", settings.interface, settings.http_port);
-    let listener = TcpListener::bind(&address)?;
+    let listener =
+        TcpListener::bind(&address).inspect_err(|e| error!("Cannot listen on {address}: {e}"))?;
     info!("Listening on: {address}");
 
     let heartbeat = web::Data::new(settings.heartbeat);
@@ -69,7 +79,8 @@ async fn main() -> io::Result<()> {
     .workers(1)
     // Open WebSocket connections do not end by themselves: do not wait the default 30 s.
     .shutdown_timeout(10)
-    .listen(listener)?;
+    .listen(listener)
+    .inspect_err(|e| error!("Cannot listen on {address}: {e}"))?;
 
     if !bool_from_env(ENV_DISABLE_MDNS_PUBLISH) {
         publish_mdns(api_port, driver_metadata);

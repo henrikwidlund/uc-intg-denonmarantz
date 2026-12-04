@@ -6,7 +6,6 @@
 
 use crate::{APP_VERSION, built_info};
 use serde::de::value::{self, StrDeserializer};
-use std::collections::HashMap;
 use std::env;
 use std::io;
 use std::path::PathBuf;
@@ -33,8 +32,6 @@ pub const ENV_API_MSG_TRACING: &str = "UC_API_MSG_TRACING";
 
 const DEF_INTERFACE: &str = "0.0.0.0";
 const DEF_HTTP_PORT: u16 = 9090;
-const DEF_DRIVER_ID: &str = "denonavr_rs";
-const DEF_DRIVER_NAME: &str = "Denon and Marantz AVR Network Receivers";
 
 /// Compiled-in driver metadata in JSON format.
 const DRIVER_METADATA: &str = include_str!("../resources/driver.json");
@@ -73,10 +70,7 @@ impl Default for HeartbeatSettings {
 impl Settings {
     /// Read the settings from the environment.
     pub fn from_env() -> Self {
-        let http_port = env::var(ENV_HTTP_PORT)
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(DEF_HTTP_PORT);
+        let (http_port, _) = parse_http_port(env::var(ENV_HTTP_PORT).ok());
         Self {
             interface: env::var(ENV_INTERFACE).unwrap_or_else(|_| DEF_INTERFACE.into()),
             http_port,
@@ -85,6 +79,27 @@ impl Settings {
             heartbeat: HeartbeatSettings::default(),
         }
     }
+}
+
+/// The value of `UC_INTEGRATION_HTTP_PORT` if it is not a port: the default port is used then.
+/// `None` also for a value that is empty or only white space. The logger starts after the
+/// settings are read, so the caller logs it.
+pub fn bad_http_port() -> Option<String> {
+    parse_http_port(env::var(ENV_HTTP_PORT).ok()).1
+}
+
+/// The HTTP port of `value`, or the default port with the text of a value that is not a port.
+/// A value that is empty or only white space counts as not set.
+fn parse_http_port(value: Option<String>) -> (u16, Option<String>) {
+    let Some(text) = value else {
+        return (DEF_HTTP_PORT, None);
+    };
+    let port = text.trim();
+    if port.is_empty() {
+        return (DEF_HTTP_PORT, None);
+    }
+    port.parse()
+        .map_or((DEF_HTTP_PORT, Some(text)), |port| (port, None))
 }
 
 /// Get the driver metadata from the compiled-in `driver.json`.
@@ -97,12 +112,6 @@ pub fn get_driver_metadata() -> Result<IntegrationDriverUpdate, io::Error> {
             )
         })?;
 
-    if driver.driver_id.is_none() {
-        driver.driver_id = Some(DEF_DRIVER_ID.into());
-    }
-    if driver.name.as_ref().is_none_or(HashMap::is_empty) {
-        driver.name = Some(HashMap::from([("en".into(), DEF_DRIVER_NAME.into())]));
-    }
     driver.token = None;
     driver.version = Some(APP_VERSION.to_string());
     // Set by the release build.
@@ -126,9 +135,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_value_that_is_no_port_gives_the_default_port_and_the_value() {
+        assert_eq!((DEF_HTTP_PORT, None), parse_http_port(None));
+        assert_eq!((8000, None), parse_http_port(Some(" 8000 ".into())));
+        assert_eq!(
+            (DEF_HTTP_PORT, Some("70000".into())),
+            parse_http_port(Some("70000".into()))
+        );
+        assert_eq!(
+            (DEF_HTTP_PORT, Some("abc".into())),
+            parse_http_port(Some("abc".into()))
+        );
+        // Empty or only white space counts as not set.
+        assert_eq!((DEF_HTTP_PORT, None), parse_http_port(Some(String::new())));
+        assert_eq!((DEF_HTTP_PORT, None), parse_http_port(Some(" \t".into())));
+    }
+
+    #[test]
     fn driver_metadata_is_valid() {
         let driver = get_driver_metadata().expect("valid driver.json");
-        assert_eq!(Some(DEF_DRIVER_ID), driver.driver_id.as_deref());
+        assert_eq!(Some("denonavr_rs"), driver.driver_id.as_deref());
+        assert!(driver.name.is_some_and(|name| name.contains_key("en")));
         assert!(driver.setup_data_schema.is_some());
         if let Some(date) = built_info::RELEASE_DATE {
             let set = driver.release_date.map(|d| d.to_string());

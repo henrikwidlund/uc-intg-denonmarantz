@@ -5,6 +5,7 @@
 
 use crate::controller::{Controller, R2RequestMsg};
 use crate::errors::ServiceError;
+use crate::logging::RemoteText;
 use crate::server::ws::WsConn;
 use actix::Addr;
 use actix::dev::Request;
@@ -21,7 +22,8 @@ impl WsConn {
     /// later events. This holds while the queue has room, see [`Controller`]. The returned
     /// request gives the result:
     /// - A [`ServiceError`] is sent back as an error response.
-    /// - `Ok(None)` means the controller sends the response later.
+    /// - `Ok(None)` means the controller sent the response.
+    /// - `Ok(Some(text))` is the response text to send.
     ///
     /// `msg_data` is taken from the request.
     pub(crate) fn on_request(
@@ -35,9 +37,8 @@ impl WsConn {
             return Err(ServiceError::BadRequest("Missing property: msg".into()));
         };
 
-        debug!("[{session_id}] Got request: {msg}");
-
         if let Ok(req_msg) = R2Request::from_str(msg) {
+            debug!("[{session_id}] Got request: {msg}");
             Ok(controller_addr.send(R2RequestMsg {
                 ws_id: session_id.clone(),
                 req_id,
@@ -45,6 +46,7 @@ impl WsConn {
                 msg_data: request.msg_data.take(),
             }))
         } else {
+            let msg = RemoteText(msg);
             warn!("[{session_id}] Unknown message: {msg}");
             Err(ServiceError::BadRequest(format!("Unknown message: {msg}")))
         }

@@ -5,6 +5,7 @@
 
 use crate::controller::{Controller, R2EventMsg};
 use crate::errors::ServiceError;
+use crate::logging::RemoteText;
 use crate::server::ws::WsConn;
 use actix::Addr;
 use log::{info, warn};
@@ -25,16 +26,15 @@ impl WsConn {
             .as_deref()
             .ok_or_else(|| ServiceError::BadRequest("Missing property: msg".into()))?;
 
-        info!("[{session_id}] Got event: {msg}");
-
         if let Ok(event_msg) = R2Event::from_str(msg) {
+            info!("[{session_id}] Got event: {msg}");
             // `do_send`: an event must not be lost when the mailbox is full.
             controller_addr.do_send(R2EventMsg {
                 ws_id: session_id.clone(),
                 event: event_msg,
             });
         } else {
-            warn!("[{session_id}] Unknown event: {msg}");
+            warn!("[{session_id}] Unknown event: {}", RemoteText(msg));
         }
 
         Ok(())

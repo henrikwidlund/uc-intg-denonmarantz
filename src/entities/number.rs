@@ -67,29 +67,55 @@ pub fn attributes(v: &View<'_>, kind: NumberKind, out: &mut Map<String, Value>) 
     out.insert("value".into(), value);
 }
 
-/// The new level in dB for a command: `set_value`, `increment` or `decrement`. A level outside the
-/// range is moved into it.
-fn target(
+/// What a number command does to the level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    /// Set the level in dB.
+    Set(i8),
+    /// One step up: the receiver counts from its own level.
+    Up,
+    /// One step down: the receiver counts from its own level.
+    Down,
+}
+
+/// The change for a command: `set_value`, `increment` or `decrement`. A level outside the range
+/// is moved into it. A step of 1 needs no level. A larger step is counted from `current`: with
+/// an unknown level it is `Blocked`, and nothing is sent.
+fn change(
     cmd_id: &str,
     params: Option<&Map<String, Value>>,
     current: Option<i8>,
-) -> Result<i8, ServiceError> {
-    let step = params
-        .and_then(|p| p.get("step"))
-        .and_then(Value::as_f64)
-        .map_or(1, |s| s.round().max(1.0) as i8);
-    match NumberCommand::from_str(cmd_id) {
-        Ok(NumberCommand::SetValue) => {
+) -> Result<Change, ServiceError> {
+    let cmd =
+        NumberCommand::from_str(cmd_id).map_err(|_| ServiceError::NotSupported(cmd_id.into()))?;
+    let up = match cmd {
+        NumberCommand::SetValue => {
             let value = params
                 .and_then(|p| p.get("value"))
                 .and_then(Value::as_f64)
                 .ok_or_else(|| ServiceError::BadRequest("Missing parameter: value".into()))?;
-            Ok(value.round().clamp(f64::from(MIN), f64::from(MAX)) as i8)
+            return Ok(Change::Set(
+                value.round().clamp(f64::from(MIN), f64::from(MAX)) as i8,
+            ));
         }
-        Ok(NumberCommand::Increment) => Ok(current.unwrap_or(0).saturating_add(step).min(MAX)),
-        Ok(NumberCommand::Decrement) => Ok(current.unwrap_or(0).saturating_sub(step).max(MIN)),
-        Err(_) => Err(ServiceError::NotSupported(cmd_id.into())),
+        NumberCommand::Increment => true,
+        NumberCommand::Decrement => false,
+    };
+    let step = params
+        .and_then(|p| p.get("step"))
+        .and_then(Value::as_f64)
+        .map_or(1, |s| s.round().max(1.0) as i8);
+    if step == 1 {
+        return Ok(if up { Change::Up } else { Change::Down });
     }
+    let current = current.ok_or_else(|| {
+        ServiceError::Blocked("the level is not known, so a step above 1 is not possible".into())
+    })?;
+    Ok(Change::Set(if up {
+        current.saturating_add(step).min(MAX)
+    } else {
+        current.saturating_sub(step).max(MIN)
+    }))
 }
 
 /// Run a number command: `set_value`, `increment` or `decrement`.
@@ -100,10 +126,14 @@ pub async fn command(
     params: Option<&Map<String, Value>>,
 ) -> Result<(), ServiceError> {
     let current = avr.with_state(|state| value(state, kind));
-    let db = target(cmd_id, params, current)?;
-    match kind {
-        NumberKind::Bass => avr.tone().set_bass_db(db).await?,
-        NumberKind::Treble => avr.tone().set_treble_db(db).await?,
+    let tone = avr.tone();
+    match (kind, change(cmd_id, params, current)?) {
+        (NumberKind::Bass, Change::Set(db)) => tone.set_bass_db(db).await?,
+        (NumberKind::Bass, Change::Up) => tone.bass_up().await?,
+        (NumberKind::Bass, Change::Down) => tone.bass_down().await?,
+        (NumberKind::Treble, Change::Set(db)) => tone.set_treble_db(db).await?,
+        (NumberKind::Treble, Change::Up) => tone.treble_up().await?,
+        (NumberKind::Treble, Change::Down) => tone.treble_down().await?,
     }
     Ok(())
 }
@@ -140,39 +170,53 @@ mod tests {
 
     #[test]
     fn set_value_rounds_and_stays_in_the_range() {
-        let set = |v: f64| target("set_value", Some(&params(&json!({ "value": v }))), Some(0));
-        assert_eq!(3, set(3.0).expect("3"));
-        assert_eq!(2, set(2.4).expect("2.4"));
-        assert_eq!(6, set(10.0).expect("10"));
-        assert_eq!(-6, set(-9.0).expect("-9"));
+        let set = |v: f64| change("set_value", Some(&params(&json!({ "value": v }))), Some(0));
+        assert_eq!(Change::Set(3), set(3.0).expect("3"));
+        assert_eq!(Change::Set(2), set(2.4).expect("2.4"));
+        assert_eq!(Change::Set(6), set(10.0).expect("10"));
+        assert_eq!(Change::Set(-6), set(-9.0).expect("-9"));
         assert!(matches!(
-            target("set_value", None, Some(0)),
+            change("set_value", None, Some(0)),
             Err(ServiceError::BadRequest(_))
         ));
     }
 
     #[test]
-    fn increment_and_decrement_stop_at_the_limits() {
-        assert_eq!(1, target("increment", None, Some(0)).expect("up"));
-        assert_eq!(6, target("increment", None, Some(6)).expect("up"));
-        assert_eq!(-1, target("decrement", None, Some(0)).expect("down"));
-        assert_eq!(-6, target("decrement", None, Some(-6)).expect("down"));
-        // An unknown level counts as 0 dB.
-        assert_eq!(1, target("increment", None, None).expect("up"));
+    fn a_step_of_1_does_not_use_the_level() {
+        let one = params(&json!({ "step": 1 }));
+        for current in [None, Some(0), Some(6), Some(-6)] {
+            assert_eq!(Ok(Change::Up), change("increment", None, current));
+            assert_eq!(Ok(Change::Down), change("decrement", None, current));
+            assert_eq!(Ok(Change::Up), change("increment", Some(&one), current));
+        }
     }
 
     #[test]
-    fn increment_takes_the_step_of_the_command() {
+    fn a_larger_step_is_counted_from_the_level() {
         let two = params(&json!({ "step": 2 }));
-        assert_eq!(5, target("increment", Some(&two), Some(3)).expect("up"));
-        assert_eq!(6, target("increment", Some(&two), Some(5)).expect("up"));
-        assert_eq!(1, target("decrement", Some(&two), Some(3)).expect("down"));
+        let up = |current| change("increment", Some(&two), current);
+        let down = |current| change("decrement", Some(&two), current);
+        assert_eq!(Ok(Change::Set(5)), up(Some(3)));
+        assert_eq!(Ok(Change::Set(6)), up(Some(5)));
+        assert_eq!(Ok(Change::Set(1)), down(Some(3)));
+        assert_eq!(Ok(Change::Set(-6)), down(Some(-5)));
+    }
+
+    #[test]
+    fn a_larger_step_with_an_unknown_level_is_blocked() {
+        let two = params(&json!({ "step": 2 }));
+        for cmd in ["increment", "decrement"] {
+            assert!(
+                matches!(change(cmd, Some(&two), None), Err(ServiceError::Blocked(_))),
+                "{cmd}"
+            );
+        }
     }
 
     #[test]
     fn other_commands_are_not_supported() {
         assert!(matches!(
-            target("toggle", None, Some(0)),
+            change("toggle", None, Some(0)),
             Err(ServiceError::NotSupported(_))
         ));
     }

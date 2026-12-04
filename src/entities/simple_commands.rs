@@ -7,7 +7,8 @@
 //! The table is `resources/commands.tsv`: name, protocol (`all` or `telnet`), brand (`all`,
 //! `denon` or `marantz`), the text for telnet and, if only some receivers have the command, the
 //! feature (see [`Feature::parse`]). A text with a `/` between two words toggles between them,
-//! see [`Entry::toggle`]. A text of two key codes (`Denon / Marantz`) has one code for each brand.
+//! see [`Entry::toggle`]. A text of two texts with ` / ` between them (`Denon / Marantz`) has one
+//! text for each brand: two key codes, or two commands as in `PICTURE_MODE_CUSTOM`.
 
 mod typed;
 

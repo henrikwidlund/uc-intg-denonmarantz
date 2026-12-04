@@ -4,7 +4,7 @@
 //! Entity commands against a fake receiver: the commands that the library sends.
 
 use super::Command;
-use super::commands::{Expected, Job, run, run_steps};
+use super::commands::{Expected, Job, Parsed, run, run_steps};
 use crate::config_store::DeviceConfig;
 use crate::entities::{EntityKind, NumberKind, SelectKind, SwitchKind, View, remote, select};
 use crate::errors::ServiceError;
@@ -109,10 +109,16 @@ async fn the_switches_send_their_commands() {
     }
 }
 
+/// A switch toggle with a state that is not known is refused, and nothing is sent.
 #[tokio::test]
-async fn toggle_turns_an_unknown_switch_on() {
-    let commands = sent(EntityKind::Switch(SwitchKind::DynamicEq), "toggle", None).await;
-    assert_eq!(vec!["PSDYNEQ%20ON".to_owned()], commands);
+async fn a_switch_toggle_with_an_unknown_state_sends_nothing() {
+    let kind = EntityKind::Switch(SwitchKind::DynamicEq);
+    let (result, commands) = send(true, kind, "toggle", None).await;
+    assert!(
+        matches!(result, Err(ServiceError::Blocked(_))),
+        "{result:?}"
+    );
+    assert!(commands.is_empty(), "{commands:?}");
 }
 
 #[tokio::test]
@@ -126,9 +132,11 @@ async fn the_bass_and_treble_numbers_send_levels() {
     .await;
     // The library turns the tone control on first.
     assert_eq!(vec!["PSTONE%20CTRL%20ON", "PSBAS%2052"], commands);
-    // The level is 0 dB.
+    // A step of 1 is counted by the receiver.
     let commands = sent(EntityKind::Number(NumberKind::Treble), "increment", None).await;
-    assert_eq!(vec!["PSTONE%20CTRL%20ON", "PSTRE%2051"], commands);
+    assert_eq!(vec!["PSTONE%20CTRL%20ON", "PSTRE%20UP"], commands);
+    let commands = sent(EntityKind::Number(NumberKind::Bass), "decrement", None).await;
+    assert_eq!(vec!["PSTONE%20CTRL%20ON", "PSBAS%20DOWN"], commands);
     let high = params(&json!({ "value": 20 }));
     let commands = sent(
         EntityKind::Number(NumberKind::Bass),
@@ -137,6 +145,19 @@ async fn the_bass_and_treble_numbers_send_levels() {
     )
     .await;
     assert_eq!(vec!["PSTONE%20CTRL%20ON", "PSBAS%2056"], commands);
+}
+
+/// A step above 1 is counted from the level of the state. The fake receiver reports 0 dB.
+#[tokio::test]
+async fn a_larger_number_step_sets_the_level() {
+    let two = params(&json!({ "step": 2 }));
+    let commands = sent(
+        EntityKind::Number(NumberKind::Bass),
+        "increment",
+        Some(&two),
+    )
+    .await;
+    assert_eq!(vec!["PSTONE%20CTRL%20ON", "PSBAS%2052"], commands);
 }
 
 #[tokio::test]
@@ -196,7 +217,7 @@ async fn a_source_with_a_shared_name_is_selected_by_its_label() {
     }
     let result = select::select_option(&avr, &view, SelectKind::InputSource, "TV").await;
     assert!(
-        matches!(result, Err(ServiceError::BadRequest(_))),
+        matches!(result, Err(ServiceError::Blocked(_))),
         "{result:?}"
     );
 }
@@ -213,7 +234,7 @@ async fn an_unknown_option_is_refused_and_nothing_is_sent() {
         let (result, commands) =
             send(true, EntityKind::Select(kind), "select_option", Some(&bad)).await;
         assert!(
-            matches!(result, Err(ServiceError::BadRequest(_))),
+            matches!(result, Err(ServiceError::Blocked(_))),
             "{kind:?}: {result:?}"
         );
         assert!(commands.is_empty(), "{kind:?}: {commands:?}");
@@ -295,16 +316,142 @@ async fn a_repeated_toggle_in_a_run_flips_each_time() {
     );
 }
 
+#[test]
+fn a_sensor_has_no_commands() {
+    let kind = EntityKind::Sensor(crate::entities::SensorKind::DiracFilter);
+    let parsed = Job::parse(Command::new(kind, "on".into(), None));
+    assert!(
+        matches!(parsed, Parsed::Invalid(ServiceError::NotSupported(_), _)),
+        "{parsed:?}"
+    );
+}
+
+/// The quick selects have no current option on the fake receiver.
 #[tokio::test]
-async fn a_sensor_has_no_commands() {
-    let (result, _) = send(
-        true,
-        EntityKind::Sensor(crate::entities::SensorKind::DiracFilter),
-        "on",
-        None,
-    )
-    .await;
-    assert!(matches!(result, Err(ServiceError::NotSupported(_))));
+async fn the_step_commands_of_a_select_send_an_option() {
+    let quick = EntityKind::Select(SelectKind::QuickSelect);
+    let cycle = params(&json!({ "cycle": true }));
+    let first = sent(quick, "select_first", None).await;
+    assert_eq!(vec!["MSQUICK1"], first);
+    let last = sent(quick, "select_last", None).await;
+    assert_eq!(1, last.len(), "{last:?}");
+    assert!(last[0].starts_with("MSQUICK"), "{last:?}");
+    assert_ne!(first, last);
+    // Without a current option, next gives the first option and previous the last one.
+    assert_eq!(first, sent(quick, "select_next", Some(&cycle)).await);
+    assert_eq!(last, sent(quick, "select_previous", Some(&cycle)).await);
+}
+
+/// A receiver with HEOS has no network favorites: the select has no options.
+#[tokio::test]
+async fn a_step_command_of_a_select_without_options_sends_nothing() {
+    let cfg: DeviceConfig = serde_json::from_value(json!({
+        "id": "A", "name": "C", "address": "h", "comm_api_version": "0301"
+    }))
+    .expect("json");
+    let fake = Fake::start(true).await;
+    let avr = crate::device::discovery::GatedAvr::from(fake.avr().await);
+    let known = fake.commands().len();
+    let favorite = EntityKind::Select(SelectKind::NetworkFavorite);
+    for cmd in [
+        "select_first",
+        "select_last",
+        "select_next",
+        "select_previous",
+    ] {
+        let msg = Command::new(favorite, cmd.into(), None);
+        let result = run(&avr, None, &cfg, &Expected::default(), &Job::single(msg)).await;
+        assert_eq!(
+            Err(ServiceError::Blocked("no option to select".into())),
+            result,
+            "{cmd}"
+        );
+    }
+    assert_eq!(known, fake.commands().len());
+}
+
+#[tokio::test]
+async fn the_media_player_sets_the_volume() {
+    let volume = params(&json!({ "volume": 40 }));
+    let commands = sent(EntityKind::MediaPlayer, "volume", Some(&volume)).await;
+    assert_eq!(vec!["MV40"], commands);
+}
+
+/// The source is sent after power on: the receiver switches the input only while it is on.
+#[tokio::test]
+async fn the_media_player_sends_power_on_before_the_source() {
+    let fake = Fake::start(true).await;
+    let avr = crate::device::discovery::GatedAvr::from(fake.avr().await);
+    let cfg = cfg();
+    let state = avr.avr().snapshot();
+    let view = View {
+        state: &state,
+        cfg: &cfg,
+        connected: true,
+        artwork_url: None,
+        paused: false,
+        sound_mode: None,
+        sound_groups: true,
+        heos: None,
+        position: None,
+    };
+    let choices = select::choices(&view, SelectKind::InputSource);
+    let source = choices.options.first().expect("a source");
+    let source = params(&json!({ "source": source }));
+    let known = fake.commands().len();
+    let msg = Command::new(
+        EntityKind::MediaPlayer,
+        "select_source".into(),
+        Some(source),
+    );
+    let result = run(&avr, None, &cfg, &Expected::default(), &Job::single(msg)).await;
+    assert!(result.is_ok(), "{result:?}");
+    let commands = fake.commands().split_off(known);
+    assert_eq!(2, commands.len(), "{commands:?}");
+    assert_eq!("ZMON", commands[0]);
+    assert!(commands[1].starts_with("SI"), "{commands:?}");
+}
+
+/// A source name that is not in the list sends nothing, also no power on.
+#[tokio::test]
+async fn an_unknown_source_sends_no_power_on_and_no_source() {
+    let source = params(&json!({ "source": "No such source" }));
+    for power_on in [true, false] {
+        let (result, commands) = send(
+            power_on,
+            EntityKind::MediaPlayer,
+            "select_source",
+            Some(&source),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ServiceError::Blocked(_))),
+            "{power_on}: {result:?}"
+        );
+        assert!(commands.is_empty(), "{power_on}: {commands:?}");
+    }
+}
+
+/// The fake receiver does not report the new mute: the second toggle uses the value that the
+/// first one set.
+#[tokio::test]
+async fn a_second_mute_toggle_uses_the_value_of_the_first_one() {
+    let fake = Fake::start(true).await;
+    let avr = crate::device::discovery::GatedAvr::from(fake.avr().await);
+    let (cfg, expected) = (cfg(), Expected::default());
+    let known = fake.commands().len();
+    for _ in 0..2 {
+        let msg = Command::new(EntityKind::MediaPlayer, "mute_toggle".into(), None);
+        let result = run(&avr, None, &cfg, &expected, &Job::single(msg)).await;
+        assert!(result.is_ok(), "{result:?}");
+    }
+    let commands = fake.commands().split_off(known);
+    assert_eq!(2, commands.len(), "{commands:?}");
+    assert!(
+        commands.iter().all(|c| c == "MUON" || c == "MUOFF"),
+        "{commands:?}"
+    );
+    assert_ne!(commands[0], commands[1]);
 }
 
 /// A run of 3 `cursor_up` steps with `delay_ms` between them.

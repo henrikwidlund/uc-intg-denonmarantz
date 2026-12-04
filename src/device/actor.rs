@@ -11,6 +11,7 @@ use crate::device::{
     discovery::{self, GatedAvr},
     heos,
 };
+use crate::entities::media_player::Action;
 use crate::entities::{
     self, EntityKind, SelectKind, SensorKind, View, media_player, remote, select,
 };
@@ -400,8 +401,8 @@ pub struct DenonActor {
     signal_interval: Option<Duration>,
     /// Commands run one after the other.
     cmd_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Gets a new value on `stop_send`. A remote run stops when it gets one after its command was
-    /// received.
+    /// Gets a new value on `stop_send`, on a new remote run and when the connection is closed. A
+    /// remote run stops when it gets one after its command was received.
     run_stop: watch::Sender<()>,
     expected: Arc<Expected>,
     timers: Timers,
@@ -494,50 +495,66 @@ impl DenonActor {
         self.dirty_full = false;
         self.dirty_part = 0;
         let labels = std::mem::take(&mut self.dirty_labels);
-        self.emit_kinds(|_| true, labels);
+        self.emit_kinds(|_| true, labels, false);
     }
 
     /// Send the attributes of the entities that `keep` takes. Without `labels`, the selects with
-    /// many options give only their current option.
-    fn emit_kinds(&mut self, keep: impl Fn(EntityKind) -> bool, labels: bool) {
+    /// many options give only their current option. With `levels`, the media player gives only
+    /// its volume and mute.
+    fn emit_kinds(&mut self, keep: impl Fn(EntityKind) -> bool, labels: bool, levels: bool) {
+        let with_player = keep(EntityKind::MediaPlayer);
         if let Some(avr) = &self.avr {
-            self.last_artwork = avr.artwork_url();
-            avr.with_state(
-                |state| match select::active_sound_mode(state, self.sound_groups) {
-                    select::ActiveSoundMode::Option(mode)
-                        if self.sound_mode.as_deref() != Some(mode) =>
-                    {
-                        self.sound_mode = Some(mode.to_owned());
-                    }
-                    select::ActiveSoundMode::NoOption => self.sound_mode = None,
-                    select::ActiveSoundMode::Option(_) | select::ActiveSoundMode::Unknown => {}
-                },
-            );
+            // Only the media player with all attributes shows the picture.
+            if with_player && !levels {
+                self.last_artwork = avr.artwork_url();
+            }
+            // The volume and the mute do not use the sound mode.
+            if !levels {
+                avr.with_state(
+                    |state| match select::active_sound_mode(state, self.sound_groups) {
+                        select::ActiveSoundMode::Option(mode)
+                            if self.sound_mode.as_deref() != Some(mode) =>
+                        {
+                            self.sound_mode = Some(mode.to_owned());
+                        }
+                        select::ActiveSoundMode::NoOption => self.sound_mode = None,
+                        select::ActiveSoundMode::Option(_) | select::ActiveSoundMode::Unknown => {}
+                    },
+                );
+            }
         }
         let player = |kind| kind == EntityKind::MediaPlayer;
-        let mut changes = self.build(None, |kind| !player(kind) && keep(kind), labels);
-        if keep(EntityKind::MediaPlayer) {
-            // Only the media player reads HEOS: the HEOS state is locked while it is built.
-            let shown = self
-                .heos
-                .as_ref()
-                .and_then(|link| link.with_player(|heos| self.build(Some(heos), player, labels)))
-                .unwrap_or_else(|| self.build(None, player, labels));
-            changes.splice(0..0, shown);
+        // The media player is the first entity of the send.
+        let mut changes = Vec::new();
+        if with_player {
+            // Only the media player reads HEOS: the HEOS state is locked while it is built. The
+            // volume and the mute do not read it.
+            let built = self.heos.as_ref().filter(|_| !levels).and_then(|link| {
+                link.with_player(|heos| {
+                    self.build(Some(heos), player, labels, levels, &mut changes);
+                })
+            });
+            if built.is_none() {
+                self.build(None, player, labels, levels, &mut changes);
+            }
         }
+        let others = |kind| !player(kind) && keep(kind);
+        self.build(None, others, labels, levels, &mut changes);
         self.controller.do_send(DeviceEvent::Changes {
             key: self.key.clone(),
             changes,
         });
     }
 
-    /// The attributes of the entities that `keep` takes.
+    /// Add the attributes of the entities that `keep` takes to `out`. See [`build_changes`].
     fn build(
         &self,
         heos: Option<&PlayerState>,
         keep: impl Fn(EntityKind) -> bool,
         labels: bool,
-    ) -> Vec<(EntityKind, Map<String, serde_json::Value>)> {
+        levels: bool,
+        out: &mut Vec<(EntityKind, Map<String, serde_json::Value>)>,
+    ) {
         let connected = self.linked() || self.keep_state;
         let artwork = self.last_artwork.as_deref();
         let sound_mode = self.sound_mode.as_deref();
@@ -555,8 +572,8 @@ impl DenonActor {
                     heos,
                     position: self.heos_position.map(|p| p.shown),
                 };
-                build_changes(&view, keep, labels)
-            })
+                build_changes(&view, keep, labels, levels, out);
+            });
         } else {
             let view = View {
                 state: &self.last,
@@ -569,19 +586,25 @@ impl DenonActor {
                 heos: None,
                 position: None,
             };
-            build_changes(&view, keep, labels)
+            build_changes(&view, keep, labels, levels, out);
         }
     }
 
     /// Send what the changes since the last send can have changed. A volume, mute or title change
-    /// builds only the entities that show them: this is most of the events.
+    /// builds only the entities that show them: this is most of the events. A volume or mute
+    /// change alone builds only these two attributes of the media player. Nothing is sent if a
+    /// send since the change has sent all entities.
     fn flush_emit(&mut self) {
-        if self.dirty_full || self.dirty_part == 0 {
+        if self.dirty_full {
             self.emit_changed();
             return;
         }
         let part = std::mem::take(&mut self.dirty_part);
-        self.emit_kinds(|kind| part_bit(kind) & part != 0, false);
+        if part == 0 {
+            return;
+        }
+        let levels = part & PART_PLAYER == 0;
+        self.emit_kinds(|kind| part_bit(kind) & part != 0, false, levels);
     }
 
     /// The receiver answers: telnet is connected, or the last read over HTTP worked.
@@ -1237,32 +1260,53 @@ impl DenonActor {
         None
     }
 
-    /// Run the actions of [`commands::is_heos_action`] on HEOS while the media player shows HEOS.
-    /// They do not wait for the commands of the receiver: HEOS is another connection. `None` if the
-    /// command does not go to HEOS.
-    fn heos_command(
-        &self,
-        job: &commands::Job,
-    ) -> Option<ResponseActFuture<Self, Result<(), ServiceError>>> {
-        let link = self.heos.clone()?;
+    /// The HEOS player and the action of a command that goes to HEOS: the actions of
+    /// [`commands::is_heos_action`], while the media player shows HEOS. `None` if the command does
+    /// not go to HEOS.
+    fn heos_target(&self, job: &commands::Job) -> Option<(heos::Link, Action)> {
+        let link = self.heos.as_ref()?;
         let avr = self.avr.as_ref()?;
         let action = job.action()?;
         if !commands::is_heos_action(action) || !link.in_use(avr) {
             return None;
         }
         // The actions for HEOS hold no text: the copy does not allocate.
-        let action = action.clone();
-        let msg = job.msg();
-        let deadline = msg.deadline;
-        let name = self.cfg.name.clone();
-        let cmd_name = command_name(msg).to_owned();
-        Some(Box::pin(
+        Some((link.clone(), action.clone()))
+    }
+
+    /// Run a command of [`Self::heos_target`] on HEOS. It does not wait for the commands of the
+    /// receiver: HEOS is another connection.
+    fn heos_command(
+        &self,
+        link: heos::Link,
+        action: Action,
+        job: commands::Job,
+    ) -> ResponseActFuture<Self, Result<(), ServiceError>> {
+        let cfg = Arc::clone(&self.cfg);
+        Box::pin(
             async move {
-                let result = commands::heos_run(&link, &action, Some(deadline)).await;
-                sent(result, &name, &cmd_name, false)
+                let msg = job.msg();
+                let result = commands::heos_run(&link, &action, Some(msg.deadline)).await;
+                sent(result, &cfg.name, command_name(msg), false)
             }
             .into_actor(self),
-        ))
+        )
+    }
+
+    /// Start a connect for a command if there is no connection, see
+    /// [`Self::connect_for_command`]. Gives the running connect that the command waits for.
+    /// `NotConnected`: there is no connection, and no connect that a command waits for.
+    fn command_link(
+        &mut self,
+        ctx: &mut Context<Self>,
+    ) -> Result<Option<Connecting>, ServiceError> {
+        self.connect_for_command(ctx);
+        // A command can come right after the Remote wakes up, while the connect still runs.
+        let connecting = self.running_connect();
+        if self.avr.is_none() && connecting.is_none() {
+            return Err(ServiceError::NotConnected);
+        }
+        Ok(connecting)
     }
 
     /// Send the configuration to the controller, which saves it. The version lets the
@@ -1614,7 +1658,7 @@ impl DenonActor {
     /// Close the connection, cancel the timers and reads of it and stop the start task of the
     /// library. Dropping the `Avr` closes telnet and HEOS gracefully in the background, when the
     /// last task that holds it ends. Commands, telnet asks and the other tasks of the library end
-    /// on their own.
+    /// on their own. A remote run is stopped: it ends before its next step.
     fn close(&mut self, ctx: &mut Context<Self>) {
         // Names that came before the close are saved now: the next connection may not ask again.
         if let Some(handle) = self.timers.names.take() {
@@ -1623,6 +1667,8 @@ impl DenonActor {
         }
         self.generation += 1;
         self.attempt.send_modify(|a| *a += 1);
+        // A remote run holds the old `Avr`: it ends before its next step.
+        self.run_stop.send_replace(());
         self.stale_config = false;
         // A connection that drops at once keeps the reconnect delay growing.
         if self
@@ -1647,14 +1693,32 @@ impl DenonActor {
         if let Some(stopper) = self.start_stopper.take() {
             stopper.stop();
         }
+        // No `..`: a new timer field must be handled here.
+        let Timers {
+            // Cancelled by `cancel_connect` above.
+            connect: _,
+            // Kept: a planned reconnect is not part of the connection.
+            reconnect: _,
+            poll,
+            poll_read,
+            signal,
+            signal_read,
+            refresh,
+            pages,
+            telnet,
+            // Cancelled by `drop_heos` above.
+            heos: _,
+            // Cancelled at the start of `close`.
+            names: _,
+        } = &mut self.timers;
         for handle in [
-            self.timers.poll.take(),
-            self.timers.poll_read.take(),
-            self.timers.signal.take(),
-            self.timers.signal_read.take(),
-            self.timers.refresh.take(),
-            self.timers.pages.take(),
-            self.timers.telnet.take(),
+            poll.take(),
+            poll_read.take(),
+            signal.take(),
+            signal_read.take(),
+            refresh.take(),
+            pages.take(),
+            telnet.take(),
         ]
         .into_iter()
         .flatten()
@@ -1740,7 +1804,10 @@ impl DenonActor {
     }
 
     /// Run the steps of a remote command in the background. It first waits for a running connect,
-    /// until the deadline of `msg`. A stop ends the wait and the run.
+    /// until the deadline of `msg`. A stop ends the wait and the run. A close of the connection
+    /// also stops the run. A run that still waits for the connect then logs that the command is
+    /// not sent, or that the receiver is not connected. A run in progress logs the number of sent
+    /// steps at debug.
     fn spawn_run(
         &self,
         run: remote::RemoteRun,
@@ -1752,6 +1819,8 @@ impl DenonActor {
         let cfg = Arc::clone(&self.cfg);
         let expected = self.expected.clone();
         let received = Instant::now();
+        // One run at a time: a run that is in progress or waits ends.
+        self.run_stop.send_replace(());
         let mut stop = self.run_stop.subscribe();
         let disconnects = self.disconnects;
         let attempt = connecting.as_ref().map(|c| c.attempt.clone());
@@ -1770,25 +1839,29 @@ impl DenonActor {
             .then(move |(stop, stopped), act, _| {
                 let avr = act.gated();
                 let heos = act.heos.clone();
-                let name = act.cfg.name.clone();
                 let stale = act.stale(attempt.as_ref(), disconnects);
+                // No connection, and no connect that a command waits for.
+                let no_link = avr.is_none() && act.running_connect().is_none();
                 async move {
-                    if stopped || stop.has_changed().unwrap_or(true) {
-                        debug!("[{name}] {} stopped, steps sent: 0", command_name(&msg));
-                        return;
-                    }
+                    let name = cfg.name.as_str();
+                    // A close of the connection also stops the run: its reason is logged first.
                     if stale {
-                        log_stale(&name, &msg);
+                        log_stale(name, &msg);
                         return;
                     }
-                    let Some(avr) = avr else {
-                        warn!(
-                            "[{name}] {}: the receiver is not connected",
-                            command_name(&msg)
-                        );
+                    let stopped = stopped || stop.has_changed().unwrap_or(true);
+                    let Some(avr) = avr.filter(|_| !stopped) else {
+                        if stopped && !no_link {
+                            debug!("[{name}] {} stopped, steps sent: 0", command_name(&msg));
+                        } else {
+                            warn!(
+                                "[{name}] {}: the receiver is not connected",
+                                command_name(&msg)
+                            );
+                        }
                         return;
                     };
-                    log_sending(&name, &msg, received, false);
+                    log_sending(name, &msg, received, false);
                     let result = commands::run_steps(
                         &avr,
                         heos.as_ref(),
@@ -1805,7 +1878,7 @@ impl DenonActor {
                             command_name(&msg)
                         );
                     }
-                    let _ = sent(result.map(drop), &name, command_name(&msg), false);
+                    let _ = sent(result.map(drop), name, command_name(&msg), false);
                 }
                 .into_actor(act)
             }),
@@ -1814,11 +1887,10 @@ impl DenonActor {
 
     /// Remember the pause after a media command. The receiver sends its own changes: only the
     /// media player is sent, and only if the pause changed.
-    fn track_pause(&mut self, cmd: &str, was_playing: bool, ctx: &mut Context<Self>) {
-        let paused = match cmd {
-            "play_pause" => !self.paused && was_playing,
-            "stop" | "next" | "previous" | "off" | "toggle" => false,
-            _ => self.paused,
+    fn track_pause(&mut self, change: PauseChange, was_playing: bool, ctx: &mut Context<Self>) {
+        let paused = match change {
+            PauseChange::Flip => !self.paused && was_playing,
+            PauseChange::End => false,
         };
         if paused != self.paused {
             self.paused = paused;
@@ -2238,22 +2310,26 @@ impl Actor for DenonActor {
 /// The entities that a volume, mute or title change can change, as bits.
 const fn setting_parts(setting: Setting) -> Option<u8> {
     match setting {
-        Setting::Volume => Some(PART_PLAYER | PART_VOLUME_DB | PART_VOLUME_ABSOLUTE),
-        Setting::Muted => Some(PART_PLAYER | PART_MUTE),
+        Setting::Volume => Some(PART_LEVELS | PART_VOLUME_DB | PART_VOLUME_ABSOLUTE),
+        Setting::Muted => Some(PART_LEVELS | PART_MUTE),
         Setting::NowPlaying => Some(PART_PLAYER),
         _ => None,
     }
 }
 
+/// The media player with all attributes.
 const PART_PLAYER: u8 = 1;
 const PART_VOLUME_DB: u8 = 2;
 const PART_VOLUME_ABSOLUTE: u8 = 4;
 const PART_MUTE: u8 = 8;
+/// The media player with its volume and mute only, see `media_player::level_attributes`.
+/// `PART_PLAYER` includes them.
+const PART_LEVELS: u8 = 16;
 
-/// The bit of an entity in `setting_parts`. Zero: the entity is in no part.
+/// The bits of an entity in `setting_parts`. Zero: the entity is in no part.
 const fn part_bit(kind: EntityKind) -> u8 {
     match kind {
-        EntityKind::MediaPlayer => PART_PLAYER,
+        EntityKind::MediaPlayer => PART_PLAYER | PART_LEVELS,
         EntityKind::Sensor(SensorKind::VolumeDb) => PART_VOLUME_DB,
         EntityKind::Sensor(SensorKind::VolumeAbsolute) => PART_VOLUME_ABSOLUTE,
         EntityKind::Sensor(SensorKind::Mute) => PART_MUTE,
@@ -2270,29 +2346,53 @@ const fn has_many_options(kind: EntityKind) -> bool {
     )
 }
 
-/// The attributes of the entities that `keep` takes.
+/// Add the attributes of the entities that `keep` takes to `out`. Without `labels`, the selects
+/// with many options give only their current option. With `levels`, the media player gives only
+/// its volume and mute: the controller keeps its other attributes.
 fn build_changes(
     view: &View<'_>,
     keep: impl Fn(EntityKind) -> bool,
     labels: bool,
-) -> Vec<(EntityKind, Map<String, serde_json::Value>)> {
-    EntityKind::all(view.cfg)
-        .filter(|kind| keep(*kind))
-        .map(|kind| {
-            let mut attrs = Map::new();
-            if labels || !has_many_options(kind) {
-                entities::attributes(view, kind, &mut attrs);
-            } else {
-                entities::current_attributes(view, kind, &mut attrs);
-            }
-            (kind, attrs)
-        })
-        .collect()
+    levels: bool,
+    out: &mut Vec<(EntityKind, Map<String, serde_json::Value>)>,
+) {
+    let kinds = EntityKind::all(view.cfg).filter(|kind| keep(*kind));
+    out.extend(kinds.map(|kind| {
+        let mut attrs = Map::new();
+        if levels && kind == EntityKind::MediaPlayer {
+            media_player::level_attributes(view, &mut attrs);
+        } else if labels || !has_many_options(kind) {
+            entities::attributes(view, kind, &mut attrs);
+        } else {
+            entities::current_attributes(view, kind, &mut attrs);
+        }
+        (kind, attrs)
+    }));
 }
 
 /// Whether a change is of the main zone or of the whole receiver.
 const fn is_main(zone: Option<denon_marantz::Zone>) -> bool {
     matches!(zone, None | Some(denon_marantz::Zone::Main))
+}
+
+/// What a command that worked does to the remembered pause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PauseChange {
+    /// Play or pause: network audio that plays is paused, a pause ends.
+    Flip,
+    /// The pause ends.
+    End,
+}
+
+/// What an action does to the remembered pause. `None`: nothing.
+const fn pause_change(action: &Action) -> Option<PauseChange> {
+    match action {
+        Action::PlayPause => Some(PauseChange::Flip),
+        Action::Stop | Action::Next | Action::Previous | Action::Off | Action::Toggle => {
+            Some(PauseChange::End)
+        }
+        _ => None,
+    }
 }
 
 /// A new main-zone source, a change of the source list or a main-zone power change ends a pause.
@@ -2868,12 +2968,11 @@ fn sent(
 ) -> Result<(), ServiceError> {
     let after = if late { " after the answer" } else { "" };
     match result {
-        // The state of the receiver does not allow it. The Remote shows an error banner for any
-        // other answer than OK that the user must close, and the Python integration did nothing
-        // here: the answer is OK, and the log says why nothing happened.
+        // The command is not possible, see `ServiceError::Blocked`. The answer to the Remote is OK,
+        // see `ServiceError::answers_ok`.
         Err(ServiceError::Blocked(reason)) => {
             info!("[{name}] {cmd_name} ignored{after}: {reason}");
-            Ok(())
+            Err(ServiceError::Blocked(reason))
         }
         // The request or the receiver state does not allow it. This is not a fault of the driver,
         // so it is logged at info.
@@ -2938,28 +3037,29 @@ impl Handler<Command> for DenonActor {
         if let Some(answer) = self.answer_at_once(&msg) {
             return Box::pin(fut::ready(answer));
         }
-        self.connect_for_command(ctx);
-        // A command can come right after the Remote wakes up, while the connect still runs.
-        let mut connecting = self.running_connect();
-        if self.avr.is_none() && connecting.is_none() {
-            return Box::pin(fut::ready(Err(ServiceError::NotConnected)));
-        }
-        let job = match commands::Job::parse(msg) {
-            commands::Parsed::Single(job) => job,
+        // The command is parsed before the connect: a command that is not valid or is `Blocked`
+        // starts none.
+        let (job, connecting) = match commands::Job::parse(msg) {
+            commands::Parsed::Single(job) => match self.command_link(ctx) {
+                Ok(connecting) => (job, connecting),
+                Err(e) => return Box::pin(fut::ready(Err(e))),
+            },
             // A remote command with more than one step is answered at once, as the Python
             // integration does: the Remote waits at most 10 s for an answer. The steps do not
             // hold up the other commands.
             commands::Parsed::Steps(run, msg) => {
-                self.spawn_run(run, msg, connecting.take(), ctx);
-                return Box::pin(fut::ready(Ok(())));
+                let answer = self
+                    .command_link(ctx)
+                    .map(|connecting| self.spawn_run(run, msg, connecting, ctx));
+                return Box::pin(fut::ready(answer));
             }
             commands::Parsed::Invalid(e, msg) => {
                 let answer = sent(Err(e), &self.cfg.name, command_name(&msg), false);
                 return Box::pin(fut::ready(answer));
             }
         };
-        if let Some(run) = self.heos_command(&job) {
-            return run;
+        if let Some((link, action)) = self.heos_target(&job) {
+            return self.heos_command(link, action, job);
         }
         let msg = job.msg();
         let lock = self.cmd_lock.clone();
@@ -2973,46 +3073,39 @@ impl Handler<Command> for DenonActor {
         let early = self.early_tx.subscribe();
         // Network audio plays now: a pause command pauses it.
         let was_playing = self.net_audio_playing();
-        // The remote entity passes the media player commands on, as in the Python integration.
-        let media_command = match msg.kind {
-            EntityKind::MediaPlayer => Some(msg.cmd_id.clone()),
-            EntityKind::Remote => msg
-                .params
-                .as_ref()
-                .and_then(|p| p.get("command"))
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned),
-            _ => None,
-        };
+        // The remote entity passes the media player commands on, as in the Python integration:
+        // the action of both entities sets the pause.
+        let pause = job.action().and_then(pause_change);
         let deadline = msg.deadline;
         Box::pin(
             async move { wait_turn(lock, connecting, early, without_state, deadline).await }
                 .into_actor(self)
                 .then(move |guard, act, ctx| {
                     let target = act.target(without_state);
-                    let name = act.cfg.name.clone();
                     let addr = act.me.clone().unwrap_or_else(|| ctx.address().downgrade());
                     let stale = act.stale(attempt.as_ref(), disconnects);
                     async move {
+                        // The name of the configuration that the command came with.
+                        let name = cfg.name.as_str();
                         let guard = match guard {
                             Ok(guard) => guard,
                             Err(ServiceError::Timeout) => {
-                                log_no_time(&name, job.msg(), received);
+                                log_no_time(name, job.msg(), received);
                                 return Err(ServiceError::Timeout);
                             }
                             Err(e) => return Err(e),
                         };
                         if stale {
-                            log_stale(&name, job.msg());
+                            log_stale(name, job.msg());
                             return Err(ServiceError::NotConnected);
                         }
                         // The wait can end late when the actor is busy.
                         if tokio::time::Instant::now() >= deadline {
-                            log_no_time(&name, job.msg(), received);
+                            log_no_time(name, job.msg(), received);
                             return Err(ServiceError::Timeout);
                         }
                         if target.avr.is_some() {
-                            log_sending(&name, job.msg(), received, target.attempt.is_some());
+                            log_sending(name, job.msg(), received, target.attempt.is_some());
                         }
                         let resend = Resend {
                             addr,
@@ -3023,11 +3116,12 @@ impl Handler<Command> for DenonActor {
                         let send = async move {
                             let _guard = guard;
                             let result =
-                                send_to(target, &resend, &cfg, &expected, &job, &name).await;
-                            (result, name, job)
+                                send_to(target, &resend, &cfg, &expected, &job, &cfg.name).await;
+                            (result, cfg, job)
                         };
-                        let finish = |(result, name, job): (_, String, commands::Job), late| {
-                            sent(result, &name, command_name(job.msg()), late)
+                        let finish = |(result, cfg, job): (_, Arc<DeviceConfig>, commands::Job),
+                                      late| {
+                            sent(result, &cfg.name, command_name(job.msg()), late)
                         };
                         answer_by(send, deadline, finish).await
                     }
@@ -3037,9 +3131,9 @@ impl Handler<Command> for DenonActor {
                     // The receiver does not tell a pause from a stop: the pause is remembered here, as
                     // the Python integration does.
                     if result.is_ok()
-                        && let Some(cmd) = media_command.as_deref()
+                        && let Some(change) = pause
                     {
-                        act.track_pause(cmd, was_playing, ctx);
+                        act.track_pause(change, was_playing, ctx);
                     }
                     result
                 }),
@@ -3592,7 +3686,9 @@ mod tests {
                 heos: None,
                 position: None,
             };
-            build_changes(&view, |_| true, true)
+            let mut changes = Vec::new();
+            build_changes(&view, |_| true, true, false, &mut changes);
+            changes
         };
         all(before)
             .into_iter()
@@ -3636,6 +3732,77 @@ mod tests {
         }
     }
 
+    /// The media player of a volume or mute change has only the volume and the mute. They must be
+    /// all the attributes that such a change changes: the controller keeps the other ones.
+    #[test]
+    fn a_volume_or_mute_change_changes_only_the_attributes_that_are_sent() {
+        let cfg = DeviceConfig {
+            address: "192.0.2.1".into(),
+            ..crate::test_support::test_cfg()
+        };
+        let player = |state: &State, levels: bool| {
+            let view = View {
+                state,
+                cfg: &cfg,
+                connected: true,
+                artwork_url: None,
+                paused: false,
+                sound_mode: None,
+                sound_groups: true,
+                heos: None,
+                position: None,
+            };
+            let mut changes = Vec::new();
+            let keep = |kind| kind == EntityKind::MediaPlayer;
+            build_changes(&view, keep, false, levels, &mut changes);
+            assert_eq!(1, changes.len());
+            let (kind, attrs) = changes.pop().expect("the media player");
+            assert_eq!(EntityKind::MediaPlayer, kind);
+            attrs
+        };
+        let base = ["PWON", "MV45", "MUOFF", "SINET"];
+        for (setting, change) in [(Setting::Volume, "MV46"), (Setting::Muted, "MUON")] {
+            let part = setting_parts(setting).expect("a partial setting");
+            assert_eq!(0, part & PART_PLAYER, "{change}");
+            assert_ne!(0, part & PART_LEVELS, "{change}");
+            let before = test_state(&base);
+            let mut lines = base.to_vec();
+            lines.push(change);
+            let after = test_state(&lines);
+            let (old, new) = (player(&before, false), player(&after, false));
+            let sent = player(&after, true);
+            let keys: Vec<&str> = sent.keys().map(String::as_str).collect();
+            assert_eq!(vec!["muted", "volume"], keys);
+            let mut changed = 0;
+            for (key, value) in &new {
+                if old.get(key) != Some(value) {
+                    assert_eq!(Some(value), sent.get(key), "{change} changes {key}");
+                    changed += 1;
+                }
+            }
+            assert_eq!(1, changed, "{change}");
+        }
+        // A title change sends all attributes.
+        assert_eq!(Some(PART_PLAYER), setting_parts(Setting::NowPlaying));
+    }
+
+    #[test]
+    fn only_the_actions_that_end_or_flip_a_pause_change_it() {
+        assert_eq!(Some(PauseChange::Flip), pause_change(&Action::PlayPause));
+        for action in [
+            Action::Stop,
+            Action::Next,
+            Action::Previous,
+            Action::Off,
+            Action::Toggle,
+        ] {
+            assert_eq!(Some(PauseChange::End), pause_change(&action), "{action:?}");
+        }
+        for action in [Action::On, Action::VolumeUp, Action::Mute(true)] {
+            assert_eq!(None, pause_change(&action), "{action:?}");
+        }
+    }
+
     #[test]
     fn other_settings_send_all_entities() {
         for setting in [
@@ -3673,15 +3840,11 @@ mod tests {
     }
 
     #[test]
-    fn only_a_blocked_command_is_answered_ok() {
-        let text = || String::from("x");
+    fn sent_passes_each_error_on() {
         for late in [false, true] {
-            assert_eq!(
-                Ok(()),
-                sent(Err(ServiceError::Blocked(text())), "A", "c", late)
-            );
             assert_eq!(Ok(()), sent(Ok(()), "A", "c", late));
-            let errors: [fn() -> ServiceError; 3] = [
+            let errors: [fn() -> ServiceError; 4] = [
+                || ServiceError::Blocked("x".into()),
                 || ServiceError::NotSupported("x".into()),
                 || ServiceError::Timeout,
                 || ServiceError::ServiceUnavailable("x".into()),

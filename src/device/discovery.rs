@@ -130,11 +130,7 @@ impl Known {
                 .receiver_type
                 .map(config_store::ReceiverGeneration::library_type)
                 .filter(|t| *t != ReceiverType::Avr),
-            brand: if cfg.is_denon {
-                Brand::Denon
-            } else {
-                Brand::Marantz
-            },
+            brand: cfg.setting_brand(),
             signal_secs: cfg.signal_secs(),
             absent: cfg.absent(),
         }

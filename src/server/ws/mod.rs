@@ -11,7 +11,9 @@ use actix_web::{Error, HttpRequest, HttpResponse, get, web};
 use bytestring::ByteString;
 use log::debug;
 use std::env;
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use uc_api::intg::IntegrationDriverUpdate;
 use uc_api::ws::WsMessage;
@@ -75,6 +77,21 @@ impl WsConn {
     }
 }
 
+/// Number of the next connection.
+static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
+
+/// The id of a new connection: `ip:port#number`. The address is for the log. The number makes
+/// the id unique: a Remote can connect again from the same address and port before the driver
+/// has ended the old connection.
+fn session_id(peer: Option<SocketAddr>) -> String {
+    let number = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
+    peer.map_or_else(
+        // Not a TCP connection, for example in a unit test.
+        || format!("local#{number}"),
+        |addr| format!("{addr}#{number}"),
+    )
+}
+
 /// HTTP endpoint for the WebSocket upgrade.
 #[get("/")]
 pub async fn ws_index(
@@ -84,10 +101,7 @@ pub async fn ws_index(
     controller: web::Data<Addr<Controller>>,
     authentication: web::Data<Authentication>,
 ) -> Result<HttpResponse, Error> {
-    // Use peer IP:port as unique client identifier.
-    let client_id = request
-        .peer_addr()
-        .map_or_else(|| uuid::Uuid::new_v4().to_string(), |addr| addr.to_string());
+    let client_id = session_id(request.peer_addr());
     debug!("New WebSocket connection from: {client_id}");
 
     let (resp, session, msg_stream) = actix_ws::handle(&request, stream)?;
@@ -111,8 +125,20 @@ pub async fn ws_index(
 
 #[cfg(test)]
 mod tests {
-    use super::Authentication;
+    use super::{Authentication, session_id};
     use serde_json::{Value, json};
+
+    #[test]
+    fn two_connections_from_the_same_address_have_different_ids() {
+        let peer = Some(([192, 0, 2, 1], 5000).into());
+        let (first, second) = (session_id(peer), session_id(peer));
+        assert_ne!(first, second);
+        for id in [&first, &second] {
+            let number = id.strip_prefix("192.0.2.1:5000#").expect("address first");
+            assert!(number.parse::<u64>().is_ok(), "{id}");
+        }
+        assert!(session_id(None).starts_with("local#"));
+    }
 
     #[test]
     fn authentication_has_driver_version() {
