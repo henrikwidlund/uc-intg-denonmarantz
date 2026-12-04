@@ -128,16 +128,17 @@ cargo run --release --manifest-path tools/remote-sim/Cargo.toml -- <receiver add
   2. It selects the source and waits until the receiver has it, by one rule for every select: for a select
      through the driver, the driver must show the name of the source and then the second connection must
      report it; for a select on the second connection, only the second connection counts. A try that does not
-     get there is sent again, at most 3 times in all. The driver refuses a command only with the codes 409,
-     501 and 503; any other answer counts as sent. If the driver refuses a source command of `simple_commands`
-     on the first try, nothing reached the receiver: the guard reads no levels, selects nothing back, only
-     unmutes as in step 4, and the note lists the command as refused. A refusal after an earlier try (also a
-     try that ended in an error), or a refusal of a source select of the media player, fails that try. A
-     select that was tried counts as a source that is not checked until the guard checks it (see step 6); only
-     a guard that tried no select, or got that first refusal, never holds its mute for this reason. The
-     `source` check switch time runs from the first select until the receiver has the source. If the source is
-     not known on the second connection, nothing is asked, muted or selected: the check (or the part) skips,
-     or the check fails; `simple_commands` adds a note.
+     get there is sent again, at most 3 times in all. The driver refuses a command only with the code 501; any
+     other answer counts as sent. A command that the receiver state does not allow, or that came while the
+     receiver was not connected, is answered OK and counts as sent: the guard waits, and the try fails. If the
+     driver refuses a source command of `simple_commands` on the first try, nothing reached the receiver: the
+     guard reads no levels, selects nothing back, only unmutes as in step 4, and the note lists the command as
+     refused. A refusal after an earlier try (also a try that ended in an error), or a refusal of a source
+     select of the media player, fails that try. A select that was tried counts as a source that is not
+     checked until the guard checks it (see step 6); only a guard that tried no select, or got that first
+     refusal, never holds its mute for this reason. The `source` check switch time runs from the first select
+     until the receiver has the source. If the source is not known on the second connection, nothing is asked,
+     muted or selected: the check (or the part) skips, or the check fails; `simple_commands` adds a note.
   3. It reads the source names and input levels pages again (once more after 1 s if the read fails).
   4. If the levels pass (see `--avoid-sources` in [Options](#options)), it unmutes, but only if it muted the
      receiver itself, and only while the receiver volume is at or below -40 dB and at or below the volume at
@@ -172,11 +173,13 @@ cargo run --release --manifest-path tools/remote-sim/Cargo.toml -- <receiver add
   The tool says so on the terminal. The end steps `restore_power` and `log` still run. Before them the tool
   stops the driver, writes back the `config.json` that it read after the `states` step, starts the driver again
   and connects a new Remote, because the stopped check can leave the driver stopped or with another
-  configuration. A stop before the end of `states` keeps `config.json` as it is. The report gets a `STOP`
-  line for the stopped check, the summary ends with "stopped by Ctrl-C", the results file is written and the
-  exit code is 130. If the stopped check noted a volume failure (a rise, or a volume read or lowering that
-  failed), the `STOP` line names it and the check counts as failed.
-  - On macOS and Linux, SIGTERM, SIGHUP (for example a closed terminal) and SIGQUIT (Ctrl-\) count like
+  configuration. If the `entities` step has read the media player entity, the tool then reads the entity
+  states and waits until the receiver is available and the media player shows its power state. A stop before
+  the end of `states` keeps `config.json` as it is. The report gets a `STOP` line for the stopped check, the
+  summary ends with "stopped by Ctrl-C", the results file is written and the exit code is 130. If the stopped
+  check noted a volume failure (a rise, or a volume read or lowering that failed), the `STOP` line names it
+  and the check counts as failed.
+  - On macOS and Linux, SIGTERM, SIGHUP (for example a closed terminal) and SIGQUIT (`Ctrl-\`) count like
     Ctrl-C, from the first start of the driver on. The texts name the signal, and the exit code is 128 plus
     the signal number: 143, 129 or 131. After a closed terminal, the texts of the tool are lost; the results
     file has the report.
@@ -186,10 +189,10 @@ cargo run --release --manifest-path tools/remote-sim/Cargo.toml -- <receiver add
   - The tool takes SIGHUP, SIGINT, SIGTERM and SIGQUIT also when the parent process set them to ignore. So
     `nohup` does not keep the checks running: a SIGHUP as the first signal stops the checks, and the end
     steps run.
-  - Signals of the same kind that come very close together can count as one. Send the signal again if the
-    tool does not end.
-  - On macOS and Linux the driver has its own process group, so Ctrl-C, Ctrl-\ and a closed terminal go only
-    to the tool, not to the driver. The tool stops the driver on each path.
+  - Signals of the same kind that come very close together can count as one. If a second signal does not end
+    the tool, send Ctrl-C, SIGTERM or SIGQUIT again. A second SIGHUP is ignored.
+  - On macOS and Linux the driver has its own process group, so Ctrl-C, `Ctrl-\` and a closed terminal go
+    only to the tool, not to the driver. The tool stops the driver on each path.
   - The end steps set back only the power, the mute state and a volume above the start volume. What the stopped
     check changed is not set back: for example the source, the sound mode, the dimmer, a select, the tone
     control, the bass, the sleep timer, or HEOS that plays or is paused. Check these by hand. The settings and
@@ -202,16 +205,26 @@ cargo run --release --manifest-path tools/remote-sim/Cargo.toml -- <receiver add
   - A first Ctrl-C or other signal while the end steps run does not stop them. The tool says so on the
     terminal, the end steps run to their end, the summary names the signal, for example "SIGTERM while the end
     steps ran", the results file is written and the exit code is the code of that signal.
-  - A second Ctrl-C, SIGTERM or SIGQUIT while the checks or the end steps run ends the tool at once: the
-    driver is stopped and nothing more is set back. A SIGHUP is never a second signal. The results file is
-    written with the checks until then, a `STOP` line for the step that was stopped or that ran (no line if
-    there is no such step), and a summary that starts with "NOT COMPLETE" and names the signal. The exit code
-    is the code of the second signal. Check the power, the mute state and the volume by hand. A receiver that
-    the guard muted stays muted, and the next run takes muted as its start state. The same holds after a
-    crash of the tool, but then no results file is written.
-  - Before the first check starts (driver build, set back of the restore file, driver start), Ctrl-C ends the
-    tool at once. A stop during the set back of the restore file keeps the file, and a receiver that the guard
-    muted stays muted.
+  - A second signal that is Ctrl-C, SIGTERM or SIGQUIT ends the tool at once, also if it is not the same
+    signal as the first. This holds at two times: while the tool gets the driver ready after the stop of the
+    checks (driver stop, `config.json`, driver start, new Remote, read of the entity states, wait until the
+    receiver is available, wait for the power state), and while the end steps run. The driver is stopped and
+    nothing more is set back. A SIGHUP is never a second signal. The results file is written with
+    the checks until then, a `STOP` line for the step that was stopped or that ran (no line if there is no
+    such step), and a summary that starts with "NOT COMPLETE" and names the signal. The exit code is the code
+    of the second signal. Check the power, the mute state and the volume by hand. A receiver that the guard
+    muted stays muted, and the next run takes muted as its start state. The same holds after a crash of the
+    tool, but then no results file is written.
+  - Before the first check starts, a signal ends the tool at once:
+    - During the driver build and the set back of the restore file, the tool has not taken the signals.
+      Ctrl-C and, on macOS and Linux, SIGTERM, SIGHUP and SIGQUIT end it as they end any program, without a
+      text of the tool. A signal that the parent process set to ignore does nothing there.
+    - During the driver start and the connect of the Remote, Ctrl-C and, on macOS and Linux, SIGTERM, SIGHUP
+      and SIGQUIT end it. The tool says "the tool ends before the first check", stops the driver and ends with
+      the code of the signal.
+
+    A stop during the set back of the restore file keeps the file, and a receiver that the guard muted stays
+    muted.
   - A panic of the tool stops the driver. A signal that the tool cannot take, for example SIGKILL, or a crash
     that ends the process at once leaves the driver running: it has its own process group, so the terminal
     does not stop it. Nothing more is sent to the receiver by the tool, but the driver stays connected to it
@@ -599,13 +612,15 @@ Volume during the set back:
     without `--host-name`, or if the name does not resolve to the receiver address on this computer.
   - Search: without a host name, the driver must find the receiver by its MAC address or serial number within
     20 s. While the driver still connects, the dimmer is set to the option it already has: the command must wait
-    for the connect and work. The part is skipped if the connect ended before the dimmer command was sent.
+    for the connect and work. An OK answer with a "not done" line for the command in the driver log fails the
+    part. The part is skipped if the connect ended before the dimmer command was sent.
   - The note has one text for each part. If both parts are skipped, the check is skipped, and the note gives
     the reason of each part: "host name skipped: ...; search skipped: ...".
 - `unreachable` configures the documentation address `192.0.2.1`, where nothing answers. The receiver must
-  become unavailable, and the Dim dimmer command must fail fast, unless the driver finds the receiver again by
-  its id. Then the address is configured again and the dimmer is set back to its start option. If the start
-  option is not known, no dimmer command is sent.
+  become unavailable. Then the Dim dimmer command is sent: the driver must answer OK in less than 10 s and
+  write the line "command for ... not done, the answer is OK" to its log, unless the driver finds the receiver
+  again by its id. An error answer fails the check. Then the address is configured again and the dimmer is set
+  back to its start option. If the start option is not known, no dimmer command is sent.
 - `configure_options` (after `http_mode`) changes "Show all sources", sets it back and checks the source list
   without a restart of the driver. If the second connection shows a source that is not in use, the list must
   have more sources with the option on. Else it must have at least as many, and the note says "not tested: no

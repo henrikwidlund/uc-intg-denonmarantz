@@ -354,10 +354,8 @@ pub struct Ctx {
     results: PathBuf,
     /// The step that runs, and its start.
     running: Option<(&'static str, Instant)>,
-    /// The signal that stopped the checks, see [`run`].
-    stopped: Option<Stop>,
-    /// The first signal, if it came while the end steps ran, see [`run`]. It stopped no step.
-    noted: Option<Stop>,
+    /// The first signal, if it came while the steps ran, see [`run`].
+    first: Option<First>,
     report: Vec<String>,
     failed: usize,
     skipped: usize,
@@ -398,7 +396,12 @@ impl Ctx {
     }
 
     fn runs(&self, name: &str) -> bool {
-        runs(&self.opt.only, &self.opt.skip, self.stopped.is_some(), name)
+        runs(
+            &self.opt.only,
+            &self.opt.skip,
+            self.stopped().is_some(),
+            name,
+        )
     }
 
     /// Run a check and print the result. Returns false for a failure.
@@ -462,8 +465,16 @@ impl Ctx {
     /// Mark the checks as stopped by the signal `stop`, so that only the [`END_STEPS`] run from
     /// here on. Returns the step that was running and the time it ran.
     fn stop(&mut self, stop: Stop) -> Option<(&'static str, Duration)> {
-        self.stopped = Some(stop);
+        self.first = Some(First::Stopped(stop));
         self.take_running()
+    }
+
+    /// The signal that stopped the checks.
+    const fn stopped(&self) -> Option<Stop> {
+        match self.first {
+            Some(First::Stopped(stop)) => Some(stop),
+            Some(First::Noted(_)) | None => None,
+        }
     }
 
     /// The step that runs and the time it ran. The step counts as not running after this.
@@ -569,8 +580,8 @@ const STOP_TEXT: &str = "the checks stop. The end steps restore_power and log st
 const NOTED_STOP_TEXT: &str = "the end steps run to their end, then the tool ends. A second \
     signal that is not SIGHUP, for example Ctrl-C, ends the tool at once";
 
-/// The text after a second stop signal, which ends the tool while the checks or the end steps
-/// run. The name of the signal comes before it.
+/// The text after a second stop signal, which ends the tool while [`checks::after_stop`] or the
+/// end steps run. The name of the signal comes before it.
 const HARD_STOP_TEXT: &str = "the tool ends at once. The receiver may not be set back: check the \
     power, the mute state and the volume by hand. The results file has the checks until now and \
     is not complete";
@@ -624,6 +635,24 @@ impl Stop {
             Self::Terminate => "SIGTERM",
             Self::Hangup => "SIGHUP",
             Self::Quit => "SIGQUIT",
+        }
+    }
+}
+
+/// The first signal of a run, if it came while the steps ran and did not end the tool at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum First {
+    /// This signal stopped the checks.
+    Stopped(Stop),
+    /// This signal came while the end steps ran. It stopped no step.
+    Noted(Stop),
+}
+
+impl First {
+    /// The signal.
+    const fn stop(self) -> Stop {
+        match self {
+            Self::Stopped(stop) | Self::Noted(stop) => stop,
         }
     }
 }
@@ -746,24 +775,24 @@ async fn until_stop<T>(stops: &mut Stops, work: impl Future<Output = T>) -> Resu
 }
 
 /// Run `work`, the end steps, and return its result, or the signal that ends the tool at once.
-/// `work` is then dropped where it waits. With `stopped` (a signal stopped the checks before),
+/// `work` is then dropped where it waits. `first` is the first signal until here. With one,
 /// each signal ends the tool. Else the first signal does not stop `work`: [`NOTED_STOP_TEXT`] is
-/// shown and the signal is returned as the second value, and only a second signal ends the tool.
-/// A SIGHUP after another signal does not come out of `stops`, so it never ends the tool.
+/// shown and the signal is kept as [`First::Noted`], and only a second signal ends the tool.
+/// The second value is the first signal of the run, as known when this returns. A SIGHUP after
+/// another signal does not come out of `stops`, so it never ends the tool.
 async fn to_end<T>(
     stops: &mut Stops,
-    stopped: bool,
+    mut first: Option<First>,
     work: impl Future<Output = T>,
-) -> (Result<T, Stop>, Option<Stop>) {
+) -> (Result<T, Stop>, Option<First>) {
     let mut work = std::pin::pin!(work);
-    let mut noted = None;
     loop {
         match until_stop(stops, work.as_mut()).await {
-            Ok(done) => return (Ok(done), noted),
-            Err(stop) if stopped || noted.is_some() => return (Err(stop), noted),
+            Ok(done) => return (Ok(done), first),
+            Err(stop) if first.is_some() => return (Err(stop), first),
             Err(stop) => {
                 say(format_args!("\n{}: {NOTED_STOP_TEXT}", stop.name()));
-                noted = Some(stop);
+                first = Some(First::Noted(stop));
             }
         }
     }
@@ -791,32 +820,26 @@ async fn end_now(driver: &mut Driver, stop: Stop, text: &str) -> ! {
     std::process::exit(stop.exit_code());
 }
 
-/// End the process at once after the signal `stop` while the checks or the end steps run. `stop`
-/// is a second signal and never a SIGHUP, see [`Stops`]. The driver is stopped first: the exit
-/// runs no drop. Then the results file is written with the report until now, a `STOP` line from
-/// [`hard_stop_text`] (with the owner answers of the step, also shown on the terminal), and a
-/// summary that says that the run is not complete. The `STOP` line is for `cut`, the step that
-/// the first signal stopped, or else for the step that runs. A failed write does not stop the
-/// exit.
+/// End the process at once after the signal `stop` while [`checks::after_stop`] or the end steps
+/// run. `stop` is a second signal and never a SIGHUP, see [`Stops`]. The driver is stopped first:
+/// the exit runs no drop. Then the results file is written with the report until now, a `STOP`
+/// line from [`hard_stop_text`] (with the owner answers of the step, also shown on the terminal),
+/// and a summary that says that the run is not complete. The `STOP` line is for `cut`, the step
+/// that the first signal stopped, or else for the step that runs. A failed write does not stop
+/// the exit.
 async fn hard_stop(ctx: &mut Ctx, stop: Stop, cut: Option<(&'static str, Duration)>) -> ! {
     say(format_args!("\n{}: {HARD_STOP_TEXT}", stop.name()));
     ctx.driver.stop().await;
     let running = ctx.take_running();
     if let Some((name, ran)) = cut.or(running) {
-        let first = ctx.stopped.filter(|_| cut.is_some());
+        let first = ctx.stopped().filter(|_| cut.is_some());
         let (line, failed) = hard_stop_text(name, ran, stop, first, &ctx.rises);
         if failed {
             ctx.failed += 1;
         }
         ctx.finish_line(line);
     }
-    let summary = summary_text(
-        ctx.failed,
-        ctx.skipped,
-        ctx.stopped,
-        ctx.noted,
-        End::Hard(stop),
-    );
+    let summary = summary_text(ctx.failed, ctx.skipped, ctx.first, End::Hard(stop));
     show_results(&ctx.results, &ctx.report, &summary);
     std::process::exit(stop.exit_code());
 }
@@ -829,22 +852,16 @@ enum End {
     Complete,
     /// All steps ran, and this signal came after the last step.
     Late(Stop),
-    /// This signal ended the tool at once while the checks or the end steps ran.
+    /// This signal ended the tool at once while [`checks::after_stop`] or the end steps ran.
     Hard(Stop),
 }
 
 /// The start of the summary after a signal that ended the tool at once.
 const NOT_COMPLETE: &str = "NOT COMPLETE: the run was ended at once by ";
 
-/// The summary line of a run. `stopped`: the signal that stopped the checks. `noted`: the first
-/// signal, if it came while the end steps ran.
-fn summary_text(
-    failed: usize,
-    skipped: usize,
-    stopped: Option<Stop>,
-    noted: Option<Stop>,
-    end: End,
-) -> String {
+/// The summary line of a run. `first`: the first signal, if it came while the steps ran and did
+/// not end the tool at once.
+fn summary_text(failed: usize, skipped: usize, first: Option<First>, end: End) -> String {
     use fmt::Write;
     let mut summary = String::new();
     if let End::Hard(stop) = end {
@@ -853,14 +870,17 @@ fn summary_text(
         summary.push_str(", the receiver may not be set back. Until then: ");
     }
     let _ = write!(summary, "{failed} checks failed, {skipped} skipped");
-    if let Some(stop) = stopped {
-        summary.push_str(", stopped by ");
-        summary.push_str(stop.name());
-    }
-    if let Some(stop) = noted {
-        summary.push_str(", ");
-        summary.push_str(stop.name());
-        summary.push_str(NOTED_SUMMARY_TEXT);
+    match first {
+        Some(First::Stopped(stop)) => {
+            summary.push_str(", stopped by ");
+            summary.push_str(stop.name());
+        }
+        Some(First::Noted(stop)) => {
+            summary.push_str(", ");
+            summary.push_str(stop.name());
+            summary.push_str(NOTED_SUMMARY_TEXT);
+        }
+        None => {}
     }
     if let End::Late(stop) = end {
         summary.push_str(", ");
@@ -1152,8 +1172,7 @@ async fn main() {
             .join("test-results")
             .join(format!("remote-sim-results-{stamp}.md")),
         running: None,
-        stopped: None,
-        noted: None,
+        first: None,
         // Started at once on a terminal, so lines typed before a prompt are dropped. A run in the
         // background with a terminal stdin stops; use `< /dev/null` there.
         stdin: checks::terminal().then(checks::stdin_lines),
@@ -1174,16 +1193,17 @@ async fn main() {
     tokio::task::yield_now().await;
     late = late.or_else(|| stops.try_next());
     let end = late.map_or(End::Complete, End::Late);
-    let summary = summary_text(ctx.failed, ctx.skipped, ctx.stopped, ctx.noted, end);
+    let summary = summary_text(ctx.failed, ctx.skipped, ctx.first, end);
     show_results(&ctx.results, &ctx.report, &summary);
     // A signal while the results file is written is ignored.
-    std::process::exit(exit_code(ctx.failed, late.or(ctx.noted).or(ctx.stopped)));
+    std::process::exit(exit_code(ctx.failed, ctx.first, late));
 }
 
-/// The exit code of a run that came to its end: the code of the signal `stopped` that came after
-/// the last step, while the end steps ran, or stopped the checks, else 1 if a check failed.
-fn exit_code(failed: usize, stopped: Option<Stop>) -> i32 {
-    stopped.map_or_else(|| i32::from(failed > 0), Stop::exit_code)
+/// The exit code of a run that came to its end: the code of `late`, the signal that came after
+/// the last step, else the code of `first`, the first signal, else 1 if a check failed.
+fn exit_code(failed: usize, first: Option<First>, late: Option<Stop>) -> i32 {
+    late.or_else(|| first.map(First::stop))
+        .map_or_else(|| i32::from(failed > 0), Stop::exit_code)
 }
 
 /// Print `msg` and end with exit code 2. For a stop before the set back of the restore file: if
@@ -1297,19 +1317,18 @@ fn newest_file(dir: &Path) -> Option<std::time::SystemTime> {
 /// [`checks::after_stop`] gets the driver ready, and the end steps still run. A second signal
 /// that is not SIGHUP ends the process at once, see [`hard_stop`]; a SIGHUP after another signal
 /// is left out, see [`Stops`]. A first signal that comes while the end steps run does not stop
-/// them: it is kept in [`Ctx::noted`] for the summary and the exit code, see [`to_end`].
+/// them: it is kept in [`Ctx::first`] for the summary and the exit code, see [`to_end`].
 async fn run(ctx: &mut Ctx, stops: &mut Stops) {
     if let Err(stop) = until_stop(stops, first_steps(ctx)).await {
-        out(format_args!("\n{}: {STOP_TEXT}", stop.name()));
+        say(format_args!("\n{}: {STOP_TEXT}", stop.name()));
         let running = ctx.stop(stop);
         match until_stop(stops, checks::after_stop(ctx)).await {
             Ok(ready) => ctx.stop_line(running, stop, ready),
             Err(second) => hard_stop(ctx, second, running).await,
         }
     }
-    let stopped = ctx.stopped.is_some();
-    let (done, noted) = to_end(stops, stopped, end_steps(ctx)).await;
-    ctx.noted = noted;
+    let (done, first) = to_end(stops, ctx.first, end_steps(ctx)).await;
+    ctx.first = first;
     if let Err(stop) = done {
         hard_stop(ctx, stop, None).await;
     }
@@ -1542,19 +1561,24 @@ pub mod tests {
 
     #[test]
     fn exit_codes() {
-        assert_eq!(0, exit_code(0, None));
-        assert_eq!(1, exit_code(3, None));
-        assert_eq!(130, exit_code(0, Some(Stop::CtrlC)));
-        assert_eq!(130, exit_code(2, Some(Stop::CtrlC)));
-        assert_eq!(143, exit_code(2, Some(Stop::Terminate)));
-        assert_eq!(129, exit_code(0, Some(Stop::Hangup)));
-        // The order in `main`: after the last step, then in the end steps, then the checks.
-        let code = |late: Option<Stop>, noted: Option<Stop>, stopped: Option<Stop>| {
-            exit_code(1, late.or(noted).or(stopped))
-        };
-        assert_eq!(143, code(None, Some(Stop::Terminate), None));
-        assert_eq!(130, code(Some(Stop::CtrlC), Some(Stop::Terminate), None));
-        assert_eq!(131, exit_code(1, Some(Stop::Quit)));
+        assert_eq!(0, exit_code(0, None, None));
+        assert_eq!(1, exit_code(3, None, None));
+        // A signal that stopped the checks.
+        let stopped = |stop| Some(First::Stopped(stop));
+        assert_eq!(130, exit_code(0, stopped(Stop::CtrlC), None));
+        assert_eq!(130, exit_code(2, stopped(Stop::CtrlC), None));
+        assert_eq!(143, exit_code(2, stopped(Stop::Terminate), None));
+        assert_eq!(129, exit_code(0, stopped(Stop::Hangup), None));
+        assert_eq!(131, exit_code(1, stopped(Stop::Quit), None));
+        // A signal that came while the end steps ran.
+        let noted = |stop| Some(First::Noted(stop));
+        assert_eq!(143, exit_code(1, noted(Stop::Terminate), None));
+        assert_eq!(129, exit_code(0, noted(Stop::Hangup), None));
+        // A signal after the last step wins over the first signal.
+        assert_eq!(131, exit_code(1, None, Some(Stop::Quit)));
+        let late = Some(Stop::CtrlC);
+        assert_eq!(130, exit_code(1, noted(Stop::Terminate), late));
+        assert_eq!(130, exit_code(0, stopped(Stop::Hangup), late));
     }
 
     #[tokio::test]
@@ -1619,20 +1643,20 @@ pub mod tests {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let mut stops = Stops::new(rx);
         // No signal: the work ends.
-        assert_eq!((Ok(1), None), to_end(&mut stops, false, async { 1 }).await);
+        assert_eq!((Ok(1), None), to_end(&mut stops, None, async { 1 }).await);
         // A first signal that waits at the start is noted, and the work still ends.
         tx.send(Stop::Terminate).expect("send");
         assert_eq!(
-            (Ok(1), Some(Stop::Terminate)),
-            to_end(&mut stops, false, second_poll()).await
+            (Ok(1), Some(First::Noted(Stop::Terminate))),
+            to_end(&mut stops, None, second_poll()).await
         );
         // A second signal ends the work, and the first one is still given.
         tx.send(Stop::Quit).expect("send");
         tx.send(Stop::CtrlC).expect("send");
         let work = std::future::pending::<()>();
         assert_eq!(
-            (Err(Stop::CtrlC), Some(Stop::Quit)),
-            to_end(&mut stops, false, work).await
+            (Err(Stop::CtrlC), Some(First::Noted(Stop::Quit))),
+            to_end(&mut stops, None, work).await
         );
         // A signal that comes while the work waits is noted, and the work goes on where it was.
         let (go, wait) = tokio::sync::oneshot::channel::<u8>();
@@ -1643,14 +1667,21 @@ pub mod tests {
             tokio::task::yield_now().await;
             go.send(7).expect("send");
         };
-        let (got, ()) = tokio::join!(to_end(&mut stops, false, wait), signal);
-        assert_eq!((Ok(Ok(7)), Some(Stop::CtrlC)), got);
-        // After a signal that stopped the checks, the first signal here ends the work.
+        let (got, ()) = tokio::join!(to_end(&mut stops, None, wait), signal);
+        assert_eq!((Ok(Ok(7)), Some(First::Noted(Stop::CtrlC))), got);
+        // After a signal that stopped the checks, the first signal here ends the work, and the
+        // signal that stopped the checks is still given.
         tx.send(Stop::CtrlC).expect("send");
         let work = std::future::pending::<()>();
+        let stopped = Some(First::Stopped(Stop::Terminate));
         assert_eq!(
-            (Err(Stop::CtrlC), None),
-            to_end(&mut stops, true, work).await
+            (Err(Stop::CtrlC), stopped),
+            to_end(&mut stops, stopped, work).await
+        );
+        // Without a signal it is given as it is.
+        assert_eq!(
+            (Ok(1), stopped),
+            to_end(&mut stops, stopped, async { 1 }).await
         );
     }
 
@@ -1662,18 +1693,22 @@ pub mod tests {
         tx.send(Stop::Hangup).expect("send");
         tx.send(Stop::Hangup).expect("send");
         assert_eq!(
-            (Ok(1), Some(Stop::Hangup)),
-            to_end(&mut stops, false, second_poll()).await
+            (Ok(1), Some(First::Noted(Stop::Hangup))),
+            to_end(&mut stops, None, second_poll()).await
         );
         // The same after a SIGHUP that stopped the checks.
+        let stopped = Some(First::Stopped(Stop::Hangup));
         tx.send(Stop::Hangup).expect("send");
-        assert_eq!((Ok(1), None), to_end(&mut stops, true, second_poll()).await);
+        assert_eq!(
+            (Ok(1), stopped),
+            to_end(&mut stops, stopped, second_poll()).await
+        );
         // Another signal after the SIGHUP ends the work.
         tx.send(Stop::Terminate).expect("send");
         let work = std::future::pending::<()>();
         assert_eq!(
-            (Err(Stop::Terminate), None),
-            to_end(&mut stops, true, work).await
+            (Err(Stop::Terminate), stopped),
+            to_end(&mut stops, stopped, work).await
         );
     }
 
@@ -1686,7 +1721,11 @@ pub mod tests {
         let work = std::future::pending::<()>();
         assert_eq!(Err(Stop::CtrlC), until_stop(&mut stops, work).await);
         tx.send(Stop::Hangup).expect("send");
-        assert_eq!((Ok(1), None), to_end(&mut stops, true, second_poll()).await);
+        let stopped = Some(First::Stopped(Stop::CtrlC));
+        assert_eq!(
+            (Ok(1), stopped),
+            to_end(&mut stops, stopped, second_poll()).await
+        );
         assert_eq!(None, stops.try_next());
         // Ctrl-C is noted in the end steps, then SIGHUP comes: Ctrl-C stays the noted signal.
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1694,8 +1733,8 @@ pub mod tests {
         tx.send(Stop::CtrlC).expect("send");
         tx.send(Stop::Hangup).expect("send");
         assert_eq!(
-            (Ok(1), Some(Stop::CtrlC)),
-            to_end(&mut stops, false, second_poll()).await
+            (Ok(1), Some(First::Noted(Stop::CtrlC))),
+            to_end(&mut stops, None, second_poll()).await
         );
     }
 
@@ -1709,8 +1748,8 @@ pub mod tests {
         }
         let work = std::future::pending::<()>();
         assert_eq!(
-            (Err(Stop::Terminate), Some(Stop::Terminate)),
-            to_end(&mut stops, false, work).await
+            (Err(Stop::Terminate), Some(First::Noted(Stop::Terminate))),
+            to_end(&mut stops, None, work).await
         );
         // SIGHUP, SIGTERM: the SIGTERM ends the work.
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1719,8 +1758,8 @@ pub mod tests {
         tx.send(Stop::Terminate).expect("send");
         let work = std::future::pending::<()>();
         assert_eq!(
-            (Err(Stop::Terminate), Some(Stop::Hangup)),
-            to_end(&mut stops, false, work).await
+            (Err(Stop::Terminate), Some(First::Noted(Stop::Hangup))),
+            to_end(&mut stops, None, work).await
         );
     }
 
@@ -1780,46 +1819,61 @@ pub mod tests {
     fn summaries_and_results_text() {
         assert_eq!(
             "0 checks failed, 2 skipped",
-            summary_text(0, 2, None, None, End::Complete)
+            summary_text(0, 2, None, End::Complete)
         );
         assert_eq!(
             "1 checks failed, 0 skipped, stopped by Ctrl-C",
-            summary_text(1, 0, Some(Stop::CtrlC), None, End::Complete)
+            summary_text(1, 0, Some(First::Stopped(Stop::CtrlC)), End::Complete)
         );
         assert_eq!(
             "1 checks failed, 0 skipped, stopped by SIGTERM",
-            summary_text(1, 0, Some(Stop::Terminate), None, End::Complete)
+            summary_text(1, 0, Some(First::Stopped(Stop::Terminate)), End::Complete)
         );
         assert_eq!(
             "1 checks failed, 0 skipped, SIGHUP after the last step",
-            summary_text(1, 0, None, None, End::Late(Stop::Hangup))
+            summary_text(1, 0, None, End::Late(Stop::Hangup))
         );
         assert_eq!(
             "0 checks failed, 0 skipped, stopped by Ctrl-C, Ctrl-C after the last step",
-            summary_text(0, 0, Some(Stop::CtrlC), None, End::Late(Stop::CtrlC))
+            summary_text(
+                0,
+                0,
+                Some(First::Stopped(Stop::CtrlC)),
+                End::Late(Stop::CtrlC)
+            )
         );
         assert_eq!(
             "1 checks failed, 0 skipped, SIGTERM while the end steps ran",
-            summary_text(1, 0, None, Some(Stop::Terminate), End::Complete)
+            summary_text(1, 0, Some(First::Noted(Stop::Terminate)), End::Complete)
         );
         assert_eq!(
             "0 checks failed, 0 skipped, SIGHUP while the end steps ran, Ctrl-C after the last \
              step",
-            summary_text(0, 0, None, Some(Stop::Hangup), End::Late(Stop::CtrlC))
+            summary_text(
+                0,
+                0,
+                Some(First::Noted(Stop::Hangup)),
+                End::Late(Stop::CtrlC)
+            )
         );
         assert_eq!(
             "NOT COMPLETE: the run was ended at once by SIGQUIT, the receiver may not be set \
              back. Until then: 0 checks failed, 1 skipped, Ctrl-C while the end steps ran",
-            summary_text(0, 1, None, Some(Stop::CtrlC), End::Hard(Stop::Quit))
+            summary_text(0, 1, Some(First::Noted(Stop::CtrlC)), End::Hard(Stop::Quit))
         );
-        let hard = summary_text(1, 2, Some(Stop::Hangup), None, End::Hard(Stop::CtrlC));
+        let hard = summary_text(
+            1,
+            2,
+            Some(First::Stopped(Stop::Hangup)),
+            End::Hard(Stop::CtrlC),
+        );
         assert_eq!(
             "NOT COMPLETE: the run was ended at once by Ctrl-C, the receiver may not be set \
              back. Until then: 1 checks failed, 2 skipped, stopped by SIGHUP",
             hard
         );
         assert!(
-            summary_text(0, 0, None, None, End::Hard(Stop::Terminate))
+            summary_text(0, 0, None, End::Hard(Stop::Terminate))
                 .starts_with(&format!("{NOT_COMPLETE}SIGTERM, "))
         );
         let report = ["PASS  a (1 ms)".to_owned(), "STOP  b (2 ms): x".to_owned()];
@@ -1881,6 +1935,11 @@ pub mod tests {
         let end_at = run_fn.find("end_steps(ctx)").expect("end_steps in run");
         assert!(end_at > first_at, "end_steps not after first_steps");
         assert!(!run_fn.contains("ctx.step("), "a step in run itself");
+        // The notice of the first signal goes to stderr.
+        assert!(
+            run_fn.contains(r#"say(format_args!("\n{}: {STOP_TEXT}", stop.name()));"#),
+            "the stop notice is not written with say"
+        );
         assert_eq!(
             END_STEPS.len(),
             end.matches("ctx.step(\"").count(),
