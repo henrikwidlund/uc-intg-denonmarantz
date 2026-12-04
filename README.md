@@ -592,8 +592,8 @@ cargo audit
 cargo audit --file tools/remote-sim/Cargo.lock
 ```
 
-These are the checks of CI. CI also runs the tests on all release targets and `cargo check` with the minimum
-Rust version (`rust-version` in `Cargo.toml`).
+These are the checks of CI. CI also runs the tests on the computer targets of the release, except macOS, and
+`cargo check` with the minimum Rust version (`rust-version` in `Cargo.toml`).
 
 With the `sensitive-logs` feature, the trace logs show the full telnet and HEOS lines, not only the
 command, and the HEOS debug logs show the text of JSON errors. Set
