@@ -1470,16 +1470,11 @@ mod is_receiver_tests {
     }
 
     fn found(serial: Option<&str>, mac: Option<&str>) -> DiscoveredReceiver {
-        DiscoveredReceiver {
-            host: "192.0.2.1".into(),
-            brand: Brand::Denon,
-            manufacturer: "Denon".into(),
-            model_name: None,
-            friendly_name: None,
-            serial_number: serial.map(str::to_owned),
-            mac_address: mac.map(str::to_owned),
-            type_proof: TypeProof::Read,
-        }
+        let mut found = DiscoveredReceiver::new("192.0.2.1", Brand::Denon, "Denon");
+        found.serial_number = serial.map(str::to_owned);
+        found.mac_address = mac.map(str::to_owned);
+        found.type_proof = TypeProof::Read;
+        found
     }
 
     #[test]

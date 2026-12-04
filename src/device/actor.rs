@@ -306,9 +306,6 @@ pub struct DenonActor {
     /// The HEOS player, while the library has found it. The `Avr` owns the connection: each new
     /// connection to the receiver opens HEOS again.
     heos: Option<heos::Link>,
-    /// The command lock of the HEOS commands, for the whole life of the actor. Each
-    /// `heos::Link` gets a clone, so the commands keep their order over HEOS connections.
-    heos_order: heos::Order,
     /// Incremented when HEOS is dropped. Changes of an older connection are ignored.
     heos_generation: u64,
     /// The position that the media player shows. See `View::position`.
@@ -431,7 +428,6 @@ impl DenonActor {
             controller,
             avr: None,
             heos: None,
-            heos_order: heos::Order::default(),
             heos_generation: 0,
             heos_position: None,
             last: State::new(true),
@@ -2615,7 +2611,7 @@ impl Handler<HeosStatusChanged> for DenonActor {
                     .avr
                     .as_ref()
                     .and_then(|avr| avr.heos())
-                    .and_then(|player| heos::Link::new(&player, name, &self.heos_order));
+                    .and_then(|player| heos::Link::new(&player, name));
                 if link.is_some() {
                     info!("[{name}] HEOS connected");
                 } else if self.heos.is_some() {

@@ -2266,30 +2266,14 @@ pub fn test_info(
     version: &str,
     features: Option<denon_marantz::DeviceFeatures>,
 ) -> Info {
-    Info {
-        host: "receiver".into(),
-        receiver_type: denon_marantz::ReceiverType::AvrX2016,
-        port: 8080,
-        type_proof: denon_marantz::TypeProof::Read,
-        update_method: denon_marantz::UpdateMethod::AppCommand,
-        brand,
-        manufacturer: None,
-        model_name: None,
-        serial_number: None,
-        friendly_name: String::new(),
-        comm_api_version: Some(version.into()),
-        mac_address: None,
-        absent: denon_marantz::QuerySet::default(),
-        firmware: None,
-        dirac_live: true,
-        tuner: denon_marantz::TunerInfo::Unknown,
-        quick_select_count: None,
-        queries: None,
-        zones: vec![Zone::Main, Zone::Zone2, Zone::Zone3],
-        zone_count: Some(3),
-        features,
-        ranges: denon_marantz::DeviceRanges::default(),
-    }
+    let mut info = Info::new("receiver", denon_marantz::ReceiverType::AvrX2016, 8080);
+    info.type_proof = denon_marantz::TypeProof::Read;
+    info.brand = brand;
+    info.comm_api_version = Some(version.into());
+    info.dirac_live = true;
+    info.features = features;
+    info.set_zone_count(Some(3));
+    info
 }
 
 #[cfg(test)]

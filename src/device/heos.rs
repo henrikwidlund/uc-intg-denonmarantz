@@ -11,11 +11,9 @@ use crate::errors::ServiceError;
 use denon_marantz::heos::Heos;
 use denon_marantz::heos::{Change, Error, PlayState, PlayerId, PlayerState, RepeatMode};
 use denon_marantz::{Avr, HeosFailure, HeosPlayer, HeosPlayerStatus};
-use log::{debug, info, warn};
-use std::future::Future;
+use log::{debug, warn};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, MutexGuard};
 use tokio::time::sleep;
 
 /// Waits before HEOS is asked again after a failed first connect. The last wait repeats. After a
@@ -31,90 +29,41 @@ const HEOS_WAITS: [Duration; 5] = [
 #[cfg(test)]
 const HEOS_WAITS: [Duration; 5] = [Duration::from_millis(100); 5];
 
-/// The wait before a command is sent once more after HEOS answered that it is busy. The HEOS
-/// CLI specification gives no time.
-#[cfg(not(test))]
-const BUSY_WAIT: Duration = Duration::from_millis(250);
-/// Longer in the tests: a deadline in the middle of the wait has time on both sides.
-#[cfg(test)]
-const BUSY_WAIT: Duration = Duration::from_secs(1);
-
-/// The command lock of the HEOS commands of one receiver. It is held while a command runs, with
-/// its busy wait and its second send. The commands get the lock in the order they asked for it,
-/// so they reach HEOS in that order. The clones share the lock. The device actor owns one for
-/// its whole life and gives a clone to each [`Link`], so a `Link` of an older HEOS connection
-/// and a newer `Link` use the same lock.
-#[derive(Debug, Clone, Default)]
-pub struct Order(Arc<Mutex<()>>);
-
 /// The HEOS player of a receiver. It does not keep the connection open: the `Avr` owns it.
 #[derive(Debug, Clone)]
 pub struct Link {
     player: HeosPlayer,
     /// The name of the receiver, for the log.
     name: Arc<str>,
-    /// The command lock of the receiver, see [`Order`].
-    order: Order,
 }
 
 impl Link {
     /// `None` if the connection is closed. `name` is the name of the receiver, for the log.
-    /// `order` is the command lock of the receiver: give each `Link` of one receiver a clone of
-    /// the same [`Order`].
-    pub fn new(player: &HeosPlayer, name: &str, order: &Order) -> Option<Self> {
-        player
-            .client()
-            .map(|_| Self::with(player.clone(), name, order))
+    pub fn new(player: &HeosPlayer, name: &str) -> Option<Self> {
+        player.client().map(|_| Self::with(player.clone(), name))
     }
 
     #[cfg(test)]
-    fn of(heos: &Arc<Heos>, pid: PlayerId, order: &Order) -> Self {
-        Self::with(HeosPlayer::of(heos, pid), "AVR", order)
+    fn of(heos: &Arc<Heos>, pid: PlayerId) -> Self {
+        Self::with(HeosPlayer::of(heos, pid), "AVR")
     }
 
-    fn with(player: HeosPlayer, name: &str, order: &Order) -> Self {
+    fn with(player: HeosPlayer, name: &str) -> Self {
         Self {
             player,
             name: name.into(),
-            order: order.clone(),
         }
     }
 
-    /// Wait until the earlier commands of the receiver are done, then send a command with
-    /// [`Link::send_once_more`]. The lock is held until the command is done. The wait for the
-    /// lock is part of the time that the caller limits: a command that is dropped in the wait
-    /// is not sent, and a dropped command frees the lock.
-    async fn send<F>(&self, send: impl FnMut() -> F) -> Result<(), Error>
-    where
-        F: Future<Output = Result<(), Error>>,
-    {
-        let order = self.order.0.lock().await;
-        self.send_once_more(&order, send).await
-    }
-
-    /// Send a command with `send`. If HEOS answers that it is busy, wait [`BUSY_WAIT`] and send
-    /// it once more. A second busy answer is logged and gives `Ok`: the command was not done.
-    /// The caller limits the time of both sends and the wait. `send` builds the command for each
-    /// send, so a toggle uses the play state at the time of the second send. `_order` shows
-    /// that the caller holds the command lock.
-    async fn send_once_more<F>(
-        &self,
-        _order: &MutexGuard<'_, ()>,
-        mut send: impl FnMut() -> F,
-    ) -> Result<(), Error>
-    where
-        F: Future<Output = Result<(), Error>>,
-    {
-        let e = match send().await {
-            Err(e) if is_busy(&e) => e,
-            other => return other,
-        };
-        let (name, wait) = (&self.name, BUSY_WAIT.as_millis());
-        info!("[{name}] HEOS is busy, sending again in {wait} ms: {e}");
-        sleep(BUSY_WAIT).await;
-        match send().await {
+    /// The result of a command for the caller. The HEOS client sends a command once more after
+    /// a busy answer, and the commands behind it wait. A busy answer in `sent` is the answer to
+    /// that second send, or to the first one if the connection ended in the wait: it is logged
+    /// and gives `Ok`. The command was not done.
+    fn done(&self, sent: Result<(), Error>) -> Result<(), Error> {
+        match sent {
             Err(e) if is_busy(&e) => {
-                warn!("[{name}] HEOS is still busy, command not done: {e}");
+                let name = &self.name;
+                warn!("[{name}] HEOS is busy, command not done: {e}");
                 Ok(())
             }
             other => other,
@@ -138,43 +87,38 @@ impl Link {
             .unwrap_or(false)
     }
 
-    /// Play, or pause what plays. An item that cannot pause is stopped while it plays. The
-    /// command lock is held over both commands: no other command comes between them.
+    /// Play, or pause what plays. An item that cannot pause is stopped while it plays.
     pub async fn play_pause(&self) -> Result<(), ServiceError> {
-        let order = self.order.0.lock().await;
-        let toggle = || async { self.player.play_pause().await.map(drop) };
-        match self.send_once_more(&order, toggle).await {
-            Ok(()) => Ok(()),
+        match self.player.play_pause().await {
             Err(Error::NotPossible { .. })
                 if self.with_player(|p| p.play_state == Some(PlayState::Play)) == Some(true) =>
             {
-                let stop = || self.player.set_play_state(PlayState::Stop);
-                Ok(self.send_once_more(&order, stop).await?)
+                Ok(self.done(self.player.set_play_state(PlayState::Stop).await)?)
             }
-            Err(e) => Err(e.into()),
+            sent => Ok(self.done(sent.map(drop))?),
         }
     }
 
     pub async fn set_play_state(&self, state: PlayState) -> Result<(), ServiceError> {
-        Ok(self.send(|| self.player.set_play_state(state)).await?)
+        Ok(self.done(self.player.set_play_state(state).await)?)
     }
 
     /// Set the repeat mode. Shuffle stays as it is.
     pub async fn set_repeat(&self, repeat: RepeatMode) -> Result<(), ServiceError> {
-        Ok(self.send(|| self.player.set_repeat(repeat)).await?)
+        Ok(self.done(self.player.set_repeat(repeat).await)?)
     }
 
     /// Set the shuffle mode. Repeat stays as it is.
     pub async fn set_shuffle(&self, shuffle: bool) -> Result<(), ServiceError> {
-        Ok(self.send(|| self.player.set_shuffle(shuffle)).await?)
+        Ok(self.done(self.player.set_shuffle(shuffle).await)?)
     }
 
     pub async fn next(&self) -> Result<(), ServiceError> {
-        Ok(self.send(|| self.player.play_next()).await?)
+        Ok(self.done(self.player.play_next().await)?)
     }
 
     pub async fn previous(&self) -> Result<(), ServiceError> {
-        Ok(self.send(|| self.player.play_previous()).await?)
+        Ok(self.done(self.player.play_previous().await)?)
     }
 }
 
@@ -270,7 +214,7 @@ mod tests {
                 .expect("connect"),
         );
         let pid = heos.players()[0].pid();
-        let link = Link::of(&heos, pid, &Order::default());
+        let link = Link::of(&heos, pid);
         (heos, link)
     }
 
@@ -328,6 +272,11 @@ mod tests {
         );
     }
 
+    /// The wait of the HEOS client before it sends a command once more after a busy answer.
+    fn busy_wait(fake: &FakeHeos) -> Duration {
+        fake.config().busy_retry.expect("busy retry")
+    }
+
     #[tokio::test]
     async fn a_busy_command_is_sent_once_more_and_answers_ok() {
         use denon_marantz::heos::proto::ErrorCode;
@@ -340,7 +289,11 @@ mod tests {
             fake.fail_commands(1, code.id());
             let started = Instant::now();
             link.next().await.expect("next");
-            assert!(started.elapsed() >= BUSY_WAIT, "{:?}", started.elapsed());
+            assert!(
+                started.elapsed() >= busy_wait(&fake),
+                "{:?}",
+                started.elapsed()
+            );
             assert_eq!(2, fake.count("player/play_next"), "{code:?}");
         }
     }
@@ -351,7 +304,7 @@ mod tests {
         let (_heos, link) = link(&fake).await;
         fake.fail_commands(1, 13);
         link.play_pause().await.expect("pause");
-        // The song still plays at the second send: pause is sent again.
+        // The second send is the same command.
         let received = fake.received();
         let pauses = received
             .iter()
@@ -384,6 +337,38 @@ mod tests {
         fake.fail_commands(3, 13);
         link.previous().await.expect("previous");
         assert_eq!(2, fake.count("player/play_previous"));
+    }
+
+    #[tokio::test]
+    async fn each_command_that_is_busy_twice_answers_ok() {
+        let cases = [
+            ("play_pause", false, "player/set_play_state"),
+            ("play_pause", true, "player/set_play_state"),
+            ("stop", false, "player/set_play_state"),
+            ("next", false, "player/play_next"),
+            ("repeat", false, "player/set_play_mode"),
+            ("shuffle", false, "player/set_play_mode"),
+        ];
+        for (command, station, line) in cases {
+            let item = if station {
+                HeosItem::station()
+            } else {
+                HeosItem::song()
+            };
+            let fake = FakeHeos::start("127.0.0.1", item).await;
+            let (_heos, link) = link(&fake).await;
+            fake.fail_commands(3, 13);
+            let result = match command {
+                "play_pause" => link.play_pause().await,
+                "stop" => link.set_play_state(PlayState::Stop).await,
+                "next" => link.next().await,
+                "repeat" => link.set_repeat(RepeatMode::OnAll).await,
+                "shuffle" => link.set_shuffle(true).await,
+                other => panic!("{other}"),
+            };
+            assert_eq!(Ok(()), result, "{command}");
+            assert_eq!(2, fake.count(line), "{command}");
+        }
     }
 
     #[tokio::test]
@@ -424,7 +409,7 @@ mod tests {
         let fake = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
         let (_heos, link) = link(&fake).await;
         fake.fail_commands(1, 13);
-        // `join!` polls `next` first: it holds the lock when `previous` asks for it.
+        // `join!` polls `next` first: it is in the queue of the client before `previous`.
         let (next, previous) = tokio::join!(link.next(), link.previous());
         next.expect("next");
         previous.expect("previous");
@@ -444,41 +429,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_command_on_another_link_of_the_receiver_waits_for_a_busy_command() {
-        let fake = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
-        let (heos, first) = link(&fake).await;
-        // A second link for the same HEOS client, as after a new `Ready` status.
-        let second = Link::of(&heos, first.pid(), &first.order);
-        fake.fail_commands(1, 13);
-        // `join!` polls `next` first: it holds the lock when `previous` asks for it.
-        let (next, previous) = tokio::join!(first.next(), second.previous());
-        next.expect("next");
-        previous.expect("previous");
-        let skips: Vec<String> = fake
-            .received()
-            .into_iter()
-            .filter(|l| l.starts_with("player/play_"))
-            .collect();
-        assert_eq!(
-            vec![
-                "player/play_next?pid=7",
-                "player/play_next?pid=7",
-                "player/play_previous?pid=7"
-            ],
-            skips
-        );
-    }
-
-    #[tokio::test]
-    async fn a_command_whose_time_ends_in_the_wait_for_the_lock_is_not_sent() {
+    async fn a_command_whose_time_ends_behind_a_busy_command_is_not_sent() {
         use crate::device::commands::heos_run;
         use crate::entities::media_player::Action;
         let fake = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
         let (_heos, link) = link(&fake).await;
         fake.fail_commands(1, 13);
-        // Own limit: the deadline comes while `next` holds the lock in its busy wait.
-        let deadline = Some(tokio::time::Instant::now() + BUSY_WAIT / 2);
-        // `join!` polls `next` first: it holds the lock when `previous` asks for it.
+        // Own limit: the deadline comes while `next` waits for its second send.
+        let deadline = Some(tokio::time::Instant::now() + busy_wait(&fake) / 2);
+        // `join!` polls `next` first: it is in the queue of the client before `previous`.
         let (next, previous) =
             tokio::join!(link.next(), heos_run(&link, &Action::Previous, deadline));
         next.expect("next");
@@ -488,7 +447,7 @@ mod tests {
         );
         assert_eq!(2, fake.count("player/play_next"));
         assert_eq!(0, fake.count("player/play_previous"));
-        // The lock is free after the timeout.
+        // A later command is sent.
         link.previous().await.expect("previous");
         assert_eq!(1, fake.count("player/play_previous"));
     }
@@ -500,10 +459,13 @@ mod tests {
         let fake = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
         let (_heos, link) = link(&fake).await;
         fake.fail_commands(1, 13);
+        let wait = busy_wait(&fake);
         // Own limit: the deadline comes during the wait for the second send.
-        let deadline = Some(tokio::time::Instant::now() + BUSY_WAIT / 2);
+        let deadline = Some(tokio::time::Instant::now() + wait / 2);
         let result = heos_run(&link, &Action::Next, deadline).await;
         assert!(matches!(result, Err(ServiceError::Timeout)), "{result:?}");
+        // Time for a second send that must not come: the caller stopped waiting.
+        sleep(wait).await;
         assert_eq!(1, fake.count("player/play_next"));
     }
 

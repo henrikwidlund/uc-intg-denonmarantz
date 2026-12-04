@@ -1391,31 +1391,11 @@ pub(crate) fn read_with_quick_selects(cfg: DeviceConfig, count: Option<u8>) -> D
 /// features, so the library offers what the spec generation has.
 #[cfg(test)]
 pub(crate) fn read_with_version(cfg: DeviceConfig, version: &str) -> DeviceConfig {
-    use denon_marantz::{Info, ReceiverType, TunerInfo, TypeProof, UpdateMethod, Zone};
-    let info = Info {
-        host: cfg.address.clone(),
-        receiver_type: ReceiverType::AvrX2016,
-        port: 8080,
-        type_proof: TypeProof::Read,
-        update_method: UpdateMethod::AppCommand,
-        brand: cfg.setting_brand(),
-        manufacturer: None,
-        model_name: None,
-        serial_number: None,
-        friendly_name: String::new(),
-        comm_api_version: Some(version.to_owned()),
-        mac_address: None,
-        absent: QuerySet::EMPTY,
-        firmware: None,
-        dirac_live: false,
-        tuner: TunerInfo::Unknown,
-        quick_select_count: None,
-        queries: None,
-        zones: vec![Zone::Main],
-        zone_count: None,
-        features: None,
-        ranges: denon_marantz::DeviceRanges::default(),
-    };
+    use denon_marantz::{Info, ReceiverType, TypeProof};
+    let mut info = Info::new(cfg.address.clone(), ReceiverType::AvrX2016, 8080);
+    info.type_proof = TypeProof::Read;
+    info.brand = cfg.setting_brand();
+    info.comm_api_version = Some(version.to_owned());
     DeviceConfig {
         comm_api_version: CommApiVersion::parse(version),
         ..cfg

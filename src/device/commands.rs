@@ -430,8 +430,8 @@ const fn command_view<'a>(state: &'a State, cfg: &'a DeviceConfig) -> View<'a> {
 
 /// Longest wait for HEOS to answer a command. The HEOS client sends one command at a time, so a
 /// command can wait behind a slow one. A command that is still waiting then is not sent. A command
-/// with a deadline ends at its deadline when that comes first. The limit also covers the wait for
-/// the command lock, the busy wait and the second send of [`heos::Link`].
+/// with a deadline ends at its deadline when that comes first. The limit also covers the wait and
+/// the second send of the HEOS client after a busy answer.
 const HEOS_COMMAND_LIMIT: Duration = Duration::from_secs(5);
 
 /// Play, pause, stop, next, previous, repeat and shuffle: the actions that go to HEOS while it

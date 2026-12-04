@@ -1214,16 +1214,9 @@ async fn a_receiver_with_a_new_address_is_found_by_its_serial_number() {
         test_builder(http, telnet, builder)
     });
     TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
-    let found = DiscoveredReceiver {
-        host: NEW.into(),
-        brand: Brand::Denon,
-        manufacturer: "Denon".into(),
-        model_name: None,
-        friendly_name: None,
-        serial_number: Some("SERIAL0000001".into()),
-        mac_address: None,
-        type_proof: TypeProof::Read,
-    };
+    let mut found = DiscoveredReceiver::new(NEW, Brand::Denon, "Denon");
+    found.serial_number = Some("SERIAL0000001".into());
+    found.type_proof = TypeProof::Read;
     TEST_DISCOVERY.with(|slot| *slot.borrow_mut() = Some(vec![found]));
     let events = Arc::new(Mutex::new(Vec::new()));
     let collector = Collector(events.clone()).start();
@@ -2209,16 +2202,9 @@ async fn another_receiver_at_the_stored_address_makes_the_host_name_be_tried() {
 
 #[actix::test]
 async fn another_receiver_at_the_stored_address_makes_the_receiver_be_searched() {
-    let found = DiscoveredReceiver {
-        host: OWN_HOST.into(),
-        brand: Brand::Denon,
-        manufacturer: "Denon".into(),
-        model_name: None,
-        friendly_name: None,
-        serial_number: None,
-        mac_address: Some(FAKE_MAC.into()),
-        type_proof: TypeProof::Read,
-    };
+    let mut found = DiscoveredReceiver::new(OWN_HOST, Brand::Denon, "Denon");
+    found.mac_address = Some(FAKE_MAC.into());
+    found.type_proof = TypeProof::Read;
     let rig = other_at_the_stored_address(None, vec![found]).await;
     connects_to_the_own_receiver(&rig).await;
     // The stored address was a host name: it is kept.
@@ -2603,10 +2589,9 @@ async fn the_sound_mode_category_sensor_needs_the_receiver_to_list_it() {
     use denon_marantz::{DeviceFeature, DeviceFeatures};
     let info = fake_info().await;
     let with = |features| {
-        cfg().with_info(Info {
-            features,
-            ..info.clone()
-        })
+        let mut info = info.clone();
+        info.features = features;
+        cfg().with_info(info)
     };
     let kind = SensorKind::SoundModeCategory;
     let listed = DeviceFeatures::default().with(DeviceFeature::SoundModeGenre);
@@ -2664,7 +2649,7 @@ async fn changed_receiver_values_are_stored_without_a_new_connect() {
     let mut info = fake_info().await;
     let name = info.friendly_name.clone();
     info.friendly_name = "Old name".into();
-    let cfg = |port| cfg().with_info(Info { port, ..info });
+    let cfg = |port| cfg().with_info(on_port(info, port));
     let rig = rig_with(cfg, answers_all, QUICK).await;
     until("the new values", || {
         stored_info(&rig.events).is_some_and(|i| i.friendly_name == name)
@@ -2679,7 +2664,7 @@ async fn changed_receiver_values_are_stored_before_the_start_ends() {
     let mut info = fake_info().await;
     let name = info.friendly_name.clone();
     info.friendly_name = "Old name".into();
-    let cfg = |port| cfg().with_info(Info { port, ..info });
+    let cfg = |port| cfg().with_info(on_port(info, port));
     let rig = rig_with(cfg, answers_all, QUICK).await;
     until("the new values", || {
         stored_info(&rig.events).is_some_and(|i| i.friendly_name == name)
@@ -2701,10 +2686,7 @@ async fn changed_receiver_values_of_a_connect_before_a_new_configuration_are_not
         },
         ..cfg()
     }
-    .with_info(Info {
-        port: http.port(),
-        ..info
-    });
+    .with_info(on_port(info, http.port()));
     let first = stored.clone();
     let rig = rig_on(http, move |_| first, answers_all, QUICK).await;
     // A new name does not connect again. The connect that runs has the old version.
@@ -2741,7 +2723,7 @@ async fn another_receiver_at_the_stored_address_is_looked_up() {
             mac: Some(OTHER_MAC.into()),
             ..cfg()
         }
-        .with_info(Info { port, ..info })
+        .with_info(on_port(info, port))
     };
     TEST_DISCOVERY.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
     let rig = rig_with(cfg, answers_all, QUICK).await;
@@ -2927,13 +2909,16 @@ fn open(socket: tokio::net::TcpSocket, target: u16) {
     });
 }
 
+/// `info` with the HTTP port `port`.
+fn on_port(mut info: Info, port: u16) -> Info {
+    info.port = port;
+    info
+}
+
 /// A receiver whose HTTP port is `port`. The connect sends no request. A connection that cannot
 /// be built is tried again for `retry`.
 async fn avr_on(fake: &Fake, port: u16, retry: Duration) -> denon_marantz::Avr {
-    let info = Info {
-        port,
-        ..(*fake.avr().await.info()).clone()
-    };
+    let info = on_port((*fake.avr().await.info()).clone(), port);
     let mut http = denon_marantz::HttpConfig::default();
     http.connect_retry = retry;
     denon_marantz::Avr::builder("127.0.0.1")
@@ -3505,7 +3490,7 @@ async fn another_receiver_is_looked_up_on_each_try_until_it_is_found() {
             mac: Some(OTHER_MAC.into()),
             ..cfg()
         }
-        .with_info(Info { port, ..info })
+        .with_info(on_port(info, port))
     };
     TEST_DISCOVERY.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
     let rig = rig_with(cfg, answers_all, QUICK).await;
@@ -3519,11 +3504,9 @@ async fn changed_values_update_the_receiver_kind_without_a_new_connect() {
     let info = fake_info().await;
     let count = info.quick_select_count;
     let cfg = |port| {
-        cfg().with_info(Info {
-            port,
-            quick_select_count: Some(99),
-            ..info
-        })
+        let mut info = on_port(info, port);
+        info.quick_select_count = Some(99);
+        cfg().with_info(info)
     };
     let rig = rig_with(cfg, answers_all, QUICK).await;
     let updated = || {
@@ -3539,25 +3522,12 @@ async fn changed_values_update_the_receiver_kind_without_a_new_connect() {
 #[actix::test]
 async fn only_a_new_type_port_or_update_method_connects_again() {
     let info = fake_info().await;
-    let renamed = Info {
-        friendly_name: "Other name".into(),
-        ..info.clone()
-    };
+    let mut renamed = info.clone();
+    renamed.friendly_name = "Other name".into();
     assert!(!read_differently(&info, &renamed));
-    let changed = [
-        Info {
-            port: 1,
-            ..info.clone()
-        },
-        Info {
-            receiver_type: ReceiverType::AvrX2016,
-            ..info.clone()
-        },
-        Info {
-            update_method: UpdateMethod::StatusPages,
-            ..info.clone()
-        },
-    ];
+    let mut changed = [on_port(info.clone(), 1), info.clone(), info.clone()];
+    changed[1].receiver_type = ReceiverType::AvrX2016;
+    changed[2].update_method = UpdateMethod::StatusPages;
     for new in &changed {
         assert!(read_differently(&info, new), "{new:?}");
     }
@@ -3878,7 +3848,7 @@ async fn a_connect_with_stored_values_gives_the_signal_time_to_the_library() {
                 signal_poll_secs: Some(secs),
                 ..cfg()
             }
-            .with_info(Info { port, ..info })
+            .with_info(on_port(info, port))
         })
         .await;
         assert_eq!(0, reads, "looked up");
@@ -4319,10 +4289,7 @@ fn holding_the_first_probe(held: Arc<AtomicUsize>) -> impl Fn(&str) -> Vec<Strin
 /// A configuration with the values of the fake receiver at `port` and no probe.
 fn unprobed_cfg(info: &Info, port: u16) -> DeviceConfig {
     cfg()
-        .with_info(Info {
-            port,
-            ..info.clone()
-        })
+        .with_info(on_port(info.clone(), port))
         .with_probe(None)
 }
 
@@ -4999,12 +4966,10 @@ fn stored_probe(events: &Mutex<Vec<DeviceEvent>>) -> Option<config_store::ProbeR
 /// A configuration with the values of the fake receiver at `port`, firmware `now`, and a probe
 /// of firmware `then`.
 fn probed_cfg(info: &Info, port: u16, now: &str, then: &str) -> DeviceConfig {
+    let mut info = on_port(info.clone(), port);
+    info.firmware = Some(now.into());
     cfg()
-        .with_info(Info {
-            port,
-            firmware: Some(now.into()),
-            ..info.clone()
-        })
+        .with_info(info)
         .with_probe(Some(config_store::ProbeResult {
             firmware: denon_marantz::FirmwareIds {
                 heos: None,
@@ -5099,7 +5064,7 @@ async fn a_receiver_without_a_stored_probe_is_probed_once() {
     use denon_marantz::Query;
     let info = fake_info().await;
     let rig = rig_with(
-        |port| cfg().with_info(Info { port, ..info }).with_probe(None),
+        |port| cfg().with_info(on_port(info, port)).with_probe(None),
         without_stretch_and_codec,
         QUICK,
     )
@@ -5175,7 +5140,7 @@ async fn a_probe_waits_for_the_answers_of_the_start() {
     http.audyssey().hold();
     let rig = rig_on_timeout(
         http,
-        |port| cfg().with_info(Info { port, ..info }).with_probe(None),
+        |port| cfg().with_info(on_port(info, port)).with_probe(None),
         without_stretch_and_codec,
         QUICK,
         Duration::from_secs(8),
@@ -5286,7 +5251,7 @@ async fn a_setup_probe_waits_for_the_answers_of_the_start() {
     http.audyssey().hold();
     let rig = rig_on_timeout(
         http,
-        |port| cfg().with_info(Info { port, ..info }),
+        |port| cfg().with_info(on_port(info, port)),
         without_stretch_and_codec,
         QUICK,
         Duration::from_secs(8),

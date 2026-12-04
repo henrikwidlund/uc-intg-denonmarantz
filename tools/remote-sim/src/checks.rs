@@ -8700,7 +8700,8 @@ async fn standby_again(ctx: &mut Ctx, mut fail: Fail) -> Fail {
 /// Pause the HEOS player `pid` if it plays, or stop it if the item cannot pause (for example a
 /// station). The player is read again first: the last play event can still be on its way.
 /// Returns the note for the check. Fails if the pause or the stop command fails. If the HEOS
-/// device answers that it is busy, the command is sent one more time after [`HEOS_BUSY_MS`].
+/// device answers that it is busy, the HEOS client sends the command one more time. It fails if
+/// the device is still busy then.
 async fn end_heos_play(
     heos: &denon_marantz_heos::Heos,
     pid: denon_marantz_heos::PlayerId,
@@ -8718,20 +8719,11 @@ async fn end_heos_play(
     } else {
         ("pause", "HEOS paused at the end")
     };
-    let mut sent = heos.set_play_state(pid, send).await;
-    if sent
-        .as_ref()
-        .is_err_and(|e| e.is_transient() && e.is_rejected())
-    {
-        sleep(Duration::from_millis(HEOS_BUSY_MS)).await;
-        sent = heos.set_play_state(pid, send).await;
-    }
-    sent.map_err(|e| Fail::new(format!("HEOS {step} at the end failed: {e}")))?;
+    heos.set_play_state(pid, send)
+        .await
+        .map_err(|e| Fail::new(format!("HEOS {step} at the end failed: {e}")))?;
     Ok(note)
 }
-
-/// The wait of [`end_heos_play`] before it sends a command again to a busy HEOS device.
-const HEOS_BUSY_MS: u64 = 250;
 
 /// The play state that [`end_heos_play`] sends for the play state `state`, or `None` if the
 /// player does not play. An item that cannot pause (`can_pause`) is stopped.
