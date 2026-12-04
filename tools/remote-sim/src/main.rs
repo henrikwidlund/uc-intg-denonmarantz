@@ -339,7 +339,7 @@ pub struct Ctx {
     /// Mute and volume at the start of the run, as read by the `states` step. `None` before that
     /// step.
     pub start: Option<Start>,
-    /// The driver shows the tuner entities: the setup option, else what `Deviceinfo.xml` says.
+    /// The driver shows the tuner entities: the setup option, else the stored `has_tuner`.
     pub tuner: bool,
     /// Questions to the owner in the current step and the answers, for the report.
     pub answers: Vec<String>,

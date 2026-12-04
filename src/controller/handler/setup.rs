@@ -255,7 +255,7 @@ impl Options {
             json!({
                 "id": "has_tuner",
                 "label": { "en": if self.tuner_unknown {
-                    "Receiver has an AM/FM tuner (not found out: select the tuner source on the receiver to find it out, or choose)"
+                    "Receiver has an AM/FM tuner (the driver was unable to determine this capability)"
                 } else {
                     "Receiver has an AM/FM tuner"
                 } },
@@ -2070,14 +2070,14 @@ fn signal_check(info: &denon_marantz::Info) -> bool {
 const TUNER_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// The default of the tuner option: from `Deviceinfo.xml`, else from the telnet check while the
-/// receiver plays the tuner. `None` if it is not known: the user chooses.
+/// receiver plays the tuner, else from the model name. `None` if it is not known: the user chooses.
 async fn detect_tuner(avr: &Avr) -> Option<bool> {
     let info = avr.info();
     let tuner = match info.tuner {
         TunerInfo::Unknown => denon_marantz::probe_tuner(&info.host, TUNER_PROBE_TIMEOUT).await,
         known => known,
     };
-    discovery::has_tuner(tuner)
+    discovery::has_tuner(tuner, info.model_name.as_deref())
 }
 
 /// Read the id and the name of the receiver at an address.
@@ -2291,7 +2291,7 @@ mod tests {
         assert!(
             unknown["label"]["en"]
                 .as_str()
-                .is_some_and(|l| l.contains("not found out"))
+                .is_some_and(|l| l.contains("unable to determine"))
         );
         assert_eq!("True", unknown["field"]["dropdown"]["value"]);
         let none = field(Some(false));

@@ -156,8 +156,8 @@ pub struct DeviceConfig {
         deserialize_with = "none_if_unknown"
     )]
     pub comm_api_version: Option<CommApiVersion>,
-    /// The receiver has a tuner. `None` if `Deviceinfo.xml` does not say. It is found at the setup
-    /// and checked at each connect.
+    /// The receiver has a tuner. `None` if `Deviceinfo.xml` and the model name do not say. It is
+    /// found at the setup and checked at each connect.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -430,7 +430,7 @@ impl CommApiVersion {
 pub enum Feature {
     /// A command group that only the specs of some generations have.
     Spec(SpecFeature),
-    /// The tuner: the setup option, else all but a receiver that reports no tuner.
+    /// The tuner: the setup option, else all but a receiver that is known to have no tuner.
     Tuner,
     /// `PSDIRAC`: Dirac Live filters, from the setup.
     Dirac,

@@ -1173,16 +1173,28 @@ pub fn receiver_kind(info: &Info) -> config_store::ReceiverKind {
             Some(config_store::CommApiVersion::MISSING),
             config_store::CommApiVersion::parse,
         ),
-        has_tuner: has_tuner(info.tuner),
+        has_tuner: has_tuner(info.tuner, info.model_name.as_deref()),
     }
 }
 
-/// Whether the receiver has a tuner, from what it reports. `None` if it is not known.
-pub const fn has_tuner(tuner: TunerInfo) -> Option<bool> {
+/// Whether the receiver has a tuner: from what it reports, else from the model name. A Denon
+/// `AVC` model has no tuner. `None` if it is not known.
+///
+/// `model` is the model name with or without the brand, for example `Denon AVC-A10H` or
+/// `AVC-A10H`. A `*` before the model is skipped.
+pub fn has_tuner(tuner: TunerInfo, model: Option<&str>) -> Option<bool> {
     match tuner {
         TunerInfo::Present(_) => Some(true),
         TunerInfo::Absent => Some(false),
-        _ => None,
+        _ => model
+            .is_some_and(|model| {
+                model.split_ascii_whitespace().any(|word| {
+                    let word = word.trim_start_matches('*').as_bytes();
+                    word.get(..4)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"AVC-"))
+                })
+            })
+            .then_some(false),
     }
 }
 
@@ -1581,8 +1593,60 @@ mod has_tuner_tests {
     #[test]
     fn has_tuner_follows_the_tuner_info() {
         let bands = denon_marantz::TunerBands::default();
-        assert_eq!(Some(true), has_tuner(TunerInfo::Present(bands)));
-        assert_eq!(Some(false), has_tuner(TunerInfo::Absent));
-        assert_eq!(None, has_tuner(TunerInfo::Unknown));
+        assert_eq!(Some(true), has_tuner(TunerInfo::Present(bands), None));
+        assert_eq!(Some(false), has_tuner(TunerInfo::Absent, None));
+        assert_eq!(None, has_tuner(TunerInfo::Unknown, None));
+    }
+
+    #[test]
+    fn the_model_name_decides_when_the_receiver_does_not_say() {
+        assert_eq!(Some(false), has_tuner(TunerInfo::Unknown, Some("AVC-A10H")));
+        assert_eq!(
+            Some(false),
+            has_tuner(TunerInfo::Unknown, Some(" avc-x3800h"))
+        );
+        assert_eq!(None, has_tuner(TunerInfo::Unknown, Some("AVR-X3800H")));
+        assert_eq!(None, has_tuner(TunerInfo::Unknown, Some("SR8015")));
+        assert_eq!(
+            Some(false),
+            has_tuner(TunerInfo::Unknown, Some("Denon AVC-A10H"))
+        );
+        assert_eq!(
+            Some(false),
+            has_tuner(TunerInfo::Unknown, Some("*AVC-X3700H"))
+        );
+        assert_eq!(Some(false), has_tuner(TunerInfo::Unknown, Some("AVC-")));
+        assert_eq!(
+            None,
+            has_tuner(TunerInfo::Unknown, Some("Denon AVR-X1600H"))
+        );
+        assert_eq!(
+            None,
+            has_tuner(TunerInfo::Unknown, Some("Marantz Cinema 60"))
+        );
+        assert_eq!(None, has_tuner(TunerInfo::Unknown, Some("AV\u{e9}")));
+        assert_eq!(None, has_tuner(TunerInfo::Unknown, Some("AVC")));
+        assert_eq!(None, has_tuner(TunerInfo::Unknown, Some("")));
+    }
+
+    #[test]
+    fn receiver_kind_uses_the_model_name() {
+        let mut info = Info::new("192.0.2.1", ReceiverType::AvrX2016, 8080);
+        assert_eq!(None, receiver_kind(&info).has_tuner);
+        info.model_name = Some("Denon AVC-A10H".into());
+        assert_eq!(Some(false), receiver_kind(&info).has_tuner);
+    }
+
+    #[test]
+    fn what_the_receiver_reports_wins_over_the_model_name() {
+        let bands = denon_marantz::TunerBands::default();
+        assert_eq!(
+            Some(true),
+            has_tuner(TunerInfo::Present(bands), Some("AVC-A10H"))
+        );
+        assert_eq!(
+            Some(false),
+            has_tuner(TunerInfo::Absent, Some("AVR-X3800H"))
+        );
     }
 }

@@ -9,6 +9,14 @@ so add the section before you push the tag.
 
 ## [Unreleased]
 
+### Changed
+
+- The tuner setup option of a Denon `AVC` model is "No" by default when the receiver does not say
+  if it has a tuner. Such a receiver taken over from the Python integration loses the tuner
+  entities at the first connect. A receiver that was set up before keeps its saved option: change
+  it in the setup.
+- Shorter label of the tuner setup option when the driver cannot find out if there is a tuner.
+
 ## [0.0.1-pre14] - 2026-12-04
 
 ### Added

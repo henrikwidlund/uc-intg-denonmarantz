@@ -130,8 +130,8 @@ async fn read_tuner(ctx: &mut Ctx) -> Result<(), Fail> {
     Ok(())
 }
 
-/// The same rule as the driver: without the setup option, only a receiver that says it has no
-/// tuner gets no tuner entities.
+/// The same rule as the driver: without the setup option, only a receiver that is known to have
+/// no tuner gets no tuner entities.
 fn has_tuner(device: &Value) -> bool {
     device["tuner"]
         .as_bool()
@@ -5606,7 +5606,8 @@ pub async fn python_config(ctx: &mut Ctx) -> Check {
         .to_owned();
     let mac = device["mac"].clone();
     // The setup option "Receiver has a tuner" is not in the file of the Python integration. Without
-    // it, the receiver decides: the tuner entities can come or go.
+    // it, `has_tuner` decides, and the driver finds it again at the connect: the tuner entities can
+    // come or go.
     let tuner_differs = has_tuner(device) != (device["has_tuner"] != false);
     let mut python = serde_json::Map::new();
     for field in PYTHON_FIELDS {

@@ -100,11 +100,13 @@ Bluetooth or with zone 2. Please report problems as
 - A receiver without an AM/FM tuner gets no tuner band and tuner preset selects, no tuner frequency sensor, no
   tuner commands and buttons, and no channel up and down. The setup option "Receiver has an AM/FM tuner"
   decides this.
-  - Its default comes from `Deviceinfo.xml`, else from telnet while the receiver plays the tuner source. If
-    neither works, the setup asks: select the tuner source before the setup to let the driver find it out.
+  - Its default comes from `Deviceinfo.xml`, else from telnet while the receiver plays the tuner source, else
+    from the model name: a Denon `AVC` model has no tuner. If none of them works, the setup asks: select the
+    tuner source before the setup to let the driver find it out.
   - Many newer models have a tuner only in North America, and some have an analog input named `TUNER` without
     a tuner, so `Deviceinfo.xml` often cannot tell.
-  - A receiver taken over from the Python integration has the tuner parts until it is configured again.
+  - A receiver taken over from the Python integration has the tuner parts until the first connect shows that
+    it has no tuner, or until it is configured again.
 - A value that the receiver does not have shows `--`, for example the Audyssey settings of a receiver without a
   feature list and without Audyssey.
 - A setting that the receiver does not accept in its current state, for example the reference level without
