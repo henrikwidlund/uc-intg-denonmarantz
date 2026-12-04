@@ -5191,13 +5191,13 @@ impl Good {
     }
 }
 
-/// Get the driver ready for the end steps after the checks were stopped with Ctrl-C. The stopped
+/// Get the driver ready for the end steps after the checks were stopped with a signal. The stopped
 /// check can leave the driver stopped, started without `RUST_LOG`, in a setup flow, in standby,
-/// or with a changed configuration file or device key, and a Ctrl-C on a terminal goes to the
-/// driver process too. So the driver is stopped, the device key and the configuration file of
-/// [`Ctx::good`] are set back (they are left as they are after a stop in the base steps), and the
-/// driver is started with a new Remote connection. Then it waits until the media player shows
-/// the power of the receiver. Nothing is sent to the receiver here.
+/// or with a changed configuration file or device key, and on systems other than unix a Ctrl-C
+/// on a terminal goes to the driver process too. So the driver is stopped, the device key and the
+/// configuration file of [`Ctx::good`] are set back (they are left as they are after a stop in
+/// the base steps), and the driver is started with a new Remote connection. Then it waits until
+/// the media player shows the power of the receiver. Nothing is sent to the receiver here.
 pub async fn after_stop(ctx: &mut Ctx) -> Result<(), Fail> {
     ctx.driver.stop().await;
     let file = match &ctx.good {
@@ -5960,7 +5960,7 @@ pub async fn log(ctx: &mut Ctx) -> Check {
         .collect();
     let warnings = level_lines(&text, "WARN");
     for line in errors.iter().chain(&warnings) {
-        println!("      {}", line.line);
+        crate::out(format_args!("      {}", line.line));
     }
     if let Some(line) = panic_line(&text) {
         return Err(Fail::new(format!(
@@ -6859,7 +6859,7 @@ async fn sleep_back(avr: &denon_marantz::Avr, sleep: &str) -> Result<(), Fail> {
 /// [`CAP_NOT_SAFE`]). After a stop of the mute guard in a source command, the set back selects no
 /// source and the owner is asked too.
 pub async fn simple_commands(ctx: &mut Ctx) -> Check {
-    println!("{SET_BACK_WARNING}");
+    crate::out(SET_BACK_WARNING);
     ensure_on(ctx).await?;
     // A copy that shares the connection: `watched_any` needs `ctx` while the set back uses it.
     let Some(oracle) = ctx.oracle.clone() else {
@@ -8645,7 +8645,8 @@ async fn standby_again(ctx: &mut Ctx, mut fail: Fail) -> Fail {
 
 /// Pause the HEOS player `pid` if it plays, or stop it if the item cannot pause (for example a
 /// station). The player is read again first: the last play event can still be on its way.
-/// Returns the note for the check. Fails if the pause or the stop command fails.
+/// Returns the note for the check. Fails if the pause or the stop command fails. If the HEOS
+/// device answers that it is busy, the command is sent one more time after [`HEOS_BUSY_MS`].
 async fn end_heos_play(
     heos: &denon_marantz_heos::Heos,
     pid: denon_marantz_heos::PlayerId,
@@ -8663,11 +8664,20 @@ async fn end_heos_play(
     } else {
         ("pause", "HEOS paused at the end")
     };
-    heos.set_play_state(pid, send)
-        .await
-        .map_err(|e| Fail::new(format!("HEOS {step} at the end failed: {e}")))?;
+    let mut sent = heos.set_play_state(pid, send).await;
+    if sent
+        .as_ref()
+        .is_err_and(|e| e.is_transient() && e.is_rejected())
+    {
+        sleep(Duration::from_millis(HEOS_BUSY_MS)).await;
+        sent = heos.set_play_state(pid, send).await;
+    }
+    sent.map_err(|e| Fail::new(format!("HEOS {step} at the end failed: {e}")))?;
     Ok(note)
 }
+
+/// The wait of [`end_heos_play`] before it sends a command again to a busy HEOS device.
+const HEOS_BUSY_MS: u64 = 250;
 
 /// The play state that [`end_heos_play`] sends for the play state `state`, or `None` if the
 /// player does not play. An item that cannot pause (`can_pause`) is stopped.

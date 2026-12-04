@@ -613,6 +613,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_ping_is_answered_while_the_client_does_other_work() {
+        let _serial = crate::driver::TEST_SERIAL.lock().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -651,6 +652,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_client_sees_the_end_and_connects_again() {
+        let _serial = crate::driver::TEST_SERIAL.lock().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -712,6 +714,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_reconnect_without_a_driver_fails_at_the_limit() {
+        let _serial = crate::driver::TEST_SERIAL.lock().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");

@@ -124,8 +124,8 @@ pub(crate) async fn ask_hint(
     let keys = keys_text(kind);
     drop_typed_lines(ctx);
     match hint {
-        Some(hint) => println!("\n  >>> {text}\n  {hint}\n  {keys}"),
-        None => println!("\n  >>> {text}\n  {keys}"),
+        Some(hint) => crate::out(format_args!("\n  >>> {text}\n  {hint}\n  {keys}")),
+        None => crate::out(format_args!("\n  >>> {text}\n  {keys}")),
     }
     let answer = loop {
         let Some(line) = read_line(ctx).await? else {
@@ -133,7 +133,7 @@ pub(crate) async fn ask_hint(
         };
         match parse_answer(kind, &line) {
             Some(answer) => break answer,
-            None => println!("  Unknown answer. {keys}"),
+            None => crate::out(format_args!("  Unknown answer. {keys}")),
         }
     };
     ctx.answers.push(format!("{text:?}: {answer:?}"));
@@ -429,7 +429,9 @@ pub(crate) async fn owner_ask_watched(
     )
     .await?;
     if let Watched::Ended(rise) = &watched {
-        println!("  The volume went above the start volume or could not be read, the prompt ends.");
+        crate::out(
+            "  The volume went above the start volume or could not be read, the prompt ends.",
+        );
         ctx.answers
             .push(format!("{text:?}: not answered: {}", rise.fail));
     }

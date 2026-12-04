@@ -438,7 +438,7 @@ async fn read_with<'q>(
         Vec::new()
     };
     if !late.is_empty() {
-        eprintln!("      {}", no_answer(&late));
+        crate::say(format_args!("      {}", no_answer(&late)));
     }
     lines.sort_by_cached_key(|line| queries.position(line));
     let sound_left_out = leave_out_changed_sound(queries, &mut lines, leave_out_sound)?;
@@ -682,11 +682,11 @@ pub async fn write(avr: &Avr, saved: &Saved<'_>, source: SourceSend) -> Result<M
                 match switched {
                     Switched::Done(_) => {}
                     Switched::Back(why) => {
-                        eprintln!("      {why}");
+                        crate::say(format_args!("      {why}"));
                         return Ok(Missed::NotSent(lines.to_vec(), SOURCE_LEVELS));
                     }
                     Switched::NotSent(why) => {
-                        eprintln!("      {why}");
+                        crate::say(format_args!("      {why}"));
                         return Ok(Missed::NotSent(lines.to_vec(), GUARD_NOT_STARTED));
                     }
                     Switched::VolumeStop(why) => {
@@ -1361,7 +1361,7 @@ async fn send(
     let (pre, end) = (route.pre, route.pre + route.auro);
     let reach = match way {
         AuroWay::Impossible(why) => {
-            eprintln!("      the Auro lines are not sent: {why}");
+            crate::say(format_args!("      the Auro lines are not sent: {why}"));
             let back = route.back.filter(|back| !taken(now, back));
             let rest: Vec<&str> = list[..pre]
                 .iter()
@@ -1394,8 +1394,8 @@ async fn send(
     let sent = async {
         send_range(link, &all, pre..auro).await?;
         if !link.reports_allowed(rule, AURO_WAIT).await {
-            eprintln!(
-                "      the receiver did not report an Auro sound mode: the Auro lines are not sent"
+            crate::say(
+                "      the receiver did not report an Auro sound mode: the Auro lines are not sent",
             );
             return Ok(AuroPass::NotReported(route.auro_owned()));
         }
@@ -1515,7 +1515,9 @@ async fn send_range(
     for i in range {
         let line = order[i];
         let Some(command) = command_of(line) else {
-            eprintln!("      {line}: the library cannot select this sound mode, not sent");
+            crate::say(format_args!(
+                "      {line}: the library cannot select this sound mode, not sent"
+            ));
             continue;
         };
         link.send(command).await?;

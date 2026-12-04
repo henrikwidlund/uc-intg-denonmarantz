@@ -172,11 +172,24 @@ cargo run --release --manifest-path tools/remote-sim/Cargo.toml -- <receiver add
   The tool says so on the terminal. The end steps `restore_power` and `log` still run. Before them the tool
   stops the driver, writes back the `config.json` that it read after the `states` step, starts the driver again
   and connects a new Remote, because the stopped check can leave the driver stopped or with another
-  configuration, and Ctrl-C on a terminal also goes to the driver process. A stop before the end of `states`
-  keeps `config.json` as it is. The report gets a `STOP` line for the stopped check, the summary ends with
-  "stopped by Ctrl-C", the results file is written and the exit code is 130. If the stopped check noted a
-  volume failure (a rise, or a volume read or lowering that failed), the `STOP` line names it and the check
-  counts as failed.
+  configuration. A stop before the end of `states` keeps `config.json` as it is. The report gets a `STOP`
+  line for the stopped check, the summary ends with "stopped by Ctrl-C", the results file is written and the
+  exit code is 130. If the stopped check noted a volume failure (a rise, or a volume read or lowering that
+  failed), the `STOP` line names it and the check counts as failed.
+  - On macOS and Linux, SIGTERM, SIGHUP (for example a closed terminal) and SIGQUIT (Ctrl-\) count like
+    Ctrl-C, from the first start of the driver on. The texts name the signal, and the exit code is 128 plus
+    the signal number: 143, 129 or 131. After a closed terminal, the texts of the tool are lost; the results
+    file has the report.
+  - SIGHUP counts only as the first signal. A SIGHUP after another signal (also after a SIGHUP) is ignored: it
+    never ends the tool at once and does not change the exit code. So a terminal that closes cannot end the
+    end steps, which set the receiver back. The tool says one time that it ignored a SIGHUP.
+  - The tool takes SIGHUP, SIGINT, SIGTERM and SIGQUIT also when the parent process set them to ignore. So
+    `nohup` does not keep the checks running: a SIGHUP as the first signal stops the checks, and the end
+    steps run.
+  - Signals of the same kind that come very close together can count as one. Send the signal again if the
+    tool does not end.
+  - On macOS and Linux the driver has its own process group, so Ctrl-C, Ctrl-\ and a closed terminal go only
+    to the tool, not to the driver. The tool stops the driver on each path.
   - The end steps set back only the power, the mute state and a volume above the start volume. What the stopped
     check changed is not set back: for example the source, the sound mode, the dimmer, a select, the tone
     control, the bass, the sleep timer, or HEOS that plays or is paused. Check these by hand. The settings and
@@ -186,16 +199,28 @@ cargo run --release --manifest-path tools/remote-sim/Cargo.toml -- <receiver add
     its mute as in step 6: `restore_power` does not unmute and does not switch the receiver on, and you unmute
     by hand. If the stop comes after the guard muted and before it tried a select, the source is not changed
     and `restore_power` unmutes by its normal rule.
-  - A second Ctrl-C, or a first Ctrl-C while the end steps run, ends the tool at once: the driver is stopped,
-    nothing more is set back and no results file is written. Check the power, the mute state and the volume by
-    hand. A receiver that the guard muted stays muted, and the next run takes muted as its start state. The
-    same holds after a crash of the tool.
+  - A first Ctrl-C or other signal while the end steps run does not stop them. The tool says so on the
+    terminal, the end steps run to their end, the summary names the signal, for example "SIGTERM while the end
+    steps ran", the results file is written and the exit code is the code of that signal.
+  - A second Ctrl-C, SIGTERM or SIGQUIT while the checks or the end steps run ends the tool at once: the
+    driver is stopped and nothing more is set back. A SIGHUP is never a second signal. The results file is
+    written with the checks until then, a `STOP` line for the step that was stopped or that ran (no line if
+    there is no such step), and a summary that starts with "NOT COMPLETE" and names the signal. The exit code
+    is the code of the second signal. Check the power, the mute state and the volume by hand. A receiver that
+    the guard muted stays muted, and the next run takes muted as its start state. The same holds after a
+    crash of the tool, but then no results file is written.
   - Before the first check starts (driver build, set back of the restore file, driver start), Ctrl-C ends the
     tool at once. A stop during the set back of the restore file keeps the file, and a receiver that the guard
     muted stays muted.
-  - After the last step, Ctrl-C skips the wait for the close of the second connection: the driver is still
-    stopped, the results file is still written, the summary ends with "Ctrl-C after the last step" and the exit
-    code is 130.
+  - A panic of the tool stops the driver. A signal that the tool cannot take, for example SIGKILL, or a crash
+    that ends the process at once leaves the driver running: it has its own process group, so the terminal
+    does not stop it. Nothing more is sent to the receiver by the tool, but the driver stays connected to it
+    and keeps the port; the next run says that the port is in use. Stop the driver by hand: find its process
+    id with `lsof -i :19090` (the port of `--port`), then `kill <pid>`.
+  - After the last step, Ctrl-C or another signal skips the wait for the close of the second connection: the
+    driver is still stopped, the results file is still written, the summary ends with, for example, "Ctrl-C
+    after the last step" and the exit code is the code of that signal. A SIGHUP does this only as the first
+    signal of the run.
 - At the end, `restore_power` sets the power and the mute state back to the start (but while the mute guard
   holds its mute, see step 6 of the mute guard, it does not unmute and does not switch the receiver on: it
   skips and says why) and, with the second connection, lowers the volume to the start volume (not above -40 dB)
@@ -445,7 +470,8 @@ Volume during the set back:
     (also watched), pauses HEOS if it plays (or stops it if the item cannot pause, also watched), right after the
     pause sets a receiver volume above the volume at the start back (the check then fails), and sets the start
     source back (see [Source set back after a question](#source-set-back-after-a-question)). If a volume read or
-    a lowering failed, the check asks you to set the source back.
+    a lowering failed, the check asks you to set the source back. If HEOS answers that it is busy, the pause or
+    stop is sent one more time after 250 ms.
 - `media_info` (after `heos`) is skipped without `--avoid-sources` or the second connection. It is also skipped
   if the driver shows no tuner entities and there is no terminal. It fails if a part fails and is skipped only
   if both parts are skipped. The start source is read once, before the parts. The parts:

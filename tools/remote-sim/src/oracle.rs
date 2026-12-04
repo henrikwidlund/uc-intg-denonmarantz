@@ -267,7 +267,7 @@ pub async fn read_source_names(avr: &Avr) -> Result<(), Fail> {
 fn print_late(asked: &Asked) {
     if asked.late && !asked.unanswered.is_empty() {
         let late: Vec<&str> = asked.unanswered.iter().map(AsRef::as_ref).collect();
-        eprintln!("      {}", no_answer(&late));
+        crate::say(format_args!("      {}", no_answer(&late)));
     }
 }
 
