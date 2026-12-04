@@ -27,6 +27,11 @@ so add the section before you push the tag.
 - Stop is offered on all receivers, also on Marantz receivers.
 - Pause state, codec reads and the tuner preset and favorite lists follow only main zone changes.
 - Entity commands get an answer within 9 s. A command that timed out gets 408 "Command timed out".
+- A HEOS command that the device refuses because it is busy is sent once more after 0.25 seconds. A
+  later HEOS command waits until it is done, so HEOS commands keep their order. If the device is
+  still busy, the answer is OK and the log has a warning.
+- In the main zone, a source with the select text `SOURCE` cannot be selected: the select is refused
+  and nothing is sent to the receiver.
 - Only WebSocket messages that are not a JSON object count as bad: 5 within 60 s close the
   connection. Unknown JSON messages are skipped, and a request with an id gets 400 "Unknown message".
 - Connect, standby and disconnect of the Remote decide which receivers stay connected. The driver
@@ -78,6 +83,9 @@ so add the section before you push the tag.
 - Text for the receiver with the DEL character is refused.
 - HEOS items with text fields without a value are shown.
 - A blank sound mode from the receiver keeps the sound mode that was shown.
+- Without a sound mode list from the receiver, the media player and the sound mode select show
+  `PL DSX` as Dolby Digital, `PL2 M DSX` and `NEO:6 M DSX` as Music, `NEO:6 C DSX` as Movie and
+  `PL2 G DSX` as Game.
 
 ### Development
 

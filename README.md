@@ -106,6 +106,8 @@ Bluetooth or with zone 2. Please report problems as
 - A setting that the receiver does not accept in its current state, for example the reference level without
   Dynamic EQ, the tone control with a Dirac filter, or the Auro settings outside the Auro sound modes, is
   ignored. The driver answers OK, so the Remote shows no error, and writes a line to the log that says why.
+- A HEOS command that HEOS refuses because it is busy is sent once more after 0.25 seconds. If HEOS is still
+  busy, the command is not done: the driver answers OK and writes a warning to the log.
 
 ## Compared to the Python integration
 
@@ -489,10 +491,13 @@ The setup accepts an IP address or a host name. For a host name:
   connection was not open. It waits for a connect that runs, and the next try goes over HTTP if telnet is still
   down.
   - It is not sent again after standby, a disconnect or a setup change that connects again, or for a command
-    that goes to HEOS (HEOS may have received it).
+    that goes to HEOS (HEOS may have received it). A command that HEOS refused because it is busy is sent
+    once more after 0.25 seconds. A later HEOS command waits until it is done, so HEOS commands keep their
+    order. A HEOS command ends after 5 seconds at the latest, with these waits.
   - When less than 1 second is left of the 9 seconds, or the connect still runs after the wait, the answer is a
     timeout.
-  - Remote commands with more than one step are not sent again.
+  - Remote commands with more than one step are not sent again. Only a step that HEOS refused because it is
+    busy is sent once more, after 0.25 seconds.
 
 ### Log format
 
@@ -529,8 +534,9 @@ for the Remote and binaries for Linux, macOS and Windows, for amd64 and arm64. A
 `v1.2.0-beta.1`, creates a pre-release. The release notes are the section of the tag in `CHANGELOG.md`. The
 build fails when the section is missing. The tag commit must be on `main`: push `main` before the tag.
 
-The version comes from the git tag, and the release date is the build date. A build without git data, for
-example in Docker, takes them from `UC_VERSION` and `UC_RELEASE_DATE` (`YYYY-MM-DD`).
+The version comes from the git tag. A build without git data, for example in Docker, takes it from
+`UC_VERSION`. The release date comes from `UC_RELEASE_DATE` (`YYYY-MM-DD`). The release and Docker workflows
+set it to the build date. Without it, the date in `resources/driver.json` is used.
 
 ### Development
 

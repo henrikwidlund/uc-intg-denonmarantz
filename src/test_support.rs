@@ -7,6 +7,7 @@
 
 use crate::config_store::{DeviceConfig, IdKind, ReceiverValues};
 use denon_marantz::{Avr, HttpConfig, MissingSources, Pacing, ReceiverType, TelnetConfig};
+use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1231,6 +1232,8 @@ pub struct FakeHeos {
     players: Hold,
     /// How the client opened and closed its connections.
     closes: Arc<Closes>,
+    /// The error ids of the commands that still fail, in order, see [`FakeHeos::fail_commands`].
+    fails: Arc<Mutex<VecDeque<i32>>>,
 }
 
 /// How the client opened and closed the connections of a [`FakeTelnet`] or a [`FakeHeos`].
@@ -1265,6 +1268,8 @@ impl FakeHeos {
         let (state, seen, sender) = (item.clone(), received.clone(), events.clone());
         let (silent, address, list) = (hang.clone(), ip.clone(), players.clone());
         let counts = closes.clone();
+        let fails = Arc::new(Mutex::new(VecDeque::new()));
+        let failing = fails.clone();
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 counts.accepted.fetch_add(1, Ordering::SeqCst);
@@ -1276,6 +1281,7 @@ impl FakeHeos {
                     hang: silent.clone(),
                     players: list.clone(),
                     closes: counts.clone(),
+                    fails: failing.clone(),
                 };
                 tokio::spawn(serve_heos(socket, fake));
             }
@@ -1289,7 +1295,19 @@ impl FakeHeos {
             ip,
             players,
             closes,
+            fails,
         }
+    }
+
+    /// The next `count` commands that set a value or skip (`player/set_...`, `player/play_...`)
+    /// get a fail answer with the error id `eid`. 13 and 16 are the busy answers.
+    pub fn fail_commands(&self, count: usize, eid: i32) {
+        *self.fails.lock().expect("lock") = std::iter::repeat_n(eid, count).collect();
+    }
+
+    /// As [`FakeHeos::fail_commands`], with one error id for each command, in order.
+    pub fn fail_commands_in_order(&self, eids: &[i32]) {
+        *self.fails.lock().expect("lock") = eids.iter().copied().collect();
     }
 
     /// How many connections the client opened.
@@ -1384,6 +1402,7 @@ struct HeosLink {
     hang: Arc<AtomicBool>,
     players: Hold,
     closes: Arc<Closes>,
+    fails: Arc<Mutex<VecDeque<i32>>>,
 }
 
 async fn serve_heos(socket: TcpStream, fake: HeosLink) {
@@ -1396,6 +1415,7 @@ async fn serve_heos(socket: TcpStream, fake: HeosLink) {
         hang,
         players,
         closes,
+        fails,
     } = fake;
     let (reader, mut writer) = socket.into_split();
     let mut lines = tokio::io::BufReader::new(reader).lines();
@@ -1438,7 +1458,16 @@ async fn serve_heos(socket: TcpStream, fake: HeosLink) {
                 if name == "player/get_players" {
                     players.pass().await;
                 }
-                answer
+                if name.starts_with("player/set_") || name.starts_with("player/play_") {
+                    let eid = fails.lock().expect("lock").pop_front();
+                    eid.map_or(answer, |eid| {
+                        format!(
+                            r#"{{"heos": {{"command": "{name}", "result": "fail", "message": "eid={eid}&text=Failed"}}}}"#
+                        )
+                    })
+                } else {
+                    answer
+                }
             }
             Some(line) = event => line,
         };

@@ -31,7 +31,8 @@ pub enum ServiceError {
     #[error("Not supported: {0}")]
     NotSupported(String),
     /// The state of the receiver does not allow the command, for example a Dirac filter blocks the
-    /// tone control. Nothing was sent. The text says why.
+    /// tone control. The text says why. For the receiver, nothing was sent. HEOS can have got the
+    /// command and refused it.
     #[error("Not possible now: {0}")]
     Blocked(String),
 }
@@ -144,7 +145,8 @@ impl From<denon_marantz::heos::Error> for ServiceError {
             Error::InvalidCommand(_) => Self::BadRequest(e.to_string()),
             // The driver built a config that the library refuses: a fault of the driver.
             Error::InvalidConfig(_) => Self::InternalServerError(e.to_string()),
-            // For example an item that cannot pause. The device gives the reason.
+            // For example an item that cannot pause. The device gives the reason. A busy answer
+            // is also `Failed`. `heos::Link` handles it and does not pass it on.
             Error::Failed { .. } => Self::Blocked(e.to_string()),
             // Nothing was sent: the item does not allow it, or the state is not read yet.
             _ if e.is_not_possible() || e.is_state_unknown() => Self::Blocked(e.to_string()),
@@ -321,6 +323,30 @@ mod tests {
             ServiceError::NotConnected,
             ServiceError::from(Error::NotConnected)
         );
+    }
+
+    #[test]
+    fn a_failed_heos_command_is_blocked_also_from_a_busy_device() {
+        use denon_marantz::heos::Error as HeosError;
+        use denon_marantz::heos::proto::{ErrorCode, Failure};
+        let failed = |code| HeosError::Failed {
+            command: "player/play_next",
+            failure: Failure {
+                code: Some(code),
+                text: "".into(),
+                system_code: None,
+            },
+        };
+        for code in [
+            ErrorCode::ProcessingPreviousCommand,
+            ErrorCode::TooManyCommands,
+            // The state of the device does not allow the command.
+            ErrorCode::ResourceNotAvailable,
+        ] {
+            let e = ServiceError::from(failed(code));
+            assert!(matches!(e, ServiceError::Blocked(_)), "{e:?}");
+            assert!(e.is_refusal());
+        }
     }
 
     #[test]
