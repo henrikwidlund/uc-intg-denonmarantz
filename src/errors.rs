@@ -131,7 +131,8 @@ impl From<denon_marantz::Error> for ServiceError {
         } else if e.is_unsupported() {
             Self::NotSupported(e.to_string())
         } else {
-            // Network errors and the rest.
+            // Network errors and the rest. Also a failed HEOS command inside `Error::Heos`: the
+            // library wraps only errors of the HEOS connect, so the connection is not open.
             Self::ServiceUnavailable(e.to_string())
         }
     }
