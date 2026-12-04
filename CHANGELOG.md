@@ -9,18 +9,6 @@ so add the section before you push the tag.
 
 ## [Unreleased]
 
-### Changed
-
-- `config.json` does not store `host` and `absent` in `info`: the driver uses `address` and the
-  `absent` values of `probe`.
-
-### Removed
-
-- The values `update_audyssey`, `zone2`, `zone3`, `volume_step` and `timeout`, which only the
-  Python integration uses, are not read or written in `config.json`. A `volume_step` or
-  `timeout` that was set in the Python integration is lost when the driver saves the file: the
-  Python integration then uses 0.5 and 2000 ms.
-
 ## [0.0.1] - 2026-12-04
 
 First public release. The notes of the previews `0.0.1-pre01` to `0.0.1-pre14` are in the
