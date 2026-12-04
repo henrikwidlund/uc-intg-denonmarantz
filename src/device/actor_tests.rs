@@ -992,6 +992,9 @@ async fn a_volume_or_mute_change_sends_only_these_attributes_of_the_media_player
         entity_state(&rig.events, player, "volume") == Some(serde_json::json!(45.0))
     })
     .await;
+    // The source of the start reads the codec again, after a wait. Its answer sends all
+    // attributes.
+    stable_count(&rig, "DC?", RELOAD_DELAY + Duration::from_millis(300)).await;
     until_quiet(&rig.events).await;
     for (line, attr, value) in [
         ("MV46", "volume", serde_json::json!(46.0)),
