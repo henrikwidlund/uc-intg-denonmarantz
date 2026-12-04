@@ -9,6 +9,8 @@ so add the section before you push the tag.
 
 ## [Unreleased]
 
+## [0.0.1-pre14] - 2026-12-04
+
 ### Added
 
 - Telnet keep-alive of 10 s: a silent connection is found after about 20 s.
@@ -268,7 +270,8 @@ Same code as 0.0.1-pre01.
 - First pre-release.
 - HEOS media info and transport commands.
 
-[Unreleased]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.1-pre13...HEAD
+[Unreleased]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.1-pre14...HEAD
+[0.0.1-pre14]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.1-pre13...v0.0.1-pre14
 [0.0.1-pre13]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.1-pre12...v0.0.1-pre13
 [0.0.1-pre12]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.1-pre11...v0.0.1-pre12
 [0.0.1-pre11]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.1-pre10...v0.0.1-pre11
