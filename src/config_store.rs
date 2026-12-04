@@ -198,7 +198,8 @@ pub struct DeviceConfig {
 
 /// The receiver values of the last full connect and the result of the last telnet probe. The
 /// absent values of the receiver values (`Info::absent`) are always the ones of the probe, so
-/// that they hide the same values in every path.
+/// that they hide the same values in every path. The host is empty: a connect sets it from the
+/// address.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "StoredValues")]
 pub struct ReceiverValues {
@@ -235,10 +236,40 @@ impl From<StoredValues> for ReceiverValues {
 }
 
 impl ReceiverValues {
-    /// Store the receiver values, with the absent values of the probe.
+    /// Store the receiver values in the stored form, see [`Self::stored_form`].
     fn set_info(&mut self, mut info: denon_marantz::Info) {
-        info.absent = self.absent();
+        self.stored_form(&mut info);
         self.info = Some(info);
+    }
+
+    /// Put `info` in the stored form: the absent values are the ones of the probe, and the host is
+    /// empty. The library serializes neither of them. A connect sets the host from the address and
+    /// the absent values from the probe.
+    fn stored_form(&self, info: &mut denon_marantz::Info) {
+        info.absent = self.absent();
+        info.host.clear();
+    }
+
+    /// Store `info` if it differs from the stored values in the stored form. Returns true if it
+    /// was stored.
+    fn take_info(&mut self, info: &denon_marantz::Info) -> bool {
+        let absent = self.absent();
+        if let Some(stored) = self.info.as_mut().filter(|_| info.absent == absent) {
+            // Compare with the host of `info`, so that `info` is not cloned.
+            stored.host.clone_from(&info.host);
+            let same = *stored == *info;
+            stored.host.clear();
+            if same {
+                return false;
+            }
+        }
+        let mut info = info.clone();
+        self.stored_form(&mut info);
+        if self.info.as_ref() == Some(&info) {
+            return false;
+        }
+        self.info = Some(info);
+        true
     }
 
     /// Store the result of a probe, and its absent values in the receiver values.
@@ -652,7 +683,8 @@ impl DeviceConfig {
         self.info().is_none_or(|info| info.offers_line(line))
     }
 
-    /// What the library found at the last full connect, with the absent values of the probe.
+    /// What the library found at the last full connect, with the absent values of the probe. The
+    /// host is empty: a connect sets it from the address.
     pub const fn info(&self) -> Option<&denon_marantz::Info> {
         self.values.info.as_ref()
     }
@@ -668,9 +700,15 @@ impl DeviceConfig {
     }
 
     /// Store the receiver values. Their absent values (`Info::absent`) are replaced with the ones
-    /// of the probe.
+    /// of the probe, and the host is empty.
     pub fn set_info(&mut self, info: denon_marantz::Info) {
         self.values.set_info(info);
+    }
+
+    /// Store the receiver values `info` if they differ from the stored ones. The host and the
+    /// absent values do not count, see [`Self::set_info`]. Returns true if they were stored.
+    pub fn take_info(&mut self, info: &denon_marantz::Info) -> bool {
+        self.values.take_info(info)
     }
 
     /// This configuration with the receiver values `info`, see [`Self::set_info`].
@@ -1502,7 +1540,7 @@ mod tests {
     fn the_absent_values_of_the_probe_win_over_the_stored_receiver_values() {
         let mut cfg = read_with_version(device(), "0301");
         cfg.set_probe(stretch_probe("1.0"));
-        // A file changed by hand: the receiver values have no absent values.
+        // An old file: the receiver values have other absent values than the probe.
         let mut device = serde_json::to_value(&cfg).expect("json");
         device["info"]["absent"] = serde_json::json!([]);
         assert_ne!(device["info"]["absent"], device["probe"]["absent"]);
@@ -2193,6 +2231,34 @@ mod tests {
                 .iter()
                 .all(|f| written.get(f).is_none())
         );
+    }
+
+    #[test]
+    fn the_host_and_the_absent_values_of_the_receiver_values_do_not_count() {
+        use denon_marantz::{Info, ReceiverType};
+        let probe = ProbeResult {
+            absent: QuerySet::EMPTY.with(Query::VerticalStretch),
+            ..ProbeResult::default()
+        };
+        let mut cfg = device().with_probe(Some(probe.clone()));
+        let info = Info::new("192.0.2.10".to_owned(), ReceiverType::AvrX2016, 8080);
+        assert!(cfg.take_info(&info));
+        let stored = cfg.info().expect("info");
+        assert_eq!("", stored.host);
+        assert_eq!(probe.absent, stored.absent);
+        // The same values from another address, with and without the absent values of the probe.
+        let mut again = Info::new("192.0.2.11".to_owned(), ReceiverType::AvrX2016, 8080);
+        assert!(!cfg.take_info(&again));
+        again.absent = probe.absent;
+        assert!(!cfg.take_info(&again));
+        assert_eq!("", cfg.info().expect("info").host);
+        // The file gives the same stored values.
+        let read: DeviceConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).expect("json")).expect("json");
+        assert_eq!(cfg.info(), read.info());
+        let mut other = again;
+        other.port = 80;
+        assert!(cfg.take_info(&other));
     }
 
     #[test]

@@ -9,6 +9,11 @@ so add the section before you push the tag.
 
 ## [Unreleased]
 
+### Changed
+
+- `config.json` does not store `host` and `absent` in `info`: the driver uses `address` and the
+  `absent` values of `probe`.
+
 ### Removed
 
 - The values `update_audyssey`, `zone2`, `zone3`, `volume_step` and `timeout`, which only the

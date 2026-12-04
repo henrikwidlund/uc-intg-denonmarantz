@@ -1416,17 +1416,11 @@ impl DenonActor {
         let cfg = Arc::make_mut(&mut self.cfg);
         let new_ids = cfg.add_ids(info.ids());
         // Values with a type that is not proven are not stored: the next connect would keep them.
-        // The absent values do not count: the stored ones are the ones of the probe.
-        let new_info = info.type_proof.is_proven()
-            && cfg
-                .info()
-                .is_none_or(|stored| !same_but_absent(stored, info));
+        let new_info = info.type_proof.is_proven() && cfg.take_info(info);
         if new_info {
-            cfg.set_info(info.clone());
-            // New values can come with other sources. At a connect, only a look-up connect
-            // gives new values, also with a new address: it did not use the missing sources and
-            // asks them again. `note_missing` stores the ones that are missing.
-            // `info_changed` connects again.
+            // New values can come with other sources. At a connect, only a look-up connect can
+            // give new values: it did not use the missing sources and asks them again.
+            // `note_missing` stores the ones that are missing. `info_changed` connects again.
             cfg.missing = MissingSources::default();
         }
         if !new_kind && !new_ids && !new_info {
@@ -2170,16 +2164,6 @@ async fn identify_by_name(
         }
     }
     None
-}
-
-/// The receiver values are the same, apart from the absent values of a probe.
-fn same_but_absent(stored: &Info, info: &Info) -> bool {
-    if stored.absent == info.absent {
-        return stored == info;
-    }
-    let mut info = info.clone();
-    info.absent = stored.absent;
-    *stored == info
 }
 
 /// The new values change how the receiver is read: the type, the port or the update method.

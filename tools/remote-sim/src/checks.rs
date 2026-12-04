@@ -5093,10 +5093,14 @@ const QUERIED: [(&str, Query, bool); 65] = {
 /// driver: the note says so.
 fn http_entities(device: &Value) -> (BTreeSet<&'static str>, Option<String>) {
     use denon_marantz::{HttpReads, Info, MissingSources};
-    let (info, note) = match serde_json::from_value::<Option<Info>>(device["info"].clone()) {
+    let (mut info, note) = match serde_json::from_value::<Option<Info>>(device["info"].clone()) {
         Ok(info) => (info, None),
         Err(e) => (None, Some(format!("info in config.json not read: {e}"))),
     };
+    // The file has no absent values in `info`: the driver uses the ones of the probe.
+    if let Some(info) = &mut info {
+        info.absent = serde_json::from_value(device["probe"]["absent"].clone()).unwrap_or_default();
+    }
     let missing: MissingSources =
         serde_json::from_value(device["missing"].clone()).unwrap_or_default();
     // The reads of the HTTP mode, `POLL_READS` in the driver. A signal time of 0 does not read the

@@ -1265,12 +1265,12 @@ async fn a_receiver_with_a_new_address_is_found_by_its_serial_number() {
     };
     until_with("the new address", found, detail).await;
     until("the new connection", || new_telnet.connections() >= 1).await;
-    // The address and the receiver values are saved together.
+    // The address is saved with the receiver values. They are stored without the host.
     let first = configs(&events)
         .into_iter()
         .find(|c| c.address == NEW)
         .expect("saved");
-    assert!(first.info().is_some_and(|i| i.host == NEW));
+    assert!(first.info().is_some_and(|i| i.host.is_empty()));
     // The old address was a host name: it is kept.
     assert_eq!(Some(OLD), first.host.as_deref());
 }
