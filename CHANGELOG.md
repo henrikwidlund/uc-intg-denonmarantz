@@ -105,6 +105,11 @@ so add the section before you push the tag.
 
 ### Fixed
 
+- A short error answer of the receiver at connect does not change a stored receiver to the older
+  HTTP interface.
+- Without telnet, the sound mode is read with the source after a source select or a quick select of
+  the main zone.
+- HEOS players are read again after a read that failed.
 - When a receiver is added, the setup saves the Dirac option that the user chose. With more than one
   receiver to choose from, a page after the choice shows the options of the chosen receiver.
 - Without a sound mode list from the receiver, the media player and the sound mode select show
