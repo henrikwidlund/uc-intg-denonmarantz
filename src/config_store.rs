@@ -61,7 +61,7 @@ pub enum BeforeRead {
     clippy::struct_excessive_bools,
     reason = "each flag is one field of `config.json`"
 )]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceConfig {
     /// MAC address or serial number of the receiver, see `id_kind`. It is also the device key of
     /// the entity ids.
@@ -107,21 +107,6 @@ pub struct DeviceConfig {
     /// Telnet and HTTP, or HTTP only.
     #[serde(default = "default_true", deserialize_with = "true_if_null")]
     pub use_telnet: bool,
-    /// Not used. Kept for the Python integration.
-    #[serde(default, deserialize_with = "false_if_null")]
-    pub update_audyssey: bool,
-    /// Not used. Kept for the Python integration.
-    #[serde(default, deserialize_with = "false_if_null")]
-    pub zone2: bool,
-    /// Not used. Kept for the Python integration.
-    #[serde(default, deserialize_with = "false_if_null")]
-    pub zone3: bool,
-    /// Not used: volume up and down use the step of the receiver. Kept for the Python integration.
-    #[serde(default = "default_volume_step", deserialize_with = "step_if_null")]
-    pub volume_step: f32,
-    /// Not used. Kept for the Python integration.
-    #[serde(default = "default_timeout", deserialize_with = "timeout_if_null")]
-    pub timeout: u32,
     #[serde(default = "default_true", deserialize_with = "true_if_null")]
     pub is_denon: bool,
     #[serde(default, deserialize_with = "none_if_unknown")]
@@ -911,10 +896,6 @@ fn false_if_null<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     Ok(Option::<bool>::deserialize(d)?.unwrap_or(false))
 }
 
-fn step_if_null<'de, D: Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
-    Ok(Option::<f32>::deserialize(d)?.unwrap_or_else(default_volume_step))
-}
-
 /// A value that this version does not know reads as `None`, so the file still loads.
 fn none_if_unknown<'de, D: Deserializer<'de>, T: DeserializeOwned>(
     d: D,
@@ -959,20 +940,8 @@ fn mac_if_valid<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Er
     Ok(Option::<String>::deserialize(d)?.and_then(|m| mac_text(&m)))
 }
 
-fn timeout_if_null<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
-    Ok(Option::<u32>::deserialize(d)?.unwrap_or_else(default_timeout))
-}
-
 const fn default_true() -> bool {
     true
-}
-
-const fn default_volume_step() -> f32 {
-    0.5
-}
-
-const fn default_timeout() -> u32 {
-    2000
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // The signature that serde needs.
@@ -1420,11 +1389,6 @@ mod tests {
             support_sound_mode: true,
             show_all_inputs: true,
             use_telnet: false,
-            update_audyssey: false,
-            zone2: false,
-            zone3: false,
-            volume_step: 1.0,
-            timeout: 2000,
             is_denon: false,
             is_dirac_supported: Some(true),
             signal_poll_secs: Some(10),
@@ -1440,6 +1404,15 @@ mod tests {
             values: ReceiverValues::default(),
         }
     }
+
+    /// The fields of the Python integration that the driver does not read or write.
+    const UNUSED_PYTHON_FIELDS: [&str; 5] = [
+        "update_audyssey",
+        "zone2",
+        "zone3",
+        "volume_step",
+        "timeout",
+    ];
 
     /// A file written by the Python integration.
     const PYTHON_CONFIG: &str = r#"[{"id": "SERIAL0000001", "name": "Denon AVC-A10H", "address": "192.0.2.6", "support_sound_mode": true, "show_all_inputs": false, "use_telnet": true, "update_audyssey": false, "zone2": false, "zone3": false, "volume_step": 1.0, "timeout": 2000, "is_denon": true, "is_dirac_supported": true}]"#;
@@ -1658,7 +1631,7 @@ mod tests {
     }
 
     #[test]
-    fn python_config_loads_and_keeps_its_fields() {
+    fn python_config_loads_and_keeps_the_used_fields() {
         let devices: Vec<DeviceConfig> = serde_json::from_str(PYTHON_CONFIG).expect("json");
         assert_eq!(1, devices.len());
         let d = &devices[0];
@@ -1669,9 +1642,13 @@ mod tests {
             (None, DEFAULT_SIGNAL_SECS),
             (d.signal_poll_secs, d.signal_secs())
         );
-        // The driver writes the same fields, so the Python integration can read the file.
+        // The driver writes the fields of the Python integration that it uses. The Python
+        // integration reads a missing field as its default.
         let text = serde_json::to_string(&devices).expect("json");
-        let python: serde_json::Value = serde_json::from_str(PYTHON_CONFIG).expect("json");
+        let mut python: serde_json::Value = serde_json::from_str(PYTHON_CONFIG).expect("json");
+        for field in UNUSED_PYTHON_FIELDS {
+            python[0].as_object_mut().expect("object").remove(field);
+        }
         let ours: serde_json::Value = serde_json::from_str(&text).expect("json");
         assert_eq!(python, ours);
     }
@@ -2143,8 +2120,6 @@ mod tests {
             serde_json::from_str(r#"{"id":"A","name":"C","address":"h"}"#).expect("json");
         assert!(d.support_sound_mode && d.use_telnet && d.is_denon);
         assert!(!d.show_all_inputs && !d.has_dirac());
-        assert!((d.volume_step - 0.5).abs() < f32::EPSILON);
-        assert_eq!(2000, d.timeout);
     }
 
     #[test]
@@ -2195,9 +2170,7 @@ mod tests {
             "is_dirac_supported":null,"signal_poll_secs":null}"#;
         let d: DeviceConfig = serde_json::from_str(text).expect("json");
         assert!(d.support_sound_mode && d.use_telnet && d.is_denon);
-        assert!(!d.show_all_inputs && !d.update_audyssey && !d.zone2 && !d.zone3);
-        assert!((d.volume_step - 0.5).abs() < f32::EPSILON);
-        assert_eq!((2000, None), (d.timeout, d.signal_poll_secs));
+        assert!(!d.show_all_inputs && d.signal_poll_secs.is_none());
         assert!(!d.has_dirac());
     }
 
@@ -2207,6 +2180,19 @@ mod tests {
             "use_telnet_for_events":true}"#;
         let d: DeviceConfig = serde_json::from_str(text).expect("json");
         assert!(!d.use_telnet);
+    }
+
+    #[test]
+    fn unused_python_fields_of_any_type_are_ignored() {
+        let text = r#"{"id":"A","name":"C","address":"h","update_audyssey":"x","zone2":"yes",
+            "zone3":[1],"volume_step":"x","timeout":-1}"#;
+        let d: DeviceConfig = serde_json::from_str(text).expect("json");
+        let written: serde_json::Value = serde_json::to_value(&d).expect("json");
+        assert!(
+            UNUSED_PYTHON_FIELDS
+                .iter()
+                .all(|f| written.get(f).is_none())
+        );
     }
 
     #[test]
@@ -2469,14 +2455,8 @@ mod tests {
             text(),
             of(text()),
         );
-        let flags = proptest::array::uniform7(any::<bool>());
-        let numbers = (
-            // Steps of 0.5 are exact in JSON.
-            (0..=200u16).prop_map(|n| f32::from(n) * 0.5),
-            any::<u32>(),
-            of(any::<bool>()),
-            of(any::<u16>()),
-        );
+        let flags = proptest::array::uniform4(any::<bool>());
+        let numbers = (of(any::<bool>()), of(any::<u16>()));
         let kind = (
             of(select(
                 &[
@@ -2501,16 +2481,8 @@ mod tests {
         (ids, flags, numbers, kind, lists).prop_map(
             move |(
                 (id_kind, serial, mac, name, address, host),
-                [
-                    support_sound_mode,
-                    show_all_inputs,
-                    use_telnet,
-                    update_audyssey,
-                    zone2,
-                    zone3,
-                    is_denon,
-                ],
-                (volume_step, timeout, is_dirac_supported, signal_poll_secs),
+                [support_sound_mode, show_all_inputs, use_telnet, is_denon],
+                (is_dirac_supported, signal_poll_secs),
                 (
                     receiver_type,
                     update_method,
@@ -2531,11 +2503,6 @@ mod tests {
                 support_sound_mode,
                 show_all_inputs,
                 use_telnet,
-                update_audyssey,
-                zone2,
-                zone3,
-                volume_step,
-                timeout,
                 is_denon,
                 is_dirac_supported,
                 signal_poll_secs,
@@ -2571,11 +2538,6 @@ mod tests {
         "support_sound_mode",
         "show_all_inputs",
         "use_telnet",
-        "update_audyssey",
-        "zone2",
-        "zone3",
-        "volume_step",
-        "timeout",
         "is_denon",
         "is_dirac_supported",
         "signal_poll_secs",

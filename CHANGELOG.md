@@ -7,6 +7,15 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 A version tag creates a GitHub release. The release notes are the section of the tag in this file,
 so add the section before you push the tag.
 
+## [Unreleased]
+
+### Removed
+
+- The values `update_audyssey`, `zone2`, `zone3`, `volume_step` and `timeout`, which only the
+  Python integration uses, are not read or written in `config.json`. A `volume_step` or
+  `timeout` that was set in the Python integration is lost when the driver saves the file: the
+  Python integration then uses 0.5 and 2000 ms.
+
 ## [0.0.1] - 2026-12-04
 
 First public release. The notes of the previews `0.0.1-pre01` to `0.0.1-pre14` are in the

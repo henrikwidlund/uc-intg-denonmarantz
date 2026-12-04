@@ -126,9 +126,12 @@ Bluetooth or with zone 2. Please report problems as
 
 - The driver has its own driver id (`denonavr_rs`), because the Python integration cannot be stopped or
   uninstalled.
-- The `config.json`, the entity names and the command names are the same, so receivers that are set up with
-  the Python integration work without a new setup. The driver adds more values to `config.json`, which the
-  Python integration ignores. See [Values in config.json](#values-in-configjson).
+- The `config.json` of the Python integration loads, and the entity names and the command names are the same, so
+  receivers that are set up with the Python integration work without a new setup. The driver adds more values to
+  `config.json`, which the Python integration ignores. The driver does not use or write the values
+  `update_audyssey`, `zone2`, `zone3`, `volume_step` and `timeout`, which only the Python integration uses. A
+  `volume_step` or `timeout` that was set in the Python integration is lost when the driver saves the file: the
+  Python integration then uses 0.5 and 2000 ms. See [Values in config.json](#values-in-configjson).
 - The receiver is read in less than one second after the Remote wakes up. The values of telnet and the web
   pages follow in the background.
 - With telnet, values come from the receiver as events. Receivers from about 2016 and later are also asked

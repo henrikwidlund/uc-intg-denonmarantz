@@ -4984,20 +4984,15 @@ async fn read_config(ctx: &Ctx) -> Result<Value, Fail> {
     serde_json::from_str(&text).map_err(|e| Fail::new(format!("config.json: {e}")))
 }
 
-/// Fields of the file of the Python integration. `signal_poll_secs` is not a field of the Python
-/// integration: it is not written while it has no value.
-const PYTHON_FIELDS: [&str; 13] = [
+/// Fields of the file of the Python integration that the driver writes. `signal_poll_secs` is not a
+/// field of the Python integration: it is not written while it has no value.
+const PYTHON_FIELDS: [&str; 8] = [
     "id",
     "name",
     "address",
     "support_sound_mode",
     "show_all_inputs",
     "use_telnet",
-    "update_audyssey",
-    "zone2",
-    "zone3",
-    "volume_step",
-    "timeout",
     "is_denon",
     "is_dirac_supported",
 ];
@@ -5593,8 +5588,9 @@ pub async fn debug_log(ctx: &mut Ctx) -> Check {
     first_error(result, join_errors(file, started))
 }
 
-/// The file of the Python integration: only its fields, and the serial number is the id. The
-/// driver must keep the serial number as the key and add the MAC address and the serial number.
+/// The file of the Python integration with the fields that the driver writes (`PYTHON_FIELDS`), and
+/// the serial number is the id. The driver must keep the serial number as the key and add the MAC
+/// address and the serial number.
 pub async fn python_config(ctx: &mut Ctx) -> Check {
     let ids = entity_ids(ctx).await?;
     let good = tokio::fs::read_to_string(ctx.driver.config_file()).await?;

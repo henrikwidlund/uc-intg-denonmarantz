@@ -523,11 +523,11 @@ fn set_options(cfg: &mut DeviceConfig, address: Option<&Entered>, options: Optio
 }
 
 /// Copy from the configured device `old` the fields that the setup does not read from the
-/// receiver: the id, the fields that the driver does not use, the names and the form of the
-/// tuner presets that the receiver reported, and a newer probe result (see
-/// `DeviceConfig::keep_newer_probe`). [`take_unused`] takes the same fields.
-fn keep_unused(cfg: &mut DeviceConfig, old: &DeviceConfig) {
-    keep_unused_values(cfg, old);
+/// receiver: the id and its kind, the names and the form of the tuner presets that the receiver
+/// reported, the names of the network favorites, and a newer probe result (see
+/// `DeviceConfig::keep_newer_probe`). [`take_stored`] takes the same fields.
+fn keep_stored(cfg: &mut DeviceConfig, old: &DeviceConfig) {
+    keep_stored_values(cfg, old);
     cfg.keep_newer_probe(old);
     cfg.id.clone_from(&old.id);
     cfg.tuner_preset_names.clone_from(&old.tuner_preset_names);
@@ -535,23 +535,18 @@ fn keep_unused(cfg: &mut DeviceConfig, old: &DeviceConfig) {
         .clone_from(&old.network_favorite_names);
 }
 
-/// The same as [`keep_unused`], but moves the id and the names out of `old`.
-fn take_unused(cfg: &mut DeviceConfig, old: DeviceConfig) {
-    keep_unused_values(cfg, &old);
+/// The same as [`keep_stored`], but moves the id and the names out of `old`.
+fn take_stored(cfg: &mut DeviceConfig, old: DeviceConfig) {
+    keep_stored_values(cfg, &old);
     cfg.keep_newer_probe(&old);
     cfg.id = old.id;
     cfg.tuner_preset_names = old.tuner_preset_names;
     cfg.network_favorite_names = old.network_favorite_names;
 }
 
-/// Copy the fields that [`keep_unused`] and [`take_unused`] copy by value.
-const fn keep_unused_values(cfg: &mut DeviceConfig, old: &DeviceConfig) {
+/// Copy the fields that [`keep_stored`] and [`take_stored`] copy by value.
+const fn keep_stored_values(cfg: &mut DeviceConfig, old: &DeviceConfig) {
     cfg.id_kind = old.id_kind;
-    cfg.update_audyssey = old.update_audyssey;
-    cfg.zone2 = old.zone2;
-    cfg.zone3 = old.zone3;
-    cfg.timeout = old.timeout;
-    cfg.volume_step = old.volume_step;
     cfg.tuner_presets_lettered = old.tuner_presets_lettered;
 }
 
@@ -1012,10 +1007,6 @@ impl Controller {
                     // can be the serial number of the Python integration.
                     let old = act.find_device(identified.ids());
                     let mut cfg = DeviceConfig {
-                        update_audyssey: false,
-                        zone2: false,
-                        zone3: false,
-                        timeout: 2000,
                         id: identified.id,
                         id_kind: identified.id_kind,
                         serial: identified.serial,
@@ -1026,7 +1017,6 @@ impl Controller {
                         support_sound_mode: identified.support_sound_mode,
                         show_all_inputs: options.show_all_inputs,
                         use_telnet: options.use_telnet,
-                        volume_step: 0.5,
                         is_denon: options.is_denon,
                         is_dirac_supported: Some(options.is_dirac_supported),
                         signal_poll_secs: Some(options.signal_poll_secs),
@@ -1046,7 +1036,7 @@ impl Controller {
                     // The probe adds to the absent values of the earlier probes. Without a new
                     // probe they stay.
                     if let Some(old) = old {
-                        keep_unused(&mut cfg, old);
+                        keep_stored(&mut cfg, old);
                     }
                     cfg.set_info(identified.info);
                     let use_telnet = cfg.use_telnet;
@@ -1518,7 +1508,7 @@ impl Controller {
         if let Some(device) = self.devices.get_mut(cfg.key()) {
             let old = std::mem::replace(&mut device.cfg, cfg);
             if update {
-                take_unused(&mut device.cfg, old);
+                take_stored(&mut device.cfg, old);
             }
             device.send_config();
         } else {
