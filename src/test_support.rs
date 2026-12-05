@@ -1150,8 +1150,9 @@ pub fn test_builder(
         .web_interface_config(quick_http())
         .probes(&[(ReceiverType::AvrX, http_port)])
         .description_port(http_port)
-        // The fake answers the pages of the web interface with 404.
-        .web_interface_port(http_port)
+        // The fake answers the pages of the web interface with 404. The port is found as on a
+        // receiver.
+        .web_interface_probe_ports(&[http_port])
         .telnet_config(telnet_config)
         .heos_config(
             crate::device::heos::TEST_HEOS

@@ -894,20 +894,35 @@ pub async fn read_extra_values(avr: &GatedAvr) {
     }
 }
 
+/// What [`after_start`] calls.
+pub struct StartEvents<C, W, S> {
+    /// Gets other receiver values than the stored ones.
+    pub changed: C,
+    /// The start could not connect to the web interface.
+    pub web_unreachable: W,
+    /// The answers of the start are in (telnet only).
+    pub synced: S,
+}
+
 /// Pass other receiver values than the stored ones to `changed` as soon as the start has checked
 /// them. With telnet, it then waits for the end of the start and the answers of its telnet
-/// queries, and runs [`read_missing_pages`]. In HTTP mode it ends after the check and does not
-/// call `synced`. Runs in the background: commands do not wait for it. The reads wait while a
-/// probe runs, see [`ReadGate`].
+/// queries, and runs [`read_missing_pages`]. In HTTP mode it ends after the pages of the start
+/// and does not call `synced`. Runs in the background: commands do not wait for it. The reads
+/// wait while a probe runs, see [`ReadGate`]. Calls `web_unreachable` if the start could not
+/// connect to the web interface.
 pub async fn after_start(
     avr: GatedAvr,
     mut started: Started,
     telnet: bool,
     name: String,
     delay: Duration,
-    changed: impl FnOnce(Info),
-    synced: impl FnOnce(),
+    events: StartEvents<impl FnOnce(Info), impl FnOnce(), impl FnOnce()>,
 ) {
+    let StartEvents {
+        changed,
+        web_unreachable,
+        synced,
+    } = events;
     // The extra values are queued before the wait: it covers the queries that wait at the call.
     if telnet {
         read_extra_values(&avr).await;
@@ -919,11 +934,17 @@ pub async fn after_start(
     }
     // With HTTP only, the pages are not read again here: the HTTP poll reads the signal pages.
     if !telnet {
+        if web_unreached(started.basic_synced().await) {
+            web_unreachable();
+        }
         return;
     }
     let report = started.all_synced().await;
     if report.telnet_sync == TelnetSync::NoAnswer {
         debug!("[{name}] no answer to the telnet queries of the start");
+    }
+    if web_unreached(report) {
+        web_unreachable();
     }
     let missing = Missing::of(report);
     let unanswered = report.telnet_not_answered.clone();
@@ -932,9 +953,16 @@ pub async fn after_start(
     read_missing_pages(avr, missing, unanswered, name, delay, synced).await;
 }
 
-/// The receiver sometimes answers a web page with an error (HTTP status 500) and does not answer
-/// every telnet query when it is busy. The library asks once more at once. This reads the pages
-/// again after a pause, and asks the `unanswered` telnet queries once more, so that their values
+/// Returns true if the start could not connect to the web interface. A timeout does not count:
+/// a busy receiver can answer late.
+fn web_unreached(report: &StartReport) -> bool {
+    report.web_interface.as_ref().is_err_and(Error::is_network)
+}
+
+/// The receiver sometimes answers a web page with an error or not at all, and does not answer
+/// every telnet query when it is busy. The library asks once more at once. A page that answers
+/// 500 to both tries is not read again on this connection. This reads the other pages again
+/// after a pause, and asks the `unanswered` telnet queries once more, so that their values
 /// do not stay empty until the next connect. Call it when the answers of the start are in. It
 /// calls `synced` first.
 async fn read_missing_pages(
@@ -1268,6 +1296,31 @@ mod page_tests {
     }
 
     #[test]
+    fn only_a_failed_connection_to_the_web_interface_counts_as_unreached() {
+        let report = |web_interface| StartReport {
+            telnet: TelnetStart::Unknown,
+            signal: PageStatus::NoAnswer,
+            telnet_sync: TelnetSync::NotWaited,
+            heos: HeosStart::Disabled,
+            telnet_not_answered: Vec::new(),
+            web_interface,
+        };
+        let refused = Error::Network {
+            request: "GET /".into(),
+            source: "refused".into(),
+            sent: false,
+        };
+        let timeout = Error::Timeout {
+            request: "GET /".into(),
+            limit: Duration::from_secs(1),
+            sent: true,
+        };
+        assert!(web_unreached(&report(Err(refused))));
+        assert!(!web_unreached(&report(Err(timeout))));
+        assert!(!web_unreached(&report(Err(Error::Stopped))));
+    }
+
+    #[test]
     fn all_pages_are_read_again_if_the_web_interface_failed() {
         let report = StartReport {
             telnet: TelnetStart::Unknown,
@@ -1389,7 +1442,8 @@ mod page_tests {
 
     #[tokio::test]
     async fn a_refused_page_is_asked_for_again_three_times() {
-        let (web, avr, mut started) = started_with_web_status(500).await;
+        // A 500 to both tries marks the page as missing, a 503 does not.
+        let (web, avr, mut started) = started_with_web_status(503).await;
         // The actor holds the receiver while it runs: the reads stop if nobody else holds it.
         let held = avr.clone();
         let missing = Missing::of(started.basic_synced().await);

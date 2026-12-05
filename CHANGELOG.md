@@ -9,6 +9,18 @@ so add the section before you push the tag.
 
 ## [Unreleased]
 
+### Added
+
+- Web interface over HTTPS on port 10443, for example on the AVR-X2700H. The driver finds the port and stores
+  it in `config.json`.
+
+### Changed
+
+- Web interface pages that the receiver does not have are not read again: pages that answer 404, and pages
+  that answer HTTP 500 on two connects. Some receivers take more than one second to answer each of them.
+  The missing pages that earlier versions stored are not kept: in HTTP mode, the signal sensors can show
+  once more until the first connect.
+
 ## [0.0.1] - 2026-12-04
 
 First public release. The notes of the previews `0.0.1-pre01` to `0.0.1-pre14` are in the

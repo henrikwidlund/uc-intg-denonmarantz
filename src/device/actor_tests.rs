@@ -9,7 +9,7 @@ use super::actor::test_hooks::{
     CommandLockFree, CurrentAvr, FailPollRead, GetProbeStatus, HoldCommandLock, LoseConnection,
     LoseProbe, ProbeStatus, Refreshing, RelinkSyncedNow, SkipLinkEvents, WantState, Wants,
 };
-use super::actor::{RELOAD_DELAY, Resend, read_differently, send_again, send_command};
+use super::actor::{FailedPages, RELOAD_DELAY, Resend, read_differently, send_again, send_command};
 use super::commands;
 use super::discovery::{
     self, GatedAvr, Known, TEST_BUILDER, TEST_DISCOVERY, TEST_SIGNAL_CHECKS, TestBuilder,
@@ -28,7 +28,9 @@ use crate::test_support::{
 };
 use actix::{Actor, Addr, Context, Handler};
 use denon_marantz::proto::telnet::answer_prefix;
-use denon_marantz::{Brand, DiscoveredReceiver, Info, ReceiverType, TypeProof, UpdateMethod};
+use denon_marantz::{
+    Brand, DiscoveredReceiver, Info, ReceiverType, TypeProof, UpdateMethod, WebPages,
+};
 use serde_json::Value;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2684,7 +2686,7 @@ async fn changed_receiver_values_of_a_connect_before_a_new_configuration_are_not
     let http = Fake::start(true).await;
     let stored = DeviceConfig {
         missing: denon_marantz::MissingSources {
-            video_page: true,
+            web_pages: WebPages::of(VIDEO_PAGE),
             ..denon_marantz::MissingSources::default()
         },
         ..cfg()
@@ -2709,9 +2711,10 @@ async fn changed_receiver_values_of_a_connect_before_a_new_configuration_are_not
     assert_eq!(1, status_count(&rig.events, DeviceStatus::Connected));
     let saved = configs(&rig.events);
     assert!(
-        saved.iter().all(
-            |c| c.missing.video_page && c.info().is_some_and(|i| i.friendly_name == "Old name")
-        ),
+        saved
+            .iter()
+            .all(|c| c.missing.web_pages.contains(VIDEO_PAGE)
+                && c.info().is_some_and(|i| i.friendly_name == "Old name")),
         "{saved:?}"
     );
 }
@@ -3536,8 +3539,10 @@ async fn only_a_new_type_port_or_update_method_connects_again() {
     }
 }
 
-const VIDEO_PAGE: &str = "/ajax/info/get_config?type=3";
-const CHANNELS_PAGE: &str = "/ajax/info/get_config?type=2";
+const VIDEO_PAGE: &str = denon_marantz::proto::VIDEO_SIGNAL_PATH;
+const CHANNELS_PAGE: &str = denon_marantz::proto::AUDIO_CHANNELS_PATH;
+/// The page that the library asks on each port to find the web interface.
+const PORT_PAGE: &str = denon_marantz::proto::SettingsGroup::General.path();
 
 /// An actor in HTTP mode with the default signal time, connected to a fake receiver with the web
 /// interface `web`. The HTTP poll and the signal timer run every 100 ms.
@@ -3590,7 +3595,7 @@ async fn http_actor_with_poll(
     let setup: TestBuilder = Rc::new(move |_, builder| {
         let config = quick_http_with_timeout(timeout);
         test_builder(http_port, 1, builder)
-            .web_interface_port(web_port)
+            .web_interface_probe_ports(&[web_port])
             .http_config(config)
             .web_interface_config(config)
     });
@@ -3626,7 +3631,7 @@ fn configs(events: &Mutex<Vec<DeviceEvent>>) -> Vec<DeviceConfig> {
 }
 
 fn pages_missing(cfg: &DeviceConfig) -> bool {
-    cfg.missing.video_page && cfg.missing.channels_page
+    cfg.missing.web_pages.contains(VIDEO_PAGE) && cfg.missing.web_pages.contains(CHANNELS_PAGE)
 }
 
 /// Connect until the actor saved the missing pages. Gives the saved configuration.
@@ -3651,13 +3656,130 @@ async fn learn_missing_pages(
 }
 
 #[actix::test]
-async fn the_signal_timer_reads_the_video_page_in_http_mode() {
-    // A 500 does not mark the page as missing, so each signal read reads it again. Each read asks
-    // twice (library retry), and the start reads it once.
+async fn the_web_interface_port_is_saved() {
+    let web = FakeWeb::start(404).await;
+    let port = web.port();
+    let saved_port = |events: &Mutex<Vec<DeviceEvent>>| {
+        configs(events)
+            .into_iter()
+            .find(|c| c.info().is_some_and(|i| i.web_interface_port == Some(port)))
+    };
+    let (actor, events, _http) = http_actor_with_web(cfg(), &web).await;
+    until("the saved port", || saved_port(&events).is_some()).await;
+    actor.send(Disconnect).await.expect("disconnect");
+    // Stored values without the port: the start finds the same values, and the read of the web
+    // interface gives the port.
+    let mut info = saved_port(&events)
+        .and_then(|c| c.info().cloned())
+        .expect("info");
+    info.web_interface_port = None;
+    let (_actor, events, _http) = http_actor_with_web(cfg().with_info(info), &web).await;
+    until("the saved port", || saved_port(&events).is_some()).await;
+}
+
+#[actix::test]
+async fn a_stored_web_interface_port_that_does_not_answer_is_looked_up_again() {
+    let web = FakeWeb::start(404).await;
+    let port = web.port();
+    let has_port = |c: &DeviceConfig, p| c.info().is_some_and(|i| i.web_interface_port == p);
+    let (actor, events, _http) = http_actor_with_web(cfg(), &web).await;
+    until("the saved port", || {
+        configs(&events).iter().any(|c| has_port(c, Some(port)))
+    })
+    .await;
+    actor.send(Disconnect).await.expect("disconnect");
+    let mut info = configs(&events)
+        .into_iter()
+        .rev()
+        .find_map(|c| c.info().cloned())
+        .expect("info");
+    // A port that refuses the connection.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    info.web_interface_port = Some(closed.local_addr().expect("address").port());
+    drop(closed);
+    let (_actor, events, _http) = http_actor_with_web(cfg().with_info(info), &web).await;
+    // The port is removed, and the next connect finds the port of the web interface.
+    until("the found port after the removed one", || {
+        let configs = configs(&events);
+        configs
+            .iter()
+            .position(|c| has_port(c, None))
+            .is_some_and(|at| configs[at..].iter().any(|c| has_port(c, Some(port))))
+    })
+    .await;
+    assert_eq!(2, status_count(&events, DeviceStatus::Connected));
+}
+
+#[actix::test]
+async fn a_stored_web_interface_port_that_does_not_answer_is_looked_up_again_with_telnet() {
+    let mut info = fake_info().await;
+    // A port that refuses the connection.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let closed_port = closed.local_addr().expect("address").port();
+    drop(closed);
+    info.web_interface_port = Some(closed_port);
+    let rig = rig_with(|_| cfg().with_info(info), answers_all, QUICK).await;
+    let port = |c: &DeviceConfig| c.info().and_then(|i| i.web_interface_port);
+    until("the found port after the removed one", || {
+        let configs = configs(&rig.events);
+        configs
+            .iter()
+            .position(|c| port(c).is_none())
+            .is_some_and(|at| {
+                configs[at..]
+                    .iter()
+                    .any(|c| port(c).is_some_and(|p| p != closed_port))
+            })
+    })
+    .await;
+}
+
+#[test]
+fn a_failed_page_counts_from_the_second_connect_until_it_is_cleared() {
+    let video = WebPages::of(VIDEO_PAGE);
+    let mut failed = FailedPages::default();
+    failed.connected();
+    assert_eq!(WebPages::EMPTY, failed.take(video));
+    // The same connection does not count twice.
+    assert_eq!(WebPages::EMPTY, failed.take(video));
+    failed.connected();
+    assert_eq!(WebPages::EMPTY, failed.take(WebPages::of(CHANNELS_PAGE)));
+    assert_eq!(video, failed.take(video));
+    failed.clear();
+    assert_eq!(WebPages::EMPTY, failed.take(video));
+    failed.connected();
+    assert_eq!(video, failed.take(video));
+}
+
+#[actix::test]
+async fn a_page_that_fails_is_stored_as_missing_on_the_second_connect() {
     let web = FakeWeb::start(500).await;
+    let failed = |events: &Mutex<Vec<DeviceEvent>>| {
+        configs(events)
+            .iter()
+            .any(|c| c.missing.web_pages_failed.contains(VIDEO_PAGE))
+    };
+    let (actor, events, http) = http_actor_with_web(cfg(), &web).await;
+    until("both tries of the video page", || {
+        web.requests(VIDEO_PAGE) >= 2
+    })
+    .await;
+    // Each HTTP poll stores what the reads found.
+    let reads = http.app_commands();
+    until("two more HTTP polls", || http.app_commands() >= reads + 2).await;
+    assert!(!failed(&events));
+    actor.send(Disconnect).await.expect("disconnect");
+    actor.send(Connect).await.expect("connect");
+    until("the failed page", || failed(&events)).await;
+}
+
+#[actix::test]
+async fn the_signal_timer_reads_the_video_page_in_http_mode() {
+    // An empty page does not mark the page as missing, so each signal read reads it again.
+    let web = FakeWeb::start(200).await;
     let (_actor, _events, _http) = http_actor_with_web(cfg(), &web).await;
     until("more reads of the video page", || {
-        web.requests(VIDEO_PAGE) > 6
+        web.requests(VIDEO_PAGE) > 3
     })
     .await;
 }
@@ -3940,8 +4062,8 @@ async fn a_disconnect_during_a_signal_read_drops_the_receiver_at_once() {
 
 #[actix::test]
 async fn a_disconnect_during_the_start_drops_the_receiver_at_once() {
-    // No page of the web interface answers: the start task of the library waits for the video
-    // page.
+    // No page of the web interface answers: the start task of the library waits for the page
+    // that finds the port.
     let web = FakeWeb::start_slow(200, Duration::from_secs(60)).await;
     let (actor, events, _http) =
         http_actor_with_timeout(cfg(), &web, Duration::from_secs(30)).await;
@@ -3949,8 +4071,8 @@ async fn a_disconnect_during_the_start_drops_the_receiver_at_once() {
         status_count(&events, DeviceStatus::Connected) == 1
     })
     .await;
-    until("the start reads the video page", || {
-        web.requests(VIDEO_PAGE) >= 1
+    until("the start looks for the web interface port", || {
+        web.requests(PORT_PAGE) >= 1
     })
     .await;
     let avr = actor.send(CurrentAvr).await.expect("send").expect("avr");
@@ -4019,7 +4141,7 @@ async fn new_receiver_values_clear_the_missing_sources() {
     let cfg = DeviceConfig {
         missing: denon_marantz::MissingSources {
             tone_control: true,
-            video_page: true,
+            web_pages: WebPages::of(VIDEO_PAGE),
             ..denon_marantz::MissingSources::default()
         },
         ..cfg()

@@ -666,6 +666,7 @@ mod tests {
     use crate::configuration::{HeartbeatSettings, Settings};
     use crate::controller::R2Session;
     use crate::controller::test_util::TestDir;
+    use denon_marantz::WebPages;
     use serde_json::json;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
@@ -1208,7 +1209,7 @@ mod tests {
         let (key, device) = controller.devices.get_key_value("A").expect("device");
         let key = Arc::clone(key);
         let mut found = device.cfg.clone();
-        found.missing.video_page = true;
+        found.missing.web_pages = WebPages::of(denon_marantz::proto::VIDEO_SIGNAL_PATH);
         found.tuner_preset_names = vec!["A1 Radio".into()];
         let event = |version| DeviceEvent::Config {
             key: Arc::clone(&key),
@@ -1225,10 +1226,10 @@ mod tests {
         controller.handle(event(0), &mut ctx);
         // Names that the actor learned are kept: a setup does not set them.
         let cfg = &controller.devices["A"].cfg;
-        assert!(!cfg.missing.video_page);
+        assert!(cfg.missing.web_pages.is_empty());
         assert_eq!(found.tuner_preset_names, cfg.tuner_preset_names);
         controller.handle(event(1), &mut ctx);
-        assert!(controller.devices["A"].cfg.missing.video_page);
+        assert!(!controller.devices["A"].cfg.missing.web_pages.is_empty());
     }
 
     fn map(v: Value) -> Map<String, Value> {

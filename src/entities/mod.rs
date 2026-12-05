@@ -575,7 +575,7 @@ pub(crate) mod tests {
         // A page that the receiver does not have gives no values.
         let no_video = extra(&DeviceConfig {
             missing: denon_marantz::MissingSources {
-                video_page: true,
+                web_pages: denon_marantz::WebPages::of(denon_marantz::proto::VIDEO_SIGNAL_PATH),
                 ..denon_marantz::MissingSources::default()
             },
             ..pages.clone()
@@ -585,7 +585,7 @@ pub(crate) mod tests {
         assert!(no_video.contains(&EntityKind::Sensor(SensorKind::InputChannels)));
         let no_channels = extra(&DeviceConfig {
             missing: denon_marantz::MissingSources {
-                channels_page: true,
+                web_pages: denon_marantz::WebPages::of(denon_marantz::proto::AUDIO_CHANNELS_PATH),
                 ..denon_marantz::MissingSources::default()
             },
             ..pages.clone()

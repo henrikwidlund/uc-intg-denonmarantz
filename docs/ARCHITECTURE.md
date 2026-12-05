@@ -146,7 +146,8 @@ stateDiagram-v2
     Connected --> Disconnected: Disconnect [waits up to 2 s for a running command]
     Connected --> Connecting: 3 failed HTTP reads (HTTP mode, or telnet down)
     Connected --> Connecting: setup change: address, telnet, signal, or missing sources cleared
-    Connected --> Connecting: type, port or read method changed, another receiver answers
+    Connected --> Connecting: type, AppCommand port or read method changed, another receiver answers
+    Connected --> Connecting: start cannot connect to the web interface on the stored port
 ```
 
 - Reconnect timer: 2 s times the number of tries, at most 30 s. A `Connect`, a reconnect after a
@@ -158,6 +159,8 @@ stateDiagram-v2
   is looked up: first at the stored address, then at the addresses of its host name, then on
   the network by its ids.
 - In HTTP mode the actor reads the state over HTTP every 10 s.
+- A start that cannot connect to the web interface on the stored port removes the port and
+  connects again, so that the library looks for the port.
 - A lost telnet link does not change the status. The actor then reads the state over HTTP at
   once and every 10 s, until telnet is back.
 - Dropping the last `Arc<Avr>` closes telnet and HEOS gracefully in the background, up to 1 s

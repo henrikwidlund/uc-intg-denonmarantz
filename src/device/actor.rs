@@ -3,7 +3,7 @@
 
 //! Actor for one receiver: connection, state updates and commands.
 
-use crate::config_store::{DeviceConfig, ProbeResult};
+use crate::config_store::{DeviceConfig, PortChange, ProbeResult};
 use crate::device::commands::{self, Expected};
 use crate::device::{
     Command, Connect, DeviceEvent, DeviceStatus, Disconnect, ProbeAnswer, ProbeNow, Stop,
@@ -22,7 +22,7 @@ use denon_marantz::HeosPlayerStatus;
 use denon_marantz::heos::{Change as HeosChange, PlayState, PlayerState};
 use denon_marantz::{
     Ask, Avr, Change, Error as AvrError, Info, MissingSources, Query, Setting, StartStopper,
-    Started, State, TelnetStatus,
+    Started, State, TelnetStatus, WebPages,
 };
 use futures::StreamExt;
 use log::{debug, info, warn};
@@ -69,6 +69,11 @@ struct LinkChanged(u64, bool);
 #[derive(Message)]
 #[rtype(result = "()")]
 struct StartSynced(u64);
+
+/// The start could not connect to the web interface. The generation tells which connection sent it.
+#[derive(Message)]
+#[rtype(result = "()")]
+struct WebUnreachable(u64);
 
 /// A running connect has a receiver that takes commands, before its start ends. It has the
 /// attempt of the connect.
@@ -303,6 +308,10 @@ pub struct DenonActor {
     key: Arc<str>,
     controller: Recipient<DeviceEvent>,
     avr: Option<Arc<Avr>>,
+    /// The web interface port of `avr` at the connect, see `forget_web_interface_port`.
+    connect_web_port: Option<u16>,
+    /// The web pages that answered 500 to both tries, see `note_http_reads`.
+    failed_pages: FailedPages,
     /// The HEOS player, while the library has found it. The `Avr` owns the connection: each new
     /// connection to the receiver opens HEOS again.
     heos: Option<heos::Link>,
@@ -427,6 +436,8 @@ impl DenonActor {
             cfg_version: 0,
             controller,
             avr: None,
+            connect_web_port: None,
+            failed_pages: FailedPages::default(),
             heos: None,
             heos_generation: 0,
             heos_position: None,
@@ -855,16 +866,22 @@ impl DenonActor {
                     self.cfg.use_telnet,
                     self.cfg.name.clone(),
                     self.page_retry_delay,
-                    {
-                        let addr = addr.clone();
-                        move |info| addr.do_send(InfoChanged(generation, version, info))
+                    discovery::StartEvents {
+                        changed: {
+                            let addr = addr.clone();
+                            move |info| addr.do_send(InfoChanged(generation, version, info))
+                        },
+                        web_unreachable: {
+                            let addr = addr.clone();
+                            move || addr.do_send(WebUnreachable(generation))
+                        },
+                        synced: move || addr.do_send(StartSynced(generation)),
                     },
-                    move || addr.do_send(StartSynced(generation)),
                 )
                 .into_actor(self)
                 .map(move |(), act, _| {
                     if act.generation == generation {
-                        act.note_missing();
+                        act.note_http_reads();
                     }
                 }),
             ),
@@ -892,6 +909,8 @@ impl DenonActor {
             }));
         }
 
+        self.connect_web_port = avr.info().web_interface_port;
+        self.failed_pages.connected();
         self.avr = Some(avr);
         // A probe can have been stored during the connect.
         self.absent_changed();
@@ -1433,8 +1452,8 @@ impl DenonActor {
         if new_info {
             // New values can come with other sources. At a connect, only a look-up connect can
             // give new values: it did not use the missing sources and asks them again.
-            // `note_missing` stores the ones that are missing. `info_changed` connects again.
-            cfg.missing = MissingSources::default();
+            // `note_http_reads` stores the ones that are missing. `info_changed` connects again.
+            clear_missing(cfg, &mut self.failed_pages);
         }
         if !new_kind && !new_ids && !new_info {
             return false;
@@ -1452,24 +1471,62 @@ impl DenonActor {
         true
     }
 
-    /// Store the HTTP sources that the receiver showed it does not have. Only new ones are added:
-    /// a connect without the stored values counts a source as there until a read tried it. The
-    /// controller saves them.
-    fn note_missing(&mut self) {
-        let Some(avr) = &self.avr else { return };
-        let missing = self.cfg.missing | avr.missing_sources();
-        if missing == self.cfg.missing {
-            return;
+    /// The start could not connect to the web interface on the stored port that the connect used:
+    /// the receiver can use another port. Remove the stored port, so that the next connect looks
+    /// for it. The controller saves the configuration. Returns true if the port was removed.
+    fn forget_web_interface_port(&mut self) -> bool {
+        let Some(port) = self.connect_web_port else {
+            return false;
+        };
+        if self.cfg.info().and_then(|i| i.web_interface_port) != Some(port) {
+            return false;
         }
-        info!("[{}] missing over HTTP: {missing:?}", self.cfg.name);
-        Arc::make_mut(&mut self.cfg).missing = missing;
+        let cfg = Arc::make_mut(&mut self.cfg);
+        if cfg.set_web_interface_port(None) == PortChange::Unchanged {
+            return false;
+        }
+        info!("[{}] web interface port {port} not reached", cfg.name);
         self.send_config();
+        true
+    }
+
+    /// Store what the reads over HTTP found: the web interface port and the HTTP sources that the
+    /// receiver showed it does not have. Only new sources are added: a connect without the stored
+    /// values counts a source as there until a read tried it. A page that answered 500 to both
+    /// tries is stored only if it did so on an earlier connect too: a busy receiver answers 500
+    /// now and then. The controller saves them.
+    fn note_http_reads(&mut self) {
+        let Some(avr) = &self.avr else { return };
+        let port = avr.info().web_interface_port.filter(|&p| {
+            self.cfg
+                .info()
+                .is_some_and(|i| i.web_interface_port != Some(p))
+        });
+        let mut missing = avr.missing_sources();
+        if let Some(port) = port {
+            let cfg = Arc::make_mut(&mut self.cfg);
+            info!("[{}] web interface port: {port}", cfg.name);
+            if cfg.set_web_interface_port(Some(port)) == PortChange::Replaced {
+                // The failed pages of the old port do not count.
+                self.failed_pages.clear();
+            }
+        }
+        missing.web_pages_failed = self.failed_pages.take(missing.web_pages_failed);
+        let new_missing = (self.cfg.missing | missing) != self.cfg.missing;
+        if new_missing {
+            let cfg = Arc::make_mut(&mut self.cfg);
+            cfg.missing |= missing;
+            info!("[{}] missing over HTTP: {:?}", cfg.name, cfg.missing);
+        }
+        if port.is_some() || new_missing {
+            self.send_config();
+        }
     }
 
     /// The receiver gave other values than the stored ones. Another receiver at the address is
     /// not used: the receiver is looked up until it is found. Otherwise the values and the receiver
-    /// kind are stored. A new type, port or update method changes how the receiver is read: it is
-    /// connected again with them.
+    /// kind are stored. A new type, `AppCommand` port or update method changes how the receiver is
+    /// read: it is connected again with them.
     fn info_changed(&mut self, info: Info, version: u64, ctx: &mut Context<Self>) {
         if let Some(e) = other_receiver(&self.cfg, &info) {
             info!("[{}] {e}", self.cfg.name);
@@ -1486,7 +1543,7 @@ impl DenonActor {
             && self.cfg.missing != MissingSources::default();
         if clear {
             debug!("[{}] missing sources cleared", self.cfg.name);
-            Arc::make_mut(&mut self.cfg).missing = MissingSources::default();
+            clear_missing(Arc::make_mut(&mut self.cfg), &mut self.failed_pages);
         }
         let reconnect = clear
             || self
@@ -1559,7 +1616,7 @@ impl DenonActor {
     fn poll_read_done(&mut self, ok: bool, ctx: &mut Context<Self>) {
         self.polling = false;
         self.timers.poll_read = None;
-        self.note_missing();
+        self.note_http_reads();
         // Changes of the values come as events. The entities show the link too.
         let flipped = self.http_ok != ok;
         self.http_ok = ok;
@@ -1638,7 +1695,7 @@ impl DenonActor {
                 if act.generation == generation {
                     act.signal_polling = false;
                     act.timers.signal_read = None;
-                    act.note_missing();
+                    act.note_http_reads();
                 }
             }),
         );
@@ -2179,7 +2236,55 @@ async fn identify_by_name(
     None
 }
 
-/// The new values change how the receiver is read: the type, the port or the update method.
+/// Clear the missing sources of `cfg` and the pages that failed on earlier connects. Each source
+/// is then asked again.
+fn clear_missing(cfg: &mut DeviceConfig, failed_pages: &mut FailedPages) {
+    cfg.missing = MissingSources::default();
+    failed_pages.clear();
+}
+
+/// The web pages that answered 500 to both tries on the connects of the actor. A busy receiver
+/// answers 500 now and then, so a page counts as missing only if it failed on an earlier connect
+/// too.
+#[derive(Debug, Default)]
+pub(super) struct FailedPages {
+    /// The pages that failed on a connect.
+    seen: WebPages,
+    /// `seen` at the connect of the current connection.
+    before: WebPages,
+}
+
+impl FailedPages {
+    /// A new connection starts.
+    pub(super) const fn connected(&mut self) {
+        self.before = self.seen;
+    }
+
+    /// Forget all failed pages.
+    pub(super) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Take the pages that failed on the current connection. Gives the ones that failed on an
+    /// earlier connect too.
+    pub(super) fn take(&mut self, failed: WebPages) -> WebPages {
+        self.seen |= failed;
+        both(failed, self.before)
+    }
+}
+
+/// The pages that are in both sets.
+fn both(a: WebPages, b: WebPages) -> WebPages {
+    if !a.intersects(b) {
+        return WebPages::EMPTY;
+    }
+    a.paths()
+        .filter(|&path| b.contains(path))
+        .fold(WebPages::EMPTY, |set, path| set | WebPages::of(path))
+}
+
+/// The new values change how the receiver is read: the type, the `AppCommand` port or the update
+/// method.
 pub(super) fn read_differently(old: &Info, new: &Info) -> bool {
     old.receiver_type != new.receiver_type
         || old.port != new.port
@@ -2460,6 +2565,19 @@ impl Handler<Changed> for DenonActor {
     }
 }
 
+impl Handler<WebUnreachable> for DenonActor {
+    type Result = ();
+
+    /// The connection cannot read the web interface: connect again, so that the library looks for
+    /// the port.
+    fn handle(&mut self, msg: WebUnreachable, ctx: &mut Self::Context) {
+        if msg.0 == self.generation && self.forget_web_interface_port() {
+            self.lost_connection(ctx);
+            self.connect(ctx);
+        }
+    }
+}
+
 impl Handler<StartSynced> for DenonActor {
     type Result = ();
 
@@ -2469,7 +2587,7 @@ impl Handler<StartSynced> for DenonActor {
         }
         // A receiver without a list has sent none until now: the groups are the choices.
         self.sound_groups = true;
-        self.note_missing();
+        self.note_http_reads();
         self.ask_names();
         self.schedule_emit(ctx);
         self.on_probe(ProbeEvent::Synced, ctx);
@@ -2748,12 +2866,16 @@ impl Handler<UpdateConfig> for DenonActor {
         // one.
         cfg.keep_newer_probe(old);
         let new_address = cfg.address != old.address;
-        // A new setup clears the missing sources: the connection still has them.
+        // A configuration without missing sources (a new setup) clears them and the failed pages.
+        // The connection still has them: connect again if some were stored.
+        let cleared = cfg.missing == MissingSources::default() && old.missing != cfg.missing;
+        if cfg.missing == MissingSources::default() {
+            clear_missing(&mut cfg, &mut self.failed_pages);
+        }
         let reconnect = new_address
             || cfg.use_telnet != old.use_telnet
             || cfg.signal_secs() != old.signal_secs()
-            || (cfg.missing == MissingSources::default()
-                && old.missing != MissingSources::default());
+            || cleared;
         if new_address {
             self.connect_times = discovery::ConnectTimes::default();
         }

@@ -412,6 +412,15 @@ Commands with a number are sent as raw text with the remote entity:
 In the connection mode _Use HTTP connection_ the driver reads the receiver every 10 seconds and after each
 command.
 
+In both connection modes, when no port is stored, the first read of the web interface tries port 11080 (HTTP)
+and port 10443 (HTTPS, for example on the AVR-X2700H) at the same time. The driver stores the port that answers
+and uses it on the next connects. If a connect cannot connect to the web interface on the stored port (a
+timeout does not count), the driver connects again and looks for the port.
+
+Web interface pages that the receiver does not have are stored and not read again: a page that answers 404,
+and a page that answers HTTP 500 to both tries on two connects while the driver runs. A busy receiver can
+answer 500 once.
+
 - All receivers have the media player and the remote. The selects, sensors, switches and numbers come only if
   the library reports that the driver reads their value over HTTP.
 - Until the receiver is read for the first time, there are 6 selects (sound mode, input source, reference
@@ -436,7 +445,8 @@ command.
 - The driver adds what it finds on the receiver to `config.json`: the serial number, the MAC address, the
   receiver type, the HTTP read method, `CommApiVers` (the protocol generation), if the receiver has a tuner, the
   form and names of the tuner presets, the names of the network favorites, what the last full connect found
-  (`info`), the HTTP sources that the receiver does not have (`missing`), and the result of the last probe
+  (`info`, with the web interface port), the HTTP sources and web interface pages that the receiver does not
+  have (`missing`), and the result of the last probe
   (`probe`: the firmware, the values that the receiver does not have in `absent`, the ones it did not answer
   that may still be there in `unknown`, whether the probe finished in time in `complete`, and in `number` a
   count that is higher for a newer result). The Python integration ignores them. A file without them loads, and

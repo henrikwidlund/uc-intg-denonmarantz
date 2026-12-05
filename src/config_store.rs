@@ -184,10 +184,11 @@ pub struct DeviceConfig {
     /// file).
     #[serde(flatten)]
     pub values: ReceiverValues,
-    /// The HTTP sources that the receiver does not have: a web page that answered 404, or a value
-    /// that `Deviceinfo.xml` does not list or that a read dropped. The entities leave out their
-    /// values, and the next connect does not ask them. Cleared when `info` changes and at a new
-    /// setup. A value that does not load is the default.
+    /// The HTTP sources that the receiver does not have: a web page that answered 404, or 500 to
+    /// both tries on two connects, or a value that `Deviceinfo.xml` does not list or that a read
+    /// dropped. The entities leave out their values, and the next connect does not ask them.
+    /// Cleared when other receiver values come and at a new setup. A web interface port that
+    /// replaces another one clears the missing pages. A value that does not load is the default.
     #[serde(
         default,
         skip_serializing_if = "is_default",
@@ -207,6 +208,17 @@ pub struct ReceiverValues {
     info: Option<denon_marantz::Info>,
     #[serde(skip_serializing_if = "Option::is_none")]
     probe: Option<ProbeResult>,
+}
+
+/// What [`DeviceConfig::set_web_interface_port`] changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortChange {
+    /// The port was already stored, or there are no receiver values.
+    Unchanged,
+    /// The port was stored or removed.
+    Stored,
+    /// The port replaced another port, and the missing web interface pages were removed.
+    Replaced,
 }
 
 /// [`ReceiverValues`] as in the file.
@@ -250,20 +262,34 @@ impl ReceiverValues {
         info.host.clear();
     }
 
-    /// Store `info` if it differs from the stored values in the stored form. Returns true if it
-    /// was stored.
+    /// Store the web interface port. Nothing is stored without receiver values. Returns true if
+    /// it changed.
+    fn set_web_interface_port(&mut self, port: Option<u16>) -> bool {
+        let Some(info) = &mut self.info else {
+            return false;
+        };
+        let changed = info.web_interface_port != port;
+        info.web_interface_port = port;
+        changed
+    }
+
+    /// Store `info` if it differs from the stored values, see [`Self::kept_form`]. Returns true if
+    /// it was stored.
     fn take_info(&mut self, info: &denon_marantz::Info) -> bool {
         let absent = self.absent();
         if let Some(stored) = self.info.as_mut().filter(|_| info.absent == absent) {
-            // Compare with the host of `info`, so that `info` is not cloned.
+            // Compare with the host and the port of `info`, so that `info` is not cloned.
+            let port = stored.web_interface_port;
             stored.host.clone_from(&info.host);
+            stored.web_interface_port = info.web_interface_port;
             let same = *stored == *info;
             stored.host.clear();
+            stored.web_interface_port = port;
             if same {
                 return false;
             }
         }
-        let info = self.in_stored_form(info);
+        let info = self.kept_form(info);
         if self.info.as_ref() == Some(&info) {
             return false;
         }
@@ -271,16 +297,18 @@ impl ReceiverValues {
         true
     }
 
-    /// A copy of `info` in the stored form, see [`Self::stored_form`].
-    fn in_stored_form(&self, info: &denon_marantz::Info) -> denon_marantz::Info {
+    /// A copy of `info` in the stored form (see [`Self::stored_form`]) with the stored web
+    /// interface port. Only [`Self::set_web_interface_port`] changes the port.
+    fn kept_form(&self, info: &denon_marantz::Info) -> denon_marantz::Info {
         let mut info = info.clone();
         self.stored_form(&mut info);
+        info.web_interface_port = self.info.as_ref().and_then(|i| i.web_interface_port);
         info
     }
 
     /// Returns true if [`Self::take_info`] would store `info`. It clones `info`.
     fn differs(&self, info: &denon_marantz::Info) -> bool {
-        self.info.as_ref() != Some(&self.in_stored_form(info))
+        self.info.as_ref() != Some(&self.kept_form(info))
     }
 
     /// Store the result of a probe, and its absent values in the receiver values.
@@ -727,15 +755,35 @@ impl DeviceConfig {
     }
 
     /// Store the receiver values. Their absent values (`Info::absent`) are replaced with the ones
-    /// of the probe, and the host is empty.
+    /// of the probe, and the host is empty. The web interface port is taken as given, see
+    /// [`Self::take_info`].
     pub fn set_info(&mut self, info: denon_marantz::Info) {
         self.values.set_info(info);
     }
 
-    /// Store the receiver values `info` if they differ from the stored ones. The host and the
-    /// absent values do not count, see [`Self::set_info`]. Returns true if they were stored.
+    /// Store the receiver values `info` if they differ from the stored ones. The host, the absent
+    /// values and the web interface port do not count, see [`Self::set_info`]. The stored port
+    /// stays: only [`Self::set_web_interface_port`] changes it. Returns true if they were stored.
     pub fn take_info(&mut self, info: &denon_marantz::Info) -> bool {
         self.values.take_info(info)
+    }
+
+    /// Store the web interface port, so that the next connect does not look for it. With `None`
+    /// the next connect looks for it. Only a port that replaces another port removes the missing
+    /// web interface pages: `None` keeps them, and so does a port that comes after `None`.
+    /// Nothing is stored without receiver values.
+    #[must_use]
+    pub fn set_web_interface_port(&mut self, port: Option<u16>) -> PortChange {
+        let old = self.info().and_then(|i| i.web_interface_port);
+        if !self.values.set_web_interface_port(port) {
+            return PortChange::Unchanged;
+        }
+        if old.is_none() || port.is_none() {
+            return PortChange::Stored;
+        }
+        self.missing.web_pages = denon_marantz::WebPages::EMPTY;
+        self.missing.web_pages_failed = denon_marantz::WebPages::EMPTY;
+        PortChange::Replaced
     }
 
     /// Returns true if [`Self::take_info`] would store `info`. It clones `info`.
@@ -864,8 +912,8 @@ impl DeviceConfig {
     /// (see [`Self::keep_newer_probe`]), the missing sources, the form of the tuner presets and
     /// the names of the presets and favorites. The other fields are settings and keep their
     /// values. `None` if nothing changed, else whether the receiver kind, the receiver values, the
-    /// absent values or, in HTTP mode, the missing sources changed: then the receiver can have
-    /// other entities.
+    /// absent values or, in HTTP mode, the entities of the missing sources changed: then the
+    /// receiver can have other entities. A new web interface port alone does not count.
     ///
     /// Without `current`, `found` was sent before the newest setup: only the names, the form of
     /// the tuner presets and a newer probe result are taken, since a setup does not set them.
@@ -906,11 +954,23 @@ impl DeviceConfig {
             .as_ref()
             .filter(|_| new_probe)
             .map_or_else(|| self.absent(), |probe| probe.absent);
-        let info = info.map(|mut info| {
+        let mut info = info.map(|mut info| {
             info.absent = absent;
             info
         });
         let new_info = info.is_some() && self.values.info != info;
+        // Another web interface port does not change the entities.
+        let new_values = new_info
+            && match (&mut info, &self.values.info) {
+                (Some(new), Some(old)) => {
+                    let port = new.web_interface_port;
+                    new.web_interface_port = old.web_interface_port;
+                    let differs = *new != *old;
+                    new.web_interface_port = port;
+                    differs
+                }
+                _ => true,
+            };
         let new_missing = self.missing != found.missing;
         if self.address == found.address
             && self.host == found.host
@@ -925,6 +985,9 @@ impl DeviceConfig {
         {
             return None;
         }
+        // The entities before, to see if the missing sources change them.
+        let before: Option<Vec<crate::entities::EntityKind>> = (new_missing && !self.use_telnet)
+            .then(|| crate::entities::EntityKind::all(self).collect());
         if new_presets {
             self.tuner_preset_names = found.tuner_preset_names;
         }
@@ -945,7 +1008,10 @@ impl DeviceConfig {
         self.host = found.host;
         self.set_kind(kind);
         // With telnet, the missing sources do not change the entities.
-        Some(new_kind || new_info || new_absent || (new_missing && !self.use_telnet))
+        let new_entities = before.is_some_and(|before| {
+            !crate::entities::EntityKind::all(self).eq(before.iter().copied())
+        });
+        Some(new_kind || new_values || new_absent || new_entities)
     }
 
     pub const fn kind(&self) -> ReceiverKind {
@@ -1453,6 +1519,10 @@ pub(crate) fn read_with_version(cfg: DeviceConfig, version: &str) -> DeviceConfi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use denon_marantz::WebPages;
+    use denon_marantz::proto::{
+        AUDIO_CHANNELS_PATH as CHANNELS_PAGE, VIDEO_SIGNAL_PATH as VIDEO_PAGE,
+    };
     use proptest::prelude::*;
 
     fn device() -> DeviceConfig {
@@ -2168,7 +2238,7 @@ mod tests {
         // Missing sources are taken, also when they are cleared, and can change the entities.
         let missing = DeviceConfig {
             missing: MissingSources {
-                video_page: true,
+                web_pages: WebPages::of(VIDEO_PAGE),
                 ..MissingSources::default()
             },
             ..read.clone()
@@ -2207,24 +2277,28 @@ mod tests {
         assert_eq!(MissingSources::default(), d.missing);
         assert!(!serde_json::to_string(&d).expect("json").contains("missing"));
         let d: DeviceConfig = serde_json::from_str(
-            r#"{"id":"A","name":"C","address":"h","missing":{"channels_page":true,"later":1}}"#,
+            r#"{"id":"A","name":"C","address":"h","missing":{"web_pages":["/ajax/info/get_config?type=2","/unknown"],"later":1}}"#,
         )
         .expect("json");
-        assert!(d.missing.channels_page && !d.missing.video_page);
+        assert!(d.missing.web_pages.contains(CHANNELS_PAGE));
+        assert!(!d.missing.web_pages.contains(VIDEO_PAGE));
         // A value that does not load does not stop the receiver from loading.
-        for bad in ["null", "true", r#"{"video_page":"yes"}"#] {
+        for bad in ["null", "true", r#"{"web_pages":"yes"}"#] {
             let text = format!(r#"{{"id":"A","name":"C","address":"h","missing":{bad}}}"#);
             let d: DeviceConfig = serde_json::from_str(&text).expect("json");
             assert_eq!(MissingSources::default(), d.missing, "{bad}");
         }
         let text = serde_json::to_string(&d).expect("json");
-        assert!(text.contains(r#""channels_page":true"#), "{text}");
+        assert!(
+            text.contains(r#""web_pages":["/ajax/info/get_config?type=2"]"#),
+            "{text}"
+        );
     }
 
     #[test]
     fn missing_sources_add_up() {
         let video = MissingSources {
-            video_page: true,
+            web_pages: WebPages::of(VIDEO_PAGE),
             ..MissingSources::default()
         };
         let tone = MissingSources {
@@ -2232,8 +2306,8 @@ mod tests {
             ..MissingSources::default()
         };
         let both = video | tone;
-        assert!(both.video_page && both.tone_control);
-        assert!(!both.appcommand0300 && !both.channels_page);
+        assert!(both.web_pages.contains(VIDEO_PAGE) && both.tone_control);
+        assert!(!both.appcommand0300 && !both.web_pages.contains(CHANNELS_PAGE));
         assert_eq!(video, video | MissingSources::default());
     }
 
@@ -2324,6 +2398,95 @@ mod tests {
                 .iter()
                 .all(|f| written.get(f).is_none())
         );
+    }
+
+    #[test]
+    fn the_web_interface_port_is_stored_and_removed() {
+        use denon_marantz::{Info, ReceiverType};
+        let mut cfg = device();
+        // Without receiver values nothing is stored.
+        assert_eq!(
+            PortChange::Unchanged,
+            cfg.set_web_interface_port(Some(10443))
+        );
+        let info = Info::new("192.0.2.10".to_owned(), ReceiverType::AvrX2016, 8080);
+        cfg.set_info(info.clone());
+        assert_eq!(PortChange::Stored, cfg.set_web_interface_port(Some(10443)));
+        assert_eq!(
+            PortChange::Unchanged,
+            cfg.set_web_interface_port(Some(10443))
+        );
+        assert_eq!(Some(10443), cfg.info().expect("info").web_interface_port);
+        // Another port removes the missing pages of the old one.
+        cfg.missing.web_pages = WebPages::of(VIDEO_PAGE);
+        cfg.missing.web_pages_failed = WebPages::of(CHANNELS_PAGE);
+        cfg.missing.tone_control = true;
+        assert_eq!(
+            PortChange::Replaced,
+            cfg.set_web_interface_port(Some(11080))
+        );
+        assert!(cfg.missing.all_web_pages().is_empty() && cfg.missing.tone_control);
+        let text = serde_json::to_string(&cfg).expect("json");
+        let read: DeviceConfig = serde_json::from_str(&text).expect("json");
+        assert_eq!(Some(11080), read.info().expect("info").web_interface_port);
+        // Without a port the next connect looks for it. The missing pages stay.
+        cfg.missing.web_pages = WebPages::of(VIDEO_PAGE);
+        assert_eq!(PortChange::Stored, cfg.set_web_interface_port(None));
+        assert!(cfg.missing.web_pages.contains(VIDEO_PAGE));
+        assert_eq!(None, cfg.info().expect("info").web_interface_port);
+        assert_eq!(PortChange::Unchanged, cfg.set_web_interface_port(None));
+        // Receiver values keep the stored port, with or without one of their own.
+        assert_eq!(PortChange::Stored, cfg.set_web_interface_port(Some(11080)));
+        assert!(!cfg.info_differs(&info) && !cfg.take_info(&info));
+        let mut other_port = info.clone();
+        other_port.web_interface_port = Some(10443);
+        assert!(!cfg.info_differs(&other_port) && !cfg.take_info(&other_port));
+        let mut renamed = info.clone();
+        renamed.friendly_name = "New".into();
+        assert!(cfg.info_differs(&renamed) && cfg.take_info(&renamed));
+        let stored = cfg.info().expect("info");
+        assert_eq!(
+            ("New", Some(11080)),
+            (stored.friendly_name.as_str(), stored.web_interface_port)
+        );
+    }
+
+    #[test]
+    fn missing_pages_change_the_entities_only_if_entities_need_them() {
+        use denon_marantz::proto::SettingsGroup;
+        use denon_marantz::{Info, ReceiverType};
+        let info = Info::new("192.0.2.10".to_owned(), ReceiverType::AvrX2016, 8080);
+        let mut cfg = DeviceConfig {
+            use_telnet: false,
+            ..device().with_info(info)
+        };
+        let mut found = cfg.clone();
+        found.missing.web_pages = WebPages::of(SettingsGroup::Network.path());
+        assert!(!found.missing.web_pages.is_empty());
+        assert_eq!(Some(false), cfg.take_found(found.clone(), true));
+        assert_eq!(found.missing, cfg.missing);
+    }
+
+    #[test]
+    fn a_new_web_interface_port_is_saved_but_does_not_change_the_entities() {
+        use denon_marantz::{Info, ReceiverType};
+        let info = Info::new("192.0.2.10".to_owned(), ReceiverType::AvrX2016, 8080);
+        let mut cfg = device().with_info(info);
+        let mut found = cfg.clone();
+        assert_eq!(
+            PortChange::Stored,
+            found.set_web_interface_port(Some(10443))
+        );
+        assert_eq!(Some(false), cfg.take_found(found.clone(), true));
+        assert_eq!(Some(10443), cfg.info().expect("info").web_interface_port);
+        let mut renamed = found.info().cloned().expect("info");
+        renamed.friendly_name = "New".into();
+        found.set_info(renamed);
+        assert_eq!(Some(true), cfg.take_found(found.clone(), true));
+        // A removed port is saved too.
+        assert_eq!(PortChange::Stored, found.set_web_interface_port(None));
+        assert_eq!(Some(false), cfg.take_found(found, true));
+        assert_eq!(None, cfg.info().expect("info").web_interface_port);
     }
 
     #[test]
