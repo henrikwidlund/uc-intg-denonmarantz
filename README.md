@@ -457,6 +457,11 @@ setup. A connect that has to look the receiver up again removes it too: the web 
   that may still be there in `unknown`, whether the probe finished in time in `complete`, and in `number` a
   count that is higher for a newer result). The Python integration ignores them. A file without them loads, and
   a `probe` that does not load counts as no probe.
+- With telnet, the driver also changes `absent` between probes for three signal values: HDR, the FRL rate and
+  the extended colorimetry. A value that the receiver does not answer three times in a row, with the main zone
+  on, is added, and the HDR and FRL sensors are not shown for it. A line of the value from the receiver removes
+  it again. Each change adds one to `number`. Without a stored probe, nothing is stored: the driver finds the
+  value again after each connect.
 - The device id in the entity ids is the MAC address of the receiver. Receivers from about 2011 and older do not
   give it: they use the serial number. Receivers that are set up with the Python integration keep the serial
   number (`id_kind` in `config.json`).

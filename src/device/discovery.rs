@@ -217,8 +217,8 @@ pub const PROBE_LIMIT: Duration = Duration::from_secs(300);
 const PROBE_TRIES: u8 = 3;
 
 /// Holds the reads of the driver on one receiver connection off while a probe runs on it: a
-/// refresh during a probe makes the probe incomplete. It also has the values that the stored
-/// probe found missing: the telnet reads leave them out, see [`GatedAvr::ask`]. The device actor
+/// refresh during a probe makes the probe incomplete. It also has the absent values, see
+/// [`GateState::absent`]: the telnet reads leave them out, see [`GatedAvr::ask`]. The device actor
 /// has one for all its connections. Use it through [`GatedAvr`]. Only the device actor makes one.
 #[derive(Debug, Clone)]
 pub struct ReadGate(Arc<GateState>);
@@ -226,7 +226,8 @@ pub struct ReadGate(Arc<GateState>);
 #[derive(Debug)]
 struct GateState {
     lock: tokio::sync::RwLock<()>,
-    /// The values that the stored probe found missing.
+    /// The absent values set last: by the device actor (see `DenonActor::absent_changed`) or by
+    /// a probe on the connection (see [`GatedAvr::probe`]).
     absent: tokio::sync::watch::Sender<QuerySet>,
 }
 
@@ -239,13 +240,13 @@ impl ReadGate {
         }))
     }
 
-    /// Set the values that the stored probe found missing. The reads that start later leave
-    /// them out.
+    /// Set the absent values, see [`GateState::absent`]. The reads that start later leave them
+    /// out.
     pub(super) fn set_absent(&self, absent: QuerySet) {
         self.0.absent.send_replace(absent);
     }
 
-    /// The values that the stored probe found missing.
+    /// See [`GateState::absent`].
     fn absent(&self) -> QuerySet {
         *self.0.absent.borrow()
     }
@@ -289,7 +290,7 @@ impl GatedAvr {
         Self { avr, gate }
     }
 
-    /// Set the values that the stored probe found missing, for the gate and for the connection
+    /// Set the absent values (see [`GateState::absent`]) for the gate and for the connection
     /// (see `Avr::set_absent`). The lists and checks that the library makes later leave them
     /// out. The connection does not ask the receiver again.
     #[expect(
@@ -306,7 +307,7 @@ impl GatedAvr {
         &self.avr
     }
 
-    /// See `Avr::telnet_ask`. The values that the stored probe found missing are left out, see
+    /// See `Avr::telnet_ask`. The absent values of the gate are left out, see
     /// [`ReadGate`]: the library does not filter [`Ask::Query`] and [`Ask::Raw`]. The one place
     /// that filters the telnet reads of the driver.
     ///
@@ -414,7 +415,7 @@ fn leave_out_absent(asks: &mut Vec<Ask<'_>>, absent: QuerySet) {
 }
 
 /// Find out which values the receiver does not have, see `Avr::telnet_probe`. `stored` has the
-/// absent values of the earlier probes.
+/// absent values of the earlier probes and the stored signal marks, see `DeviceConfig::absent`.
 ///
 /// The probe has its own telnet connection with the values `info`, without the signal check. Use
 /// it only when the driver has no telnet connection to the receiver: some receivers allow only

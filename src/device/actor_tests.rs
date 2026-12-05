@@ -5217,6 +5217,101 @@ async fn a_firmware_change_probes_the_receiver_again() {
     assert!(info.absent.contains(Query::DigitalCodec));
 }
 
+/// Answers of a receiver without the extended colorimetry.
+fn without_colorimetry(line: &str) -> Vec<String> {
+    match line {
+        "ZM?" => vec!["ZMON".into()],
+        "SSINFSIGECI ?" => Vec::new(),
+        _ => answers_all(line),
+    }
+}
+
+/// Ask the extended colorimetry and then the power. The answer to the power query shows that the
+/// receiver handled the first query: the library counts a miss.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test asks on the connection of the actor, as the library does"
+)]
+async fn colorimetry_round(avr: &denon_marantz::Avr, telnet: &FakeTelnet) {
+    use denon_marantz::{Ask, Query};
+    let before = telnet.count("ZM?");
+    avr.telnet_ask(&[Query::ExtendedColorimetry.into(), Ask::Raw("ZM?")])
+        .await
+        .expect("ask");
+    until("the power query", || telnet.count("ZM?") > before).await;
+    avr.telnet_sync().await.expect("sync");
+}
+
+/// A rig with a stored probe and a receiver of [`without_colorimetry`], after the connection
+/// marked the extended colorimetry as absent and the actor stored the mark.
+async fn rig_with_stored_mark() -> (Rig, Arc<denon_marantz::Avr>) {
+    use denon_marantz::Query;
+    let info = fake_info().await;
+    let rig = rig_with(
+        |port| probed_cfg(&info, port, "1.0", "1.0"),
+        without_colorimetry,
+        QUICK,
+    )
+    .await;
+    until_probe_idle(&rig).await;
+    let avr = rig.actor.send(CurrentAvr).await.expect("send");
+    let avr = avr.and_then(|avr| avr.upgrade()).expect("avr");
+    for _ in 0..denon_marantz::proto::telnet::SignalMisses::LIMIT {
+        colorimetry_round(&avr, &rig.telnet).await;
+    }
+    until("the stored mark", || {
+        stored_probe(&rig.events).is_some_and(|p| p.absent.contains(Query::ExtendedColorimetry))
+    })
+    .await;
+    (rig, avr)
+}
+
+#[actix::test]
+async fn a_signal_value_that_the_receiver_does_not_answer_is_stored_as_absent() {
+    use denon_marantz::Query;
+    let eci = Query::ExtendedColorimetry;
+    let (rig, avr) = rig_with_stored_mark().await;
+    // The mark counts as a new probe result, and no probe ran.
+    let probe = stored_probe(&rig.events).expect("probe");
+    assert_eq!(1, probe.number);
+    assert_eq!(0, rig.telnet.count("VSVST ?"));
+    // The absent values go to the receiver values, which hide the entities.
+    assert!(stored_info(&rig.events).expect("info").absent.contains(eci));
+    // The actor gives the stored set to the connection: that is not stored again.
+    colorimetry_round(&avr, &rig.telnet).await;
+    until_probe_idle(&rig).await;
+    assert_eq!(Some(1), stored_probe(&rig.events).map(|p| p.number));
+    // A line of the value shows that the receiver has it.
+    rig.telnet.send("SSINFSIGECI 01");
+    until("the removed mark", || {
+        stored_probe(&rig.events).is_some_and(|p| !p.absent.contains(eci))
+    })
+    .await;
+    assert_eq!(Some(2), stored_probe(&rig.events).map(|p| p.number));
+    assert!(!stored_info(&rig.events).expect("info").absent.contains(eci));
+    assert!(!avr.info().absent.contains(eci));
+}
+
+#[actix::test]
+async fn an_older_configuration_keeps_the_stored_mark_of_the_connection() {
+    use denon_marantz::Query;
+    let eci = Query::ExtendedColorimetry;
+    let (rig, avr) = rig_with_stored_mark().await;
+    // An option change of a controller that did not get the mark yet.
+    let current = configs(&rig.events).pop().expect("configuration");
+    let mut probe = current.probe().cloned().expect("probe");
+    probe.number = 0;
+    probe.absent = denon_marantz::QuerySet::EMPTY;
+    let changed = DeviceConfig {
+        show_all_inputs: !current.show_all_inputs,
+        ..current.with_probe(Some(probe))
+    };
+    rig.actor.send(UpdateConfig(changed)).await.expect("send");
+    until_probe_idle(&rig).await;
+    // The probe of the actor is the newer one: the connection keeps its mark.
+    assert!(avr.info().absent.contains(eci));
+}
+
 #[actix::test]
 async fn the_same_firmware_does_not_probe_again() {
     let info = fake_info().await;

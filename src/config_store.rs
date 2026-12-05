@@ -328,10 +328,29 @@ impl ReceiverValues {
         self.probe.as_ref().is_none_or(|p| probe.number > p.number)
     }
 
-    /// The values that a telnet probe found missing. Empty without a probe.
+    /// The absent values of the stored probe: what the probes found missing, and the signal marks
+    /// of the telnet connection. Empty without a probe.
     fn absent(&self) -> QuerySet {
         self.probe.as_ref().map_or_default(|probe| probe.absent)
     }
+}
+
+/// `absent` with the signal marks of `connection`: the values of `Query::is_optional_signal` are
+/// taken from `connection`, the other values from `absent`. The telnet connection sets and
+/// removes these marks by itself, see `Avr::watch_absent`.
+pub fn with_signal_marks(mut absent: QuerySet, connection: QuerySet) -> QuerySet {
+    let marks = absent
+        .iter()
+        .chain(connection.iter())
+        .filter(|query| query.is_optional_signal());
+    for query in marks {
+        if connection.contains(query) {
+            absent.insert(query);
+        } else {
+            absent.remove(query);
+        }
+    }
+    absent
 }
 
 /// What a telnet probe found out, see `Avr::telnet_probe`.
@@ -340,13 +359,14 @@ impl ReceiverValues {
 pub struct ProbeResult {
     /// Counts the stored results of the receiver: each new result gets the number of the stored
     /// one plus one, see `DeviceConfig::add_probe`. Adding the HEOS version also adds one, see
-    /// `DeviceConfig::add_heos_version`. A higher number is a newer result.
+    /// `DeviceConfig::add_heos_version`, and so does a change of the signal marks, see
+    /// `DeviceConfig::take_signal_marks`. A higher number is a newer result.
     #[serde(skip_serializing_if = "is_zero")]
     pub number: u64,
     /// The firmware at the probe. A change starts a new probe.
     pub firmware: FirmwareIds,
-    /// The values that the receiver does not have, from all probes (`Probe::absent_after`). They
-    /// are hidden.
+    /// The values that the receiver does not have, from all probes (`Probe::absent_after`) and
+    /// from the telnet connection (see `DeviceConfig::take_signal_marks`). They are hidden.
     #[serde(skip_serializing_if = "is_empty_set")]
     pub absent: QuerySet,
     /// The values without an answer that may still be there, for example values of a zone that
@@ -358,7 +378,8 @@ pub struct ProbeResult {
 }
 
 impl ProbeResult {
-    /// The result of `probe`. `stored` holds the absent values of the earlier probes.
+    /// The result of `probe`. `stored` holds the absent values of the earlier probes and the
+    /// signal marks of the connection.
     pub fn new(probe: &Probe, stored: QuerySet) -> Self {
         Self {
             number: 0,
@@ -751,7 +772,8 @@ impl DeviceConfig {
         self.values.probe.as_ref()
     }
 
-    /// The values that a telnet probe found missing. Empty without a probe.
+    /// The absent values of the stored probe: what the probes found missing, and the signal marks
+    /// of the telnet connection. Empty without a probe.
     pub fn absent(&self) -> QuerySet {
         self.values.absent()
     }
@@ -843,6 +865,26 @@ impl DeviceConfig {
             probe.number = probe.number.saturating_add(u64::from(added));
             added
         })
+    }
+
+    /// Store the signal marks of the telnet connection in the probe: `connection` is the
+    /// `Info::absent` of the connection, see [`with_signal_marks`]. The probe then counts as a new
+    /// result. Nothing is stored without a probe. Returns true if the absent values changed: then
+    /// the receiver can have other entities. Only the device actor calls it.
+    pub fn take_signal_marks(&mut self, connection: QuerySet) -> bool {
+        let Some(probe) = &mut self.values.probe else {
+            return false;
+        };
+        let absent = with_signal_marks(probe.absent, connection);
+        if absent == probe.absent {
+            return false;
+        }
+        probe.absent = absent;
+        probe.number = probe.number.saturating_add(1);
+        if let Some(info) = &mut self.values.info {
+            info.absent = absent;
+        }
+        true
     }
 
     /// Why a new telnet probe is due, or `None` if it is not: no probe is stored, the last probe
@@ -1627,6 +1669,33 @@ mod tests {
         let broken = text.replace(r#""complete":true"#, r#""complete":"yes""#);
         let loaded: DeviceConfig = serde_json::from_str(&broken).expect("json");
         assert_eq!(None, loaded.probe());
+    }
+
+    #[test]
+    fn the_signal_marks_of_the_connection_are_stored_in_the_probe() {
+        let eci = Query::ExtendedColorimetry;
+        let stretch = QuerySet::EMPTY.with(Query::VerticalStretch);
+        let mut cfg = read_with_version(device(), "0301");
+        // Nothing is stored without a probe.
+        assert!(!cfg.take_signal_marks(QuerySet::EMPTY.with(eci)));
+        assert!(cfg.absent().is_empty());
+        cfg.add_probe(stretch_probe("1.0"));
+        assert_eq!(stretch, cfg.absent());
+        // Only the signal marks are taken from the connection: its other values do not count,
+        // and the other values of the probe stay.
+        let connection = QuerySet::EMPTY.with(eci).with(Query::DigitalCodec);
+        assert!(cfg.take_signal_marks(connection));
+        assert_eq!(stretch.with(eci), cfg.absent());
+        assert_eq!(Some(cfg.absent()), cfg.info().map(|info| info.absent));
+        assert_eq!(Some(2), cfg.probe().map(|probe| probe.number));
+        assert!(!cfg.offers_query(eci));
+        // The same marks again are not a new result.
+        assert!(!cfg.take_signal_marks(connection));
+        assert_eq!(Some(2), cfg.probe().map(|probe| probe.number));
+        // A mark that the connection removed is removed.
+        assert!(cfg.take_signal_marks(QuerySet::EMPTY));
+        assert_eq!(stretch, cfg.absent());
+        assert_eq!(Some(3), cfg.probe().map(|probe| probe.number));
     }
 
     #[test]

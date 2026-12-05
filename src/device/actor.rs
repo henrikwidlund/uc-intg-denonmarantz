@@ -3,7 +3,7 @@
 
 //! Actor for one receiver: connection, state updates and commands.
 
-use crate::config_store::{DeviceConfig, PortChange, ProbeResult};
+use crate::config_store::{DeviceConfig, PortChange, ProbeResult, with_signal_marks};
 use crate::device::commands::{self, Expected};
 use crate::device::{
     Command, Connect, DeviceEvent, DeviceStatus, Disconnect, ProbeAnswer, ProbeNow, Stop,
@@ -207,6 +207,12 @@ struct Again {
 #[derive(Message)]
 #[rtype(result = "()")]
 struct InfoChanged(u64, u64, Info);
+
+/// The absent values of the connection changed, see `Avr::watch_absent`. The generation tells
+/// which connection sent it.
+#[derive(Message)]
+#[rtype(result = "()")]
+struct AbsentChanged(u64);
 
 /// A change of the HEOS players. The generation tells which connection sent it. `None` if changes
 /// were lost.
@@ -733,13 +739,43 @@ impl DenonActor {
     /// Give the absent values of the stored probe to the reads of the driver (see
     /// `discovery::ReadGate`) and to the connection, see `GatedAvr::set_absent`. Call it after
     /// each change of the stored probe. The connection does not ask the receiver again: a refresh
-    /// during a later probe makes that probe incomplete.
+    /// during a later probe makes that probe incomplete. Without a stored probe, the connection
+    /// keeps its signal marks: they cannot be stored, see [`Self::signal_marks_changed`].
     fn absent_changed(&self) {
         let absent = self.cfg.absent();
         match self.gated() {
+            Some(avr) if self.cfg.probe().is_none() => {
+                let marks = avr.avr().info().absent;
+                avr.set_absent(with_signal_marks(absent, marks));
+            }
             Some(avr) => avr.set_absent(absent),
             None => self.gate.set_absent(absent),
         }
+    }
+
+    /// Store the signal marks of the connection (see `DeviceConfig::take_signal_marks`), send
+    /// them to the controller and send the state, if they are not the stored ones. Only with
+    /// telnet: the telnet connection sets the marks. Nothing is stored without a probe.
+    fn signal_marks_changed(&mut self) {
+        let Some(avr) = self.avr.as_ref().filter(|_| self.cfg.use_telnet) else {
+            return;
+        };
+        let connection = avr.info().absent;
+        let stored = self.cfg.absent();
+        // The check comes first: `make_mut` clones a configuration that is shared.
+        if self.cfg.probe().is_none() || with_signal_marks(stored, connection) == stored {
+            return;
+        }
+        Arc::make_mut(&mut self.cfg).take_signal_marks(connection);
+        info!(
+            "[{}] absent values of the connection stored: {:?}",
+            self.cfg.name,
+            self.cfg.absent()
+        );
+        self.absent_changed();
+        self.send_config();
+        // A sensor that is shown again gets its state.
+        self.emit();
     }
 
     fn connect(&mut self, ctx: &mut Context<Self>) {
@@ -890,6 +926,10 @@ impl DenonActor {
             let status = WatchStream::from_changes(avr.telnet_status())
                 .map(move |s| LinkChanged(generation, s == TelnetStatus::Connected));
             ctx.add_message_stream(status);
+            // The stream gives the current value first, then each change.
+            let absent =
+                WatchStream::new(avr.watch_absent()).map(move |_| AbsentChanged(generation));
+            ctx.add_message_stream(absent);
             if !self.telnet_up {
                 let fast_until = start + discovery::NETWORK_RETRY_TIMEOUT;
                 let keep = discovery::keep_telnet(avr.clone(), fast_until, self.cfg.name.clone());
@@ -1110,15 +1150,15 @@ impl DenonActor {
         self.spawn_probe(None, ctx);
     }
 
-    /// Run a probe on the connection of the actor, with the absent values of the stored probe.
-    /// The result comes as [`ProbeEvent::Done`].
+    /// Run a probe on the connection of the actor, with the absent values of the connection: the
+    /// ones of the stored probe and the signal marks. The result comes as [`ProbeEvent::Done`].
     fn spawn_probe(
         &mut self,
         reply: Option<oneshot::Sender<ProbeAnswer>>,
         ctx: &mut Context<Self>,
     ) {
         let Some(avr) = self.gated() else { return };
-        let stored = self.cfg.absent();
+        let stored = avr.avr().info().absent;
         self.probe.last_id += 1;
         let id = self.probe.last_id;
         self.probe.power_changed = false;
@@ -2648,6 +2688,16 @@ impl Handler<InfoChanged> for DenonActor {
     }
 }
 
+impl Handler<AbsentChanged> for DenonActor {
+    type Result = ();
+
+    fn handle(&mut self, msg: AbsentChanged, _: &mut Self::Context) {
+        if msg.0 == self.generation {
+            self.signal_marks_changed();
+        }
+    }
+}
+
 impl Handler<LinkChanged> for DenonActor {
     type Result = ();
 
@@ -2856,6 +2906,9 @@ impl Handler<UpdateConfig> for DenonActor {
     type Result = ();
 
     fn handle(&mut self, msg: UpdateConfig, ctx: &mut Self::Context) {
+        // A change of the connection that is not handled yet goes to the stored probe first, so
+        // that the new configuration does not undo it.
+        self.signal_marks_changed();
         let mut cfg = msg.0;
         // A running command keeps its own copy of the configuration.
         let old = Arc::make_mut(&mut self.cfg);

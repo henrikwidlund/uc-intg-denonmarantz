@@ -22,6 +22,10 @@ so add the section before you push the tag.
   once more until the first connect.
 - A receiver without the web interface is not asked for its pages again after two connects in which both
   ports refused the connection.
+- With telnet, HDR, the FRL rate and the extended colorimetry are not asked again when the receiver did not
+  answer them three times in a row with the main zone on. With a stored probe, the driver stores them in
+  `config.json`. The HDR and FRL sensors are then not shown. A line of the value from the receiver shows
+  them again.
 
 ## [0.0.1] - 2026-12-04
 
