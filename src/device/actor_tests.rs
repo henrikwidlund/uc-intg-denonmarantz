@@ -24,7 +24,8 @@ use crate::entities::{EntityKind, SelectKind, SensorKind, SwitchKind};
 use crate::errors::ServiceError;
 use crate::test_support::{
     Fake, FakeHeos, FakeTelnet, FakeWeb, HEOS_VERSION, HeosItem, Hold, WAIT_LIMIT, quick_http,
-    quick_http_with_timeout, test_builder, test_cfg, until, until_async, until_with,
+    quick_http_with_timeout, refused_web_http, test_builder, test_cfg, until, until_async,
+    until_with,
 };
 use actix::{Actor, Addr, Context, Handler};
 use denon_marantz::proto::telnet::answer_prefix;
@@ -134,6 +135,12 @@ async fn rig_of(
     rig_with_telnet(http, telnet, cfg, timeout, actor).await
 }
 
+thread_local! {
+    /// The web interface settings of the next rig or HTTP actor on this thread, if set.
+    static WEB_CONFIG: std::cell::Cell<Option<denon_marantz::HttpConfig>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// As [`rig_of`], with this fake telnet port. A test can set it up before the connect.
 async fn rig_with_telnet(
     http: Fake,
@@ -143,8 +150,14 @@ async fn rig_with_telnet(
     actor: impl FnOnce(DenonActor) -> DenonActor,
 ) -> Rig {
     let (http_port, telnet_port) = (http.port(), telnet.port);
+    let web_config = WEB_CONFIG.take();
     let setup: TestBuilder = Rc::new(move |_, builder| {
-        test_builder(http_port, telnet_port, builder).http_config(quick_http_with_timeout(timeout))
+        let builder = test_builder(http_port, telnet_port, builder)
+            .http_config(quick_http_with_timeout(timeout));
+        match web_config {
+            Some(config) => builder.web_interface_config(config),
+            None => builder,
+        }
     });
     TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -3592,12 +3605,13 @@ async fn http_actor_with_poll(
 ) -> (Addr<DenonActor>, Arc<Mutex<Vec<DeviceEvent>>>, Fake) {
     let http = Fake::start(true).await;
     let (http_port, web_port) = (http.port(), web.port());
+    let web_config = WEB_CONFIG.take();
     let setup: TestBuilder = Rc::new(move |_, builder| {
         let config = quick_http_with_timeout(timeout);
         test_builder(http_port, 1, builder)
             .web_interface_probe_ports(&[web_port])
             .http_config(config)
-            .web_interface_config(config)
+            .web_interface_config(web_config.unwrap_or(config))
     });
     TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
     TEST_DISCOVERY.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
@@ -3697,6 +3711,7 @@ async fn a_stored_web_interface_port_that_does_not_answer_is_looked_up_again() {
     let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     info.web_interface_port = Some(closed.local_addr().expect("address").port());
     drop(closed);
+    WEB_CONFIG.set(Some(refused_web_http()));
     let (_actor, events, _http) = http_actor_with_web(cfg().with_info(info), &web).await;
     // The port is removed, and the next connect finds the port of the web interface.
     until("the found port after the removed one", || {
@@ -3718,6 +3733,7 @@ async fn a_stored_web_interface_port_that_does_not_answer_is_looked_up_again_wit
     let closed_port = closed.local_addr().expect("address").port();
     drop(closed);
     info.web_interface_port = Some(closed_port);
+    WEB_CONFIG.set(Some(refused_web_http()));
     let rig = rig_with(|_| cfg().with_info(info), answers_all, QUICK).await;
     let port = |c: &DeviceConfig| c.info().and_then(|i| i.web_interface_port);
     until("the found port after the removed one", || {
@@ -3732,6 +3748,30 @@ async fn a_stored_web_interface_port_that_does_not_answer_is_looked_up_again_wit
             })
     })
     .await;
+}
+
+#[actix::test]
+async fn a_receiver_without_web_interface_connects_again_only_once() {
+    // The stored port is also the port that the library looks at.
+    let web = FakeWeb::closed();
+    let mut info = fake_info().await;
+    info.web_interface_port = Some(web.port());
+    WEB_CONFIG.set(Some(refused_web_http()));
+    let (_actor, events, _http) = http_actor_with_web(cfg().with_info(info), &web).await;
+    let port = |c: &DeviceConfig| c.info().and_then(|i| i.web_interface_port);
+    until("the removed port", || {
+        configs(&events).iter().any(|c| port(c).is_none())
+    })
+    .await;
+    until("the second connect", || {
+        2 == status_count(&events, DeviceStatus::Connected)
+    })
+    .await;
+    // Time for a third connect that must not come. Windows reports the refused connection late.
+    let wait = if cfg!(windows) { 3000 } else { 500 };
+    tokio::time::sleep(Duration::from_millis(wait)).await;
+    assert_eq!(2, status_count(&events, DeviceStatus::Connected));
+    assert_eq!(None, configs(&events).last().and_then(port));
 }
 
 #[test]

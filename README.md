@@ -416,6 +416,7 @@ In both connection modes, when no port is stored, the first read of the web inte
 and port 10443 (HTTPS, for example on the AVR-X2700H) at the same time. The driver stores the port that answers
 and uses it on the next connects. If a connect cannot connect to the web interface on the stored port (a
 timeout does not count), the driver connects again and looks for the port.
+The driver accepts any HTTPS certificate, because receivers use self-signed ones.
 
 Web interface pages that the receiver does not have are stored and not read again: a page that answers 404,
 and a page that answers HTTP 500 to both tries on two connects while the driver runs. A busy receiver can

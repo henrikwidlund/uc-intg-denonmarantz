@@ -1493,8 +1493,8 @@ impl DenonActor {
     /// Store what the reads over HTTP found: the web interface port and the HTTP sources that the
     /// receiver showed it does not have. Only new sources are added: a connect without the stored
     /// values counts a source as there until a read tried it. A page that answered 500 to both
-    /// tries is stored only if it did so on an earlier connect too: a busy receiver answers 500
-    /// now and then. The controller saves them.
+    /// tries is stored only if it did so on an earlier connect too: a busy receiver sometimes
+    /// answers 500. The controller saves them.
     fn note_http_reads(&mut self) {
         let Some(avr) = &self.avr else { return };
         let port = avr.info().web_interface_port.filter(|&p| {
@@ -2244,7 +2244,7 @@ fn clear_missing(cfg: &mut DeviceConfig, failed_pages: &mut FailedPages) {
 }
 
 /// The web pages that answered 500 to both tries on the connects of the actor. A busy receiver
-/// answers 500 now and then, so a page counts as missing only if it failed on an earlier connect
+/// sometimes answers 500, so a page counts as missing only if it failed on an earlier connect
 /// too.
 #[derive(Debug, Default)]
 pub(super) struct FailedPages {
@@ -2866,7 +2866,8 @@ impl Handler<UpdateConfig> for DenonActor {
         // one.
         cfg.keep_newer_probe(old);
         let new_address = cfg.address != old.address;
-        // A configuration without missing sources (a new setup) clears them and the failed pages.
+        // A configuration without missing sources, for example a new setup, clears them and the
+        // failed pages.
         // The connection still has them: connect again if some were stored.
         let cleared = cfg.missing == MissingSources::default() && old.missing != cfg.missing;
         if cfg.missing == MissingSources::default() {

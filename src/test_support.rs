@@ -684,6 +684,16 @@ impl FakeWeb {
         Self::start_slow(status, Duration::ZERO).await
     }
 
+    /// A web interface that refuses the connection.
+    pub fn closed() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        Self {
+            port,
+            paths: Arc::default(),
+        }
+    }
+
     pub async fn start_slow(status: u16, delay: Duration) -> Self {
         Self::start_slow_after(status, delay, None).await
     }
@@ -804,6 +814,17 @@ pub fn quick_http() -> HttpConfig {
     config.pacing = Pacing::Fixed {
         interval: Duration::ZERO,
     };
+    config
+}
+
+/// The settings for a web interface port that refuses the connection. Windows reports a refused
+/// connection only after about 2 seconds.
+pub fn refused_web_http() -> HttpConfig {
+    let mut config = quick_http();
+    if cfg!(windows) {
+        config.connect_timeout = crate::device::discovery::WEB_CONNECT_TIMEOUT;
+        config.request_timeout = Duration::from_secs(5);
+    }
     config
 }
 

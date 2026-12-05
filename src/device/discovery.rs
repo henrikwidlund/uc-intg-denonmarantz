@@ -33,6 +33,10 @@ const CONNECT_TIMES: usize = 5;
 /// milliseconds. After wake-up, a lost connect packet is sent again only after 1 s: a new try after
 /// this time is faster.
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
+/// Time allowed to open a connection to the web interface on Windows. Windows reports a refused
+/// connection only after about 2 seconds, and the driver must see the refusal to remove a stored
+/// port.
+pub(crate) const WEB_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long the library tries again to open an HTTP connection that cannot be built, for example
 /// while the network comes up after wake-up. Such a request was not sent, so this is safe for
 /// commands too.
@@ -547,6 +551,7 @@ fn builder(host: &str, known: Option<Known>, signal_secs: u16, absent: QuerySet)
     TEST_SIGNAL_CHECKS.with(|s| s.borrow_mut().push(telnet.signal_check));
     let mut builder = Avr::builder(host)
         .http_config(http_config())
+        .web_interface_config(web_interface_config())
         .telnet_config(telnet)
         .absent(absent);
     if let Some(known) = known {
@@ -567,6 +572,15 @@ fn http_config() -> HttpConfig {
     let mut config = HttpConfig::default();
     config.connect_timeout = CONNECT_TIMEOUT;
     config.connect_retry = CONNECT_RETRY;
+    config
+}
+
+/// The settings of the requests to the web interface.
+const fn web_interface_config() -> HttpConfig {
+    let mut config = HttpConfig::web_interface();
+    if cfg!(windows) {
+        config.connect_timeout = WEB_CONNECT_TIMEOUT;
+    }
     config
 }
 
@@ -953,10 +967,14 @@ pub async fn after_start(
     read_missing_pages(avr, missing, unanswered, name, delay, synced).await;
 }
 
-/// Returns true if the start could not connect to the web interface. A timeout does not count:
-/// a busy receiver can answer late.
+/// Returns true if the start could not open a connection to the web interface. A timeout and a
+/// connection that fails after the request was sent do not count: a busy receiver can answer
+/// late or close a connection.
 fn web_unreached(report: &StartReport) -> bool {
-    report.web_interface.as_ref().is_err_and(Error::is_network)
+    report
+        .web_interface
+        .as_ref()
+        .is_err_and(|e| e.is_network() && e.is_not_sent())
 }
 
 /// The receiver sometimes answers a web page with an error or not at all, and does not answer
@@ -1296,7 +1314,7 @@ mod page_tests {
     }
 
     #[test]
-    fn only_a_failed_connection_to_the_web_interface_counts_as_unreached() {
+    fn only_a_connection_that_does_not_open_counts_as_unreached() {
         let report = |web_interface| StartReport {
             telnet: TelnetStart::Unknown,
             signal: PageStatus::NoAnswer,
@@ -1310,12 +1328,24 @@ mod page_tests {
             source: "refused".into(),
             sent: false,
         };
+        let closed = Error::Network {
+            request: "GET /".into(),
+            source: "closed".into(),
+            sent: true,
+        };
         let timeout = Error::Timeout {
             request: "GET /".into(),
             limit: Duration::from_secs(1),
             sent: true,
         };
+        let connect_timeout = Error::Timeout {
+            request: "GET /".into(),
+            limit: Duration::from_secs(1),
+            sent: false,
+        };
         assert!(web_unreached(&report(Err(refused))));
+        assert!(!web_unreached(&report(Err(closed))));
+        assert!(!web_unreached(&report(Err(connect_timeout))));
         assert!(!web_unreached(&report(Err(timeout))));
         assert!(!web_unreached(&report(Err(Error::Stopped))));
     }
@@ -1602,6 +1632,9 @@ mod telnet_config_tests {
             assert!(config.check().is_ok(), "{secs}: {:?}", config.check());
         }
         assert!(http_config().check().is_ok());
+        let web = web_interface_config();
+        assert!(web.check().is_ok());
+        assert!(WEB_CONNECT_TIMEOUT < web.request_timeout);
     }
 }
 
