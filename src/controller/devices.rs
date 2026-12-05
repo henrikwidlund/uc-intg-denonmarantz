@@ -1760,6 +1760,109 @@ mod tests {
         assert!(!controller.must_hold_states("a"));
     }
 
+    #[actix::test]
+    async fn a_held_request_stays_when_its_receiver_is_replaced_or_removed() {
+        let (mut controller, _dir) = new_controller();
+        let mut ctx = Context::new();
+        add_idle_device(&mut controller, "A");
+        let ids = ["sensor.mute.A"];
+        let texts = subscribed_remote(&mut controller, &ids);
+        controller.hold_states("a".into(), 7, "entity_states", &mut ctx);
+        // The events of the actor that is replaced.
+        let connected = status(&controller, DeviceStatus::Connected);
+        let old_states = states(&controller, &ids, &json!({ "state": "ON" }));
+        // A restored backup replaces the receiver: a new actor with a new key instance.
+        controller.remove_device("A");
+        add_idle_device(&mut controller, "A");
+        controller.purge_entities();
+        assert_eq!(Settling::Connect, controller.devices["A"].settling);
+        controller.handle(connected, &mut ctx);
+        controller.handle(old_states, &mut ctx);
+        assert_eq!(Settling::Connect, controller.devices["A"].settling);
+        assert_eq!(1, controller.held_states.len(), "old events answer nothing");
+
+        controller.remove_device("A");
+        controller.purge_entities();
+        assert!(!controller.waits_for_states("a"));
+        assert_eq!(1, controller.held_states.len());
+        let first = controller.held_states[0].id;
+        controller.states_wait_over(first, &mut ctx);
+        assert!(controller.held_states.is_empty());
+        until_sent(&texts, 1).await;
+        let got = json_texts(&texts);
+        assert_eq!(1, got.len(), "{got:?}");
+        assert_eq!(json!(7), got[0]["req_id"]);
+        // The receiver and its entities are gone.
+        assert_eq!(json!([]), got[0]["msg_data"]);
+    }
+
+    #[actix::test]
+    async fn a_held_request_follows_the_subscriptions_of_its_remote() {
+        let (mut controller, _dir) = new_controller();
+        let mut ctx = Context::new();
+        add_idle_device(&mut controller, "A");
+        add_idle_device(&mut controller, "B");
+        let ids = ["sensor.mute.A"];
+        let texts = subscribed_remote(&mut controller, &ids);
+        controller.hold_states("a".into(), 7, "entity_states", &mut ctx);
+        // The Remote subscribes an entity of a second receiver: it is waited for too.
+        controller.subscribe("a", Some(vec!["sensor.mute.B".into()]));
+        assert_eq!(Settling::Connect, controller.devices["B"].settling);
+        let event = status(&controller, DeviceStatus::Connected);
+        controller.handle(event, &mut ctx);
+        let event = states(&controller, &ids, &json!({ "state": "ON" }));
+        controller.handle(event, &mut ctx);
+        assert_eq!(Settling::No, controller.devices["A"].settling);
+        assert_eq!(1, controller.held_states.len(), "B is waited for");
+        // Without the entity, B is not waited for. The timer answers the request.
+        controller.unsubscribe("a", Some(&["sensor.mute.B".into()]));
+        assert_eq!(Settling::No, controller.devices["B"].settling);
+        assert!(!controller.waits_for_states("a"));
+        assert_eq!(1, controller.held_states.len());
+        let first = controller.held_states[0].id;
+        controller.states_wait_over(first, &mut ctx);
+        assert!(controller.held_states.is_empty());
+        until_sent(&texts, 1).await;
+        // Time for more messages that must not come.
+        pause().await;
+        let got = json_texts(&texts);
+        assert_eq!(1, got.len(), "{got:?}");
+        assert_eq!(json!(7), got[0]["req_id"]);
+        let answer = got[0]["msg_data"].as_array().expect("list");
+        assert_eq!(1, answer.len());
+        assert_eq!(json!(ids[0]), answer[0]["entity_id"]);
+        assert_eq!("ON", answer[0]["attributes"]["state"]);
+    }
+
+    #[actix::test]
+    async fn one_timer_answers_all_remotes_that_wait_for_the_receiver() {
+        let (mut controller, _dir) = new_controller();
+        let mut ctx = Context::new();
+        add_idle_device(&mut controller, "A");
+        let ids = ["sensor.mute.A"];
+        let texts = subscribed_remote(&mut controller, &ids);
+        let other = Arc::default();
+        let session = R2Session::new(Remote(Arc::clone(&other)).start().recipient());
+        controller.sessions.insert("b".into(), session);
+        controller.subscribe("b", Some(vec![ids[0].into()]));
+        controller.hold_states("a".into(), 7, "entity_states", &mut ctx);
+        controller.hold_states("b".into(), 8, "entity_states", &mut ctx);
+        let first = controller.held_states[0].id;
+        controller.states_wait_over(first, &mut ctx);
+        assert!(controller.held_states.is_empty());
+        assert_eq!(Settling::No, controller.devices["A"].settling);
+        until_sent(&texts, 1).await;
+        until_sent(&other, 1).await;
+        // Time for more messages that must not come.
+        pause().await;
+        let got = json_texts(&texts);
+        assert_eq!(1, got.len(), "{got:?}");
+        assert_eq!(json!(7), got[0]["req_id"]);
+        let got = json_texts(&other);
+        assert_eq!(1, got.len(), "{got:?}");
+        assert_eq!(json!(8), got[0]["req_id"]);
+    }
+
     #[test]
     fn a_value_entity_sends_its_state_with_each_change() {
         let (_, sensor) = EntityKind::parse("sensor.mute.A").expect("id");
