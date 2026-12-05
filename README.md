@@ -469,7 +469,8 @@ setup. A connect that has to look the receiver up again removes it too: the web 
 - A receiver with an empty `id`, or with the `id` of a receiver before it in the file, is skipped with a line
   in the log. The next save writes the file without it.
 - A value that cannot be read in `host`, `is_dirac_supported`, `signal_poll_secs`, `missing`, `info`, `probe`
-  or one of the tuner, favorite, receiver type, read method and `CommApiVers` values reads as not set.
+  or one of the tuner, favorite, receiver type, read method and `CommApiVers` values reads as not set, with a
+  line in the log. An `id_kind` that cannot be read reads as the serial number, with a line in the log.
 
 ### Connections
 

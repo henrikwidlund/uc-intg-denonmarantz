@@ -1093,12 +1093,23 @@ fn false_if_null<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     Ok(Option::<bool>::deserialize(d)?.unwrap_or(false))
 }
 
-/// A value that this version does not know reads as `None`, so the file still loads.
+/// A value that this version does not know reads as `None` with a warning, so the file still
+/// loads. `null` gives no warning. The warning names only the type, because serde messages can
+/// quote values of the file.
 fn none_if_unknown<'de, D: Deserializer<'de>, T: DeserializeOwned>(
     d: D,
 ) -> Result<Option<T>, D::Error> {
     let value = Option::<serde_json::Value>::deserialize(d)?;
-    Ok(value.and_then(|v| T::deserialize(v).ok()))
+    Ok(value.and_then(|v| {
+        T::deserialize(v)
+            .inspect_err(|_| {
+                warn!(
+                    "A configuration value of type {} does not load and is not used",
+                    std::any::type_name::<T>()
+                );
+            })
+            .ok()
+    }))
 }
 
 /// Like `none_if_unknown`, for a value with a default.
