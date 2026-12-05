@@ -501,7 +501,10 @@ async fn an_entity_states_request_that_ends_standby_sends_no_missed_states() {
         .iter()
         .find(|s| s["entity_id"] == id.as_str())
         .expect("media player");
-    assert_eq!("probe", state["attributes"]["media_title"]);
+    // The wait ends with its timer: the answer has the title "probe". Or it ends with the failed
+    // connect: the actor then sent its states, and the title is empty.
+    let title = &state["attributes"]["media_title"];
+    assert!(title == "probe" || title == "", "{title}");
 
     // Another request does not send it either.
     request(&controller, "a", R2Request::GetDriverVersion, None)
