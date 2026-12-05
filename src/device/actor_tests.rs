@@ -2129,6 +2129,67 @@ async fn another_receiver_at_the_stored_address_is_not_used() {
     assert!(!statuses().contains(&DeviceStatus::Connected));
 }
 
+/// The entities of the event that the actor sent right after its first status `end`. `None`
+/// until that event came. `Err` with the event if it is not a change with the state of each of
+/// its entities.
+fn states_after(
+    events: &Mutex<Vec<DeviceEvent>>,
+    end: DeviceStatus,
+) -> Option<Result<Vec<EntityKind>, String>> {
+    let events = events.lock().expect("lock");
+    let at = events
+        .iter()
+        .position(|event| matches!(event, DeviceEvent::Status { status, .. } if *status == end))?;
+    Some(match events.get(at + 1)? {
+        DeviceEvent::Changes { changes, .. }
+            if changes.iter().all(|(_, attrs)| attrs.contains_key("state")) =>
+        {
+            Ok(changes.iter().map(|(kind, _)| *kind).collect())
+        }
+        other => Err(format!("{other:?}")),
+    })
+}
+
+/// The controller answers a held `get_entity_states` request with the first change after the
+/// end status of a connect. This change must have all entities.
+fn assert_all_entities(kinds: &[EntityKind]) {
+    assert_eq!(Some(&EntityKind::MediaPlayer), kinds.first());
+    assert!(kinds.contains(&EntityKind::Remote), "{kinds:?}");
+    let others = |kind: &&EntityKind| !matches!(kind, EntityKind::MediaPlayer | EntityKind::Remote);
+    assert!(kinds.iter().filter(others).count() > 1, "{kinds:?}");
+}
+
+#[actix::test]
+async fn all_states_come_right_after_the_status_of_a_connection() {
+    let rig = rig(answers_all, Duration::from_secs(60)).await;
+    until("the states of the connection", || {
+        states_after(&rig.events, DeviceStatus::Connected).is_some()
+    })
+    .await;
+    let kinds = states_after(&rig.events, DeviceStatus::Connected)
+        .expect("event")
+        .expect("states");
+    assert_all_entities(&kinds);
+}
+
+#[actix::test]
+async fn all_states_come_right_after_the_status_of_a_failed_connect() {
+    // Another receiver answers at the address: the connect ends without a connection.
+    let cfg = DeviceConfig {
+        mac: Some("AABBCCDDEEFF".into()),
+        ..cfg()
+    };
+    let (_actor, events, _http) = connect_http_only(cfg).await;
+    until("the states of the failed connect", || {
+        states_after(&events, DeviceStatus::Disconnected).is_some()
+    })
+    .await;
+    let kinds = states_after(&events, DeviceStatus::Disconnected)
+        .expect("event")
+        .expect("states");
+    assert_all_entities(&kinds);
+}
+
 /// The device information of another receiver: its MAC address is not the one of [`cfg`].
 const OTHER_INFO: &[u8] =
     b"<Device_Info><CommApiVers>0301</CommApiVers><ModelName>AVC-X3700H</ModelName>\
