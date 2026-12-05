@@ -239,6 +239,16 @@ jobs:
         if: matrix.target == 'aarch64-unknown-linux-musl'
         run: echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc" >> "$GITHUB_ENV"
 
+      - name: Install the musl C compiler
+        # The HTTPS code (ring) builds C code for the target.
+        if: matrix.os == 'linux'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
+
       - name: Set the release date
         shell: bash
         run: echo "UC_RELEASE_DATE=$(date -u +%Y-%m-%d)" >> "$GITHUB_ENV"
