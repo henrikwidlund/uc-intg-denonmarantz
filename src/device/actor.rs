@@ -1494,7 +1494,10 @@ impl DenonActor {
     /// receiver showed it does not have. Only new sources are added: a connect without the stored
     /// values counts a source as there until a read tried it. A page that answered 500 to both
     /// tries is stored only if it did so on an earlier connect too: a busy receiver sometimes
-    /// answers 500. The controller saves them.
+    /// answers 500. The two web interface flags are stored as the library gives them: it also
+    /// clears them, see `MissingSources::web_interface`. A connect without the stored values
+    /// starts with both flags off, so a stored flag is removed and the web interface is asked
+    /// again. The controller saves them.
     fn note_http_reads(&mut self) {
         let Some(avr) = &self.avr else { return };
         let port = avr.info().web_interface_port.filter(|&p| {
@@ -1512,10 +1515,15 @@ impl DenonActor {
             }
         }
         missing.web_pages_failed = self.failed_pages.take(missing.web_pages_failed);
-        let new_missing = (self.cfg.missing | missing) != self.cfg.missing;
+        let stored = MissingSources {
+            web_interface: missing.web_interface,
+            web_interface_refused: missing.web_interface_refused,
+            ..self.cfg.missing | missing
+        };
+        let new_missing = stored != self.cfg.missing;
         if new_missing {
             let cfg = Arc::make_mut(&mut self.cfg);
-            cfg.missing |= missing;
+            cfg.missing = stored;
             info!("[{}] missing over HTTP: {:?}", cfg.name, cfg.missing);
         }
         if port.is_some() || new_missing {

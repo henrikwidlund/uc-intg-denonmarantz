@@ -188,7 +188,9 @@ pub struct DeviceConfig {
     /// both tries on two connects, or a value that `Deviceinfo.xml` does not list or that a read
     /// dropped. The entities leave out their values, and the next connect does not ask them.
     /// Cleared when other receiver values come and at a new setup. A web interface port that
-    /// replaces another one clears the missing pages. A value that does not load is the default.
+    /// replaces another one clears the missing pages. It also holds the two web interface flags,
+    /// stored as the library gives them, see `note_http_reads`. A value that does not load is the
+    /// default.
     #[serde(
         default,
         skip_serializing_if = "is_default",

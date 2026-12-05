@@ -3771,7 +3771,56 @@ async fn a_receiver_without_web_interface_connects_again_only_once() {
     let wait = if cfg!(windows) { 3000 } else { 500 };
     tokio::time::sleep(Duration::from_millis(wait)).await;
     assert_eq!(2, status_count(&events, DeviceStatus::Connected));
-    assert_eq!(None, configs(&events).last().and_then(port));
+    // The second connect looked for the port: one more such connect marks the web interface as
+    // missing.
+    until("the refused mark", || {
+        configs(&events)
+            .last()
+            .is_some_and(|c| c.missing.web_interface_refused)
+    })
+    .await;
+    let last = configs(&events).pop().expect("saved");
+    assert_eq!(None, port(&last));
+    assert!(!last.missing.web_interface);
+}
+
+/// Stored values without a web interface port, and the mark of a refused probe.
+async fn refused_before() -> DeviceConfig {
+    let mut info = fake_info().await;
+    info.web_interface_port = None;
+    let mut cfg = cfg().with_info(info);
+    cfg.missing.web_interface_refused = true;
+    cfg
+}
+
+#[actix::test]
+async fn a_web_interface_that_refuses_on_two_connects_is_stored_as_missing() {
+    let web = FakeWeb::closed();
+    // The stored mark stands for the first connect.
+    let cfg = refused_before().await;
+    WEB_CONFIG.set(Some(refused_web_http()));
+    let (_actor, events, _http) = http_actor_with_web(cfg, &web).await;
+    until("the missing web interface", || {
+        configs(&events).iter().any(|c| c.missing.web_interface)
+    })
+    .await;
+    let last = configs(&events).pop().expect("saved");
+    assert_eq!(WebPages::ALL, last.missing.all_web_pages());
+    assert_eq!(1, status_count(&events, DeviceStatus::Connected));
+}
+
+#[actix::test]
+async fn a_web_interface_that_answers_clears_the_refused_mark() {
+    let web = FakeWeb::start(404).await;
+    let cfg = refused_before().await;
+    let (_actor, events, _http) = http_actor_with_web(cfg, &web).await;
+    until("the cleared mark", || {
+        configs(&events)
+            .iter()
+            .any(|c| !c.missing.web_interface_refused)
+    })
+    .await;
+    assert!(configs(&events).iter().all(|c| !c.missing.web_interface));
 }
 
 #[test]

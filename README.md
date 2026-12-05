@@ -422,6 +422,11 @@ Web interface pages that the receiver does not have are stored and not read agai
 and a page that answers HTTP 500 to both tries on two connects while the driver runs. A busy receiver can
 answer 500 once.
 
+A receiver without the web interface refuses the connection on both ports. After two connects like that with
+no answer of the web interface between them, the driver stores that the web interface is missing and reads
+no page of it. New receiver values, for example after a firmware update, remove this, and so does a new
+setup. A connect that has to look the receiver up again removes it too: the web interface is then asked again.
+
 - All receivers have the media player and the remote. The selects, sensors, switches and numbers come only if
   the library reports that the driver reads their value over HTTP.
 - Until the receiver is read for the first time, there are 6 selects (sound mode, input source, reference

@@ -35,7 +35,7 @@ const CONNECT_TIMES: usize = 5;
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 /// Time allowed to open a connection to the web interface on Windows. Windows reports a refused
 /// connection only after about 2 seconds, and the driver must see the refusal to remove a stored
-/// port.
+/// port and to mark a refused probe.
 pub(crate) const WEB_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long the library tries again to open an HTTP connection that cannot be built, for example
 /// while the network comes up after wake-up. Such a request was not sent, so this is safe for
@@ -979,10 +979,10 @@ fn web_unreached(report: &StartReport) -> bool {
 
 /// The receiver sometimes answers a web page with an error or not at all, and does not answer
 /// every telnet query when it is busy. The library asks once more at once. A page that answers
-/// 500 to both tries is not read again on this connection. This reads the other pages again
-/// after a pause, and asks the `unanswered` telnet queries once more, so that their values
-/// do not stay empty until the next connect. Call it when the answers of the start are in. It
-/// calls `synced` first.
+/// 500 to both tries is not read again on this connection, and no page is read again when
+/// `MissingSources::web_interface` is set. This reads the other pages again after a pause, and
+/// asks the `unanswered` telnet queries once more, so that their values do not stay empty until
+/// the next connect. Call it when the answers of the start are in. It calls `synced` first.
 async fn read_missing_pages(
     avr: GatedAvr,
     mut missing: Missing,

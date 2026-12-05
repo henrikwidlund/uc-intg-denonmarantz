@@ -20,6 +20,8 @@ so add the section before you push the tag.
   that answer HTTP 500 on two connects. Some receivers take more than one second to answer each of them.
   The missing pages that earlier versions stored are not kept: in HTTP mode, the signal sensors can show
   once more until the first connect.
+- A receiver without the web interface is not asked for its pages again after two connects in which both
+  ports refused the connection.
 
 ## [0.0.1] - 2026-12-04
 
