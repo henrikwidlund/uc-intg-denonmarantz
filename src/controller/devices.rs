@@ -12,7 +12,7 @@ use crate::entities::{self, EntityKind, media_player};
 use crate::errors::ServiceError;
 use crate::logging::RemoteText;
 use crate::util::{DeserializeMsgData, return_fut_err};
-use actix::{Actor, Addr, AsyncContext, Context, Handler, ResponseFuture};
+use actix::{Actor, Addr, AsyncContext, Context, Handler, ResponseFuture, SpawnHandle};
 use bytestring::ByteString;
 use denon_marantz::ReceiverIds;
 use log::{Level, debug, info, log, warn};
@@ -21,6 +21,7 @@ use serde_json::{Map, Value};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use uc_api::EntityType;
 use uc_api::intg::{AvailableIntgEntity, EntityCommand};
 use uc_api::ws::EventCategory;
@@ -83,6 +84,39 @@ pub(super) enum ConnectTrigger {
     Change,
 }
 
+/// The longest time that a `get_entity_states` request waits for a connect, see
+/// [`Controller::hold_states`].
+pub(super) const STATES_WAIT: Duration = Duration::from_secs(2);
+
+/// A `get_entity_states` request that waits for a connect, see [`Controller::hold_states`].
+pub(super) struct HeldStates {
+    id: u64,
+    ws_id: Arc<str>,
+    req_id: u32,
+    /// The name of the response message.
+    msg: &'static str,
+    /// Answers the request after [`Controller::states_wait`].
+    timer: SpawnHandle,
+}
+
+/// What a held `get_entity_states` request waits for from a device, see
+/// [`Controller::hold_states`]. A change to `No` outside the handler of the device events does not
+/// answer the held requests: their timers do.
+///
+/// The events of the actor are matched to the connect by their order only. An event of an older
+/// connect or disconnect can end the wait early: the answer then has the states from before the
+/// connect, and the changes follow as events. A connect that the actor starts by itself, for
+/// example a new try after a failed one, is not waited for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settling {
+    /// Nothing.
+    No,
+    /// The device was asked to connect, and the connect did not end yet.
+    Connect,
+    /// The connect ended, with or without a connection. The actor sends the states next.
+    States,
+}
+
 /// One configured receiver.
 pub(super) struct Device {
     pub cfg: DeviceConfig,
@@ -90,6 +124,8 @@ pub(super) struct Device {
     pub status: DeviceStatus,
     /// An awake Remote uses the device, see [`Controller::update_connections`].
     pub wanted: bool,
+    /// See [`Settling`].
+    settling: Settling,
     /// The number of `UpdateConfig` messages sent to the actor.
     cfg_version: u64,
 }
@@ -126,6 +162,7 @@ impl Controller {
                 addr,
                 status: DeviceStatus::Disconnected,
                 wanted: false,
+                settling: Settling::No,
                 cfg_version: 0,
             },
         );
@@ -211,6 +248,130 @@ impl Controller {
         let devices = &self.devices;
         states.sort_unstable_by(|a, b| send_order(devices, a.entity_id, b.entity_id));
         states
+    }
+
+    /// True if a `get_entity_states` request of the Remote must be held: the Remote waits for a
+    /// receiver, or an older request of it is held, so that the answers keep their order.
+    pub(super) fn must_hold_states(&self, ws_id: &str) -> bool {
+        self.waits_for_states(ws_id) || self.held_states.iter().any(|held| &*held.ws_id == ws_id)
+    }
+
+    /// True if a receiver that the Remote uses was asked to connect and its states did not come
+    /// yet.
+    fn waits_for_states(&self, ws_id: &str) -> bool {
+        self.sessions.get(ws_id).is_some_and(|session| {
+            self.devices
+                .iter()
+                .any(|(key, device)| device.settling != Settling::No && session.uses(key))
+        })
+    }
+
+    /// Answer `get_entity_states` with [`Self::entity_states`].
+    pub(super) fn send_states(
+        &mut self,
+        ws_id: &str,
+        req_id: u32,
+        msg: &str,
+    ) -> Result<(), ServiceError> {
+        let text = {
+            let states = self.entity_states(ws_id);
+            super::response_text(req_id, msg, &states)?
+        };
+        self.send_r2_response(SendWsMessage::Text(text), ws_id);
+        Ok(())
+    }
+
+    /// Keep a `get_entity_states` request until each receiver that the Remote uses sent its
+    /// states after the end of its connect, with or without a connection, or until
+    /// [`Controller::states_wait`] is over. The answer then has the states of the connection.
+    ///
+    /// Only a Remote with subscriptions uses a receiver. A Remote that reads the states before it
+    /// subscribes gets its answer at once: the receiver connects when it subscribes.
+    ///
+    /// Without this, the answer has all entities as unavailable, and one `entity_change` event
+    /// per entity follows right after it. The Remote can lose these events while it is busy, for
+    /// example after a driver update: the entities then stay unavailable.
+    ///
+    /// While its request is held, the Remote gets no `entity_change` event for a change of a
+    /// receiver that it waits for: the answer has the states. A later request of the Remote waits
+    /// behind a held one, see [`Self::must_hold_states`].
+    ///
+    /// A Remote that goes to standby while its request is held gets the answer in standby.
+    pub(super) fn hold_states(
+        &mut self,
+        ws_id: Arc<str>,
+        req_id: u32,
+        msg: &'static str,
+        ctx: &mut Context<Self>,
+    ) {
+        self.last_held = self.last_held.wrapping_add(1);
+        let id = self.last_held;
+        let timer = ctx.run_later(self.states_wait, move |act, ctx| {
+            act.states_wait_over(id, ctx);
+        });
+        debug!("[{ws_id}] get_entity_states waits for the receiver");
+        self.held_states.push(HeldStates {
+            id,
+            ws_id,
+            req_id,
+            msg,
+            timer,
+        });
+    }
+
+    /// Answer the held `get_entity_states` requests of the Remotes that do not wait for a
+    /// receiver any more, oldest first.
+    fn release_states(&mut self, ctx: &mut Context<Self>) {
+        let mut i = 0;
+        while i < self.held_states.len() {
+            if self.waits_for_states(&self.held_states[i].ws_id) {
+                i += 1;
+                continue;
+            }
+            // `remove` keeps the order of the other requests.
+            let held = self.held_states.remove(i);
+            ctx.cancel_future(held.timer);
+            self.answer_held(&held);
+        }
+    }
+
+    /// The wait of the held request `id` is over: the receivers that its Remote uses are not
+    /// waited for any more, and the request is answered.
+    fn states_wait_over(&mut self, id: u64, ctx: &mut Context<Self>) {
+        let Some(held) = self.held_states.iter().find(|held| held.id == id) else {
+            return;
+        };
+        debug!("[{}] get_entity_states waited long enough", held.ws_id);
+        if let Some(session) = self.sessions.get(&*held.ws_id) {
+            for (key, device) in &mut self.devices {
+                if device.settling != Settling::No && session.uses(key) {
+                    device.settling = Settling::No;
+                }
+            }
+        }
+        self.release_states(ctx);
+    }
+
+    /// Answer a held request. An answer that cannot be built is only logged.
+    fn answer_held(&mut self, held: &HeldStates) {
+        // The Remote is gone.
+        if !self.sessions.contains_key(&*held.ws_id) {
+            return;
+        }
+        if let Err(e) = self.send_states(&held.ws_id, held.req_id, held.msg) {
+            warn!("[{}] get_entity_states not answered: {e}", held.ws_id);
+        }
+    }
+
+    /// Forget the held `get_entity_states` requests of a Remote that is gone.
+    pub(super) fn drop_held_states(&mut self, ws_id: &str, ctx: &mut Context<Self>) {
+        self.held_states.retain(|held| {
+            let keep = &*held.ws_id != ws_id;
+            if !keep {
+                ctx.cancel_future(held.timer);
+            }
+            keep
+        });
     }
 
     /// Subscribe a Remote to entities, and send only the states that it does not have. One event
@@ -339,14 +500,21 @@ impl Controller {
             if wanted {
                 if trigger == ConnectTrigger::Wake || !device.wanted {
                     device.addr.do_send(Connect);
+                    // A connected device keeps its value: its states can still be on the way.
+                    if device.status != DeviceStatus::Connected {
+                        device.settling = Settling::Connect;
+                    }
                 }
-            } else if trigger == ConnectTrigger::Sleep
-                || device.wanted
-                || device.status != DeviceStatus::Disconnected
-            {
-                // A command can connect a device that is not used, see `entity_command`.
-                debug!("[{}] not in use, disconnecting", device.cfg.name);
-                device.addr.do_send(Disconnect);
+            } else {
+                device.settling = Settling::No;
+                if trigger == ConnectTrigger::Sleep
+                    || device.wanted
+                    || device.status != DeviceStatus::Disconnected
+                {
+                    // A command can connect a device that is not used, see `entity_command`.
+                    debug!("[{}] not in use, disconnecting", device.cfg.name);
+                    device.addr.do_send(Disconnect);
+                }
             }
             device.wanted = wanted;
         }
@@ -428,9 +596,10 @@ impl Controller {
     /// Store changed attributes and send them to the subscribed Remotes.
     fn apply_changes(&mut self, key: &str, updates: Vec<(EntityKind, Map<String, Value>)>) {
         // Late event of a removed device.
-        if !self.devices.contains_key(key) {
+        let Some(device) = self.devices.get(key) else {
             return;
-        }
+        };
+        let settling = device.settling != Settling::No;
         let mut entity_id = String::new();
         for (kind, mut attrs) in updates {
             entity_id.clear();
@@ -441,14 +610,14 @@ impl Controller {
                 .values()
                 .any(|s| s.read_all || s.subscribed(&entity_id));
             let known = if let Some(cache) = self.entities.get(&entity_id) {
-                keep_changes(cache, &mut attrs);
+                keep_changes(kind, cache, &mut attrs);
                 true
             } else {
                 stamp_first_position(&mut attrs);
                 false
             };
             if wanted && !attrs.is_empty() {
-                self.send_changes(kind, &entity_id, &attrs);
+                self.send_changes(kind, &entity_id, &attrs, settling);
             }
             if !known {
                 self.entities.insert(entity_id.clone(), attrs);
@@ -462,7 +631,16 @@ impl Controller {
 
     /// Send `entity_change` with the changed attributes `attrs` to the Remotes that subscribed
     /// the entity. The message is serialized once.
-    fn send_changes(&mut self, kind: EntityKind, entity_id: &str, attrs: &Map<String, Value>) {
+    ///
+    /// `settling`: the device of the entity is waited for, see [`Settling`]. A Remote with a held
+    /// `get_entity_states` request then gets no event: its answer has the state.
+    fn send_changes(
+        &mut self,
+        kind: EntityKind,
+        entity_id: &str,
+        attrs: &Map<String, Value>,
+        settling: bool,
+    ) {
         // A Remote in standby gets the state when it wakes up. A Remote that read all states and
         // did not subscribe yet gets it when it subscribes.
         for session in self.sessions.values_mut() {
@@ -473,10 +651,15 @@ impl Controller {
                 session.missed.insert(entity_id.to_owned());
             }
         }
+        let held = &self.held_states;
         let mut targets = self
             .sessions
             .iter()
-            .filter(|(_, s)| !s.standby && s.subscribed(entity_id))
+            .filter(|(ws_id, s)| {
+                !s.standby
+                    && s.subscribed(entity_id)
+                    && !(settling && held.iter().any(|held| held.ws_id == **ws_id))
+            })
             .map(|(ws_id, _)| &**ws_id)
             .peekable();
         if targets.peek().is_none() {
@@ -528,8 +711,16 @@ fn command_ok_text(req_id: u32) -> ByteString {
 
 /// Keep only the attributes in `attrs` that differ from the cache. The caller sends them and
 /// then moves them into the cache.
-fn keep_changes(cache: &Map<String, Value>, attrs: &mut Map<String, Value>) {
+///
+/// An entity that is not the media player or the remote keeps its `state` when another attribute
+/// differs. The state of a select, sensor or number shows only if the receiver answers. It
+/// changes seldom, so a Remote that lost that one event gets the state with the next value. A
+/// switch has only its state.
+fn keep_changes(kind: EntityKind, cache: &Map<String, Value>, attrs: &mut Map<String, Value>) {
+    let with_state = !matches!(kind, EntityKind::MediaPlayer | EntityKind::Remote);
     let mut new_position = false;
+    let mut same_state = false;
+    let mut other_changed = false;
     attrs.retain(|name, value| {
         // Decided below.
         if name == POSITION_UPDATED_AT {
@@ -539,8 +730,17 @@ fn keep_changes(cache: &Map<String, Value>, attrs: &mut Map<String, Value>) {
         // The Remote counts on from the time while playing, so a resume needs a new one.
         new_position |=
             changed && matches!(name.as_str(), "media_position" | "media_duration" | "state");
+        if with_state && name == "state" {
+            // Decided below.
+            same_state = !changed;
+            return true;
+        }
+        other_changed |= changed;
         changed
     });
+    if same_state && !other_changed {
+        attrs.remove("state");
+    }
     // The time is only sent with a new position or state.
     if new_position {
         if let Some(updated_at) = attrs.get_mut(POSITION_UPDATED_AT) {
@@ -609,7 +809,7 @@ fn entity_change<'a>(
 impl Handler<DeviceEvent> for Controller {
     type Result = ();
 
-    fn handle(&mut self, msg: DeviceEvent, _: &mut Self::Context) {
+    fn handle(&mut self, msg: DeviceEvent, ctx: &mut Self::Context) {
         if let DeviceEvent::Changes { key, .. }
         | DeviceEvent::Config { key, .. }
         | DeviceEvent::Status { key, .. } = &msg
@@ -619,7 +819,15 @@ impl Handler<DeviceEvent> for Controller {
             return;
         }
         match msg {
-            DeviceEvent::Changes { key, changes } => self.apply_changes(&key, changes),
+            DeviceEvent::Changes { key, changes } => {
+                self.apply_changes(&key, changes);
+                if let Some(device) = self.devices.get_mut(&*key)
+                    && device.settling == Settling::States
+                {
+                    device.settling = Settling::No;
+                    self.release_states(ctx);
+                }
+            }
             DeviceEvent::Config { key, version, cfg } => {
                 let Some(device) = self.devices.get_mut(&*key) else {
                     return;
@@ -651,8 +859,14 @@ impl Handler<DeviceEvent> for Controller {
                 }
             }
             DeviceEvent::Status { key, status } => {
-                if let Some(device) = self.devices.get_mut(&*key) {
-                    device.status = status;
+                let Some(device) = self.devices.get_mut(&*key) else {
+                    return;
+                };
+                device.status = status;
+                // The connect ended. The actor sends the states right after this status: with a
+                // connection, and without one while a Remote uses the device.
+                if status != DeviceStatus::Connecting && device.settling == Settling::Connect {
+                    device.settling = Settling::States;
                 }
             }
         }
@@ -726,7 +940,7 @@ mod tests {
     /// Sleep a fixed time. Only for checks that nothing more comes, not to wait for a message.
     async fn pause() {
         // Time for messages that must not come. Each call has its own label too.
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
     }
 
     /// Wait until the Remote got at least `count` texts.
@@ -758,7 +972,7 @@ mod tests {
         controller
             .entities
             .insert(ids[0].into(), map(json!({ "state": "OFF" })));
-        controller.send_changes(kind, ids[0], &map(json!({ "state": "OFF" })));
+        controller.send_changes(kind, ids[0], &map(json!({ "state": "OFF" })), false);
         controller.subscribe("a", Some(vec![ids[0].into(), ids[1].into()]));
         until_sent(&texts, 1).await;
         // Time for more texts that must not come.
@@ -981,7 +1195,7 @@ mod tests {
         controller
             .entities
             .insert(id.into(), map(json!({ "state": "OFF" })));
-        controller.send_changes(kind, id, &map(json!({ "state": "OFF" })));
+        controller.send_changes(kind, id, &map(json!({ "state": "OFF" })), false);
         until_sent(&b, 1).await;
         // Time for more texts that must not come.
         pause().await;
@@ -1037,6 +1251,7 @@ mod tests {
                 addr,
                 status: DeviceStatus::Disconnected,
                 wanted: false,
+                settling: Settling::No,
                 cfg_version: 0,
             },
         );
@@ -1187,7 +1402,7 @@ mod tests {
         controller
             .entities
             .insert(id.into(), map(json!({ "state": "OFF" })));
-        controller.send_changes(kind, id, &map(json!({ "state": "OFF" })));
+        controller.send_changes(kind, id, &map(json!({ "state": "OFF" })), false);
         session(&mut controller, "a").standby = false;
         controller.send_missed_states("a");
         // Time for texts that must not come.
@@ -1242,9 +1457,331 @@ mod tests {
         cache: &mut Map<String, Value>,
         mut attrs: Map<String, Value>,
     ) -> Map<String, Value> {
-        keep_changes(cache, &mut attrs);
+        keep_changes(EntityKind::MediaPlayer, cache, &mut attrs);
         cache.append(&mut attrs.clone());
         attrs
+    }
+
+    /// A Remote that collects its texts and subscribed `ids`, with the cached state
+    /// `UNAVAILABLE` for each of them.
+    fn subscribed_remote(controller: &mut Controller, ids: &[&str]) -> Arc<Mutex<Vec<String>>> {
+        let texts = Arc::default();
+        let session = R2Session::new(Remote(Arc::clone(&texts)).start().recipient());
+        controller.sessions.insert("a".into(), session);
+        for id in ids {
+            controller
+                .entities
+                .insert((*id).into(), map(json!({ "state": "UNAVAILABLE" })));
+        }
+        controller.subscribe("a", Some(ids.iter().map(|id| (*id).into()).collect()));
+        texts
+    }
+
+    /// The key instance of the device `key`: events are matched by it.
+    fn device_key(controller: &Controller, key: &str) -> Arc<str> {
+        let (key, _) = controller.devices.get_key_value(key).expect("device");
+        Arc::clone(key)
+    }
+
+    fn status(controller: &Controller, status: DeviceStatus) -> DeviceEvent {
+        DeviceEvent::Status {
+            key: device_key(controller, "A"),
+            status,
+        }
+    }
+
+    /// The states of `ids` as the actor sends them.
+    fn states(controller: &Controller, ids: &[&str], attrs: &Value) -> DeviceEvent {
+        DeviceEvent::Changes {
+            key: device_key(controller, "A"),
+            changes: ids
+                .iter()
+                .map(|id| (EntityKind::parse(id).expect("id").1, map(attrs.clone())))
+                .collect(),
+        }
+    }
+
+    fn json_texts(texts: &Mutex<Vec<String>>) -> Vec<Value> {
+        sent(texts)
+            .iter()
+            .map(|text| serde_json::from_str(text).expect("json"))
+            .collect()
+    }
+
+    #[actix::test]
+    async fn an_entity_states_request_waits_for_the_states_of_the_connection() {
+        let (mut controller, _dir) = new_controller();
+        let mut ctx = Context::new();
+        add_idle_device(&mut controller, "A");
+        let ids = ["media_player.A", "sensor.mute.A"];
+        let texts = subscribed_remote(&mut controller, &ids);
+        assert!(controller.waits_for_states("a"));
+        controller.hold_states("a".into(), 7, "entity_states", &mut ctx);
+
+        let event = status(&controller, DeviceStatus::Connecting);
+        controller.handle(event, &mut ctx);
+        let event = status(&controller, DeviceStatus::Connected);
+        controller.handle(event, &mut ctx);
+        assert!(controller.waits_for_states("a"), "the states did not come");
+        let event = states(&controller, &ids, &json!({ "state": "ON" }));
+        controller.handle(event, &mut ctx);
+        assert!(!controller.waits_for_states("a"));
+        assert!(controller.held_states.is_empty());
+
+        // The answer has the new states, and no event came for them.
+        until_sent(&texts, 1).await;
+        let event = states(&controller, &ids[..1], &json!({ "state": "PLAYING" }));
+        controller.handle(event, &mut ctx);
+        until_sent(&texts, 2).await;
+        let got = json_texts(&texts);
+        assert_eq!(2, got.len(), "{got:?}");
+        assert_eq!(json!(7), got[0]["req_id"]);
+        let answer = got[0]["msg_data"].as_array().expect("list");
+        assert_eq!(2, answer.len());
+        assert!(answer.iter().all(|e| e["attributes"]["state"] == "ON"));
+        assert_eq!("entity_change", got[1]["msg"]);
+        assert_eq!("PLAYING", got[1]["msg_data"]["attributes"]["state"]);
+        // The next request is answered at once.
+        assert!(!controller.waits_for_states("a"));
+    }
+
+    #[actix::test]
+    async fn a_held_entity_states_request_is_answered_when_the_connect_fails() {
+        let (mut controller, _dir) = new_controller();
+        let mut ctx = Context::new();
+        add_idle_device(&mut controller, "A");
+        let texts = subscribed_remote(&mut controller, &["sensor.mute.A"]);
+        controller.hold_states("a".into(), 7, "entity_states", &mut ctx);
+        let event = status(&controller, DeviceStatus::Connecting);
+        controller.handle(event, &mut ctx);
+        assert_eq!(1, controller.held_states.len());
+        // The states that a standby kept.
+        let ids = ["sensor.mute.A"];
+        let event = states(&controller, &ids, &json!({ "state": "ON" }));
+        controller.handle(event, &mut ctx);
+        assert_eq!(1, controller.held_states.len(), "the connect runs");
+        let event = status(&controller, DeviceStatus::Disconnected);
+        controller.handle(event, &mut ctx);
+        assert_eq!(1, controller.held_states.len(), "the states did not come");
+        let event = states(&controller, &ids, &json!({ "state": "UNAVAILABLE" }));
+        controller.handle(event, &mut ctx);
+        assert!(controller.held_states.is_empty());
+        until_sent(&texts, 1).await;
+        let got = json_texts(&texts);
+        assert_eq!(1, got.len(), "{got:?}");
+        let state = &got[0]["msg_data"][0]["attributes"]["state"];
+        assert_eq!("UNAVAILABLE", state);
+    }
+
+    #[actix::test]
+    async fn the_timer_answers_a_held_entity_states_request() {
+        let (mut controller, _dir) = new_controller();
+        controller.states_wait = Duration::from_millis(50);
+        add_idle_device(&mut controller, "A");
+        let texts = subscribed_remote(&mut controller, &["sensor.mute.A"]);
+        let controller = controller.start();
+        let request = R2RequestMsg {
+            ws_id: "a".into(),
+            req_id: 7,
+            request: uc_api::intg::ws::R2Request::GetEntityStates,
+            msg_data: None,
+        };
+        let answer = controller.send(request).await.expect("send").expect("ok");
+        assert!(answer.is_none(), "the controller sends the answer");
+        until_sent(&texts, 1).await;
+        assert_eq!(json!(7), json_texts(&texts)[0]["req_id"]);
+    }
+
+    #[actix::test]
+    async fn a_held_entity_states_request_is_answered_after_the_wait() {
+        let (mut controller, _dir) = new_controller();
+        let mut ctx = Context::new();
+        add_idle_device(&mut controller, "A");
+        add_idle_device(&mut controller, "B");
+        let texts = subscribed_remote(&mut controller, &["sensor.mute.A"]);
+        // A receiver that this Remote does not use.
+        controller.devices.get_mut("B").expect("B").settling = Settling::Connect;
+        controller.hold_states("a".into(), 7, "entity_states", &mut ctx);
+        controller.hold_states("a".into(), 8, "entity_states", &mut ctx);
+        let first = controller.held_states[0].id;
+        controller.states_wait_over(first, &mut ctx);
+        // Both requests of the Remote are answered, oldest first.
+        assert!(controller.held_states.is_empty());
+        assert!(!controller.waits_for_states("a"));
+        assert_eq!(Settling::Connect, controller.devices["B"].settling);
+        until_sent(&texts, 2).await;
+        let got = json_texts(&texts);
+        assert_eq!(
+            vec![json!(7), json!(8)],
+            [&got[0], &got[1]].map(|m| m["req_id"].clone())
+        );
+        // An old timer does nothing.
+        controller.states_wait_over(first, &mut ctx);
+    }
+
+    #[actix::test]
+    async fn the_held_requests_of_a_remote_that_is_gone_are_dropped() {
+        let (mut controller, _dir) = new_controller();
+        let mut ctx = Context::new();
+        add_idle_device(&mut controller, "A");
+        let texts = subscribed_remote(&mut controller, &["sensor.mute.A"]);
+        controller.hold_states("a".into(), 7, "entity_states", &mut ctx);
+        controller.sessions.remove("a");
+        controller.drop_held_states("a", &mut ctx);
+        assert!(controller.held_states.is_empty());
+        // A receiver that no Remote uses is not waited for.
+        controller.update_connections(ConnectTrigger::Sleep);
+        assert_eq!(Settling::No, controller.devices["A"].settling);
+        // Time for an answer that must not come.
+        pause().await;
+        assert_eq!(Vec::<String>::new(), sent(&texts));
+    }
+
+    #[actix::test]
+    async fn a_connected_receiver_is_not_waited_for() {
+        let (mut controller, _dir) = new_controller();
+        add_idle_device(&mut controller, "A");
+        controller.devices.get_mut("A").expect("A").status = DeviceStatus::Connected;
+        let _texts = subscribed_remote(&mut controller, &["sensor.mute.A"]);
+        assert!(!controller.waits_for_states("a"));
+        // A receiver that this Remote does not use.
+        add_idle_device(&mut controller, "B");
+        controller.devices.get_mut("B").expect("B").settling = Settling::Connect;
+        assert!(!controller.waits_for_states("a"));
+        // A Remote without subscriptions uses no receiver.
+        add_session(&mut controller, "b");
+        assert!(!controller.waits_for_states("b"));
+        assert!(!controller.waits_for_states("none"));
+    }
+
+    #[actix::test]
+    async fn a_connect_is_waited_for_until_its_states_come() {
+        let (mut controller, _dir) = new_controller();
+        let mut ctx = Context::new();
+        add_idle_device(&mut controller, "A");
+        let _texts = subscribed_remote(&mut controller, &["sensor.mute.A"]);
+        let settling = |controller: &Controller| controller.devices["A"].settling;
+        assert_eq!(Settling::Connect, settling(&controller));
+        let event = status(&controller, DeviceStatus::Connecting);
+        controller.handle(event, &mut ctx);
+        controller.update_connections(ConnectTrigger::Wake);
+        assert_eq!(Settling::Connect, settling(&controller));
+        let event = status(&controller, DeviceStatus::Connected);
+        controller.handle(event, &mut ctx);
+        // The states of the connection are on the way.
+        controller.update_connections(ConnectTrigger::Wake);
+        assert_eq!(Settling::States, settling(&controller));
+        let event = states(&controller, &["sensor.mute.A"], &json!({ "state": "ON" }));
+        controller.handle(event, &mut ctx);
+        controller.update_connections(ConnectTrigger::Wake);
+        assert_eq!(Settling::No, settling(&controller));
+    }
+
+    #[actix::test]
+    async fn the_states_of_a_connection_answer_all_held_remotes() {
+        let (mut controller, _dir) = new_controller();
+        let mut ctx = Context::new();
+        add_idle_device(&mut controller, "A");
+        add_idle_device(&mut controller, "B");
+        controller.devices.get_mut("B").expect("B").status = DeviceStatus::Connected;
+        let ids = ["sensor.mute.A", "sensor.mute.B"];
+        let texts = subscribed_remote(&mut controller, &ids);
+        let other = Arc::default();
+        let session = R2Session::new(Remote(Arc::clone(&other)).start().recipient());
+        controller.sessions.insert("b".into(), session);
+        controller.subscribe("b", Some(vec![ids[0].into()]));
+        // A Remote without a held request.
+        let free = Arc::default();
+        let session = R2Session::new(Remote(Arc::clone(&free)).start().recipient());
+        controller.sessions.insert("c".into(), session);
+        controller.subscribe("c", Some(vec![ids[0].into()]));
+        controller.hold_states("a".into(), 7, "entity_states", &mut ctx);
+        controller.hold_states("b".into(), 8, "entity_states", &mut ctx);
+
+        // A change of the connected receiver is sent to the held Remote.
+        let change = |controller: &Controller, key, id: &str| DeviceEvent::Changes {
+            key: device_key(controller, key),
+            changes: vec![(
+                EntityKind::parse(id).expect("id").1,
+                map(json!({ "state": "ON", "value": "on" })),
+            )],
+        };
+        let event = change(&controller, "B", ids[1]);
+        controller.handle(event, &mut ctx);
+        assert_eq!(2, controller.held_states.len());
+        let event = status(&controller, DeviceStatus::Connected);
+        controller.handle(event, &mut ctx);
+        let event = change(&controller, "A", ids[0]);
+        controller.handle(event, &mut ctx);
+        assert!(controller.held_states.is_empty());
+
+        until_sent(&texts, 2).await;
+        until_sent(&other, 1).await;
+        until_sent(&free, 1).await;
+        // Time for more messages that must not come.
+        pause().await;
+        let got = json_texts(&texts);
+        assert_eq!(2, got.len(), "{got:?}");
+        assert_eq!(json!(ids[1]), got[0]["msg_data"]["entity_id"]);
+        let answer = got[1]["msg_data"].as_array().expect("list");
+        assert_eq!(2, answer.len());
+        assert!(answer.iter().all(|e| e["attributes"]["value"] == "on"));
+        let got = json_texts(&other);
+        assert_eq!(1, got.len(), "{got:?}");
+        assert_eq!(json!(8), got[0]["req_id"]);
+        // It gets the change of the receiver that the other Remotes wait for.
+        let got = json_texts(&free);
+        assert_eq!(1, got.len(), "{got:?}");
+        assert_eq!("entity_change", got[0]["msg"]);
+        assert_eq!(json!(ids[0]), got[0]["msg_data"]["entity_id"]);
+    }
+
+    #[actix::test]
+    async fn a_remote_with_a_held_request_keeps_the_order_of_its_answers() {
+        let (mut controller, _dir) = new_controller();
+        let mut ctx = Context::new();
+        add_idle_device(&mut controller, "A");
+        let texts = subscribed_remote(&mut controller, &["sensor.mute.A"]);
+        assert!(controller.must_hold_states("a"));
+        controller.hold_states("a".into(), 7, "entity_states", &mut ctx);
+        // The receiver is not waited for any more, and nothing answered the request.
+        controller.devices.get_mut("A").expect("A").settling = Settling::No;
+        assert!(controller.must_hold_states("a"));
+        assert!(!controller.must_hold_states("none"));
+        controller.hold_states("a".into(), 8, "entity_states", &mut ctx);
+        let first = controller.held_states[0].id;
+        controller.states_wait_over(first, &mut ctx);
+        until_sent(&texts, 2).await;
+        let got = json_texts(&texts);
+        assert_eq!(
+            vec![json!(7), json!(8)],
+            [&got[0], &got[1]].map(|m| m["req_id"].clone())
+        );
+        assert!(!controller.must_hold_states("a"));
+    }
+
+    #[test]
+    fn a_value_entity_sends_its_state_with_each_change() {
+        let (_, sensor) = EntityKind::parse("sensor.mute.A").expect("id");
+        let cache = map(json!({ "state": "ON", "value": 1, "unit": null }));
+        let kept = |kind, attrs: Value| {
+            let mut attrs = map(attrs);
+            keep_changes(kind, &cache, &mut attrs);
+            attrs
+        };
+        let changed = kept(sensor, json!({ "state": "ON", "value": 2, "unit": null }));
+        assert_eq!(vec!["state", "value"], keys(&changed));
+        let same = kept(sensor, json!({ "state": "ON", "value": 1, "unit": null }));
+        assert!(same.is_empty());
+        let state = kept(sensor, json!({ "state": "UNAVAILABLE", "value": 1 }));
+        assert_eq!(vec!["state"], keys(&state));
+        // A change without a state gets none.
+        assert_eq!(vec!["value"], keys(&kept(sensor, json!({ "value": 3 }))));
+        // The media player and the remote send only what changed.
+        for kind in [EntityKind::MediaPlayer, EntityKind::Remote] {
+            let changed = kept(kind, json!({ "state": "ON", "value": 2 }));
+            assert_eq!(vec!["value"], keys(&changed));
+        }
     }
 
     #[test]

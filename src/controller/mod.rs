@@ -17,7 +17,7 @@ pub use messages::*;
 
 use crate::config_store::{ConfigStore, DriverSettings};
 use crate::configuration::{DEF_SETUP_TIMEOUT_SEC, ENV_SETUP_TIMEOUT, Settings};
-use crate::controller::devices::Device;
+use crate::controller::devices::{Device, HeldStates};
 use crate::controller::handler::{AbortDriverSetup, SetupState};
 use crate::entities::EntityKind;
 use crate::errors::ServiceError;
@@ -161,6 +161,13 @@ pub struct Controller {
     devices: HashMap<Arc<str>, Device>,
     /// Last sent attributes by entity id.
     entities: HashMap<String, serde_json::Map<String, serde_json::Value>>,
+    /// The `get_entity_states` requests that wait for a connect, oldest first, see
+    /// [`Controller::hold_states`].
+    held_states: Vec<HeldStates>,
+    /// The id of the last held request.
+    last_held: u64,
+    /// The longest time that a `get_entity_states` request waits for a connect.
+    states_wait: Duration,
 }
 
 impl Controller {
@@ -184,6 +191,9 @@ impl Controller {
             driver_settings,
             devices: HashMap::default(),
             entities: HashMap::default(),
+            held_states: Vec::new(),
+            last_held: 0,
+            states_wait: devices::STATES_WAIT,
         }
     }
 

@@ -9,6 +9,13 @@ so add the section before you push the tag.
 
 ## [Unreleased]
 
+### Fixed
+
+- After a driver update, the selects, sensors, switches and numbers could stay unavailable on the Remote
+  for some time. The answer to `get_entity_states` now waits until the receiver is connected,
+  at most 2 seconds, so that it has the states of the connection. The selects, sensors and
+  numbers also send their state with each changed value.
+
 ## [0.0.2]
 
 ### Added

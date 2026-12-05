@@ -343,16 +343,22 @@ impl Handler<AvailableEntityIds> for Controller {
     }
 }
 
-/// The entity ids in the `get_entity_states` answer that `remote` gets.
+/// The entity ids in the `get_entity_states` answer that `remote` gets. The answer can wait for
+/// a connect, see `Controller::hold_states`.
 pub(crate) async fn entity_states(
     controller: &Addr<Controller>,
     remote: &TestRemote,
 ) -> Vec<String> {
     let ws_id = remote.id.as_ref();
+    let before = remote.filter("entity_states").len();
     let response = request(controller, ws_id, R2Request::GetEntityStates, None)
         .await
         .expect("ok");
     assert!(response.is_none(), "the controller sends the answer");
+    crate::test_support::until("the entity states", || {
+        remote.filter("entity_states").len() > before
+    })
+    .await;
     settle(controller, &[remote]).await;
     remote
         .last("entity_states")

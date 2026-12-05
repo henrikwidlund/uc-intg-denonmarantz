@@ -44,6 +44,7 @@ impl Handler<R2SessionDisconnect> for Controller {
             self.abort_setup(&msg.id, false, ctx);
         }
         self.sessions.remove(&msg.id);
+        self.drop_held_states(&msg.id, ctx);
         // A Remote that restarted can leave an old connection. When it ends, the receivers are not
         // needed if no other awake Remote uses them.
         self.update_connections(ConnectTrigger::Sleep);

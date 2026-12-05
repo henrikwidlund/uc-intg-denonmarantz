@@ -6,7 +6,7 @@
 
 use crate::controller::devices::ConnectTrigger;
 use crate::controller::handler::setup::{SetDriverUserDataMsg, SetupDriverMsg};
-use crate::controller::{Controller, R2RequestMsg, SendWsMessage};
+use crate::controller::{Controller, R2RequestMsg};
 use crate::errors::ServiceError;
 use crate::util::{DeserializeMsgData, return_fut_err, return_fut_ok};
 use crate::{APP_VERSION, built_info};
@@ -170,14 +170,12 @@ impl Handler<R2RequestMsg> for Controller {
                 return_fut_ok!(None);
             }
             R2Request::GetEntityStates => {
-                // Sent from here, so that a later `entity_change` event cannot come first.
-                let text = {
-                    let states = self.entity_states(&msg.ws_id);
-                    super::super::response_text(req_id, resp_msg, &states)
-                };
-                match text {
-                    Ok(text) => self.send_r2_response(SendWsMessage::Text(text), &msg.ws_id),
-                    Err(e) => return_fut_err!(e),
+                // Sent from here, so that a later `entity_change` event cannot come first. A held
+                // request is answered later, see `hold_states`.
+                if self.must_hold_states(&msg.ws_id) {
+                    self.hold_states(msg.ws_id, req_id, resp_msg, ctx);
+                } else if let Err(e) = self.send_states(&msg.ws_id, req_id, resp_msg) {
+                    return_fut_err!(e);
                 }
                 return_fut_ok!(None);
             }

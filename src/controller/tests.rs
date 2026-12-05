@@ -183,6 +183,8 @@ async fn an_entity_states_answer_comes_before_a_later_change() {
         .await
         .expect("subscribe");
     let key = device_key(&controller).await;
+    // The first request can wait for the connect. The next one is answered at once.
+    entity_states(&controller, &remote).await;
 
     // Both are in the mailbox of the controller before it handles the request.
     let answer = controller.send(request_msg(7, R2Request::GetEntityStates));
@@ -486,7 +488,11 @@ async fn an_entity_states_request_that_ends_standby_sends_no_missed_states() {
         .expect("send")
         .expect("ok");
     assert!(answer.is_none(), "the controller sends the answer");
-    settle(&controller, &[&remote]).await;
+    // The request asks the receiver to connect, and the answer waits for the end of the connect.
+    crate::test_support::until("the entity states", || {
+        remote.position(|m| m["req_id"] == 12).is_some()
+    })
+    .await;
     assert_eq!(None, probe_change(&remote), "the answer holds the state");
     let states = remote.last("entity_states");
     let state = states

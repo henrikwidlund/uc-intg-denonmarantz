@@ -213,6 +213,16 @@ sequenceDiagram
   or with its next request. At `exit_standby`, `connect` and `get_device_state` they come after
   `device_state`. A `get_entity_states` request sends no missed entities: its answer holds the
   states. Each other request sends them before its answer.
+- A select, sensor or number sends its `state` with each changed value. The state shows only if
+  the receiver answers. It changes seldom, so a Remote that lost that event gets the state with
+  the next value. A switch has only its state.
+- A `get_entity_states` request waits while a receiver that the Remote uses connects
+  (`Controller::hold_states`). It is answered when the receiver sent its states after the end of
+  the connect, with or without a connection, or after 2 seconds (`STATES_WAIT`). While its
+  request waits, the Remote gets no `entity_change` event for a change of a receiver that it
+  waits for: the answer holds the states. A Remote without subscriptions uses no receiver: its
+  request does not wait. A later request of the same Remote waits behind a held one, so that the
+  answers keep their order.
 - Entity states and the `get_available_entities` list go out in this order: media players, then
   remotes, then the other entities.
 - New names, receiver values and probe results come as `DeviceEvent::Config`. The controller
