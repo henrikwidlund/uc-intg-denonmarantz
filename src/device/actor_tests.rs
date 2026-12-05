@@ -4270,11 +4270,11 @@ async fn a_new_setup_asks_the_missing_pages_again() {
 }
 
 /// A receiver that answers every query, with the main zone on, but not the queries of the
-/// vertical stretch and the digital codec: it does not have them.
-fn without_stretch_and_codec(line: &str) -> Vec<String> {
+/// vertical stretch and the reference level: it does not have them.
+fn without_stretch_and_level(line: &str) -> Vec<String> {
     match line {
         "ZM?" => vec!["ZMON".into()],
-        "VSVST ?" | "DC?" => Vec::new(),
+        "VSVST ?" | "PSREFLEV ?" => Vec::new(),
         _ => answers_all(line),
     }
 }
@@ -4299,14 +4299,14 @@ fn probe_info() -> Info {
 #[actix::test]
 async fn the_probe_finds_the_values_that_the_receiver_does_not_have() {
     use denon_marantz::Query;
-    let telnet = probe_telnet(without_stretch_and_codec).await;
+    let telnet = probe_telnet(without_stretch_and_level).await;
     let stored = denon_marantz::QuerySet::EMPTY.with(Query::Mute);
     let probe = discovery::probe("127.0.0.1", probe_info(), stored, "AVR")
         .await
         .expect("probe");
     assert!(probe.complete);
     assert!(probe.absent.contains(Query::VerticalStretch));
-    assert!(probe.absent.contains(Query::DigitalCodec));
+    assert!(probe.absent.contains(Query::ReferenceLevel));
     // An answered value leaves the stored set.
     assert!(!probe.absent.contains(Query::Mute));
     // Only queries that read are sent.
@@ -4354,7 +4354,7 @@ async fn probe_connection() -> GatedAvr {
 #[actix::test]
 async fn the_reads_of_a_connection_leave_out_what_its_probe_found_missing() {
     use denon_marantz::{Ask, Query};
-    let telnet = probe_telnet(without_stretch_and_codec).await;
+    let telnet = probe_telnet(without_stretch_and_level).await;
     let avr = probe_connection().await;
     let stored = denon_marantz::QuerySet::EMPTY;
     let probe = avr.probe(stored, "AVR", discovery::PROBE_LIMIT).await;
@@ -4382,7 +4382,7 @@ async fn the_reads_of_a_connection_leave_out_what_its_probe_found_missing() {
 async fn a_refresh_waits_for_the_end_of_a_probe_on_the_same_connection() {
     use denon_marantz::Query;
     use std::cell::Cell;
-    let telnet = probe_telnet(without_stretch_and_codec).await;
+    let telnet = probe_telnet(without_stretch_and_level).await;
     // One connection, as on a receiver that allows only one.
     let avr = probe_connection().await;
     let done = Cell::new(false);
@@ -4413,7 +4413,7 @@ async fn the_tries_of_a_probe_share_one_time_limit() {
     // `VSVST ?`, once per try. On a slow test machine the first try can reach the limit before it
     // asks `VSVST ?`. The logic of the tries is tested with paused time in
     // `discovery::page_tests::the_tries_of_a_probe_share_the_time_limit`.
-    let telnet = probe_telnet(without_stretch_and_codec).await;
+    let telnet = probe_telnet(without_stretch_and_level).await;
     let _held = telnet.hold_after("VSVST ?", "ZM?");
     let limit = Duration::from_secs(1);
     let start = Instant::now();
@@ -4479,7 +4479,7 @@ async fn until_probe_runs(rig: &Rig) {
     .await;
 }
 
-/// Answers of [`without_stretch_and_codec`] that hold back the answer to the power query of the
+/// Answers of [`without_stretch_and_level`] that hold back the answer to the power query of the
 /// first probe: that probe waits until its time limit, or until the test sends `ZMON`. `held`
 /// counts the held answers.
 fn holding_the_first_probe(held: Arc<AtomicUsize>) -> impl Fn(&str) -> Vec<String> {
@@ -4496,7 +4496,7 @@ fn holding_the_first_probe(held: Arc<AtomicUsize>) -> impl Fn(&str) -> Vec<Strin
         {
             return Vec::new();
         }
-        without_stretch_and_codec(line)
+        without_stretch_and_level(line)
     }
 }
 
@@ -4677,7 +4677,7 @@ async fn the_probe_of_a_setup_that_is_gone_is_stored() {
     use denon_marantz::Query;
     let info = fake_info().await;
     // The power query of the probes waits.
-    let telnet = FakeTelnet::start(without_stretch_and_codec).await;
+    let telnet = FakeTelnet::start(without_stretch_and_level).await;
     let hold = telnet.hold_after("VSVST ?", "ZM?");
     let rig = rig_with_telnet(
         Fake::start(true).await,
@@ -4715,7 +4715,7 @@ async fn a_configuration_without_the_probe_of_the_actor_keeps_it() {
     let info = fake_info().await;
     let rig = rig_with(
         |port| unprobed_cfg(&info, port),
-        without_stretch_and_codec,
+        without_stretch_and_level,
         QUICK,
     )
     .await;
@@ -4791,7 +4791,7 @@ async fn a_newer_probe_of_the_configuration_ends_the_wait_for_the_main_zone() {
         |line| match line {
             "ZM?" => vec!["ZMOFF".into()],
             "PW?" => vec!["PWSTANDBY".into()],
-            _ => without_stretch_and_codec(line),
+            _ => without_stretch_and_level(line),
         },
         QUICK,
     )
@@ -4829,7 +4829,7 @@ async fn a_newer_probe_of_the_configuration_ends_the_wait_for_the_main_zone() {
 #[actix::test]
 async fn a_setup_probe_waits_for_the_telnet_connection_of_the_actor() {
     use denon_marantz::Query;
-    let rig = rig(without_stretch_and_codec, QUICK).await;
+    let rig = rig(without_stretch_and_level, QUICK).await;
     until_probe_idle(&rig).await;
     let reads = rig.http.app_commands();
     rig.telnet.refuse(true);
@@ -4887,23 +4887,23 @@ async fn values_that_a_probe_found_missing_are_not_asked_again_in_the_connection
     let info = fake_info().await;
     let rig = rig_with(
         |port| unprobed_cfg(&info, port),
-        without_stretch_and_codec,
+        without_stretch_and_level,
         QUICK,
     )
     .await;
     until("the probe", || {
-        stored_probe(&rig.events).is_some_and(|p| p.absent.contains(Query::DigitalCodec))
+        stored_probe(&rig.events).is_some_and(|p| p.absent.contains(Query::ReferenceLevel))
     })
     .await;
     until_probe_idle(&rig).await;
     // A new MultEQ reads the dynamic EQ after a pause. The reads that waited for the probe are
     // done by then.
     multeq(&rig, "AUDYSSEY").await;
-    let asked = rig.telnet.count("DC?");
-    // A new source asks the digital codec: not after the probe found it missing.
-    rig.telnet.send("SICD");
+    let asked = rig.telnet.count("PSREFLEV ?");
+    // A new speaker preset asks the reference level: not after the probe found it missing.
+    rig.telnet.send("SPPR 2");
     multeq(&rig, "BYP.LR").await;
-    assert_eq!(asked, rig.telnet.count("DC?"));
+    assert_eq!(asked, rig.telnet.count("PSREFLEV ?"));
     // The reads after a telnet reconnect.
     let sleeps = rig.telnet.count("SLP?");
     rig.telnet.close();
@@ -4914,7 +4914,7 @@ async fn values_that_a_probe_found_missing_are_not_asked_again_in_the_connection
     until_probe_idle(&rig).await;
     assert_eq!(
         asked,
-        rig.telnet.count("DC?"),
+        rig.telnet.count("PSREFLEV ?"),
         "{:?}",
         rig.telnet.received()
     );
@@ -4928,7 +4928,7 @@ async fn a_stored_probe_without_the_heos_version_gets_it_without_a_probe() {
     // Another connection made the stored probe.
     let rig = rig_with(
         |port| probed_cfg(&info, port, "1.0", "1.0"),
-        without_stretch_and_codec,
+        without_stretch_and_level,
         QUICK,
     )
     .await;
@@ -4951,7 +4951,7 @@ async fn the_connection_of_a_probe_adds_the_heos_version_later() {
     let info = fake_info().await;
     let rig = rig_with(
         |port| unprobed_cfg(&info, port),
-        without_stretch_and_codec,
+        without_stretch_and_level,
         QUICK,
     )
     .await;
@@ -4979,7 +4979,7 @@ async fn a_probe_of_the_setup_gets_the_heos_version_of_the_connection() {
     let info = fake_info().await;
     let rig = rig_with(
         |port| unprobed_cfg(&info, port),
-        without_stretch_and_codec,
+        without_stretch_and_level,
         QUICK,
     )
     .await;
@@ -5020,7 +5020,7 @@ async fn a_probe_of_the_setup_first_in_a_connection_ends_the_probes_of_the_actor
     let rig = rig_on(
         http,
         |port| unprobed_cfg(&info, port),
-        without_stretch_and_codec,
+        without_stretch_and_level,
         QUICK,
     )
     .await;
@@ -5056,7 +5056,7 @@ async fn a_probe_stored_during_the_connect_goes_to_the_new_connection() {
     let rig = rig_on(
         http,
         |port| unprobed_cfg(&info, port),
-        without_stretch_and_codec,
+        without_stretch_and_level,
         QUICK,
     )
     .await;
@@ -5085,7 +5085,7 @@ async fn a_probe_stored_during_the_connect_goes_to_the_new_connection() {
 
 #[actix::test]
 async fn a_setup_probe_during_the_wait_of_a_disconnect_gets_no_link() {
-    let rig = rig(without_stretch_and_codec, QUICK).await;
+    let rig = rig(without_stretch_and_level, QUICK).await;
     until_probe_idle(&rig).await;
     rig.actor
         .send(HoldCommandLock(Duration::from_secs(4)))
@@ -5104,7 +5104,7 @@ async fn a_setup_probe_during_the_wait_of_a_disconnect_gets_no_link() {
 
 #[actix::test]
 async fn a_connect_during_the_wait_of_a_disconnect_starts_a_waiting_setup_probe() {
-    let rig = rig(without_stretch_and_codec, QUICK).await;
+    let rig = rig(without_stretch_and_level, QUICK).await;
     until_probe_idle(&rig).await;
     rig.actor
         .send(HoldCommandLock(Duration::from_secs(4)))
@@ -5151,7 +5151,7 @@ async fn another_heos_version_probes_the_receiver_again() {
             });
             cfg.with_probe(probe)
         },
-        without_stretch_and_codec,
+        without_stretch_and_level,
         QUICK,
     )
     .await;
@@ -5200,7 +5200,7 @@ async fn a_firmware_change_probes_the_receiver_again() {
     let info = fake_info().await;
     let rig = rig_with(
         |port| probed_cfg(&info, port, "2.0", "1.0"),
-        without_stretch_and_codec,
+        without_stretch_and_level,
         QUICK,
     )
     .await;
@@ -5214,7 +5214,7 @@ async fn a_firmware_change_probes_the_receiver_again() {
     assert_eq!(1, rig.telnet.connections());
     // The absent values go to the receiver values, which hide their entities.
     let info = stored_info(&rig.events).expect("info");
-    assert!(info.absent.contains(Query::DigitalCodec));
+    assert!(info.absent.contains(Query::ReferenceLevel));
 }
 
 /// Answers of a receiver without the extended colorimetry.
@@ -5317,7 +5317,7 @@ async fn the_same_firmware_does_not_probe_again() {
     let info = fake_info().await;
     let rig = rig_with(
         |port| probed_cfg(&info, port, "1.0", "1.0"),
-        without_stretch_and_codec,
+        without_stretch_and_level,
         QUICK,
     )
     .await;
@@ -5342,7 +5342,7 @@ async fn a_new_probe_waits_until_the_main_zone_is_on() {
             "ZM?" if power.load(Ordering::SeqCst) => vec!["ZMON".into()],
             "ZM?" => vec!["ZMOFF".into()],
             "PW?" if !power.load(Ordering::SeqCst) => vec!["PWSTANDBY".into()],
-            _ => without_stretch_and_codec(line),
+            _ => without_stretch_and_level(line),
         },
         QUICK,
     )
@@ -5374,19 +5374,19 @@ async fn a_receiver_without_a_stored_probe_is_probed_once() {
     let info = fake_info().await;
     let rig = rig_with(
         |port| cfg().with_info(on_port(info, port)).with_probe(None),
-        without_stretch_and_codec,
+        without_stretch_and_level,
         QUICK,
     )
     .await;
     until("the probe", || {
         stored_probe(&rig.events)
-            .is_some_and(|p| p.complete && p.absent.contains(Query::DigitalCodec))
+            .is_some_and(|p| p.complete && p.absent.contains(Query::ReferenceLevel))
     })
     .await;
     until_probe_idle(&rig).await;
     // The reads that waited for the probe are done before the read after a new MultEQ.
     multeq(&rig, "AUDYSSEY").await;
-    let asked = rig.telnet.count("DC?");
+    let asked = rig.telnet.count("PSREFLEV ?");
     assert!(asked > 0);
     // The next connect uses the stored probe: no new probe, and the start does not ask the
     // absent value.
@@ -5401,7 +5401,7 @@ async fn a_receiver_without_a_stored_probe_is_probed_once() {
     assert!(!status.due, "{status:?}");
     // The reads of the start are done before the read after a new MultEQ.
     multeq(&rig, "BYP.LR").await;
-    assert_eq!(asked, rig.telnet.count("DC?"));
+    assert_eq!(asked, rig.telnet.count("PSREFLEV ?"));
     assert_eq!(1, rig.telnet.count("VSVST ?"));
 }
 
@@ -5415,7 +5415,7 @@ async fn the_reads_of_a_telnet_reconnect_during_the_start_do_not_start_a_probe()
     let rig = rig_on_timeout(
         http,
         |port| unprobed_cfg(&info, port),
-        without_stretch_and_codec,
+        without_stretch_and_level,
         QUICK,
         Duration::from_secs(8),
     )
@@ -5450,7 +5450,7 @@ async fn a_probe_waits_for_the_answers_of_the_start() {
     let rig = rig_on_timeout(
         http,
         |port| cfg().with_info(on_port(info, port)).with_probe(None),
-        without_stretch_and_codec,
+        without_stretch_and_level,
         QUICK,
         Duration::from_secs(8),
     )
@@ -5480,7 +5480,7 @@ async fn a_stored_probe_that_was_not_complete_is_made_again_at_the_connect() {
             });
             cfg.with_probe(probe)
         },
-        without_stretch_and_codec,
+        without_stretch_and_level,
         QUICK,
     )
     .await;
@@ -5494,7 +5494,7 @@ async fn a_stored_probe_that_was_not_complete_is_made_again_at_the_connect() {
 #[actix::test]
 async fn the_setup_probe_of_a_configured_receiver_uses_the_connection_of_the_actor() {
     use denon_marantz::Query;
-    let rig = rig(without_stretch_and_codec, QUICK).await;
+    let rig = rig(without_stretch_and_level, QUICK).await;
     let probe = probed(setup_probe(&rig).await).expect("probe");
     assert!(probe.absent.contains(Query::VerticalStretch));
     assert_eq!(1, rig.telnet.connections());
@@ -5518,7 +5518,7 @@ fn probed(answer: super::ProbeAnswer) -> Result<config_store::ProbeResult, denon
 
 #[actix::test]
 async fn a_setup_ask_that_is_gone_before_its_probe_starts_is_dropped() {
-    let rig = rig(without_stretch_and_codec, QUICK).await;
+    let rig = rig(without_stretch_and_level, QUICK).await;
     until_probe_idle(&rig).await;
     let started = probe_status(&rig).await.started;
     // Telnet is down: the asks wait. Then the state is read over HTTP.
@@ -5561,7 +5561,7 @@ async fn a_setup_probe_waits_for_the_answers_of_the_start() {
     let rig = rig_on_timeout(
         http,
         |port| cfg().with_info(on_port(info, port)),
-        without_stretch_and_codec,
+        without_stretch_and_level,
         QUICK,
         Duration::from_secs(8),
     )
@@ -5653,7 +5653,7 @@ async fn a_setup_probe_that_waits_too_long_for_the_connection_is_not_connected()
 
 #[actix::test]
 async fn a_setup_probe_gets_no_link_only_without_a_telnet_connection_of_the_actor() {
-    let rig = rig(without_stretch_and_codec, QUICK).await;
+    let rig = rig(without_stretch_and_level, QUICK).await;
     until_probe_idle(&rig).await;
     rig.actor.send(Disconnect).await.expect("disconnect");
     assert!(matches!(
@@ -5666,7 +5666,7 @@ async fn a_setup_probe_gets_no_link_only_without_a_telnet_connection_of_the_acto
             use_telnet: false,
             ..cfg()
         },
-        without_stretch_and_codec,
+        without_stretch_and_level,
         QUICK,
     )
     .await;

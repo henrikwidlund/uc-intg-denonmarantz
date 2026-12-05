@@ -1448,7 +1448,7 @@ mod page_tests {
             Ask::Raw("VSVST ?"),
             Ask::Query(Query::Zone2Power),
             Ask::Raw("ZZZ ?"),
-            Ask::Raw("DC?"),
+            Ask::Raw("PSREFLEV ?"),
             Ask::Raw("PW?"),
             Ask::Group(denon_marantz::proto::telnet::QueryGroup::Core),
         ];
@@ -1458,7 +1458,7 @@ mod page_tests {
         assert_eq!(all[..all.len() - 1], asks);
         let absent = QuerySet::EMPTY
             .with(Query::VerticalStretch)
-            .with(Query::DigitalCodec);
+            .with(Query::ReferenceLevel);
         let mut asks = all;
         leave_out_absent(&mut asks, absent);
         assert_eq!(

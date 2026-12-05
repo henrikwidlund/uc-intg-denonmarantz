@@ -237,7 +237,16 @@ struct StoredValues {
 }
 
 impl From<StoredValues> for ReceiverValues {
-    fn from(stored: StoredValues) -> Self {
+    fn from(mut stored: StoredValues) -> Self {
+        if let Some(probe) = &mut stored.probe {
+            // A probe never marks these values absent, see `Query::silence_can_prove_absent`.
+            // A file of an older version can have them.
+            for query in probe.absent.iter() {
+                if !query.silence_can_prove_absent() {
+                    probe.absent.remove(query);
+                }
+            }
+        }
         let mut values = Self {
             info: None,
             probe: stored.probe,
@@ -1696,6 +1705,21 @@ mod tests {
         assert!(cfg.take_signal_marks(QuerySet::EMPTY));
         assert_eq!(stretch, cfg.absent());
         assert_eq!(Some(3), cfg.probe().map(|probe| probe.number));
+    }
+
+    #[test]
+    fn absent_values_that_a_probe_never_marks_are_dropped_at_load() {
+        let mut cfg = read_with_version(device(), "0301");
+        cfg.set_probe(stretch_probe("1.0"));
+        let mut device = serde_json::to_value(&cfg).expect("json");
+        device["probe"]["absent"] = serde_json::json!(["VSVST ?", "DC?", "SSINFSIGHDR ?"]);
+        let loaded: DeviceConfig = serde_json::from_value(device).expect("json");
+        let kept = QuerySet::EMPTY
+            .with(Query::VerticalStretch)
+            .with(Query::HdrFormat);
+        assert_eq!(kept, loaded.absent());
+        assert_eq!(Some(kept), loaded.info().map(|info| info.absent));
+        assert!(loaded.offers_query(Query::DigitalCodec));
     }
 
     #[test]

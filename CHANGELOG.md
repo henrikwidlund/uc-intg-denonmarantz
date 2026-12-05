@@ -26,6 +26,9 @@ so add the section before you push the tag.
   answer them three times in a row with the main zone on. With a stored probe, the driver stores them in
   `config.json`. The HDR and FRL sensors are then not shown. A line of the value from the receiver shows
   them again.
+- The probe does not mark the digital codec as missing when the receiver does not answer its query: some
+  receivers answer it only in some states. A mark that an earlier version stored is dropped, so the digital
+  codec select, sensor and simple commands are shown again.
 
 ## [0.0.1] - 2026-12-04
 
