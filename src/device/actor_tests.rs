@@ -18,7 +18,7 @@ use super::heos::TEST_HEOS;
 use super::{
     Command, Connect, DenonActor, DeviceEvent, DeviceStatus, Disconnect, StoreProbe, UpdateConfig,
 };
-use crate::config_store::{self, CommApiVersion, DEFAULT_SIGNAL_SECS, DeviceConfig};
+use crate::config_store::{self, CommApiVersion, DEFAULT_SIGNAL_SECS, DeviceConfig, VolumeStep};
 use crate::entities::sensor::EMPTY;
 use crate::entities::{EntityKind, SelectKind, SensorKind, SwitchKind};
 use crate::errors::ServiceError;
@@ -1623,6 +1623,43 @@ async fn the_wait_of_an_earlier_disconnect_does_not_close_the_connection() {
         status_count(&rig.events, DeviceStatus::Disconnected) > disconnected
     })
     .await;
+}
+
+/// With a volume step of 1 dB, each volume command sends two steps of the receiver, also in a
+/// remote command that repeats. A setup that changes the step does not connect again.
+#[actix::test]
+async fn a_volume_step_of_1_db_sends_two_receiver_steps() {
+    let rig = rig(answers_all, QUICK).await;
+    until("the first read", || rig.telnet.count("SLP?") >= 1).await;
+    let result = rig.actor.send(media_command("volume_up")).await;
+    assert_eq!(Ok(()), result.expect("send"));
+    until("volume up by 0.5 dB", || rig.telnet.count("MVUP") == 1).await;
+    let connected = status_count(&rig.events, DeviceStatus::Connected);
+    let setup = DeviceConfig {
+        volume_step: VolumeStep::One,
+        ..cfg()
+    };
+    rig.actor.send(UpdateConfig(setup)).await.expect("update");
+    let result = rig.actor.send(media_command("volume_up")).await;
+    assert_eq!(Ok(()), result.expect("send"));
+    until("volume up by 1 dB", || rig.telnet.count("MVUP") == 3).await;
+    let params = serde_json::Map::from_iter([
+        ("command".to_owned(), "volume_down".into()),
+        ("repeat".to_owned(), 2.into()),
+    ]);
+    let down = Command::new(EntityKind::Remote, "send_cmd".into(), Some(params));
+    assert_eq!(Ok(()), rig.actor.send(down).await.expect("send"));
+    until("volume down", || rig.telnet.count("MVDOWN") == 4).await;
+    // Time for a command that must not come.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        (3, 4),
+        (rig.telnet.count("MVUP"), rig.telnet.count("MVDOWN"))
+    );
+    assert_eq!(
+        connected,
+        status_count(&rig.events, DeviceStatus::Connected)
+    );
 }
 
 /// A command in the wait of a disconnect, behind a command that runs, keeps the connection.

@@ -14,6 +14,7 @@ use crate::errors::ServiceError;
 use denon_marantz::heos::PlayState;
 use denon_marantz::proto::{PlayingKind, Power};
 use denon_marantz::{Avr, Command, RemoteKey, State, Toggle, Zone};
+use log::warn;
 use serde_json::{Map, Value};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -515,6 +516,28 @@ async fn simple_run(avr: &Avr, entry: &simple_commands::Entry) -> Result<(), Ser
     Ok(())
 }
 
+/// Send the receiver steps of one volume command with `step`. An error after the first step is
+/// logged and the result is `Ok`: with an error, the caller could send all steps again.
+async fn volume_steps<F, E>(cfg: &DeviceConfig, mut step: impl FnMut() -> F) -> Result<(), E>
+where
+    F: Future<Output = Result<(), E>>,
+    E: std::fmt::Display,
+{
+    step().await?;
+    let steps = cfg.volume_step.receiver_steps();
+    for sent in 1..steps {
+        if let Err(e) = step().await {
+            warn!(
+                "[{}] volume step {} of {steps} failed: {e}",
+                cfg.name,
+                sent + 1
+            );
+            break;
+        }
+    }
+    Ok(())
+}
+
 async fn action_run(
     target: &GatedAvr,
     heos: Option<&heos::Link>,
@@ -553,8 +576,8 @@ async fn action_run(
                 .await?;
         }
         // The receiver steps from its own volume, so the state is not needed.
-        Action::VolumeUp => zone.volume_up().await?,
-        Action::VolumeDown => zone.volume_down().await?,
+        Action::VolumeUp => volume_steps(cfg, || zone.volume_up()).await?,
+        Action::VolumeDown => volume_steps(cfg, || zone.volume_down()).await?,
         Action::MuteToggle => {
             let muted = expected
                 .mute()
@@ -620,7 +643,47 @@ async fn action_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config_store::VolumeStep;
     use select::Choices;
+
+    /// The result of a volume command with this step, and the number of receiver steps that
+    /// were tried. The receiver step number `fails` gives an error. 0: no step fails.
+    async fn volume_steps_with(
+        volume_step: VolumeStep,
+        fails: u8,
+    ) -> (Result<(), ServiceError>, u8) {
+        let cfg = DeviceConfig {
+            volume_step,
+            ..crate::test_support::test_cfg()
+        };
+        let tried = std::cell::Cell::new(0);
+        let result = volume_steps(&cfg, || {
+            tried.set(tried.get() + 1);
+            let failed = tried.get() == fails;
+            async move {
+                if failed {
+                    Err(ServiceError::NotConnected)
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await;
+        (result, tried.get())
+    }
+
+    #[tokio::test]
+    async fn only_an_error_of_the_first_volume_step_is_returned() {
+        assert_eq!((Ok(()), 1), volume_steps_with(VolumeStep::Half, 0).await);
+        assert_eq!((Ok(()), 2), volume_steps_with(VolumeStep::One, 0).await);
+        // Nothing was sent: the caller can send the command again.
+        assert_eq!(
+            (Err(ServiceError::NotConnected), 1),
+            volume_steps_with(VolumeStep::One, 1).await
+        );
+        // One step was sent: no error, so the command is not sent again.
+        assert_eq!((Ok(()), 2), volume_steps_with(VolumeStep::One, 2).await);
+    }
 
     fn choices(current: Option<&str>) -> Choices {
         Choices {

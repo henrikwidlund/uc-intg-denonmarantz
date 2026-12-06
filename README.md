@@ -59,8 +59,8 @@ Audyssey. Please report problems as [issues](https://github.com/henrikwidlund/uc
     - While HEOS plays, play, pause, stop, next, previous, repeat and shuffle go to HEOS.
     - Volume and mute stay on the receiver: HEOS shares one volume for all zones.
     - HEOS and covers need open ports, see [Requirements](#requirements).
-  - Volume up and down use the step of the receiver (0.5 dB). The volume step of a Python integration
-    configuration is not used.
+  - Volume up and down change the volume by 0.5 dB or 1 dB, see the volume step in
+    [Setup options](#setup-options).
   - A volume above the top of the scale that the receiver lists is set to the highest 0.5 dB step at or below
     the top.
 - **Remote**:
@@ -152,10 +152,14 @@ answers OK and writes the reason to the log:
   receivers that are set up with the Python integration work without a new setup.
   - The driver adds more values to `config.json`, which the Python integration ignores. See
     [Values in config.json](#values-in-configjson).
-  - The driver does not use or write the values `update_audyssey`, `zone2`, `zone3`, `volume_step` and
-    `timeout`, which only the Python integration uses.
-  - A `volume_step` or `timeout` that was set in the Python integration is lost when the driver saves the
-    file: the Python integration then uses 0.5 and 2000 ms.
+  - The driver does not use or write the values `update_audyssey`, `zone2`, `zone3` and `timeout`, which
+    only the Python integration uses.
+  - A `timeout` that was set in the Python integration is lost when the driver saves the file: the Python
+    integration then uses 2000 ms.
+  - The volume step is 0.5 dB or 1 dB. A `volume_step` of 1 or more is used as 1 dB, any other value as
+    0.5 dB. The driver writes 1 dB as `1.0` and does not write 0.5 dB: the Python integration then uses 0.5.
+  - A `volume_step` other than 0.5 or 1 that was set in the Python integration is lost when the driver saves
+    the file: the Python integration then uses 0.5 for a value below 1 and 1.0 for a value above 1.
 - The receiver is read in less than one second after the Remote wakes up. The values of telnet and the web
   pages follow in the background.
 - With telnet, values come from the receiver as events. Receivers from about 2016 and later are also asked
@@ -230,6 +234,10 @@ For each receiver, when you add it or choose _Configure selected device_:
     off.
   - _Configure selected device_ shows the saved value if the receiver does not answer.
 - _Receiver has an AM/FM tuner_: see [Which entities a receiver gets](#which-entities-a-receiver-gets).
+- _Volume step of the volume up and down commands_: 0.5 dB or 1 dB, for the media player and the remote.
+  The default is 0.5 dB.
+  - The receiver changes the volume by 0.5 dB for each command. With 1 dB, the driver sends two commands.
+  - If the second command fails, the log has a line and the Remote gets no error.
 - Signal check (_Check the signal info every N seconds_): receivers from about 2016 and later are asked for the
   signal info every 5 seconds while they are on, because they do not report every change.
   - This option sets the time: 0 turns the check off, else 3 to 3600.
@@ -541,6 +549,7 @@ Other rules:
   or one of the tuner, favorite, receiver type, read method and `CommApiVers` values reads as not set, with a
   line in the log. A `probe` that reads as not set counts as no probe.
 - An `id_kind` that cannot be read reads as the serial number, with a line in the log.
+- A `volume_step` that is not a number reads as 0.5 dB, with no line in the log.
 
 ### Connections
 

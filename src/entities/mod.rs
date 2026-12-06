@@ -381,6 +381,7 @@ pub(crate) mod tests {
             is_denon: true,
             is_dirac_supported: Some(dirac),
             signal_poll_secs: None,
+            volume_step: crate::config_store::VolumeStep::Half,
             receiver_type: None,
             update_method: None,
             comm_api_version: None,

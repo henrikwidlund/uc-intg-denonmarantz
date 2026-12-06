@@ -6,7 +6,7 @@
 
 use crate::config_store::{
     DEFAULT_SIGNAL_SECS, DeviceConfig, DriverSettings, Feature, MIN_SIGNAL_SECS, ProbeResult,
-    SaveWait, backup_json, is_ip, parse_backup,
+    SaveWait, VolumeStep, backup_json, is_ip, parse_backup,
 };
 use crate::controller::devices::{ConnectTrigger, sorted_configs};
 use crate::controller::handler::AbortDriverSetup;
@@ -128,6 +128,10 @@ impl Found {
     }
 }
 
+/// Ids of the items of the volume step field.
+const VOLUME_STEP_HALF: &str = "0.5";
+const VOLUME_STEP_ONE: &str = "1";
+
 /// Options of a receiver in the setup pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(
@@ -143,6 +147,7 @@ pub struct Options {
     /// The setup could not find out if the receiver has a tuner: the field asks the user.
     tuner_unknown: bool,
     signal_poll_secs: u16,
+    volume_step: VolumeStep,
     /// Show the signal field. Without the check of the library it applies only to the reads over
     /// HTTP (HTTP mode, and telnet mode while telnet is down), which are in steps of 10 s.
     signal_check: bool,
@@ -189,6 +194,7 @@ impl Options {
             tuner_unknown: cfg.tuner.is_none() && cfg.has_tuner.is_none(),
             // A value from a backup or a changed file can be above the field limit.
             signal_poll_secs: cfg.signal_secs().min(MAX_SIGNAL_POLL_SECS),
+            volume_step: cfg.volume_step,
             signal_check: cfg.has_signal_check(),
         }
     }
@@ -202,6 +208,7 @@ impl Options {
             has_tuner: !matches!(found.has_tuner, Some(false)),
             tuner_unknown: found.has_tuner.is_none(),
             signal_poll_secs: DEFAULT_SIGNAL_SECS,
+            volume_step: VolumeStep::Half,
             signal_check: found.signal_check,
         }
     }
@@ -220,6 +227,13 @@ impl Options {
         }
         if let Some(v) = values.get("has_tuner") {
             self.has_tuner = v.eq_ignore_ascii_case("true");
+        }
+        if let Some(step) = values.get("volume_step") {
+            self.volume_step = if step == VOLUME_STEP_ONE {
+                VolumeStep::One
+            } else {
+                VolumeStep::Half
+            };
         }
         if let Some(secs) = values.get("signal_poll_secs") {
             let secs = secs.trim();
@@ -295,6 +309,20 @@ impl Options {
                     "items": [
                         { "id": "True", "label": { "en": "Yes" } },
                         { "id": "False", "label": { "en": "No" } }
+                    ]
+                } }
+            }),
+            json!({
+                "id": "volume_step",
+                "label": { "en": "Volume step of the volume up and down commands" },
+                "field": { "dropdown": {
+                    "value": match self.volume_step {
+                        VolumeStep::Half => VOLUME_STEP_HALF,
+                        VolumeStep::One => VOLUME_STEP_ONE,
+                    },
+                    "items": [
+                        { "id": VOLUME_STEP_HALF, "label": { "en": "0.5 dB" } },
+                        { "id": VOLUME_STEP_ONE, "label": { "en": "1 dB" } }
                     ]
                 } }
             }),
@@ -545,6 +573,7 @@ fn set_options(cfg: &mut DeviceConfig, address: Option<&Entered>, options: Optio
     cfg.is_dirac_supported = Some(options.is_dirac_supported);
     cfg.tuner = Some(options.has_tuner);
     cfg.signal_poll_secs = Some(options.signal_poll_secs);
+    cfg.volume_step = options.volume_step;
     if let Some(entered) = address {
         entered.address.clone_into(&mut cfg.address);
         cfg.host.clone_from(&entered.host);
@@ -1049,6 +1078,7 @@ impl Controller {
                         is_denon: options.is_denon,
                         is_dirac_supported: Some(options.is_dirac_supported),
                         signal_poll_secs: Some(options.signal_poll_secs),
+                        volume_step: options.volume_step,
                         receiver_type: identified.kind.receiver_type,
                         update_method: identified.kind.update_method,
                         comm_api_version: identified.kind.comm_api_version,
@@ -2255,6 +2285,7 @@ mod tests {
             has_tuner: true,
             tuner_unknown: false,
             signal_poll_secs: 0,
+            volume_step: VolumeStep::Half,
             signal_check: true,
         }
     }
@@ -2276,13 +2307,44 @@ mod tests {
                 ("is_dirac_supported", "True"),
                 ("has_tuner", "False"),
                 ("signal_poll_secs", "10"),
+                ("volume_step", "1"),
             ]))
             .expect("ok");
         assert!(!o.is_denon && o.show_all_inputs && !o.use_telnet && o.is_dirac_supported);
         assert!(!o.has_tuner);
         assert_eq!(10, o.signal_poll_secs);
+        assert_eq!(VolumeStep::One, o.volume_step);
+        // Each value other than `1` is 0.5 dB.
+        for value in ["0.5", "2", ""] {
+            let read = o.read(&values(&[("volume_step", value)])).expect("ok");
+            assert_eq!(VolumeStep::Half, read.volume_step, "{value}");
+        }
         // Missing fields keep the values.
         assert_eq!(options(), options().read(&HashMap::new()).expect("ok"));
+        assert_eq!(o, o.read(&HashMap::new()).expect("ok"));
+    }
+
+    #[test]
+    fn the_volume_step_field_shows_the_step() {
+        let field = |volume_step| {
+            let cfg = DeviceConfig {
+                volume_step,
+                ..crate::test_support::test_cfg()
+            };
+            Options::of(&cfg)
+                .fields(PROBE_NOTE)
+                .into_iter()
+                .find(|f| f["id"] == "volume_step")
+                .expect("volume step field")["field"]["dropdown"]
+                .take()
+        };
+        let half = field(VolumeStep::Half);
+        assert_eq!("0.5", half["value"]);
+        assert_eq!(
+            json!(["0.5", "1"]),
+            json!([half["items"][0]["id"], half["items"][1]["id"]])
+        );
+        assert_eq!("1", field(VolumeStep::One)["value"]);
     }
 
     #[test]
@@ -4231,12 +4293,16 @@ mod tests {
             assert_eq!((json!("True"), json!("False")), shown());
             // The input has no Dirac and no tuner field: the shown values are saved.
             controller
-                .send(values("a", &[("show_all_inputs", "true")]))
+                .send(values(
+                    "a",
+                    &[("show_all_inputs", "true"), ("volume_step", "1")],
+                ))
                 .await
                 .expect("send")
                 .expect("ok");
             wait_state(&events, "OK").await;
             let device = &config_file(name)[0];
+            assert_eq!(json!(1.0), device["volume_step"]);
             assert_eq!(json!(true), device["is_dirac_supported"]);
             assert_eq!(json!(false), device["tuner"]);
         }
@@ -4350,13 +4416,18 @@ mod tests {
             controller
                 .send(values(
                     "a",
-                    &[("choice", FAKE_HOST), ("connection_mode", "use_http")],
+                    &[
+                        ("choice", FAKE_HOST),
+                        ("connection_mode", "use_http"),
+                        ("volume_step", "1"),
+                    ],
                 ))
                 .await
                 .expect("send")
                 .expect("ok");
             wait_state(&events, "OK").await;
             let device = &config_file("mac-id")[0];
+            assert_eq!(json!(1.0), device["volume_step"]);
             assert_eq!(json!("0123456789AB"), device["id"]);
             assert_eq!(json!("mac"), device["id_kind"]);
             assert_eq!(json!("0123456789AB"), device["mac"]);
@@ -5201,6 +5272,7 @@ mod tests {
             Just("is_dirac_supported"),
             Just("has_tuner"),
             Just("signal_poll_secs"),
+            Just("volume_step"),
             Just("other"),
         ]
         .prop_map(str::to_owned)
@@ -5233,11 +5305,12 @@ mod tests {
         fn options_read_never_panics_and_keeps_the_signal_time_in_range(
             values in proptest::collection::hash_map(
                 option_name(),
-                prop_oneof!["\\PC{0,12}", "[ 0-9]{0,6}", "true|false|denon|use_telnet"],
+                prop_oneof!["\\PC{0,12}", "[ 0-9]{0,6}", "true|false|denon|use_telnet", "0\\.5|1"],
                 0..7,
             ),
             flags in any::<[bool; 7]>(),
             secs in prop_oneof![Just(0), MIN_SIGNAL_SECS..=MAX_SIGNAL_POLL_SECS],
+            volume_step in proptest::sample::select(&[VolumeStep::Half, VolumeStep::One][..]),
         ) {
             let shown = Options {
                 show_all_inputs: flags[0],
@@ -5247,6 +5320,7 @@ mod tests {
                 has_tuner: flags[4],
                 tuner_unknown: flags[5],
                 signal_poll_secs: secs,
+                volume_step,
                 signal_check: flags[6],
             };
             match shown.read(&values) {
@@ -5259,6 +5333,13 @@ mod tests {
                     if !values.contains_key("signal_poll_secs") {
                         prop_assert_eq!(secs, secs_read);
                     }
+                    // A missing field keeps the step. Only the value `1` is 1 dB.
+                    let step = match values.get("volume_step").map(String::as_str) {
+                        None => volume_step,
+                        Some("1") => VolumeStep::One,
+                        Some(_) => VolumeStep::Half,
+                    };
+                    prop_assert_eq!(step, read.volume_step);
                 }
                 // Only the signal time can be refused.
                 Err(message) => prop_assert!(values.contains_key("signal_poll_secs"), "{}", message),

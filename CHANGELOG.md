@@ -9,6 +9,11 @@ so add the section before you push the tag.
 
 ## [Unreleased]
 
+### Added
+
+- Setup option for the volume step of the volume up and down commands: 0.5 dB or 1 dB. A `volume_step` of
+  1 or more from the Python integration is used as 1 dB.
+
 ## [0.0.6] - 2026-12-06
 
 ### Changed

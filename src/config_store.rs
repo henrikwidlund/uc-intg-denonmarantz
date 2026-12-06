@@ -119,6 +119,14 @@ pub struct DeviceConfig {
         deserialize_with = "none_if_unknown"
     )]
     pub signal_poll_secs: Option<u16>,
+    /// The volume change of one volume up or down command. The file has `1.0` for 1 dB, as the
+    /// Python integration writes it, and no value for 0.5 dB.
+    #[serde(
+        default,
+        skip_serializing_if = "VolumeStep::is_half",
+        deserialize_with = "volume_step_of"
+    )]
+    pub volume_step: VolumeStep,
     /// The receiver generation. It is found at the setup and checked at each connect.
     #[serde(
         default,
@@ -448,6 +456,37 @@ impl IdKind {
     #[allow(clippy::trivially_copy_pass_by_ref)] // The signature that serde needs.
     const fn is_serial(&self) -> bool {
         matches!(self, Self::Serial)
+    }
+}
+
+/// The volume change of one volume up or down command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VolumeStep {
+    /// 0.5 dB: one step of the receiver.
+    #[default]
+    Half,
+    /// 1 dB: two steps of the receiver.
+    One,
+}
+
+impl VolumeStep {
+    /// The number of receiver steps (0.5 dB each) of one command.
+    pub const fn receiver_steps(self) -> u8 {
+        match self {
+            Self::Half => 1,
+            Self::One => 2,
+        }
+    }
+
+    #[allow(clippy::trivially_copy_pass_by_ref)] // The signature that serde needs.
+    const fn is_half(&self) -> bool {
+        matches!(self, Self::Half)
+    }
+}
+
+impl Serialize for VolumeStep {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_f64(f64::from(self.receiver_steps()) / 2.0)
     }
 }
 
@@ -1132,6 +1171,16 @@ fn none_if_unknown<'de, D: Deserializer<'de>, T: DeserializeOwned>(
     }))
 }
 
+/// A number of 1 or more reads as 1 dB: the Python integration allows larger steps. All other
+/// values read as 0.5 dB.
+fn volume_step_of<'de, D: Deserializer<'de>>(d: D) -> Result<VolumeStep, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(match value.as_ref().and_then(serde_json::Value::as_f64) {
+        Some(db) if db >= 1.0 => VolumeStep::One,
+        _ => VolumeStep::Half,
+    })
+}
+
 /// Like `none_if_unknown`, for a value with a default.
 fn default_if_unknown<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
     d: D,
@@ -1624,6 +1673,7 @@ mod tests {
             is_denon: false,
             is_dirac_supported: Some(true),
             signal_poll_secs: Some(10),
+            volume_step: VolumeStep::Half,
             receiver_type: None,
             update_method: None,
             comm_api_version: None,
@@ -1638,13 +1688,7 @@ mod tests {
     }
 
     /// The fields of the Python integration that the driver does not read or write.
-    const UNUSED_PYTHON_FIELDS: [&str; 5] = [
-        "update_audyssey",
-        "zone2",
-        "zone3",
-        "volume_step",
-        "timeout",
-    ];
+    const UNUSED_PYTHON_FIELDS: [&str; 4] = ["update_audyssey", "zone2", "zone3", "timeout"];
 
     /// A file written by the Python integration.
     const PYTHON_CONFIG: &str = r#"[{"id": "SERIAL0000001", "name": "Denon AVC-A10H", "address": "192.0.2.6", "support_sound_mode": true, "show_all_inputs": false, "use_telnet": true, "update_audyssey": false, "zone2": false, "zone3": false, "volume_step": 1.0, "timeout": 2000, "is_denon": true, "is_dirac_supported": true}]"#;
@@ -2565,6 +2609,42 @@ mod tests {
     }
 
     #[test]
+    fn the_volume_step_is_half_or_one_db() {
+        let step = |value: &str| {
+            let text = format!(r#"{{"id":"A","name":"C","address":"h","volume_step":{value}}}"#);
+            serde_json::from_str::<DeviceConfig>(&text)
+                .expect("json")
+                .volume_step
+        };
+        for value in ["1", "1.0", "1.5", "10"] {
+            assert_eq!(VolumeStep::One, step(value), "{value}");
+        }
+        for value in ["0.5", "0.9", "0", "-1", "null", r#""1""#, "[1]", "true"] {
+            assert_eq!(VolumeStep::Half, step(value), "{value}");
+        }
+        let missing: DeviceConfig =
+            serde_json::from_str(r#"{"id":"A","name":"C","address":"h"}"#).expect("json");
+        assert_eq!(VolumeStep::Half, missing.volume_step);
+        assert_eq!(
+            (1, 2),
+            (
+                VolumeStep::Half.receiver_steps(),
+                VolumeStep::One.receiver_steps()
+            )
+        );
+        // 0.5 dB is not written: the Python integration reads a missing value as 0.5.
+        let written = |volume_step| {
+            serde_json::to_value(DeviceConfig {
+                volume_step,
+                ..device()
+            })
+            .expect("json")
+        };
+        assert!(written(VolumeStep::Half).get("volume_step").is_none());
+        assert_eq!(1.0, written(VolumeStep::One)["volume_step"]);
+    }
+
+    #[test]
     fn the_web_interface_port_is_stored_and_removed() {
         use denon_marantz::{Info, ReceiverType};
         let mut cfg = device();
@@ -2946,7 +3026,11 @@ mod tests {
             of(text()),
         );
         let flags = proptest::array::uniform4(any::<bool>());
-        let numbers = (of(any::<bool>()), of(any::<u16>()));
+        let numbers = (
+            of(any::<bool>()),
+            of(any::<u16>()),
+            select(&[VolumeStep::Half, VolumeStep::One][..]),
+        );
         let kind = (
             of(select(
                 &[
@@ -2972,7 +3056,7 @@ mod tests {
             move |(
                 (id_kind, serial, mac, name, address, host),
                 [support_sound_mode, show_all_inputs, use_telnet, is_denon],
-                (is_dirac_supported, signal_poll_secs),
+                (is_dirac_supported, signal_poll_secs, volume_step),
                 (
                     receiver_type,
                     update_method,
@@ -2996,6 +3080,7 @@ mod tests {
                 is_denon,
                 is_dirac_supported,
                 signal_poll_secs,
+                volume_step,
                 receiver_type,
                 update_method,
                 comm_api_version,
@@ -3031,6 +3116,7 @@ mod tests {
         "is_denon",
         "is_dirac_supported",
         "signal_poll_secs",
+        "volume_step",
         "receiver_type",
         "update_method",
         "comm_api_version",
