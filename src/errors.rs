@@ -141,7 +141,7 @@ impl From<denon_marantz::Error> for ServiceError {
         } else if matches!(e, denon_marantz::Error::QueryNeedsTelnet) {
             // A query needs telnet. Telnet can be down for a short time: this is not a missing
             // feature.
-            Self::ServiceUnavailable("This needs a telnet connection".into())
+            Self::ServiceUnavailable("This needs a Telnet connection".into())
         } else if e.is_blocked() || e.is_state_unknown() || e.is_not_possible() {
             Self::Blocked(e.to_string())
         } else if e.is_unsupported() {
