@@ -9,6 +9,12 @@ so add the section before you push the tag.
 
 ## [Unreleased]
 
+### Changed
+
+- Log lines in the systemd journal have no level name in the text. The level is the journal priority, as
+  in other integrations: the log of the Remote showed two levels for each line.
+- Log lines in the systemd journal have the time without the date, for example `22:04:31.442Z`.
+
 ## [0.0.5] - 2026-12-06
 
 ### Changed

@@ -639,8 +639,11 @@ entry starts with a priority prefix such as `<4>`:
 
 - The journal gets the level of each entry, and `journalctl -p warning` shows only warnings and errors.
 - The log export of the Remote leaves out the debug priority. So info lines get the notice priority, and debug and
-  trace lines get the info priority. The text of the line still says `INFO`, `DEBUG` or `TRACE`. `journalctl -p info`
-  shows debug lines too.
+  trace lines get the info priority. `journalctl -p info` shows debug lines too.
+- The text of the line has no level name: the priority is the level.
+- The time in the line is UTC and has no date, for example `22:04:31.442Z`: the journal has the date
+  (`journalctl --utc` shows it in UTC). The time in the line is when the driver wrote the entry. The time of the
+  journal can be some milliseconds later.
 - Each line break or NUL character in a message, its fields or its spans becomes a space, so that a message stays one
   entry.
 - The output of a panic gets the default priority of the journal.

@@ -250,7 +250,7 @@ mod tests {
         assert!(parse("thread 'main' panicked at src/x.rs:1:2:").is_none());
         assert!(parse("").is_none());
         // The journal prefix is never written to a file.
-        assert!(parse("<4>[t WARN  uc_intg_denonmarantz] careful").is_none());
+        assert!(parse("<4>[t uc_intg_denonmarantz] careful").is_none());
         // ANSI colors are not written by the driver.
         assert!(parse("\u{1b}[2m[t INFO  uc_intg_denonmarantz] x").is_none());
     }
@@ -319,7 +319,10 @@ mod tests {
             line
         );
         let src = code_part(include_str!("../../../../src/logging.rs"));
-        assert!(src.contains(r#""{}[{:.3} {} {}] ","#), "line start");
+        assert!(
+            src.contains(r#""[{now:.3} {} {target}] ", level_name(level)"#),
+            "line start"
+        );
         for level in LEVELS {
             let arm = format!("Level::{level} => \"{level:<5}\",");
             assert!(src.contains(&arm), "padded level: {arm}");
