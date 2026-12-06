@@ -148,6 +148,20 @@ pub struct Options {
     signal_check: bool,
 }
 
+/// First paragraph of the note at the end of the option fields.
+macro_rules! telnet_note {
+    () => {
+        "Using Telnet provides realtime updates for many values but older models allow a single connection only."
+    };
+}
+
+/// How long the probe takes, for the setup pages.
+macro_rules! probe_time {
+    () => {
+        "takes about 20 seconds, sometimes longer"
+    };
+}
+
 impl Options {
     fn of(cfg: &DeviceConfig) -> Self {
         Self {
@@ -211,8 +225,9 @@ impl Options {
         Ok(self)
     }
 
-    /// The fields of the page, with the labels of the Python integration.
-    fn fields(self) -> Vec<Value> {
+    /// The fields of the page, with the labels of the Python integration. `probes`: a probe
+    /// follows the page when telnet is chosen, so the note says how long it takes.
+    fn fields(self, probes: bool) -> Vec<Value> {
         let mut fields = vec![
             json!({
                 "id": "show_all_inputs",
@@ -270,16 +285,18 @@ impl Options {
             json!({
                 "id": "info",
                 "label": { "en": "Please note:" },
-                "field": { "label": { "value": { "en":
-                    "Using telnet provides realtime updates for many values but certain receivers allow a single connection only!"
-                } } }
+                "field": { "label": { "value": { "en": if probes {
+                    concat!(telnet_note!(), "\n\nWith Telnet, the next step asks the receiver which settings it has. This ", probe_time!(), ". Please wait and do not close the setup.")
+                } else {
+                    telnet_note!()
+                } } } }
             }),
         ];
         // Without the check of the library, the field would apply only to the reads over HTTP.
         if self.signal_check {
             let signal = json!({
                 "id": "signal_poll_secs",
-                "label": { "en": "Check the signal info every N seconds (0: off, else 3 or more). Over HTTP (without telnet or while it is down): rounded up to steps of 10 s; without telnet 0 reads only the main signal values, not the signal web pages" },
+                "label": { "en": "Check the signal info every N seconds (0: off, else 3 or more). Over HTTP (without Telnet or while it is down): rounded up to steps of 10 s; without Telnet 0 reads only the main signal values, not the signal web pages" },
                 "field": { "number": {
                     "value": self.signal_poll_secs, "min": 0, "max": MAX_SIGNAL_POLL_SECS,
                     "steps": 1, "decimals": 0, "unit": { "en": "s" }
@@ -1847,7 +1864,7 @@ fn choose_device_page(found: &[Found]) -> Value {
     // With more than one device, the options come on the next page, with the defaults of the
     // chosen device.
     if let [only] = found {
-        settings.extend(Options::for_found(only).fields());
+        settings.extend(Options::for_found(only).fields(true));
     }
     json!({
         "title": { "en": "Please choose your Denon or Marantz AVR" },
@@ -1858,7 +1875,7 @@ fn choose_device_page(found: &[Found]) -> Value {
 fn device_options_page(found: &Found) -> Value {
     json!({
         "title": { "en": format!("Options for {}", device_label(found)) },
-        "settings": Options::for_found(found).fields()
+        "settings": Options::for_found(found).fields(true)
     })
 }
 
@@ -1868,13 +1885,13 @@ fn configure_page(cfg: &DeviceConfig) -> Value {
         "label": { "en": "IP address or hostname (leave unchanged to keep it)" },
         "field": { "text": { "value": cfg.shown_address() } }
     })];
-    settings.extend(Options::of(cfg).fields());
+    settings.extend(Options::of(cfg).fields(false));
     // Before the note at the end.
     settings.insert(
         settings.len() - 1,
         json!({
             "id": "probe_again",
-            "label": { "en": "Check again which settings the receiver has (needs Telnet and the receiver on)" },
+            "label": { "en": concat!("Check again which settings the receiver has (needs Telnet and the receiver on; ", probe_time!(), ")") },
             "field": { "checkbox": { "value": false } }
         }),
     );
@@ -1891,7 +1908,7 @@ fn turn_on_page(name: &str) -> Value {
             {
                 "id": "info",
                 "label": { "en": "" },
-                "field": { "label": { "value": { "en": format!("The main zone of {name} is off. The setup asks the receiver which settings it has, and the main zone must be on for this. The integration does not turn the receiver on.\n\nTurn the receiver on, then click _Next_.\n\nOr skip this check. If a check is due, the integration makes it later by itself when the main zone is on.") } } }
+                "field": { "label": { "value": { "en": format!("The main zone of {name} is off. The setup asks the receiver which settings it has, and the main zone must be on for this. The integration does not turn the receiver on.\n\nTurn the receiver on, then click _Next_. The check {}. Please wait and do not close the setup.\n\nOr skip this check. If a check is due, the integration makes it later by itself when the main zone is on.", probe_time!()) } } }
             },
             {
                 "id": "skip",
@@ -2272,7 +2289,7 @@ mod tests {
                 signal_check: true,
             };
             Options::for_found(&found)
-                .fields()
+                .fields(true)
                 .into_iter()
                 .find(|f| f["id"] == "has_tuner")
                 .expect("tuner field")
@@ -2296,15 +2313,59 @@ mod tests {
                 signal_check,
                 ..options()
             }
-            .fields()
+            .fields(false)
             .iter()
             .any(|f| f["id"] == "signal_poll_secs")
         };
         assert!(has_field(true));
         assert!(!has_field(false));
         // The note stays last.
-        let fields = options().fields();
+        let fields = options().fields(false);
         assert_eq!(Some("info"), fields.last().and_then(|f| f["id"].as_str()));
+    }
+
+    #[test]
+    fn the_pages_before_a_probe_say_how_long_it_takes() {
+        let note = |probes| {
+            let fields = options().fields(probes);
+            let text = fields.last().expect("note")["field"]["label"]["value"]["en"].as_str();
+            text.expect("text").to_owned()
+        };
+        assert!(note(true).starts_with(telnet_note!()), "{}", note(true));
+        assert!(note(true).contains(probe_time!()), "{}", note(true));
+        assert_eq!(telnet_note!(), note(false));
+
+        let last = |page: &Value| {
+            let fields = page["settings"].as_array().expect("fields");
+            let text = fields.last().expect("last")["field"]["label"]["value"]["en"].as_str();
+            text.unwrap_or_default().to_owned()
+        };
+        let one = choose_device_page(&[found_at("a", None)]);
+        assert!(last(&one).contains(probe_time!()), "{one}");
+        let two = choose_device_page(&[found_at("a", None), found_at("b", None)]);
+        assert!(!two.to_string().contains(probe_time!()), "{two}");
+        let options = device_options_page(&found_at("b", None));
+        assert!(last(&options).contains(probe_time!()), "{options}");
+
+        let cfg = r#"{"id":"A","name":"N","address":"h"}"#;
+        let page = configure_page(&serde_json::from_str(cfg).expect("json"));
+        let fields = page["settings"].as_array().expect("fields");
+        let again = fields
+            .iter()
+            .find(|f| f["id"] == "probe_again")
+            .expect("probe_again");
+        let label = again["label"]["en"].as_str().expect("label");
+        assert!(label.contains(probe_time!()), "{label}");
+        assert_eq!(
+            Some(telnet_note!()),
+            fields.last().expect("note")["field"]["label"]["value"]["en"].as_str()
+        );
+
+        let page = turn_on_page("N");
+        let text = page["settings"][0]["field"]["label"]["value"]["en"]
+            .as_str()
+            .expect("text");
+        assert!(text.contains(probe_time!()), "{text}");
     }
 
     #[test]

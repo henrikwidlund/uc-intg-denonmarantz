@@ -9,6 +9,10 @@ so add the section before you push the tag.
 
 ## [Unreleased]
 
+### Changed
+
+- Setup: the pages before the check of the receiver settings say that it takes about 20 seconds.
+
 ## [0.0.4] - 2026-12-06
 
 ### Fixed
