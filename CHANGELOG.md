@@ -9,6 +9,8 @@ so add the section before you push the tag.
 
 ## [Unreleased]
 
+## [0.0.6] - 2026-12-06
+
 ### Changed
 
 - Log lines in the systemd journal have no level name in the text. The level is the journal priority, as
@@ -101,7 +103,8 @@ First public release. The notes of the previews `0.0.1-pre01` to `0.0.1-pre14` a
   closed.
 - Debug log on the Remote, and release files for the Remote and for Linux, macOS and Windows.
 
-[Unreleased]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.5...HEAD
+[Unreleased]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.6...HEAD
+[0.0.6]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.6
 [0.0.5]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.5
 [0.0.4]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.4
 [0.0.3]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.3
