@@ -518,7 +518,7 @@ Volume during the set back:
 The steps run in this order: `metadata`, `setup`, `entities`, `states`, `values`, `signal`, `heos`, `media_info`,
 `remote_ui`, `standby`, `remote_wake`, `quick_wake`, `unused_receiver`, `selects`, `remote_commands`,
 `media_keys`, `mute`, `source`, `sound_mode`, `volume`, `power`, `abort_setup`, `http_mode`,
-`configure_options`, `probe_again`, `backup_restore`, `ws_keepalive`, `ws_idle`, `ws_close`,
+`configure_options`, `volume_step`, `probe_again`, `backup_restore`, `ws_keepalive`, `ws_idle`, `ws_close`,
 `ws_driver_restart`, `unreachable`, `config_file`, `address_lookup`, `driver_restart`, `debug_log`,
 `python_config`, `broken_config`, `select_sweep`, `extra_entities`, `settings_restore`, `simple_commands`,
 `receiver_restart`, `restore_power`, `log`.
@@ -741,6 +741,9 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `values`
   without a restart of the driver. If the second connection shows a source that is not in use, the list must
   have more sources with the option on. Else it must have at least as many, and the note says "not tested: no
   hidden source".
+- `volume_step` (after `configure_options`) sets the setup option for the volume step to 1 dB and to 0.5 dB.
+  For each, it checks `config.json` and the size of one `volume_up` step. The volume starts 2 dB below the
+  start value and stays below it. The option and the volume are set back. It skips like the `volume` check.
 - `remote_commands` sends `DIMMER_TOGGLE` with the remote entity and sets the dimmer back after each part, also
   after a failure. The check is skipped if the start dimmer option is not known: the toggles could not be set
   back. The parts:

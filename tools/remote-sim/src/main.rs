@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use ws::Client;
 
 /// All steps in the order of [`run`].
-const STEPS: [&str; 44] = [
+const STEPS: [&str; 45] = [
     "metadata",
     "setup",
     "entities",
@@ -55,6 +55,7 @@ const STEPS: [&str; 44] = [
     "abort_setup",
     "http_mode",
     "configure_options",
+    "volume_step",
     "probe_again",
     "backup_restore",
     "ws_keepalive",
@@ -1376,6 +1377,7 @@ async fn middle_steps(ctx: &mut Ctx) {
     ctx.step("http_mode", checks::http_mode).await;
     ctx.step("configure_options", checks::configure_options)
         .await;
+    ctx.step("volume_step", checks::volume_step).await;
     ctx.step("probe_again", checks::probe_again).await;
     ctx.step("backup_restore", checks::backup_restore).await;
     // WebSocket behavior, each with another WebSocket connection.

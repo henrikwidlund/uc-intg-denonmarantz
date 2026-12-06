@@ -3374,13 +3374,41 @@ async fn restore_sound(ctx: &mut Ctx, old: &str, list: &[String], force: bool) -
 /// Change the volume and set it back. Skips while the mute guard holds its mute
 /// ([`guard::mute_held`]): a volume command can unmute the receiver.
 pub async fn volume(ctx: &mut Ctx) -> Check {
+    let start = volume_start(ctx).await?;
+    let mp = ctx.mp();
+    let result = async {
+        // Down first: the volume never goes above the start value.
+        set_volume_down(ctx, start).await?;
+        ctx.client
+            .command_ok("media_player", &mp, "volume_up", json!({}))
+            .await?;
+        let up = ctx
+            .client
+            .wait_attr(&mp, "volume", 6, |v| {
+                v.as_f64().is_some_and(|x| x > start - VOLUME_STEP_DOWN)
+            })
+            .await?;
+        let up = up.as_f64().unwrap_or(start);
+        ensure!(
+            up <= start,
+            "volume_up went to {up}, above the start value {start}"
+        );
+        Ok(format!("volume {start}, up step gave {up}, restored"))
+    }
+    .await;
+    let undo = volume_back(ctx, start).await;
+    first_error(result, undo)
+}
+
+/// The volume of the receiver, for a check that changes the volume. Skips while the mute guard
+/// holds its mute, and for a volume that the check cannot change safely.
+async fn volume_start(ctx: &mut Ctx) -> Result<f64, Fail> {
     if guard::mute_held() {
         return Err(Fail::skip(
             "the mute guard holds its mute (the receiver can be muted): a volume command could unmute it",
         ));
     }
     ensure_on(ctx).await?;
-    let mp = ctx.mp();
     // The start volume comes from the receiver: the driver can show an old, higher volume.
     let Some(start) = receiver_volume(ctx).await? else {
         return Err(Fail::skip(
@@ -3403,38 +3431,91 @@ pub async fn volume(ctx: &mut Ctx) -> Check {
             "the volume {start} is too low or not a whole number"
         )));
     }
+    Ok(start)
+}
+
+/// Set the volume to [`VOLUME_STEP_DOWN`] below `start` and wait until the driver shows it.
+async fn set_volume_down(ctx: &mut Ctx, start: f64) -> Result<(), Fail> {
+    let mp = ctx.mp();
+    set_volume(ctx, start - VOLUME_STEP_DOWN).await?;
+    ctx.client
+        .wait_attr(&mp, "volume", 6, |v| {
+            v.as_f64() == Some(start - VOLUME_STEP_DOWN)
+        })
+        .await?;
+    let sensor = ctx.sensor("volume_db");
+    ctx.client
+        .wait_attr(&sensor, "value", 6, |v| {
+            v.as_f64() == Some(start - VOLUME_STEP_DOWN - 80.0)
+        })
+        .await?;
+    Ok(())
+}
+
+/// Set the setup option for the volume step: 1 dB (`one`) or 0.5 dB. `config.json` must have
+/// `1.0` for 1 dB and no value for 0.5 dB.
+async fn set_volume_step(ctx: &mut Ctx, one: bool) -> Result<(), Fail> {
+    let address = ctx.opt.address.clone();
+    let values = SetupValues {
+        volume_step_one: Some(one),
+        ..SetupValues::default()
+    };
+    let missing = configure_with(ctx, &address, values).await?;
+    ensure!(
+        missing.is_empty(),
+        "the setup page has no volume_step field"
+    );
+    let config = read_config(ctx).await?;
+    let saved = &config_device(ctx, &config)?["volume_step"];
+    let expected = if one { json!(1.0) } else { Value::Null };
+    ensure!(*saved == expected, "1 dB {one}: config.json has {saved}");
+    wait_available(ctx, 20).await.map(drop)
+}
+
+/// Send `volume_up` and check that the volume goes from `from` up by `step` and stays there.
+async fn volume_up_by(ctx: &mut Ctx, from: f64, step: f64) -> Result<(), Fail> {
+    let mp = ctx.mp();
+    ctx.client
+        .command_ok("media_player", &mp, "volume_up", json!({}))
+        .await?;
+    ctx.client
+        .wait_attr(&mp, "volume", 6, |v| v.as_f64() == Some(from + step))
+        .await?;
+    // Time for a step that must not come.
+    ctx.client.listen_ms(700).await?;
+    let now = current_volume(ctx);
+    ensure!(
+        now == Some(from + step),
+        "volume_up with the step {step}: the volume is {now:?}, not {}",
+        from + step
+    );
+    Ok(())
+}
+
+/// Change the setup option for the volume step and check the size of a `volume_up` step: 1 dB,
+/// then 0.5 dB. The volume starts 2 dB below the start value and stays below it. The option and
+/// the volume are set back, also after a failure.
+pub async fn volume_step(ctx: &mut Ctx) -> Check {
+    let start = volume_start(ctx).await?;
+    let config = read_config(ctx).await?;
+    let one_at_start = config_device(ctx, &config)?["volume_step"] == 1.0;
     let result = async {
-        // Down first: the volume never goes above the start value.
-        set_volume(ctx, start - VOLUME_STEP_DOWN).await?;
-        ctx.client
-            .wait_attr(&mp, "volume", 6, |v| {
-                v.as_f64() == Some(start - VOLUME_STEP_DOWN)
-            })
-            .await?;
-        let sensor = ctx.sensor("volume_db");
-        ctx.client
-            .wait_attr(&sensor, "value", 6, |v| {
-                v.as_f64() == Some(start - VOLUME_STEP_DOWN - 80.0)
-            })
-            .await?;
-        ctx.client
-            .command_ok("media_player", &mp, "volume_up", json!({}))
-            .await?;
-        let up = ctx
-            .client
-            .wait_attr(&mp, "volume", 6, |v| {
-                v.as_f64().is_some_and(|x| x > start - VOLUME_STEP_DOWN)
-            })
-            .await?;
-        let up = up.as_f64().unwrap_or(start);
-        ensure!(
-            up <= start,
-            "volume_up went to {up}, above the start value {start}"
-        );
-        Ok(format!("volume {start}, up step gave {up}, restored"))
+        set_volume_step(ctx, true).await?;
+        set_volume_down(ctx, start).await?;
+        volume_up_by(ctx, start - VOLUME_STEP_DOWN, 1.0).await?;
+        set_volume_step(ctx, false).await?;
+        volume_up_by(ctx, start - VOLUME_STEP_DOWN + 1.0, 0.5).await?;
+        Ok(format!(
+            "volume {start}: up by 1 dB, then by 0.5 dB, restored"
+        ))
     }
     .await;
-    let undo = volume_back(ctx, start).await;
+    // Always set back, also after a failure.
+    let undo = async {
+        set_volume_step(ctx, one_at_start).await?;
+        volume_back(ctx, start).await
+    }
+    .await;
     first_error(result, undo)
 }
 
@@ -3608,6 +3689,8 @@ struct SetupValues {
     telnet: Option<bool>,
     signal_poll_secs: Option<u16>,
     show_all_inputs: Option<bool>,
+    /// 1 dB, else 0.5 dB.
+    volume_step_one: Option<bool>,
 }
 
 // The signal times are the same as in `config_store.rs` and `setup.rs` of the driver.
@@ -3654,6 +3737,12 @@ async fn configure_with(
         (
             "show_all_inputs",
             values.show_all_inputs.map(|on| on.to_string()),
+        ),
+        (
+            "volume_step",
+            values
+                .volume_step_one
+                .map(|one| if one { "1" } else { "0.5" }.to_owned()),
         ),
     ];
     let mut missing = Vec::new();
