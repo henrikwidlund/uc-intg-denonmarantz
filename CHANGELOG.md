@@ -9,6 +9,8 @@ so add the section before you push the tag.
 
 ## [Unreleased]
 
+## [0.0.5] - 2026-12-06
+
 ### Changed
 
 - Setup: the pages before the check of the receiver settings say that it takes about 20 seconds.
@@ -93,7 +95,8 @@ First public release. The notes of the previews `0.0.1-pre01` to `0.0.1-pre14` a
   closed.
 - Debug log on the Remote, and release files for the Remote and for Linux, macOS and Windows.
 
-[Unreleased]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.4...HEAD
+[Unreleased]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.5...HEAD
+[0.0.5]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.5
 [0.0.4]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.4
 [0.0.3]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.3
 [0.0.2]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.2
