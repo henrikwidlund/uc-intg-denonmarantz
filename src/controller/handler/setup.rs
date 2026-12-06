@@ -1083,8 +1083,8 @@ impl Controller {
     }
 
     /// Find out which values the receiver does not have, then save the change. A configured
-    /// receiver is always probed through its actor first, as some receivers allow only one telnet
-    /// connection. The actor decides, stores the result itself, and answers
+    /// receiver is always probed through its actor first, as some old receivers allow only one
+    /// telnet connection. The actor decides, stores the result itself, and answers
     /// [`ProbeAnswer::NoLink`] only when it has no telnet connection and none comes: only then the
     /// setup opens its own, with the stored receiver values, and the result goes to the actor with
     /// the change. Without receiver values the change is saved without a probe. If the main zone

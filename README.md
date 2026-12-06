@@ -279,7 +279,7 @@ When a new probe runs:
 
 Which connection the probe uses:
 
-- The probe uses the telnet connection of the driver, as some receivers allow only one.
+- The probe uses the telnet connection of the driver, as some old receivers allow only one.
   - While it runs, the driver does not read other values. Commands from the Remote are still sent.
   - A probe of the setup ends a probe of the driver.
   - The driver stores the result, also when the setup ends before the end of the probe.

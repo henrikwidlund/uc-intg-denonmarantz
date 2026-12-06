@@ -970,9 +970,9 @@ impl DenonActor {
     }
 
     /// Take `event` and start, keep or end the telnet probe. The only place that decides on
-    /// probes. A probe runs on the telnet connection of the actor (some receivers allow only one),
-    /// and the reads of the driver wait for its end, see `discovery::ReadGate`. Commands of the
-    /// user are sent. The driver never turns the receiver on.
+    /// probes. A probe runs on the telnet connection of the actor (some old receivers allow only
+    /// one), and the reads of the driver wait for its end, see `discovery::ReadGate`. Commands of
+    /// the user are sent. The driver never turns the receiver on.
     ///
     /// The actor probes by itself when a probe is due (see `DeviceConfig::probe_due`), the
     /// answers of the start and of the reads after a telnet reconnect are in, telnet is up, the
