@@ -791,11 +791,12 @@ enum Slow {
 }
 
 impl Fake {
-    /// Like [`Fake::avr`], with a web interface on another port.
+    /// An `Avr` for this receiver and a web interface on another port, with long timeouts. The
+    /// state is not read.
     pub async fn avr_with_web(&self, web: &FakeWeb) -> Avr {
         Avr::builder("127.0.0.1")
-            .http_config(quick_http())
-            .web_interface_config(quick_http())
+            .http_config(patient_http())
+            .web_interface_config(patient_http())
             .web_interface_port(web.port)
             .probes(&[(ReceiverType::AvrX, self.port)])
             .description_port(self.port)
@@ -814,6 +815,15 @@ pub fn quick_http() -> HttpConfig {
     config.pacing = Pacing::Fixed {
         interval: Duration::ZERO,
     };
+    config
+}
+
+/// [`quick_http`] with long timeouts, for tests where every request gets an answer. A short
+/// timeout can end a request on a busy machine, and the test then counts fewer requests.
+pub fn patient_http() -> HttpConfig {
+    let mut config = quick_http();
+    config.connect_timeout = Duration::from_secs(30);
+    config.request_timeout = Duration::from_secs(30);
     config
 }
 
