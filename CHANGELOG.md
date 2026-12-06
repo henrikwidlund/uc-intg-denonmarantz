@@ -9,7 +9,7 @@ so add the section before you push the tag.
 
 ## [Unreleased]
 
-## [0.0.4]
+## [0.0.4] - 2026-12-06
 
 ### Fixed
 
@@ -17,7 +17,7 @@ so add the section before you push the tag.
   colorimetry after each connect, also when it does not have them. The driver now probes such a receiver
   once more, with the main zone on, and stores the values that it does not have.
 
-## [0.0.3]
+## [0.0.3] - 2026-12-05
 
 ### Fixed
 
@@ -26,7 +26,7 @@ so add the section before you push the tag.
   at most 2 seconds, so that it has the states of the connection. The selects, sensors and
   numbers also send their state with each changed value.
 
-## [0.0.2]
+## [0.0.2] - 2026-12-05
 
 ### Added
 
