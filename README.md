@@ -12,11 +12,13 @@ Contents:
 - [Status](#status)
 - [Features](#features)
   - [Which entities a receiver gets](#which-entities-a-receiver-gets)
+  - [Commands that are not done](#commands-that-are-not-done)
 - [Compared to the Python integration](#compared-to-the-python-integration)
 - [Requirements](#requirements)
 - [Install on the Remote](#install-on-the-remote)
   - [Update](#update)
 - [Setup options](#setup-options)
+  - [The probe](#the-probe)
 - [Run on a computer](#run-on-a-computer)
   - [Docker](#docker)
 - [Troubleshooting](#troubleshooting)
@@ -41,52 +43,65 @@ Contents:
 
 ## Status
 
-Preview. Tested with a Denon AVC-A10H. Marantz receivers are only tested with simulated receivers. The
-Audyssey values (MultEQ, Dynamic EQ) are not tested on a receiver with Audyssey. HEOS is not tested with
-Bluetooth or with zone 2. Please report problems as
-[issues](https://github.com/henrikwidlund/uc-intg-denonmarantz/issues).
+Tested with a Denon AVC-A10H. HEOS is tested over the network, not with Bluetooth. Marantz receivers are only
+tested with simulated receivers. The Audyssey values (MultEQ, Dynamic EQ) are not tested on a receiver with
+Audyssey. Please report problems as [issues](https://github.com/henrikwidlund/uc-intg-denonmarantz/issues).
 
 ## Features
 
-- **Media player**: power, volume and mute, input source, sound mode, navigation, menu, options, info, channel
-  up and down, play and pause, stop, next and previous. Title, artist, album and cover for network audio (also USB
-  and iPod) and HD radio.
-  - Receivers with `CommApiVers` 0301 or higher have HEOS. On receivers with HEOS, network audio shows what
-    HEOS plays, with position, length, repeat and shuffle, and play, pause, stop, next, previous, repeat and
-    shuffle go to HEOS. Volume and mute stay on the receiver: HEOS shares one volume for all zones. HEOS and
-    covers need open ports, see [Requirements](#requirements).
+- **Media player**:
+  - Power, volume and mute, input source, sound mode, navigation, menu, options, info, play and pause, stop,
+    next and previous.
+  - Channel up and down select the tuner presets, on receivers with a tuner.
+  - Title, artist, album and cover for network audio (also USB and iPod) and HD radio.
+  - Receivers with `CommApiVers` 0301 or higher have HEOS. On receivers with HEOS:
+    - Network audio shows what HEOS plays, with position, length, repeat and shuffle.
+    - While HEOS plays, play, pause, stop, next, previous, repeat and shuffle go to HEOS.
+    - Volume and mute stay on the receiver: HEOS shares one volume for all zones.
+    - HEOS and covers need open ports, see [Requirements](#requirements).
   - Volume up and down use the step of the receiver (0.5 dB). The volume step of a Python integration
-    configuration is not used. A volume above the top of the scale that the receiver lists is set to the highest
-    0.5 dB step at or below the top.
-- **Remote**: the simple commands of the Python integration (about 370), `BT_LEVEL_UP`/`DOWN`,
-  `TACTILE_CHANNEL_*` (the channel of the tactile transducer, `CVTTR`), `SUBWOOFER_LEVEL_ADJUST_*` (`PSSWL ON`
-  and `OFF`), commands of older receivers (see [Older receivers](#older-receivers)), up to 15 UI pages, button
-  mapping, repeat and button sequences.
+    configuration is not used.
+  - A volume above the top of the scale that the receiver lists is set to the highest 0.5 dB step at or below
+    the top.
+- **Remote**:
+  - The simple commands of the Python integration (about 370). The media player offers them too.
+  - More simple commands: `BT_LEVEL_UP`/`DOWN`, `TACTILE_CHANNEL_*` (the channel of the tactile transducer,
+    `CVTTR`), `SUBWOOFER_LEVEL_ADJUST_*` (`PSSWL ON` and `OFF`), and the commands of older receivers (see
+    [Older receivers](#older-receivers)).
+  - Up to 15 UI pages, button mapping, repeat and button sequences.
   - A command repeats up to 20 times, a sequence has up to 100 commands, and the delay between commands is
     up to 5 seconds. A repeat of 4 counts as 1: the Remote sends 4 for a held button.
   - `SUBWOOFER_ON`, `SUBWOOFER_OFF`, `SUBWOOFER_TOGGLE` and `MDAX_MEDIUM` send the form that the receiver
-    reports: `CVSW` on some stereo receivers, `PSMDAX MED` on some Marantz receivers. The form is read at
-    the telnet connect. Before that answer, they send `PSSWR` and `PSMDAX MID`, and `SUBWOOFER_TOGGLE`
-    sends nothing.
-  - Text of up to 28 printable ASCII characters is sent to the receiver as it is. A command name of the
-    Remote that the receiver has no command for, for example `fast_forward`, is not sent: the driver answers
-    OK and writes a line to the log. A sequence with such a name sends none of its commands.
+    reports on telnet: `CVSW` on some stereo receivers, `PSMDAX MED` on some Marantz receivers. Until the
+    receiver has reported its form, they send `PSSWR` and `PSMDAX MID`. `SUBWOOFER_TOGGLE` sends nothing
+    until the receiver has reported if the subwoofer is on.
+  - Text of up to 28 printable ASCII characters that is not a command name is sent to the receiver as it is.
+  - A command name of the Remote that the receiver has no command for, for example `fast_forward`, is not
+    sent: the driver answers OK and writes a line to the log. A sequence with such a name sends none of its
+    commands.
   - `volume`, `select_source` and `select_sound_mode` are not simple commands: they need a parameter.
-- **Selects**: sound mode, input source, reference level, dynamic volume, dimmer, eco mode. With telnet also
-  monitor output, speaker preset, picture mode, digital codec and, if the receiver has Dirac, the Dirac filter
-  (only the slots that have a filter).
-  With telnet, the sound mode select offers the modes that the receiver lists for the current input.
+- **Selects**:
+  - Sound mode, input source, reference level, dynamic volume, dimmer, eco mode.
+  - With telnet also monitor output, speaker preset, picture mode, digital codec and, if the receiver has
+    Dirac, the Dirac filter (only the slots that have a filter).
+  - With telnet, the sound mode select offers the modes that the receiver lists for the current input.
+- **Sensors**:
+  - Volume (in dB and absolute), sound mode, input, mute, dimmer and eco mode.
+  - With telnet also sleep timer, audio delay, audio signal and sampling rate, video signal, channels,
+    resolution and bandwidth, video output port, HDR, pixel depth, FRL, color space (with BT.2020, for example
+    `4:2:2/BT.2020`), picture mode, tuner frequency, all zone stereo and digital codec.
+  - Some signal sensors also exist with HTTP only.
 - **More entities** (with telnet, some also with HTTP only, see
-  [HTTP connection mode](#http-connection-mode)): switches for tone control, Dynamic EQ, the three trigger
-  outputs and the Bluetooth transmitter; numbers for bass and treble; selects for the Audyssey MultEQ mode, the
-  quick select (smart select on Marantz), the tuner band and the Bluetooth output; sensors for the active Dirac
-  filter, the Bluetooth level and the sound mode category (movie, music, game or pure; only if the receiver
-  lists it). A quick select can change the volume. The quick select, its simple commands and its UI page offer
-  only the slots that the receiver has.
-- **Sensors**: volume, sound mode, input, mute, dimmer and eco mode. With telnet also sleep timer, audio delay,
-  audio and video signal, channels, resolution and bandwidth, video output port, HDR, pixel depth, FRL,
-  color space (with BT.2020, for example `4:2:2/BT.2020`), picture mode, tuner frequency, all zone stereo and
-  digital codec. Some signal sensors also exist with HTTP only.
+  [HTTP connection mode](#http-connection-mode)):
+  - Switches: tone control, Dynamic EQ, the three trigger outputs and the Bluetooth transmitter.
+  - Numbers: bass and treble.
+  - Selects: the Audyssey MultEQ mode, the quick select (smart select on Marantz), the tuner band, the tuner
+    preset and the Bluetooth output.
+  - Sensors: the active Dirac filter, the Bluetooth level and the sound mode category (movie, music, game or
+    pure; only if the receiver lists it).
+  - A quick select can change the volume. The quick select, its simple commands and its UI page offer only
+    the slots that the receiver has.
+  - [Older receivers](#older-receivers) lists the selects and sensors of older receivers.
 
 ### Which entities a receiver gets
 
@@ -101,25 +116,32 @@ Bluetooth or with zone 2. Please report problems as
   tuner commands and buttons, and no channel up and down. The setup option "Receiver has an AM/FM tuner"
   decides this.
   - Its default comes from `Deviceinfo.xml`, else from telnet while the receiver plays the tuner source, else
-    from the model name: a Denon `AVC` model has no tuner. If none of them works, the setup asks: select the
-    tuner source before the setup to let the driver find it out.
+    from the model name: a Denon `AVC` model has no tuner.
+  - If none of them works, the setup asks you. To let the driver find it out, select the tuner source on the
+    receiver before the setup.
   - Many newer models have a tuner only in North America, and some have an analog input named `TUNER` without
     a tuner, so `Deviceinfo.xml` often cannot tell.
   - A receiver taken over from the Python integration has the tuner parts until the first connect shows that
     it has no tuner, or until it is configured again.
 - A value that the receiver does not have shows `--`, for example the Audyssey settings of a receiver without a
   feature list and without Audyssey.
-- A setting that the receiver does not accept in its current state, for example the reference level without
-  Dynamic EQ, the tone control with a Dirac filter, or the Auro settings outside the Auro sound modes, is
-  ignored. The driver answers OK, so the Remote shows no error, and writes a line to the log that says why.
-- A select option that is not in the list, a select step past the end of the list without `cycle`, a switch
-  toggle while the state of the switch is not known, and a bass or treble step above 1 while the level is not
-  known are not sent. The driver answers OK and writes a line to the log.
+
+### Commands that are not done
+
+For each answer that is not OK, the Remote shows an error that you must close. So in these cases the driver
+answers OK and writes the reason to the log:
+
+- A setting that the receiver does not accept in its current state is ignored. Examples: the reference level
+  without Dynamic EQ, the tone control with a Dirac filter, or the Auro settings outside the Auro sound modes.
+- These commands are not sent:
+  - a select option that is not in the list;
+  - a select step past the end of the list without `cycle`;
+  - a switch toggle while the state of the switch is not known;
+  - a bass or treble step above 1 while the level is not known.
 - A HEOS command that HEOS refuses because it is busy is sent once more after 0.25 seconds. If HEOS is still
-  busy, the command is not done: the driver answers OK and writes a warning to the log.
-- A command that is not done because the receiver is not connected or did not answer in time also gets the
-  answer OK, and the log has a warning. The Remote shows an error that must be closed for each answer that is
-  not OK. The command can be sent again. After a timeout the receiver can still run the command. An activity
+  busy, the command is not done, and the log has a warning.
+- A command is not done when the receiver is not connected or does not answer in time. The log has a
+  warning. The command can be sent again. After a timeout the receiver can still run the command. An activity
   does not see that such a command failed.
 
 ## Compared to the Python integration
@@ -127,11 +149,13 @@ Bluetooth or with zone 2. Please report problems as
 - The driver has its own driver id (`denonavr_rs`), because the Python integration cannot be stopped or
   uninstalled.
 - The `config.json` of the Python integration loads, and the entity names and the command names are the same, so
-  receivers that are set up with the Python integration work without a new setup. The driver adds more values to
-  `config.json`, which the Python integration ignores. The driver does not use or write the values
-  `update_audyssey`, `zone2`, `zone3`, `volume_step` and `timeout`, which only the Python integration uses. A
-  `volume_step` or `timeout` that was set in the Python integration is lost when the driver saves the file: the
-  Python integration then uses 0.5 and 2000 ms. See [Values in config.json](#values-in-configjson).
+  receivers that are set up with the Python integration work without a new setup.
+  - The driver adds more values to `config.json`, which the Python integration ignores. See
+    [Values in config.json](#values-in-configjson).
+  - The driver does not use or write the values `update_audyssey`, `zone2`, `zone3`, `volume_step` and
+    `timeout`, which only the Python integration uses.
+  - A `volume_step` or `timeout` that was set in the Python integration is lost when the driver saves the
+    file: the Python integration then uses 0.5 and 2000 ms.
 - The receiver is read in less than one second after the Remote wakes up. The values of telnet and the web
   pages follow in the background.
 - With telnet, values come from the receiver as events. Receivers from about 2016 and later are also asked
@@ -147,9 +171,10 @@ Bluetooth or with zone 2. Please report problems as
   The driver runs on the Remote, or on a computer.
 - Network control is on in the receiver, also in standby. A fixed IP address (reservation in the router)
   or a host name is recommended.
-- The driver must be able to reach the receiver on TCP port 1255 (HEOS). The Remote must be able to reach it on
-  TCP port 8015 (covers from AirPlay and USB, seen on an AVC-A10H): the driver sends the cover URL of the receiver
-  to the Remote as it is.
+- Open ports:
+  - The driver must be able to reach the receiver on TCP port 1255 (HEOS).
+  - The Remote must be able to reach the receiver on TCP port 8015 (covers from AirPlay and USB, seen on an
+    AVC-A10H): the driver sends the cover URL of the receiver to the Remote as it is.
 - Some old receivers allow only one telnet connection. If telnet does not work for you, use the connection
   mode _Use HTTP connection_. See [HTTP connection mode](#http-connection-mode).
 
@@ -159,11 +184,12 @@ Bluetooth or with zone 2. Please report problems as
    [releases](https://github.com/henrikwidlund/uc-intg-denonmarantz/releases).
 2. Web configurator: Integrations > Add new > Install custom. Choose the file. Remove the receiver from the
    Python integration, so that only one integration is connected to it.
-3. To keep the old setup, copy the `config.json` of the Python integration to the configuration folder of
-   the driver. Otherwise start the setup. On the _Restore_ page, leave _Restore from backup_ off. Leave the
-   address empty to search the network. If the setup fails, run it again. The receiver must send its description.
-   With a copied `config.json`, the driver reads `CommApiVers` at the first connect. If the media player entity
-   was added with the Python integration, add it again to get the position, length, repeat and shuffle.
+3. Set up the receiver in one of these ways:
+   - To keep the old setup, copy the `config.json` of the Python integration to the configuration folder of
+     the driver. The driver then reads `CommApiVers` at the first connect. If the media player entity was
+     added with the Python integration, add it again to get the position, length, repeat and shuffle.
+   - Otherwise start the setup. On the _Restore_ page, leave _Restore from backup_ off. Leave the address
+     empty to search the network. If the setup fails, run it again. The receiver must send its description.
 
 Run the setup again to add, remove or configure a receiver, make a backup, or restore one.
 
@@ -195,62 +221,84 @@ For each receiver, when you add it or choose _Configure selected device_:
 - _Select manufacturer_: Denon or Marantz. The brand comes from what the receiver reports. If it reports none,
   or before it is read, this setting is used.
 - _Connection mode_: _Use Telnet connection_ or _Use HTTP connection_. See
-  [HTTP connection mode](#http-connection-mode). Changing the connection mode does not remove entities. If you
-  add entities while using telnet and then change to HTTP only, the entities that need telnet stay in the
-  integration as unavailable. Remove them in the web configurator of the Remote.
-- _Device supports Dirac_: the Dirac filter select, sensor, commands and buttons need it. Its default comes
-  from the receiver. If the receiver does not answer during the search, the default is off. For _Configure
-  selected device_, the saved value is shown then.
+  [HTTP connection mode](#http-connection-mode).
+  - Changing the connection mode does not remove entities.
+  - If you add entities while using telnet and then change to HTTP only, the entities that need telnet stay
+    in the integration as unavailable. Remove them in the web configurator of the Remote.
+- _Device supports Dirac_: the Dirac filter select, sensor, commands and buttons need it.
+  - Its default comes from the receiver. If the receiver does not answer during the search, the default is
+    off.
+  - _Configure selected device_ shows the saved value if the receiver does not answer.
 - _Receiver has an AM/FM tuner_: see [Which entities a receiver gets](#which-entities-a-receiver-gets).
 - Signal check (_Check the signal info every N seconds_): receivers from about 2016 and later are asked for the
-  signal info every 5 seconds while they are on, because they do not report every change. This option sets the
-  time; 0 turns the check off, else 3 to 3600. While telnet is down, the signal is read over HTTP at this time,
-  rounded up to a step of 10 seconds. Older receivers have no such check, and the setup does not show the option
-  for them.
+  signal info every 5 seconds while they are on, because they do not report every change.
+  - This option sets the time: 0 turns the check off, else 3 to 3600.
+  - While telnet is down, the signal is read over HTTP at this time, rounded up to a step of 10 seconds.
+  - Older receivers have no such check, and the setup does not show the option for them.
 
 When the search gives more than one receiver to choose from, these options come on the page after the choice,
 with the defaults of the chosen receiver.
-
-With telnet, adding a receiver ends with a check of the values that the receiver has (the probe). The setup asks
-the receiver for each value, one query that only reads per value. It takes about 20 seconds, longer while the
-receiver sends many lines, and at most 5 minutes with up to 3 tries. Entities, simple commands and buttons of a
-value that the receiver does not answer are left out. Values that the receiver may not answer in its current state
-(for example a sound mode setting, or a value of a zone that is off) stay. The probe needs the main zone on. If it
-is off, the setup asks you to turn the receiver on, or to skip the check. The driver never turns the receiver on.
-A new probe keeps the results of the earlier ones for the values that it cannot check. There is no probe in HTTP
-mode.
-
-- _Check again which settings the receiver has_ (on the page of _Configure selected device_, off by default):
-  probes the receiver again when you save the options, with the same steps.
-- The driver also probes by itself when the main zone is on and it has read the values of the receiver after a
-  connect or a telnet reconnect: when no probe is stored (a receiver from an older version or from the Python
-  integration, a skipped or failed probe), when the last probe did not finish in time, when the firmware of
-  the receiver changed (also another HEOS version), or when the last probe has HDR, the FRL rate or the
-  extended colorimetry in `unknown` and not in `absent` (a probe of version 0.0.1, or a probe where the
-  receiver was asked for the value again or the main zone went off). A stored probe without a HEOS version
-  gets the version when HEOS is ready, without a new probe. The driver does not probe by itself again in a
-  connect after a probe result was stored in it, or after a probe of the driver that failed for another reason
-  than the main zone or a lost telnet connection. A probe that lost the telnet connection is made again after
-  the reconnect.
-- The probe uses the telnet connection of the driver, as some receivers allow only one. While it runs, the
-  driver does not read other values; commands from the Remote are still sent. A probe of the setup ends a
-  probe of the driver. The driver stores the result, also when the setup ends before the end of the probe.
-  After the probe, the reads of the driver leave out the values that the receiver does not have. While the
-  driver connects, waits for its next connect, or its telnet connection is down, the setup waits up to 15
-  seconds for the telnet connection; without it, the receiver is saved without the probe, and the driver makes
-  the check later if one is due. The setup opens its own connection only when the driver has no telnet
-  connection and none comes (for example in HTTP mode, or for a new receiver); the driver then stores that
-  result too. A probe on the own connection of the setup ends with the setup. On a receiver with HEOS, it
-  also opens HEOS and waits up to 5 seconds after the probe for it, so that the result has the HEOS version.
-  If the result has no HEOS version, the driver adds it when HEOS is ready. It needs the stored values of the
-  receiver: for a receiver without them (from the Python integration, before the driver connected to it), a new
-  check on the configure page saves the receiver without the probe. If the receiver refuses the connection, the
-  receiver is saved without the probe, and the driver makes the check later if one is due.
 
 For the driver, on the _Restore_ page of a new setup, or when you run the setup again (then choose
 _Save settings_):
 
 - _Debug log_ writes more lines to the log. See [Debug log](#debug-log).
+
+### The probe
+
+With telnet, adding a receiver ends with a check of the values that the receiver has (the probe). There is no
+probe in HTTP mode.
+
+- The setup asks the receiver for each value, with one query per value. The queries only read.
+- The probe takes about 20 seconds, and longer while the receiver sends many lines. The limit is 5 minutes, with up
+  to 3 tries.
+- Entities, simple commands and buttons of a value that the receiver does not answer are left out.
+- Values that the receiver may not answer in its current state stay, for example a sound mode setting or a
+  value of a zone that is off.
+- The probe needs the main zone on. If it is off, the setup asks you to turn the receiver on, or to skip the
+  check. The driver never turns the receiver on.
+- A new probe keeps the results of the earlier probes for the values that it cannot check.
+
+When a new probe runs:
+
+- _Check again which settings the receiver has_ (on the page of _Configure selected device_, off by default)
+  probes the receiver again when you save the options, with the same steps.
+- The driver probes by itself when the main zone is on and it has read the values of the receiver after a
+  connect or a telnet reconnect, in one of these cases:
+  - No probe is stored: a receiver from an older version or from the Python integration, or a skipped or
+    failed probe.
+  - The last probe did not finish in time.
+  - The firmware of the receiver changed (also another HEOS version).
+  - The last probe has HDR, the FRL rate or the extended colorimetry in `unknown` and not in `absent`: a
+    probe of version 0.0.1, or a probe where the receiver was asked for the value again or the main zone
+    went off.
+- A stored probe without a HEOS version gets the version when HEOS is ready, without a new probe.
+- In one connection, the driver does not probe by itself again after a probe result was stored, or after a
+  probe of the driver failed for another reason than a main zone that is off or a lost telnet connection.
+- A probe that lost the telnet connection is made again after the reconnect.
+
+Which connection the probe uses:
+
+- The probe uses the telnet connection of the driver, as some receivers allow only one.
+  - While it runs, the driver does not read other values. Commands from the Remote are still sent.
+  - A probe of the setup ends a probe of the driver.
+  - The driver stores the result, also when the setup ends before the end of the probe.
+  - After the probe, the reads of the driver leave out the values that the receiver does not have.
+- While the driver connects, waits for its next connect, or its telnet connection is down, the setup waits up
+  to 15 seconds for the telnet connection. Without it, the receiver is saved without the probe, and the driver
+  makes the check later if one is due.
+- The setup opens its own connection only when the driver has no telnet connection and none comes, for example
+  in HTTP mode, or for a new receiver.
+  - The driver stores that result too.
+  - A probe on the own connection of the setup ends with the setup.
+  - On a receiver with HEOS, the setup also opens HEOS and waits up to 5 seconds after the probe for it, so
+    that the result has the HEOS version. If the result has no HEOS version, the driver adds it when HEOS is
+    ready.
+  - The own connection needs the stored values of the receiver. For a receiver without them (from the Python
+    integration, before the driver connected to it), a new check on the configure page saves the receiver
+    without the probe.
+  - If the receiver refuses the connection, the receiver is saved without the probe, and the driver makes
+    the check later if one is due.
 
 ## Run on a computer
 
@@ -276,7 +324,7 @@ After the driver starts, add it on the Remote:
 | `UC_CONFIG_HOME`           | working directory | Folder for the configuration file.                              |
 | `UC_INTEGRATION_INTERFACE` | `0.0.0.0`         | Network interface to listen on.                                 |
 | `UC_INTEGRATION_HTTP_PORT` | `9090`            | WebSocket port.                                                 |
-| `UC_DISABLE_MDNS_PUBLISH`  | `false`           | Do not announce the driver with mDNS.                           |
+| `UC_DISABLE_MDNS_PUBLISH`  | `false`           | `true` or `1`: do not announce the driver with mDNS.            |
 | `UC_SETUP_TIMEOUT`         | `3600`            | Setup timeout in seconds. `0` disables it.                      |
 | `UC_API_MSG_TRACING`       | off               | Log text messages: `all`, `in` or `out`. No backup data.        |
 | `RUST_LOG`                 | `info`            | Log level, for example `info,denon_marantz=debug`.              |
@@ -347,10 +395,11 @@ restart. Turn it off the same way when you are done. `RUST_LOG` overrides this s
 
 ## Backup and restore
 
-Run the setup again and choose _Backup configuration_. Copy the text and keep it in a safe place. To restore,
-run the setup again, choose _Restore configuration from backup_ and paste the text. Or turn on
-_Restore from backup_ on the _Restore_ page of a new setup. It replaces all configured receivers. The driver never
-writes the backup data to the log.
+- Backup: run the setup again and choose _Backup configuration_. Copy the text and keep it in a safe place.
+- Restore: run the setup again, choose _Restore configuration from backup_ and paste the text. Or turn on
+  _Restore from backup_ on the _Restore_ page of a new setup.
+- A restore replaces all configured receivers.
+- The driver never writes the backup data to the log.
 
 ## Details
 
@@ -363,8 +412,8 @@ are offered, from the Denon and Marantz protocol specs:
 
 | `CommApiVers` | Receivers | Spec |
 |---|---|---|
-| 0210 Denon | 2012 and 2013, for example AVR-3313, AVR-X2000, AVR-X4000 | Denon 2011 to 2013 |
-| 0250, 0300 | 2014 and 2015, for example AVR-X1100W, AVR-X2100W, AVR-X4100W | Denon 2014 and 2015 |
+| 0210 Denon | 2012 and 2013, for example AVR-3313, AVR-X2000, AVR-X4000 | Denon 2012 and 2013 |
+| 0250, 0300 | 2014 and 2015, for example AVR-X1100W, AVR-X2100W, AVR-X4100W | Denon and Marantz 2014 to 2016 |
 | 0210 Marantz | 2013, for example SR5008, NR1604 | Marantz 2013 |
 | 0301 and higher | 2016 and later, with HEOS | current specs |
 
@@ -372,24 +421,28 @@ A receiver with another value, without a value, or not read yet gets all of them
 receiver reports. If it reports none, or before it is read, the brand setting is used. A receiver ignores a command
 that it does not have, so a button can do nothing on some models.
 
-- Simple commands: `PRO_LOGIC_MODE_*`, `SURROUND_BACK_MODE_*`, `FRONT_HEIGHT_*`, `DYNAMIC_COMPRESSION_*`,
-  `AUTO_FLAG_DETECT_*`, `DIALOG_LEVEL_ADJUST_*`, `DIALOG_LEVEL_UP`/`DOWN`, `AUDYSSEY_DSX_*`,
-  `STAGE_WIDTH_UP`/`DOWN`, `STAGE_HEIGHT_UP`/`DOWN`, `HEIGHT_GAIN_*`, `EFFECT_SPEAKER_SELECTION_OFF`,
-  `INSTA_PREVUE_*`, `SOURCE_MENU_*`, `INPUT_MODE_7_1_IN`, `LFE_7_1_IN_*`, and `NETWORK_*` (repeat, random,
-  next, previous, page) for network audio on receivers without HEOS. Toggles need telnet. The dialog level
-  commands are also in the current specs.
+- Simple commands: `PRO_LOGIC_MODE_*`, `SURROUND_BACK_MODE_*`, `FRONT_HEIGHT_ON`/`OFF`/`TOGGLE`,
+  `DYNAMIC_COMPRESSION_*`, `AUTO_FLAG_DETECT_*`, `DIALOG_LEVEL_ADJUST_*`, `DIALOG_LEVEL_UP`/`DOWN`,
+  `AUDYSSEY_DSX_*`, `STAGE_WIDTH_UP`/`DOWN`, `STAGE_HEIGHT_UP`/`DOWN`, `HEIGHT_GAIN_*`,
+  `EFFECT_SPEAKER_SELECTION_OFF`, `INSTA_PREVUE_*`, `SOURCE_MENU_*`, `INPUT_MODE_7_1_IN`, `LFE_7_1_IN_*`, and
+  `NETWORK_*` (repeat, random, next, previous, page) for network audio on receivers without HEOS.
+  - The toggles need telnet, except `NETWORK_REPEAT_TOGGLE` and `NETWORK_RANDOM_TOGGLE`.
+  - The dialog level commands and the 7.1 input commands (`INPUT_MODE_7_1_IN`, `LFE_7_1_IN_*`) are also in the
+    current specs.
+  - No spec in the table has auto flag detect. Its commands and its sensor come only for a receiver that gets
+    all commands.
 - Sensors (telnet): Pro Logic mode, surround back mode, front height, dynamic compression, auto flag detect,
   Audyssey DSX, stage width and height, height gain, InstaPrevue. The driver asks for these values after each
   connect.
-- Sensors (telnet): Dialog Level Adjust and dialog level. They are in the specs of 2014 and 2015 and in the
+- Sensors (telnet): Dialog Level Adjust and dialog level. They are in the specs of 0250 and 0300 and in the
   current ones. The driver asks for them after each connect.
 - Selects (telnet): network favorites on receivers without HEOS (36 on 0250 and 0300, else 56), and the
   tuner presets on receivers that may have a tuner.
   - They show the names that the receiver reports, or the frequency of a tuner preset without a name. A tuner
     preset that the receiver reports empty is not shown. While no tuner preset has a name or a frequency, the
     select shows `Preset n` for all.
-  - The driver asks for the names once per connection, the first time the receiver is on and the tuner or
-    network audio plays, and keeps them in `config.json`. Until then the selects show `Preset n` and
+  - The driver asks for the names once per telnet connection, the first time the receiver is on and the tuner
+    or network audio plays, and keeps them in `config.json`. Until then the selects show `Preset n` and
     `Favorite n`.
   - On older receivers a tuner preset is selected only after the receiver has shown if its presets are `01` to
     `56` or `A1` to `G8`; the driver saves this. Receivers with 0301 and higher use `01` to `56`.
@@ -451,21 +504,34 @@ setup. A connect that has to look the receiver up again removes it too: the web 
 
 ### Values in config.json
 
-- The driver adds what it finds on the receiver to `config.json`: the serial number, the MAC address, the
-  receiver type, the HTTP read method, `CommApiVers` (the protocol generation), if the receiver has a tuner, the
-  form and names of the tuner presets, the names of the network favorites, what the last full connect found
-  (`info`, with the web interface port), the HTTP sources and web interface pages that the receiver does not
-  have (`missing`), and the result of the last probe
-  (`probe`: the firmware, the values that the receiver does not have in `absent`, the ones it did not answer
-  that may still be there in `unknown`, whether the probe finished in time in `complete`, and in `number` a
-  count that is higher for a newer result). The Python integration ignores them. A file without them loads, and
-  a `probe` that does not load counts as no probe. Values in `absent` that a probe never marks, for example the
-  digital codec (`DC?`), are dropped when the file loads.
-- With telnet, the driver also changes `absent` between probes for three signal values: HDR, the FRL rate and
-  the extended colorimetry. A value that the receiver does not answer three times in a row, with the main zone
-  on, is added, and the HDR and FRL sensors are not shown for it. A line of the value from the receiver removes
-  it again, also from `unknown`. Each change adds one to `number`. Without a stored probe, nothing is stored:
-  the driver finds the value again after each connect.
+The driver adds what it finds on the receiver to `config.json`. The Python integration ignores these values, and
+a file without them loads.
+
+- The serial number and the MAC address.
+- The receiver type, the HTTP read method and `CommApiVers` (the protocol generation).
+- Whether the receiver has a tuner.
+- The form and the names of the tuner presets, and the names of the network favorites.
+- `info`: what the last full connect found, with the web interface port.
+- `missing`: the HTTP sources and web interface pages that the receiver does not have.
+- `probe`: the result of the last probe.
+  - `firmware`: the firmware at the probe.
+  - `absent`: the values that the receiver does not have. Values that a probe never marks, for example the
+    digital codec (`DC?`), are dropped when the file loads.
+  - `unknown`: the values that the receiver did not answer and that may still be there.
+  - `complete`: whether the probe finished in time.
+  - `number`: a count that is higher for a newer result.
+
+With telnet, the driver also changes `absent` between probes for three signal values: HDR, the FRL rate and the
+extended colorimetry.
+
+- A value that the receiver does not answer three times in a row, with the main zone on, is added to `absent`.
+  The HDR and FRL sensors are not shown for it.
+- A line of the value from the receiver removes it again, also from `unknown`.
+- Each change adds one to `number`.
+- Without a stored probe, nothing is stored: the driver finds the value again after each connect.
+
+Other rules:
+
 - The device id in the entity ids is the MAC address of the receiver. Receivers from about 2011 and older do not
   give it: they use the serial number. Receivers that are set up with the Python integration keep the serial
   number (`id_kind` in `config.json`).
@@ -473,7 +539,8 @@ setup. A connect that has to look the receiver up again removes it too: the web 
   in the log. The next save writes the file without it.
 - A value that cannot be read in `host`, `is_dirac_supported`, `signal_poll_secs`, `missing`, `info`, `probe`
   or one of the tuner, favorite, receiver type, read method and `CommApiVers` values reads as not set, with a
-  line in the log. An `id_kind` that cannot be read reads as the serial number, with a line in the log.
+  line in the log. A `probe` that reads as not set counts as no probe.
+- An `id_kind` that cannot be read reads as the serial number, with a line in the log.
 
 ### Connections
 
@@ -519,10 +586,11 @@ answer it saves the address: the receiver can be off.
 
 - After the Remote wakes up, the network of the Remote can be down for a short time. The driver tries again
   for up to 3 seconds.
-- A connection to the receiver that does not open in 0.25 seconds is tried again.
+- A connection to the receiver that does not open in 0.25 seconds is tried again. A connection to the web
+  interface has 1 second, and 3 seconds on Windows.
 - A start or lookup of the receiver that takes more than 3 times as long as the fastest of the last 5 starts
-  (at least 0.2 seconds) is started again, at most 4 times. There is no such limit for the first connect, or if
-  that start took more than about 0.7 seconds.
+  (at least 0.2 seconds) is started again, at most 4 times in one connect. There is no such limit for the first
+  connect, or if the fastest start took more than about 0.7 seconds.
 - If telnet or HEOS cannot connect after wake-up, they are tried again every 0.05 seconds for 3 seconds, then
   less often (HEOS only if the receiver has it).
 - When the telnet connection gets no data for 10 seconds, the driver asks the receiver for its power state. When
@@ -533,26 +601,29 @@ answer it saves the address: the receiver can be off.
 - A command is answered at most 9 seconds after it came (the Remote waits 10 seconds). If it cannot be sent
   before then, the answer is a timeout and nothing is sent. A send that still runs then gets a timeout answer
   and ends later.
-- A command that comes while the first connect runs waits until it ends, within these 9 seconds. It is not sent
-  if the Remote goes to standby or the setup connects again during the wait.
-- Commands that do not need the state of the receiver (power, volume, mute, cursor keys, back, info, raw text,
-  and next, previous and stop on receivers without HEOS) are sent when the receiver is known, before the start
-  ends. Channel up and down read the source: on the HD Radio source they go to the HD Radio presets.
+- A command to a receiver that is not connected starts a connect. A command that comes while the first try of
+  a connect runs waits until it ends, within these 9 seconds. It is not sent if the Remote goes to standby or
+  the setup connects again during the wait.
+- While the driver tries again after a failed connect, a command fails at once.
+- Commands that do not need the state of the receiver are sent when the receiver is known, before the start
+  ends: power on and off, volume, mute on and off, cursor keys and enter, back, context menu, info, raw text,
+  and next, previous and stop on receivers that cannot have HEOS. Toggles need the state.
+- Channel up and down read the source: on the HD Radio source they go to the HD Radio presets.
 - Commands keep their order: a command after one that waits also waits.
-- A command whose connection cannot be opened is tried again for up to 3 seconds; a command sent before the
-  start ends stops when the Remote goes to standby or wakes up again. If the receiver is not connected and no
-  connect runs, a command fails at once.
+- A command whose connection cannot be opened is tried again for up to 3 seconds. A command sent before the
+  start ends stops when the Remote goes to standby or wakes up again.
 - A command that was surely not sent is sent once more: there was no receiver after the wait, or the telnet
   connection was not open. It waits for a connect that runs, and the next try goes over HTTP if telnet is still
   down.
-  - It is not sent again after standby, a disconnect or a setup change that connects again, or for a command
-    that goes to HEOS (HEOS may have received it). A command that HEOS refused because it is busy is sent
-    once more after 0.25 seconds. A later HEOS command waits until it is done, so HEOS commands keep their
-    order. A HEOS command ends after 5 seconds at the latest, with these waits.
+  - It is not sent again after standby, a disconnect or a setup change that connects again.
   - When less than 1 second is left of the 9 seconds, or the connect still runs after the wait, the answer is a
     timeout.
-  - Remote commands with more than one step are not sent again. Only a step that HEOS refused because it is
-    busy is sent once more, after 0.25 seconds.
+  - Remote commands with more than one step are not sent again.
+- HEOS commands:
+  - A command that goes to HEOS is not sent again: HEOS may have received it.
+  - A command, or a step of a remote command, that HEOS refused because it is busy is sent once more after
+    0.25 seconds. A later HEOS command waits until it is done, so HEOS commands keep their order.
+  - A HEOS command ends after 5 seconds at the latest, with these waits.
 
 ### Log format
 
@@ -588,16 +659,25 @@ On an arm64 Linux host, set `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc` f
 `--target aarch64-unknown-linux-musl`, as CI does.
 
 The release build for the Remote uses the [UCR2 toolchain](https://github.com/unfoldedcircle/ucr2-toolchain).
-See `.github/workflows/build.yml`. A version tag, for example `v1.2.0`, creates a GitHub release with the archive
-for the Remote and binaries for Linux, macOS and Windows, for amd64 and arm64. A tag with `-`, for example
-`v1.2.0-beta.1`, creates a pre-release. The release notes are the section of the tag in `CHANGELOG.md`. The
-build fails when the section is missing. The tag commit must be on `main`: push `main` before the tag. The
-release is a draft until all files are uploaded, then it is published. This works with immutable releases. If the
-job fails before the release is published, run it again: it uses the same draft.
+See `.github/workflows/build.yml`.
 
-The version comes from the git tag. A build without git data, for example in Docker, takes it from
-`UC_VERSION`. The release date comes from `UC_RELEASE_DATE` (`YYYY-MM-DD`). The release and Docker workflows
-set it to the build date. Without it, the date in `resources/driver.json` is used.
+- A version tag, for example `v1.2.0`, creates a GitHub release with the archive for the Remote and binaries for
+  Linux, macOS and Windows, for amd64 and arm64.
+- A tag with `-`, for example `v1.2.0-beta.1`, creates a pre-release.
+- The release notes are the section of the tag in `CHANGELOG.md`. The build fails when the section is missing.
+- The tag commit must be on `main`: push `main` before the tag.
+- The release is a draft until all files are uploaded, then it is published. This works with immutable
+  releases. If the job fails before the release is published, run it again: it uses the same draft.
+
+Version and release date:
+
+- The version is `UC_VERSION` when it is set, without a leading `v`. The release and Docker workflows set it
+  for a tag.
+- Without `UC_VERSION`, the version comes from `git describe` (the last version tag), or it is the commit id
+  if there is no tag. A build without git data, for example in Docker, has the version
+  `<Cargo.toml version>-non-git`.
+- The release date comes from `UC_RELEASE_DATE` (`YYYY-MM-DD`). The release and Docker workflows set it to the
+  build date. Without it, the date in `resources/driver.json` is used.
 
 ### Development
 
@@ -623,40 +703,54 @@ cargo audit
 cargo audit --file tools/remote-sim/Cargo.lock
 ```
 
-These are the checks of CI. CI also runs the tests on the computer targets of the release, except macOS, and
-`cargo check` with the minimum Rust version (`rust-version` in `Cargo.toml`).
+These are the checks of CI. CI sets `RUSTFLAGS=-D warnings` for its jobs, in place of `-- -D warnings`. CI also
+runs the tests on the computer targets of the release, except macOS, and `cargo check --locked --all-targets`
+with the minimum Rust version (`rust-version` in `Cargo.toml`).
 
 With the `sensitive-logs` feature, the trace logs show the full telnet and HEOS lines, not only the
 command, and the HEOS debug logs show the text of JSON errors. Set
 `RUST_LOG=info,denon_marantz=trace,denon_marantz_heos=trace` to see them. These lines can hold titles and
 account names: use the feature only for tests, never in a release.
 
-The allocation tests (`src/entities/alloc_tests.rs` and `alloc_entity_change_text` in
-`src/controller/devices.rs`) count the allocations of the test thread, so they run with the other tests. Each
-test fails when the allocations or the bytes of one run are above its limits. Run
-`cargo test --locked alloc_ -- --nocapture` to see the measured allocations and bytes. A new test is named
-`alloc_…` and runs the measured code on the test thread: allocations of other threads are not counted. Set the
-allocations limit to the measured value or a little above, and the bytes limit about 5 % above the measured
-value, because other targets and Rust versions can allocate a little more. Each run of the measured code must do
-the work of one real event: when it changes state that later runs read, change its input in each run.
+Allocation tests:
 
-A test that waits until something happens uses `test_support::until` (or `until_with`, `until_async`) in
-`src/test_support.rs`. These helpers use `WAIT_LIMIT` as the time limit, because a loaded CI machine with coverage can
-be many times slower than a local run. `WAIT_LIMIT` is also used in `timeout(WAIT_LIMIT, ..)`, in
-`set_read_timeout(Some(WAIT_LIMIT))`, and as a limit given to the code under test that the test does not expect it to
-reach. A fixed `sleep` in a test step (not a delay of a fake or of the code under test) is only used (a) to order steps
-where nothing depends on an async result, (b) to give time for a check that nothing more happens, after the wait for the
-positive part, (c) as a time that the test checks or gives to the code, (d) where no state shows the end of a step:
-then the test checks less when that end comes late, or (e) as the poll step of a wait-until loop. A comment on the line
-of the sleep or on the 3 lines above it starts with the label of the class and a reason: (a) `// Only orders the
-steps:`, (b) `// Time for ... that must not come`, (c) `// Part of the time check:`, (d) `// No state shows this
-end:`, (e) `// Poll step:`, and `// Fake delay:` for a delay of a fake or of the code under test. A sleep in a loop
-with its own limit can use the `// Own limit:` comment. A call of a
-`pause()` helper that sleeps needs a label too. Any other limit in a `timeout`, a deadline, a read timeout or an
-`elapsed() >` check outside an `assert` (a limit that the test checks, a time given to the code under test, or a limit
-of a fake) has its own value and a `// Own limit: <reason>` comment on the line or on the 3 lines above it. The test
-`waits_use_the_wait_limit` checks the forms that it can find and the labels of the sleeps (not whether the class is
-right), see `src/wait_limit_tests.rs`.
+- The tests are in `src/entities/alloc_tests.rs`, and `alloc_entity_change_text` and `alloc_command_ok_text`
+  are in `src/controller/devices.rs`.
+- They count the allocations of the test thread, so they run with the other tests. Each test fails when the
+  allocations or the bytes of one run are above its limits.
+- Run `cargo test --locked alloc_ -- --nocapture` to see the measured allocations and bytes.
+- A new test is named `alloc_…` and runs the measured code on the test thread: allocations of other threads
+  are not counted.
+- Set the allocations limit to the measured value or a little above, and the bytes limit about 5 % above the
+  measured value, because other targets and Rust versions can allocate a little more.
+- Each run of the measured code must do the work of one real event: when it changes state that later runs
+  read, change its input in each run.
+
+Waits in tests:
+
+- A test that waits until something happens uses `until`, `until_with` or `until_async` in
+  `src/test_support.rs`. These helpers use `WAIT_LIMIT` as the time limit, because a loaded CI machine with
+  coverage can be many times slower than a local run.
+- `WAIT_LIMIT` is also used in `timeout(WAIT_LIMIT, ..)`, in `set_read_timeout(Some(WAIT_LIMIT))`, and as a
+  limit given to the code under test that the test does not expect it to reach.
+- Any other limit in a `timeout`, a `timeout_at`, a deadline, a read timeout or an `elapsed() >` check outside
+  an `assert` has its own value and a `// Own limit: <reason>` comment on its line or on the 3 lines above it.
+  Such a limit is one that the test checks, a time given to the code under test, or a limit of a fake.
+- Each fixed `sleep`, and each call of a `pause()` helper that sleeps, has a comment on its line or on the 3
+  lines above it. The comment starts with the label of its class, and a reason follows:
+
+| Class | Use of the sleep | Label |
+|---|---|---|
+| (a) | Orders steps where nothing depends on an async result | `// Only orders the steps:` |
+| (b) | Time for a check that nothing more happens, after the positive part | `// Time for ... that must not come` |
+| (c) | A time that the test checks or gives to the code | `// Part of the time check:` |
+| (d) | No state shows the end of a step: the test checks less if it is late | `// No state shows this end:` |
+| (e) | The poll step of a wait-until loop | `// Poll step:` |
+| | A delay of a fake or of the code under test, not a test step | `// Fake delay:` |
+| | A sleep in a loop with its own limit | `// Own limit:` |
+
+The test `waits_use_the_wait_limit` in `src/wait_limit_tests.rs` checks the forms that it can find and the labels
+of the sleeps. It does not check that the class is right.
 
 ### Device tests
 

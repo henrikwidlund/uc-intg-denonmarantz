@@ -23,9 +23,9 @@ flowchart LR
     remote <-- "WebSocket: requests, responses, events" --> ws
     ws <--> ctrl
     ctrl <--> store
-    ctrl -- "Connect, Disconnect, Stop,<br/>Command, UpdateConfig" --> dev
+    ctrl -- "Connect, Disconnect, Stop,<br/>Command, UpdateConfig,<br/>ProbeNow, StoreProbe" --> dev
     dev -- "DeviceEvent:<br/>Changes, Status, Config" --> ctrl
-    ctrl -- "setup: find, identify" --> disc
+    ctrl -- "setup: find, identify, probe" --> disc
     dev -- "connect, look up" --> disc
     dev <--> heos
     dev <--> lib
@@ -37,12 +37,13 @@ flowchart LR
 - `EntityKind` in `src/entities/mod.rs` lists the entities of a receiver: media player, remote,
   selects, sensors, switches and numbers. The entity id holds the device key.
 - The controller connects a receiver when an awake Remote subscribed one of its entities
-  (`update_connections`). It disconnects the receiver when no awake Remote uses it. A Remote is
-  awake when it is not in standby and did not send `disconnect`.
-- A command for a receiver that is not connected starts a connect, except during the reconnect
-  wait.
+  (`update_connections`). It disconnects the receiver when no awake Remote uses it.
+- A Remote is awake when it is not in standby and did not send `disconnect`.
+- A command for a receiver that is not connected starts a connect, except after a failed connect
+  (see [Device connection](#device-connection)).
 - `config_store` writes the files on one background thread, so the actors do not wait for the
-  disk. `logging` turns the debug log on and off from the setup. `RUST_LOG` overrides it.
+  disk.
+- `logging` turns the debug log on and off from the setup. `RUST_LOG` overrides it.
 - `tools/remote-sim` runs the driver against a simulated Remote for tests.
 
 ## Operation mode
@@ -73,9 +74,11 @@ stateDiagram-v2
 ```
 
 - At start, `ConfigurationAvailable` comes when `config.json` has receivers.
+- `AbortSetup` comes with the `abort_driver_setup` event, or when the Remote that started the
+  setup closes its connection. Another Remote cannot continue or abort the setup.
 - After an abort or a failed setup, the controller sends `ConfigurationAvailable` again when
-  receivers are configured, so the mode goes back to `Running`. The configured receivers stay
-  usable during a setup.
+  receivers are configured, so the mode goes back to `Running`.
+- The configured receivers stay usable during a setup.
 - When the setup timer ends (`UC_SETUP_TIMEOUT`, default 3600 s, 0 turns it off), the setup
   ends with `SetupError`.
 
@@ -108,6 +111,7 @@ stateDiagram-v2
     ChooseDevice --> TurnOn: main zone off at the probe
     DeviceOptions --> TurnOn: main zone off at the probe
     Configure --> TurnOn: main zone off at the probe
+    TurnOn --> TurnOn: main zone still off at the next probe
     TurnOn --> Done: probed or skipped, config saved
     Configure --> Done: config saved
     Restore --> Done: config saved
@@ -115,18 +119,27 @@ stateDiagram-v2
     Done --> [*]
 ```
 
-- `Discover` takes an optional address. With one receiver to choose from, `ChooseDevice` also
-  shows its options. With more, the options of the chosen receiver come on the `DeviceOptions`
-  page. The chosen receiver is read again (`identify_host`). A failed read ends the setup with an
+- `Discover` takes an optional address.
+- With one receiver to choose from, `ChooseDevice` also shows its options. With more, the
+  options of the chosen receiver come on the `DeviceOptions` page.
+- The chosen receiver is read again (`identify_host`). A failed read ends the setup with an
   error.
 - `Configure` first asks the receiver for Dirac, and for the tuner when it was never set
-  (`detect_opt`). A new host name is resolved before the save.
-- With telnet, a new receiver is probed before the save: which values does it not have
-  (`probe_and_save`). `Configure` probes again when _Check again which settings the receiver has_
-  is on. A configured receiver is probed through its device actor; only without an actor
-  connection the setup opens its own. With the main zone off, `TurnOn` asks to turn the receiver
-  on, then probes again or saves without a probe. Another probe error saves without a probe: the
-  actor probes later.
+  (`detect_opt`).
+- A new host name is resolved before the save. A new IP address is checked before the save: if
+  another receiver answers there, the page shows again with an error.
+- With telnet, a new receiver is probed before the save (`probe_and_save`). The probe finds the
+  values that the receiver does not have.
+- `Configure` probes again when telnet is on and _Check again which settings the receiver has_
+  is on.
+- A configured receiver is probed through its device actor (`ProbeNow`). The setup opens its own
+  connection only when the actor is in HTTP mode, or is not connected and not asked to connect.
+  The actor then gets the result with `StoreProbe`.
+- If the actor waits for telnet and it does not come in time, the receiver is saved without a
+  probe.
+- With the main zone off, `TurnOn` asks to turn the receiver on. Then the setup probes again,
+  or saves without a probe when the user skips it.
+- Another probe error saves without a probe: the actor probes later.
 - Every page that changes receivers writes `config.json` first (`apply_after_save`). If the
   write fails, nothing changes and the setup ends with an error.
 - A first setup and `reset` replace all receivers, but only when the setup ends with a
@@ -145,19 +158,28 @@ stateDiagram-v2
     Connecting --> Disconnected: Disconnect
     Connected --> Disconnected: Disconnect [waits up to 2 s for a running command]
     Connected --> Connecting: 3 failed HTTP reads (HTTP mode, or telnet down)
-    Connected --> Connecting: setup change: address, telnet, signal, or missing sources cleared
+    Connected --> Connecting: setup change (address, telnet, signal time) or missing sources cleared
     Connected --> Connecting: type, AppCommand port or read method changed, another receiver answers
     Connected --> Connecting: start cannot connect to the web interface on the stored port
 ```
 
-- Reconnect timer: 2 s times the number of tries, at most 30 s. A `Connect`, a reconnect after a
-  setup change or after failed HTTP reads, or a connection that stayed up for 60 s resets the
-  count. The timer runs only while the receiver is wanted.
-- A command during the reconnect wait fails at once and does not start a connect.
+- Each change from `Connected` to `Connecting` closes the connection first: the status is
+  `Disconnected` for a moment.
+- Reconnect timer: 2 s times the number of tries, at most 30 s. The timer runs only while the
+  receiver is wanted.
+- These reset the number of tries: a `Connect` or a command that starts a connect, a reconnect
+  after a setup change or after failed HTTP reads, and a connection that stayed up for 60 s.
+- After a failed connect, a command fails at once and does not start a connect. This holds
+  during the reconnect wait and during the next tries.
+- A `Connect` during the reconnect wait connects at once. Commands wait for this connect.
 - A setup change also restarts a running connect or a reconnect wait.
-- A connect with a stored address uses the stored receiver values. If that fails, the receiver
-  is looked up: first at the stored address, then at the addresses of its host name, then on
-  the network by its ids.
+- A connect with a stored address and stored receiver values uses them. If that fails, the
+  receiver is looked up: first at the stored address, then at the addresses of its host name,
+  then on the network by its ids.
+- When another receiver answers at the address, the connects look the receiver up until one
+  works.
+- When missing sources are stored, new receiver values with a proven receiver type clear them,
+  and the actor connects again.
 - In HTTP mode the actor reads the state over HTTP every 10 s.
 - A start that cannot connect to the web interface on the stored port removes the port and
   connects again, so that the library looks for the port.
@@ -165,11 +187,12 @@ stateDiagram-v2
   once and every 10 s, until telnet is back.
 - Dropping the last `Arc<Avr>` closes telnet and HEOS gracefully in the background, up to 1 s
   each, while the runtime runs. The library does this. It is the same for the connection of the
-  actor and for the own connection of the setup probe. At driver exit, open connections are not
-  closed gracefully.
-- After a requested `Disconnect`, the entities keep their state until the next connect.
-  Otherwise they become unavailable when the receiver does not answer on telnet or HTTP, or the
-  connection is lost.
+  actor and for the own connection of the setup probe.
+- At driver exit, open connections are not closed gracefully.
+- After a `Disconnect` that came while the receiver answered, the entities keep their state
+  until the next connect.
+- Otherwise the entities become unavailable when the receiver does not answer on telnet or
+  HTTP, or the connection is lost.
 
 ## Entity command
 
@@ -194,12 +217,18 @@ sequenceDiagram
 ```
 
 - The result comes after the send. A send that is not done at the deadline answers with a
-  timeout and ends in the background. The wait for the connect and the commands before it
-  ends 1 s before the deadline.
+  timeout and ends in the background.
+- The wait for the connect and the commands before it ends 1 s before the deadline. Then
+  nothing is sent and the answer is a timeout.
+- A command that does not read the receiver state does not wait for the end of the connect. It
+  is sent when the running connect has a receiver that takes commands.
 - A command that was surely not sent (no receiver yet, or the library answers `NotConnected`)
   is sent once more (`send_again`).
+- The Remote gets OK for a command that was not done and that the user can send again: blocked,
+  not connected, service unavailable or timeout (`ServiceError::answers_ok`). The log has the
+  reason.
 - A remote command with more than one step answers at once and runs in the background. A stop
-  command ends it.
+  command, a new command with more than one step, or a closed connection ends it.
 - Play, pause, stop, next, previous, repeat and shuffle go to HEOS while the media player shows
   HEOS.
 
@@ -209,23 +238,33 @@ sequenceDiagram
 - The actor collects changes for 50 ms (`EMIT_DELAY`). Then it builds the attributes of the
   entities that the changes can touch, from the library `State` (`View`, `build_changes`).
 - The controller merges the attributes into its cache and sends only the changed ones as
-  `entity_change`. A Remote in standby gets the missed entities at `exit_standby`, at `connect`
-  or with its next request. At `exit_standby`, `connect` and `get_device_state` they come after
-  `device_state`. A `get_entity_states` request sends no missed entities: its answer holds the
-  states. Each other request sends them before its answer.
+  `entity_change`.
+- A Remote in standby gets the missed entities at `exit_standby`, at `connect` or with its next
+  request:
+  - At `exit_standby`, `connect` and `get_device_state` they come after `device_state`.
+  - A `get_entity_states` request sends no missed entities: its answer holds the states.
+  - Each other request sends them before its answer.
 - A select, sensor or number sends its `state` with each changed value. The state shows only if
   the receiver answers. It changes seldom, so a Remote that lost that event gets the state with
   the next value. A switch has only its state.
-- A `get_entity_states` request waits while a receiver that the Remote uses connects
-  (`Controller::hold_states`). It is answered when the receiver sent its states after the end of
-  the connect, with or without a connection, or after 2 seconds (`STATES_WAIT`). While its
-  request waits, the Remote gets no `entity_change` event for a change of a receiver that it
-  waits for: the answer holds the states. A Remote without subscriptions uses no receiver: its
-  request does not wait. A later request of the same Remote waits behind a held one, so that the
-  answers keep their order.
+- A `get_entity_states` request waits while a receiver that the Remote uses connects, when the
+  controller asked for that connect (`Controller::hold_states`). A connect that the actor starts
+  by itself is not waited for.
+- The request is answered when each such receiver sent its states after the end of the connect,
+  with or without a connection, or after 2 seconds (`STATES_WAIT`).
+- While its request waits, the Remote gets no `entity_change` event for a change of a receiver
+  that it waits for: the answer holds the states.
+- A Remote without subscriptions uses no receiver: its request does not wait.
+- A later request of the same Remote waits behind a held one, so that the answers keep their
+  order.
 - Entity states and the `get_available_entities` list go out in this order: media players, then
   remotes, then the other entities.
-- New names, receiver values and probe results come as `DeviceEvent::Config`. The controller
-  saves them in `config.json`. If the receiver can have other entities, it removes the ones that
-  are gone and logs that the media player and remote entities must be added again: the Remote
-  keeps the definitions that it got when they were added.
+- What the actor learns from the receiver comes as `DeviceEvent::Config`: the address, the
+  receiver kind and ids, receiver values, probe results, missing sources, the form of the tuner
+  presets and the names of tuner presets and network favorites. The controller saves it in
+  `config.json`.
+- A `DeviceEvent::Config` that the actor sent before it got the newest `UpdateConfig` gives only
+  the names, the form of the tuner presets and a newer probe result.
+- If the receiver can have other entities, the controller removes the cached states of the ones
+  that are gone. It logs that the media player and remote entities must be added again: the
+  Remote keeps the definitions that it got when they were added.
