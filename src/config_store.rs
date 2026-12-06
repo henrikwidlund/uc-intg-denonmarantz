@@ -379,7 +379,8 @@ pub struct ProbeResult {
     #[serde(skip_serializing_if = "is_empty_set")]
     pub absent: QuerySet,
     /// The values without an answer that may still be there, for example values of a zone that
-    /// was off. Only logged.
+    /// was off. Logged, and read by [`Self::has_open_signal_value`]. A signal value leaves the set
+    /// when its mark is removed, see `DeviceConfig::take_signal_marks`.
     #[serde(skip_serializing_if = "is_empty_set")]
     pub unknown: QuerySet,
     /// The receiver handled all queries before the time limit.
@@ -403,6 +404,16 @@ impl ProbeResult {
     /// the same.
     fn firmware_changed(&self, now: &FirmwareIds) -> bool {
         self.firmware.differs_from(now) == Some(true)
+    }
+
+    /// Returns true if [`Self::unknown`] has a value of `Query::is_optional_signal` that is not in
+    /// [`Self::absent`]: the value is open. A complete probe with the main zone on finds such a
+    /// value absent or answered, so the result is from a driver version that could not mark it, or
+    /// from a probe where the query was written again or the main zone went off.
+    fn has_open_signal_value(&self) -> bool {
+        self.unknown
+            .iter()
+            .any(|query| query.is_optional_signal() && !self.absent.contains(query))
     }
 
     /// Returns true if the probe has no HEOS version, `now` has one, and the other firmware id is
@@ -878,8 +889,9 @@ impl DeviceConfig {
 
     /// Store the signal marks of the telnet connection in the probe: `connection` is the
     /// `Info::absent` of the connection, see [`with_signal_marks`]. The probe then counts as a new
-    /// result. Nothing is stored without a probe. Returns true if the absent values changed: then
-    /// the receiver can have other entities. Only the device actor calls it.
+    /// result. A value whose mark is removed is also removed from [`ProbeResult::unknown`]: the
+    /// receiver has it. Nothing is stored without a probe. Returns true if the absent values
+    /// changed: then the receiver can have other entities. Only the device actor calls it.
     pub fn take_signal_marks(&mut self, connection: QuerySet) -> bool {
         let Some(probe) = &mut self.values.probe else {
             return false;
@@ -887,6 +899,10 @@ impl DeviceConfig {
         let absent = with_signal_marks(probe.absent, connection);
         if absent == probe.absent {
             return false;
+        }
+        // A removed mark shows that the receiver has the value.
+        for query in probe.absent.iter().filter(|&query| !absent.contains(query)) {
+            probe.unknown.remove(query);
         }
         probe.absent = absent;
         probe.number = probe.number.saturating_add(1);
@@ -897,7 +913,8 @@ impl DeviceConfig {
     }
 
     /// Why a new telnet probe is due, or `None` if it is not: no probe is stored, the last probe
-    /// was not complete, or the firmware is not the one of the last probe (`now`). A missing HEOS
+    /// was not complete, the firmware is not the one of the last probe (`now`), or the last probe
+    /// left a signal value open (see [`ProbeResult::has_open_signal_value`]). A missing HEOS
     /// version of the last probe is no reason: see [`Self::add_heos_version`]. Only with telnet.
     /// This one rule decides all probes that the driver starts by itself.
     pub fn probe_due(&self, now: &FirmwareIds) -> Option<&'static str> {
@@ -908,6 +925,9 @@ impl DeviceConfig {
             None => Some("no probe stored"),
             Some(probe) if !probe.complete => Some("the last probe was not complete"),
             Some(probe) if probe.firmware_changed(now) => Some("the firmware changed"),
+            Some(probe) if probe.has_open_signal_value() => {
+                Some("the last probe left a signal value open")
+            }
             Some(_) => None,
         }
     }
@@ -1856,6 +1876,44 @@ mod tests {
             ..now.clone()
         };
         assert_eq!(Some("the firmware changed"), cfg.probe_due(&newer));
+    }
+
+    #[test]
+    fn a_probe_is_due_while_a_signal_value_is_open() {
+        let now = FirmwareIds {
+            heos: None,
+            description: Some("1.0".into()),
+        };
+        let due = Some("the last probe left a signal value open");
+        let mut cfg = DeviceConfig {
+            use_telnet: true,
+            ..device()
+        };
+        // An unknown value that is no signal value is no reason.
+        cfg.add_probe(stretch_probe("1.0"));
+        assert_eq!(None, cfg.probe_due(&now));
+        for query in [Query::HdrFormat, Query::MaxFrl, Query::ExtendedColorimetry] {
+            let mut probe = stretch_probe("1.0");
+            probe.unknown.insert(query);
+            cfg.add_probe(probe);
+            assert_eq!(due, cfg.probe_due(&now), "{query:?}");
+            // A mark of the connection closes it.
+            assert!(cfg.take_signal_marks(QuerySet::EMPTY.with(query)));
+            assert_eq!(None, cfg.probe_due(&now), "{query:?}");
+            // A line of the value removes the mark: the receiver has the value.
+            assert!(cfg.take_signal_marks(QuerySet::EMPTY));
+            assert_eq!(None, cfg.probe_due(&now), "{query:?}");
+            let probe = cfg.probe().expect("probe");
+            assert!(!probe.unknown.contains(query), "{query:?}");
+            assert!(probe.unknown.contains(Query::ChannelVolume));
+        }
+        let mut probe = stretch_probe("1.0");
+        probe.unknown.insert(Query::HdrFormat);
+        cfg.add_probe(probe);
+        assert_eq!(due, cfg.probe_due(&now));
+        // Not without telnet.
+        cfg.use_telnet = false;
+        assert_eq!(None, cfg.probe_due(&now));
     }
 
     #[test]

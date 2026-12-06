@@ -5004,6 +5004,49 @@ async fn a_stored_probe_without_the_heos_version_gets_it_without_a_probe() {
 }
 
 #[actix::test]
+async fn a_stored_probe_and_its_heos_version_go_out_in_one_configuration() {
+    let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+    TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
+    let info = fake_info().await;
+    let rig = rig_with(
+        |port| probed_cfg(&info, port, "1.0", "1.0"),
+        without_stretch_and_level,
+        QUICK,
+    )
+    .await;
+    until("the HEOS version", || {
+        stored_probe(&rig.events).is_some_and(|p| p.firmware.heos.as_deref() == Some(HEOS_VERSION))
+    })
+    .await;
+    until_probe_idle(&rig).await;
+    let before = stored_probe(&rig.events).expect("probe").number;
+    let configs_before = configs(&rig.events).len();
+    // A probe of the setup, without the HEOS version.
+    let probe = config_store::ProbeResult {
+        firmware: denon_marantz::FirmwareIds {
+            heos: None,
+            description: Some("1.0".into()),
+        },
+        complete: true,
+        ..Default::default()
+    };
+    rig.actor.send(StoreProbe(probe)).await.expect("send");
+    // One number for the result and one for the version.
+    until("the stored probe", || {
+        stored_probe(&rig.events).is_some_and(|p| p.number == before + 2)
+    })
+    .await;
+    let stored = stored_probe(&rig.events).expect("probe");
+    assert_eq!(Some(HEOS_VERSION), stored.firmware.heos.as_deref());
+    // No configuration has the result without the version.
+    let sent = configs(&rig.events);
+    let numbers = sent[configs_before..]
+        .iter()
+        .filter_map(|cfg| cfg.probe().map(|p| p.number));
+    assert!(numbers.eq([before + 2]), "{:?}", &sent[configs_before..]);
+}
+
+#[actix::test]
 async fn the_connection_of_a_probe_adds_the_heos_version_later() {
     let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
     TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
@@ -5285,6 +5328,33 @@ fn without_colorimetry(line: &str) -> Vec<String> {
         "SSINFSIGECI ?" => Vec::new(),
         _ => answers_all(line),
     }
+}
+
+#[actix::test]
+async fn a_stored_probe_with_an_open_signal_value_probes_the_receiver_again() {
+    use denon_marantz::Query;
+    let eci = Query::ExtendedColorimetry;
+    let info = fake_info().await;
+    let rig = rig_with(
+        |port| {
+            let cfg = probed_cfg(&info, port, "1.0", "1.0");
+            let mut probe = cfg.probe().cloned().expect("probe");
+            probe.unknown.insert(eci);
+            cfg.with_probe(Some(probe))
+        },
+        without_colorimetry,
+        QUICK,
+    )
+    .await;
+    until("the new probe", || {
+        stored_probe(&rig.events)
+            .is_some_and(|p| p.complete && p.absent.contains(eci) && !p.unknown.contains(eci))
+    })
+    .await;
+    // The value is not open: no probe is due.
+    let status = until_probe_idle(&rig).await;
+    assert!(!status.due, "{status:?}");
+    assert_eq!(1, status.started, "{status:?}");
 }
 
 /// Ask the extended colorimetry and then the power. The answer to the power query shows that the

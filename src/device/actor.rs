@@ -772,6 +772,9 @@ impl DenonActor {
             self.cfg.name,
             self.cfg.absent()
         );
+        // A mark can close the last open signal value. Then the refresh can store the HEOS
+        // version: it goes out in the send below.
+        self.refresh_probe_due();
         self.absent_changed();
         self.send_config();
         // A sensor that is shown again gets its state.
@@ -978,31 +981,33 @@ impl DenonActor {
     /// A probe of the setup ([`ProbeEvent::Asked`]) does not need the main zone check of the actor
     /// and ends a probe of the actor, see [`Self::setup_step`].
     fn on_probe(&mut self, event: ProbeEvent, ctx: &mut Context<Self>) {
+        // Check again if a probe is due: the configuration can have changed since the last event.
+        // `Done` is skipped: `add_probe` does this check when it stores the result.
+        if !matches!(event, ProbeEvent::Done(..)) && self.refresh_probe_due() {
+            self.send_config();
+        }
         match event {
             ProbeEvent::Connected => {
                 self.probe.synced = false;
                 self.probe.start_synced = false;
                 self.probe.finished = false;
-                self.update_probe_due();
             }
             ProbeEvent::Synced => {
                 self.probe.start_synced = true;
                 // Telnet came up during the start: the reads of the reconnect still run.
                 self.probe.synced = !self.refreshing;
-                self.update_probe_due();
             }
             ProbeEvent::RelinkSynced => {
                 self.probe.relinks += 1;
                 self.probe.synced = self.probe.start_synced;
-                self.update_probe_due();
             }
             // After a reconnect, the probe waits for the reads of the reconnect.
             ProbeEvent::Link(up) => self.probe.synced &= !up,
-            ProbeEvent::HeosReady => self.update_probe_due(),
+            // The refresh above stores the HEOS version.
+            ProbeEvent::HeosReady => {}
             ProbeEvent::Power => self.probe.power_changed |= self.probe.running.is_some(),
             ProbeEvent::Config => {
-                self.update_probe_due();
-                // A newer probe was stored, or telnet is off.
+                // No probe is due: a newer probe or a signal mark was stored, or telnet is off.
                 if self.probe.due.is_none()
                     && self
                         .probe
@@ -1036,7 +1041,6 @@ impl DenonActor {
             ProbeEvent::Closed => {
                 self.stop_probe(ctx);
                 self.probe.synced = false;
-                self.probe.due = None;
             }
             ProbeEvent::Done(id, result) => {
                 if self.probe.running.as_ref().is_none_or(|p| p.id != id) {
@@ -1111,11 +1115,12 @@ impl DenonActor {
     }
 
     /// Set why a probe is due. Without a due probe, store the HEOS version of the connection in a
-    /// stored probe without one: no telnet probe is needed for it.
-    fn update_probe_due(&mut self) {
+    /// stored probe without one: no telnet probe is needed for it. Returns true if the version
+    /// was stored: the caller sends the configuration.
+    fn refresh_probe_due(&mut self) -> bool {
         let Some(avr) = &self.avr else {
             self.probe.due = None;
-            return;
+            return false;
         };
         let now = avr.firmware();
         let due = self.cfg.probe_due(&now);
@@ -1126,13 +1131,13 @@ impl DenonActor {
         }
         self.probe.due = due;
         // The check comes first: `make_mut` clones a configuration that is shared.
-        if due.is_none()
+        let stored = due.is_none()
             && self.cfg.lacks_heos_version(&now)
-            && Arc::make_mut(&mut self.cfg).add_heos_version(&now)
-        {
+            && Arc::make_mut(&mut self.cfg).add_heos_version(&now);
+        if stored {
             debug!("[{}] HEOS version stored for the probe", self.cfg.name);
-            self.send_config();
         }
+        stored
     }
 
     /// Start a probe of the actor if one is due and can run now, see [`Self::on_probe`].
@@ -1217,18 +1222,19 @@ impl DenonActor {
         true
     }
 
-    /// Store the result of a probe and send it to the controller. A probe that is not complete is
-    /// due again at the next connect.
+    /// Store the result of a probe and send it to the controller. If a probe is still due after it
+    /// (see `DeviceConfig::probe_due`), the actor probes again at the next connect.
     fn store_probe(&mut self, probe: ProbeResult) {
         self.probe.finished = true;
         self.add_probe(probe);
-        self.update_probe_due();
     }
 
-    /// Store `probe` as a new result (see `DeviceConfig::add_probe`) and send it to the
-    /// controller. The only place that numbers probe results.
+    /// Store `probe` as a new result (see `DeviceConfig::add_probe`), set why a probe is due, and
+    /// send the result to the controller, with a new HEOS version (see
+    /// [`Self::refresh_probe_due`]). The only place that numbers probe results.
     fn add_probe(&mut self, probe: ProbeResult) {
         Arc::make_mut(&mut self.cfg).add_probe(probe);
+        self.refresh_probe_due();
         self.absent_changed();
         self.send_config();
     }

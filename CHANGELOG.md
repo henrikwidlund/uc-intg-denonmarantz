@@ -9,6 +9,12 @@ so add the section before you push the tag.
 
 ## [Unreleased]
 
+### Fixed
+
+- A receiver that was probed with version 0.0.1 could be asked for HDR, the FRL rate and the extended
+  colorimetry after each connect, also when it does not have them. The driver now probes such a receiver
+  once more, with the main zone on, and stores the values that it does not have.
+
 ## [0.0.3]
 
 ### Fixed

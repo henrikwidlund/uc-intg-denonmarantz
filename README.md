@@ -224,11 +224,14 @@ mode.
   probes the receiver again when you save the options, with the same steps.
 - The driver also probes by itself when the main zone is on and it has read the values of the receiver after a
   connect or a telnet reconnect: when no probe is stored (a receiver from an older version or from the Python
-  integration, a skipped or failed probe), when the last probe did not finish in time, or when the firmware of
-  the receiver changed (also another HEOS version). A stored probe without a HEOS version gets the version
-  when HEOS is ready, without a new probe. The driver does not probe by itself again in a connect after a
-  probe result was stored in it, or after a probe of the driver that failed for another reason than the main
-  zone or a lost telnet connection. A probe that lost the telnet connection is made again after the reconnect.
+  integration, a skipped or failed probe), when the last probe did not finish in time, when the firmware of
+  the receiver changed (also another HEOS version), or when the last probe has HDR, the FRL rate or the
+  extended colorimetry in `unknown` and not in `absent` (a probe of version 0.0.1, or a probe where the
+  receiver was asked for the value again or the main zone went off). A stored probe without a HEOS version
+  gets the version when HEOS is ready, without a new probe. The driver does not probe by itself again in a
+  connect after a probe result was stored in it, or after a probe of the driver that failed for another reason
+  than the main zone or a lost telnet connection. A probe that lost the telnet connection is made again after
+  the reconnect.
 - The probe uses the telnet connection of the driver, as some receivers allow only one. While it runs, the
   driver does not read other values; commands from the Remote are still sent. A probe of the setup ends a
   probe of the driver. The driver stores the result, also when the setup ends before the end of the probe.
@@ -461,8 +464,8 @@ setup. A connect that has to look the receiver up again removes it too: the web 
 - With telnet, the driver also changes `absent` between probes for three signal values: HDR, the FRL rate and
   the extended colorimetry. A value that the receiver does not answer three times in a row, with the main zone
   on, is added, and the HDR and FRL sensors are not shown for it. A line of the value from the receiver removes
-  it again. Each change adds one to `number`. Without a stored probe, nothing is stored: the driver finds the
-  value again after each connect.
+  it again, also from `unknown`. Each change adds one to `number`. Without a stored probe, nothing is stored:
+  the driver finds the value again after each connect.
 - The device id in the entity ids is the MAC address of the receiver. Receivers from about 2011 and older do not
   give it: they use the serial number. Receivers that are set up with the Python integration keep the serial
   number (`id_kind` in `config.json`).
