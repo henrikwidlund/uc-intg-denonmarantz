@@ -162,6 +162,22 @@ macro_rules! probe_time {
     };
 }
 
+/// Note of a page that a probe follows when telnet is chosen.
+const PROBE_NOTE: &str = concat!(
+    telnet_note!(),
+    "\n\nWith Telnet, the next step asks the receiver which settings it has. This ",
+    probe_time!(),
+    ". Please wait and do not close the setup."
+);
+
+/// Note of the configure page, where a probe follows only with telnet and `probe_again`.
+const PROBE_AGAIN_NOTE: &str = concat!(
+    telnet_note!(),
+    "\n\nWith Telnet and the check box above, the next step asks the receiver again which settings it has. This ",
+    probe_time!(),
+    ". Please wait and do not close the setup."
+);
+
 impl Options {
     fn of(cfg: &DeviceConfig) -> Self {
         Self {
@@ -225,9 +241,9 @@ impl Options {
         Ok(self)
     }
 
-    /// The fields of the page, with the labels of the Python integration. `probes`: a probe
-    /// follows the page when telnet is chosen, so the note says how long it takes.
-    fn fields(self, probes: bool) -> Vec<Value> {
+    /// The fields of the page, with the labels of the Python integration. `note` is the text of
+    /// the last field.
+    fn fields(self, note: &'static str) -> Vec<Value> {
         let mut fields = vec![
             json!({
                 "id": "show_all_inputs",
@@ -285,11 +301,7 @@ impl Options {
             json!({
                 "id": "info",
                 "label": { "en": "Please note:" },
-                "field": { "label": { "value": { "en": if probes {
-                    concat!(telnet_note!(), "\n\nWith Telnet, the next step asks the receiver which settings it has. This ", probe_time!(), ". Please wait and do not close the setup.")
-                } else {
-                    telnet_note!()
-                } } } }
+                "field": { "label": { "value": { "en": note } } }
             }),
         ];
         // Without the check of the library, the field would apply only to the reads over HTTP.
@@ -1864,7 +1876,7 @@ fn choose_device_page(found: &[Found]) -> Value {
     // With more than one device, the options come on the next page, with the defaults of the
     // chosen device.
     if let [only] = found {
-        settings.extend(Options::for_found(only).fields(true));
+        settings.extend(Options::for_found(only).fields(PROBE_NOTE));
     }
     json!({
         "title": { "en": "Please choose your Denon or Marantz AVR" },
@@ -1875,7 +1887,7 @@ fn choose_device_page(found: &[Found]) -> Value {
 fn device_options_page(found: &Found) -> Value {
     json!({
         "title": { "en": format!("Options for {}", device_label(found)) },
-        "settings": Options::for_found(found).fields(true)
+        "settings": Options::for_found(found).fields(PROBE_NOTE)
     })
 }
 
@@ -1885,13 +1897,13 @@ fn configure_page(cfg: &DeviceConfig) -> Value {
         "label": { "en": "IP address or hostname (leave unchanged to keep it)" },
         "field": { "text": { "value": cfg.shown_address() } }
     })];
-    settings.extend(Options::of(cfg).fields(false));
+    settings.extend(Options::of(cfg).fields(PROBE_AGAIN_NOTE));
     // Before the note at the end.
     settings.insert(
         settings.len() - 1,
         json!({
             "id": "probe_again",
-            "label": { "en": concat!("Check again which settings the receiver has (needs Telnet and the receiver on; ", probe_time!(), ")") },
+            "label": { "en": "Check again which settings the receiver has (needs Telnet and the receiver on)" },
             "field": { "checkbox": { "value": false } }
         }),
     );
@@ -2289,7 +2301,7 @@ mod tests {
                 signal_check: true,
             };
             Options::for_found(&found)
-                .fields(true)
+                .fields(PROBE_NOTE)
                 .into_iter()
                 .find(|f| f["id"] == "has_tuner")
                 .expect("tuner field")
@@ -2313,27 +2325,26 @@ mod tests {
                 signal_check,
                 ..options()
             }
-            .fields(false)
+            .fields(PROBE_NOTE)
             .iter()
             .any(|f| f["id"] == "signal_poll_secs")
         };
         assert!(has_field(true));
         assert!(!has_field(false));
         // The note stays last.
-        let fields = options().fields(false);
+        let fields = options().fields(PROBE_NOTE);
         assert_eq!(Some("info"), fields.last().and_then(|f| f["id"].as_str()));
     }
 
     #[test]
     fn the_pages_before_a_probe_say_how_long_it_takes() {
-        let note = |probes| {
-            let fields = options().fields(probes);
-            let text = fields.last().expect("note")["field"]["label"]["value"]["en"].as_str();
-            text.expect("text").to_owned()
-        };
-        assert!(note(true).starts_with(telnet_note!()), "{}", note(true));
-        assert!(note(true).contains(probe_time!()), "{}", note(true));
-        assert_eq!(telnet_note!(), note(false));
+        for note in [PROBE_NOTE, PROBE_AGAIN_NOTE] {
+            assert!(note.starts_with(telnet_note!()), "{note}");
+            assert!(note.contains(probe_time!()), "{note}");
+            let fields = options().fields(note);
+            let text = &fields.last().expect("note")["field"]["label"]["value"]["en"];
+            assert_eq!(Some(note), text.as_str());
+        }
 
         let last = |page: &Value| {
             let fields = page["settings"].as_array().expect("fields");
@@ -2341,25 +2352,15 @@ mod tests {
             text.unwrap_or_default().to_owned()
         };
         let one = choose_device_page(&[found_at("a", None)]);
-        assert!(last(&one).contains(probe_time!()), "{one}");
+        assert_eq!(PROBE_NOTE, last(&one), "{one}");
         let two = choose_device_page(&[found_at("a", None), found_at("b", None)]);
         assert!(!two.to_string().contains(probe_time!()), "{two}");
         let options = device_options_page(&found_at("b", None));
-        assert!(last(&options).contains(probe_time!()), "{options}");
+        assert_eq!(PROBE_NOTE, last(&options), "{options}");
 
         let cfg = r#"{"id":"A","name":"N","address":"h"}"#;
         let page = configure_page(&serde_json::from_str(cfg).expect("json"));
-        let fields = page["settings"].as_array().expect("fields");
-        let again = fields
-            .iter()
-            .find(|f| f["id"] == "probe_again")
-            .expect("probe_again");
-        let label = again["label"]["en"].as_str().expect("label");
-        assert!(label.contains(probe_time!()), "{label}");
-        assert_eq!(
-            Some(telnet_note!()),
-            fields.last().expect("note")["field"]["label"]["value"]["en"].as_str()
-        );
+        assert_eq!(PROBE_AGAIN_NOTE, last(&page), "{page}");
 
         let page = turn_on_page("N");
         let text = page["settings"][0]["field"]["label"]["value"]["en"]
