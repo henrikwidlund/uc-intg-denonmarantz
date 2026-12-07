@@ -60,6 +60,17 @@ Describe breaking changes in the PR and explain why they are needed.
 9. When the maintainers approve and all checks pass, the PR is merged.
     - You can delete your branch after the merge.
 
+## Lock files
+
+The repository has two lock files: `Cargo.lock` and
+`tools/remote-sim/Cargo.lock`. `tools/remote-sim` is its own workspace, so
+`cargo update` in the root does not update its lock file.
+
+Run `tools/update-locks.sh` to update both. The script gives its arguments to
+each `cargo update` call, for example `tools/update-locks.sh -p serde_json`.
+A crate that you give with `-p` must be in both lock files, or the script
+fails.
+
 ## Testing with real devices
 
 Some changes need a real receiver. [`tools/remote-sim`](tools/remote-sim/README.md) acts as the Remote and runs most tests with a real receiver. `tools/manual_test.sh` runs the tests that need a real Remote, step by step. In your PR, say which devices and software versions you tested with.
