@@ -293,11 +293,19 @@ mod tests {
             cfg.is_dirac_supported = Some(true);
             pages_for(&UI.denon, &cfg)
         };
-        assert_eq!(6, quick(&pages(None)).len());
-        assert_eq!(
-            vec!["QUICK_SELECT_1", "QUICK_SELECT_2"],
-            quick(&pages(Some(2)))
-        );
+        assert_eq!(5, quick(&pages(None)).len());
+        // A listed count below 5 counts as 5.
+        assert_eq!(5, quick(&pages(Some(2))).len());
+        // A quick select that the probe found counts too.
+        let cfg = crate::config_store::read_with_quick_selects(
+            crate::entities::tests::cfg(true, true),
+            Some(4),
+        )
+        .with_probe(Some(crate::config_store::ProbeResult {
+            quick_selects: Some(6),
+            ..Default::default()
+        }));
+        assert_eq!(6, quick(&pages_for(&UI.denon, &cfg)).len());
         let all = UI.denon.as_array().map_or(0, Vec::len);
         assert_eq!(all, pages(Some(2)).as_array().map_or(0, Vec::len));
         // A page without buttons is left out.

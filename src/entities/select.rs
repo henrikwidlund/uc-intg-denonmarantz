@@ -15,8 +15,7 @@ use denon_marantz::proto::{
     TunerBand,
 };
 use denon_marantz::{
-    Avr, Command, DEFAULT_QUICK_SELECTS, MAX_QUICK_SELECT, MAX_TUNER_PRESET, Query, SoundModeEntry,
-    Source, SpecFeature, State, Zone,
+    Avr, Command, MAX_TUNER_PRESET, Query, SoundModeEntry, Source, SpecFeature, State, Zone,
 };
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -161,9 +160,9 @@ pub fn available(cfg: &DeviceConfig, kind: SelectKind) -> bool {
 }
 
 /// The setup and the receiver allow the select: the Dirac filter needs the Dirac setup option, the
-/// quick select its first slot (see `Info::has_quick_select`), the network favorites a receiver
-/// before HEOS, and the tuner band and presets a receiver that may have a tuner. The driver must get
-/// the value (see `DeviceConfig::reads_value`).
+/// quick select its first slot (see `DeviceConfig::has_quick_select`), the network favorites a
+/// receiver before HEOS, and the tuner band and presets a receiver that may have a tuner. The driver
+/// must get the value (see `DeviceConfig::reads_value`).
 fn allowed(cfg: &DeviceConfig, kind: SelectKind) -> bool {
     let setup = match kind {
         SelectKind::DiracFilter => cfg.has_dirac(),
@@ -418,13 +417,12 @@ fn quick_select_number(labels: &[String], option: &str) -> Option<u8> {
 fn quick_select_labels(v: &View<'_>) -> Vec<String> {
     let names = &v.state.device().quick_select_names;
     let kind = if v.cfg.is_denon { "Quick" } else { "Smart" };
-    let max = usize::from(MAX_QUICK_SELECT);
-    let listed = v.cfg.info().and_then(|info| info.quick_select_count);
-    let count = listed.map_or_else(
-        || names.len().clamp(usize::from(DEFAULT_QUICK_SELECTS), max),
-        |n| usize::from(n).min(max),
-    );
-    slot_labels(names, count, kind)
+    let reported = u8::try_from(names.len()).unwrap_or(u8::MAX);
+    let count = v
+        .cfg
+        .quick_select_slots(reported)
+        .unwrap_or_else(|| denon_marantz::quick_select_slots(None, reported));
+    slot_labels(names, usize::from(count), kind)
 }
 
 /// The shown names of the first `count` quick selects. `count` is at most 32.
@@ -741,6 +739,7 @@ pub async fn select_option(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use denon_marantz::MAX_QUICK_SELECT;
 
     fn labels() -> Vec<String> {
         ["Quick Select 1", "Movie night", "Quick Select 3"]

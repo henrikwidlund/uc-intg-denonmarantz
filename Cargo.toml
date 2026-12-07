@@ -19,7 +19,7 @@ sensitive-logs = ["denon-marantz/sensitive-logs"]
 
 [dependencies]
 uc_api = { git = "https://github.com/unfoldedcircle/api-model-rs", rev = "336beb1" }
-denon-marantz = { git = "https://github.com/henrikwidlund/rusty-denon-marantz", rev = "3abb5847cac5b36d15860a95ab20c50fd5c19d08", features = ["mdns", "serde", "heos", "https"] }
+denon-marantz = { git = "https://github.com/henrikwidlund/rusty-denon-marantz", rev = "ebec57aac20e9cc42f412383a2caef2a58764a76", features = ["mdns", "serde", "heos", "https"] }
 
 # WebSocket server
 actix = "0.13"

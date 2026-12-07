@@ -3,7 +3,7 @@
 
 //! Actor for one receiver: connection, state updates and commands.
 
-use crate::config_store::{DeviceConfig, PortChange, ProbeResult, with_signal_marks};
+use crate::config_store::{DeviceConfig, InfoTaken, PortChange, ProbeResult, with_signal_marks};
 use crate::device::commands::{self, Expected};
 use crate::device::{
     Command, Connect, DeviceEvent, DeviceStatus, Disconnect, ProbeAnswer, ProbeNow, Stop,
@@ -1384,6 +1384,24 @@ impl DenonActor {
         });
     }
 
+    /// Store the highest quick select that the receiver reported, if it is higher than the stored
+    /// one. The controller saves it. A higher value can add quick select commands.
+    fn save_reported_quick_selects(&mut self) {
+        let Some(avr) = &self.avr else { return };
+        let reported = avr.info().reported_quick_selects;
+        if self
+            .cfg
+            .info()
+            .is_none_or(|info| info.reported_quick_selects >= reported)
+        {
+            return;
+        }
+        if Arc::make_mut(&mut self.cfg).raise_reported_quick_selects(reported) {
+            debug!("[{}] quick selects reported: {reported}", self.cfg.name);
+            self.send_config();
+        }
+    }
+
     /// Store the form of the tuner presets when the receiver shows a new one. The controller saves
     /// it. A new connection does not know the form until the receiver reports a preset.
     fn save_preset_form(&mut self) {
@@ -1494,8 +1512,14 @@ impl DenonActor {
         let cfg = Arc::make_mut(&mut self.cfg);
         let new_ids = cfg.add_ids(info.ids());
         // Values with a type that is not proven are not stored: the next connect would keep them.
-        let new_info = proven && cfg.take_info(info);
-        if new_info {
+        let taken = if proven {
+            cfg.take_info(info)
+        } else {
+            InfoTaken::Same
+        };
+        let new_info = taken.stored();
+        // A higher reported quick select alone gives no other sources.
+        if taken == InfoTaken::Values {
             // New values can come with other sources. At a connect, only a look-up connect can
             // give new values: it did not use the missing sources and asks them again.
             // `note_http_reads` stores the ones that are missing. `info_changed` connects again.
@@ -2609,11 +2633,13 @@ impl Handler<Changed> for DenonActor {
                 }
                 // A new name can change what the main source plays.
                 Setting::Sources => self.ask_names(),
+                Setting::QuickSelectNames => self.save_reported_quick_selects(),
                 _ => {}
             }
             self.schedule_emit_for(change, ctx);
         } else {
             // Changes were lost.
+            self.save_reported_quick_selects();
             self.schedule_emit(ctx);
         }
     }
@@ -2929,9 +2955,9 @@ impl Handler<UpdateConfig> for DenonActor {
         if old.tuner_presets_lettered.is_some() {
             cfg.tuner_presets_lettered = old.tuner_presets_lettered;
         }
-        // The actor stores the probes of its connection: the controller can still have an older
-        // one.
-        cfg.keep_newer_probe(old);
+        // The actor stores the probes and the reported quick selects of its connection: the
+        // controller can still have older ones.
+        cfg.keep_learned(old);
         let new_address = cfg.address != old.address;
         // A configuration without missing sources, for example a new setup, clears them and the
         // failed pages.

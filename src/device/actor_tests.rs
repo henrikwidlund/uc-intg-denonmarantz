@@ -1989,6 +1989,7 @@ async fn a_changed_receiver_type_is_looked_up_again() {
         brand: Brand::Denon,
         signal_secs: 0,
         absent: denon_marantz::QuerySet::EMPTY,
+        quick_selects: None,
     };
 
     let avr = discovery::identify("127.0.0.1", Some(known(ReceiverType::AvrX)))
@@ -2002,6 +2003,50 @@ async fn a_changed_receiver_type_is_looked_up_again() {
         .expect("identify");
     assert_eq!(ReceiverType::AvrX, avr.info().receiver_type);
     assert_eq!(3, builders.get());
+}
+
+#[actix::test]
+async fn a_look_up_connect_takes_the_stored_quick_selects() {
+    let http = Fake::start(true).await;
+    let http_port = http.port();
+    let setup: TestBuilder = Rc::new(move |_, builder| test_builder(http_port, 1, builder));
+    TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
+    let known = |quick_selects| Known {
+        receiver_type: Some(ReceiverType::AvrX),
+        brand: Brand::Denon,
+        signal_secs: 0,
+        absent: denon_marantz::QuerySet::EMPTY,
+        quick_selects,
+    };
+    let avr = discovery::identify("127.0.0.1", Some(known(Some(6))))
+        .await
+        .expect("identify");
+    assert_eq!(6, avr.info().reported_quick_selects);
+    let avr = discovery::identify("127.0.0.1", Some(known(None)))
+        .await
+        .expect("identify");
+    assert_eq!(0, avr.info().reported_quick_selects);
+    // `Known::of` takes the higher of the stored values and the probe.
+    let stored = config_store::read_with_quick_selects(cfg(), Some(4)).with_probe(Some(
+        config_store::ProbeResult {
+            quick_selects: Some(6),
+            ..Default::default()
+        },
+    ));
+    assert_eq!(Some(6), Known::of(&stored).quick_selects);
+    // A connect with known values keeps their value.
+    let mut info = Info::clone(&avr.info());
+    info.reported_quick_selects = 5;
+    let avr = discovery::connect_known(
+        "127.0.0.1",
+        info,
+        denon_marantz::MissingSources::default(),
+        0,
+        denon_marantz::QuerySet::EMPTY,
+    )
+    .await
+    .expect("connect");
+    assert_eq!(5, avr.info().reported_quick_selects);
 }
 
 #[actix::test]
@@ -2021,6 +2066,7 @@ async fn an_error_answer_does_not_make_a_newer_receiver_the_oldest_type() {
         brand: Brand::Denon,
         signal_secs: 0,
         absent: denon_marantz::QuerySet::EMPTY,
+        quick_selects: None,
     };
 
     let error = discovery::identify("127.0.0.1", Some(known(ReceiverType::AvrX)))
@@ -2473,6 +2519,74 @@ async fn the_form_of_the_tuner_presets_is_saved() {
         })
     };
     until("the form saved", saved).await;
+}
+
+#[actix::test]
+async fn a_higher_reported_quick_select_is_saved() {
+    let rig = rig(answers_all, QUICK).await;
+    after_the_extra_values(&rig).await;
+    rig.telnet.send("SSQS6QSN Party");
+    let saved = || {
+        rig.events.lock().expect("lock").iter().any(|event| {
+            matches!(event, DeviceEvent::Config { cfg, .. }
+                if cfg.info().is_some_and(|info| info.reported_quick_selects == 6))
+        })
+    };
+    until("the quick selects saved", saved).await;
+    // A name of a lower slot does not save again: the next configuration has the form of the
+    // tuner presets, which comes after the name.
+    let before = configs(&rig.events).len();
+    rig.telnet.send("SSQS2QSN Movie");
+    rig.telnet.send("TPANA1");
+    let form = || {
+        rig.events.lock().expect("lock").iter().any(|event| {
+            matches!(event, DeviceEvent::Config { cfg, .. } if cfg.tuner_presets_lettered == Some(true))
+        })
+    };
+    until("the form saved", form).await;
+    let events = rig.events.lock().expect("lock");
+    let after = events
+        .iter()
+        .filter_map(|event| match event {
+            DeviceEvent::Config { cfg, .. } => Some(cfg.tuner_presets_lettered),
+            _ => None,
+        })
+        .skip(before);
+    for lettered in after {
+        assert_eq!(Some(true), lettered);
+    }
+}
+
+#[actix::test]
+async fn a_higher_reported_quick_select_keeps_the_missing_sources() {
+    let info = fake_info().await;
+    let missing = denon_marantz::MissingSources {
+        tone_control: true,
+        ..denon_marantz::MissingSources::default()
+    };
+    let rig = rig_with(
+        |port| DeviceConfig {
+            missing,
+            ..probed_cfg(&info, port, "1.0", "1.0")
+        },
+        answers_all,
+        QUICK,
+    )
+    .await;
+    after_the_extra_values(&rig).await;
+    rig.telnet.send("SSQS6QSN Party");
+    until("the quick selects saved", || {
+        configs(&rig.events)
+            .iter()
+            .any(|c| c.info().is_some_and(|i| i.reported_quick_selects == 6))
+    })
+    .await;
+    let sent = configs(&rig.events);
+    assert!(
+        sent.iter().all(|c| c.missing.tone_control),
+        "{:?}",
+        sent.iter().map(|c| c.missing).collect::<Vec<_>>()
+    );
 }
 
 #[actix::test]

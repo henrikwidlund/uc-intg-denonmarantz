@@ -123,6 +123,8 @@ pub struct Known {
     pub signal_secs: u16,
     /// See `DeviceConfig::absent`.
     pub absent: QuerySet,
+    /// See `DeviceConfig::known_quick_selects`. Set with `AvrBuilder::quick_selects`.
+    pub quick_selects: Option<u8>,
 }
 
 impl Known {
@@ -137,6 +139,7 @@ impl Known {
             brand: cfg.setting_brand(),
             signal_secs: cfg.signal_secs(),
             absent: cfg.absent(),
+            quick_selects: cfg.known_quick_selects(),
         }
     }
 }
@@ -559,6 +562,9 @@ fn builder(host: &str, known: Option<Known>, signal_secs: u16, absent: QuerySet)
         builder = builder.brand(known.brand);
         if let Some(receiver_type) = known.receiver_type {
             builder = builder.probes(&[(receiver_type, receiver_type.port())]);
+        }
+        if let Some(quick_selects) = known.quick_selects {
+            builder = builder.quick_selects(quick_selects);
         }
     }
     #[cfg(test)]

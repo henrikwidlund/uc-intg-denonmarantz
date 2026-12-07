@@ -1311,7 +1311,10 @@ pub async fn remote_ui(ctx: &mut Ctx) -> Check {
     // not in the table of simple commands always stays.
     let config = read_config(ctx).await?;
     let device = config_device(ctx, &config)?;
-    let slots = device["info"]["quick_select_count"].as_u64();
+    let slots = serde_json::from_value::<Option<denon_marantz::Info>>(device["info"].clone())
+        .ok()
+        .flatten()
+        .map(|info| quick_selects(&info, device));
     let offered: BTreeSet<&str> = options["simple_commands"]
         .as_array()
         .into_iter()
@@ -1370,7 +1373,7 @@ pub async fn remote_ui(ctx: &mut Ctx) -> Check {
         "picture mode commands, but the receiver does not list picture mode"
     );
     ensure!(
-        slots.is_none_or(|n| usize::try_from(n).is_ok_and(|n| n.min(6) == quick)),
+        slots.is_none_or(|n| usize::from(n) == quick),
         "{quick} quick select buttons, the receiver has {slots:?}"
     );
     ensure!(options["button_mapping"].is_array(), "no button mapping");
@@ -5204,7 +5207,9 @@ fn http_entities(device: &Value) -> (BTreeSet<&'static str>, Option<String>) {
         .filter(|(name, query, base)| {
             let setup = match *name {
                 "select.dirac_filter" | "sensor.dirac_filter" => dirac,
-                "select.quick_select" => info.as_ref().is_none_or(|i| i.has_quick_select(1)),
+                "select.quick_select" => {
+                    info.as_ref().is_none_or(|i| quick_selects(i, device) >= 1)
+                }
                 _ => true,
             };
             let read = info.as_ref().map_or(*base, |info| {
@@ -8875,6 +8880,19 @@ fn not_past_length(position: i64, duration: Option<i64>) -> i64 {
         Some(duration) if duration > 0 => position.min(duration),
         _ => position,
     }
+}
+
+/// The number of quick selects that the driver offers: the stored receiver values and the
+/// highest quick select that the stored probe found.
+fn quick_selects(info: &denon_marantz::Info, device: &Value) -> u8 {
+    let probed = device["probe"]["quick_selects"]
+        .as_u64()
+        .and_then(|n| u8::try_from(n).ok())
+        .unwrap_or(0);
+    denon_marantz::quick_select_slots(
+        info.quick_select_count,
+        probed.max(info.reported_quick_selects),
+    )
 }
 
 #[cfg(test)]

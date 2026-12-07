@@ -832,9 +832,9 @@ impl Handler<DeviceEvent> for Controller {
                 let Some(device) = self.devices.get_mut(&*key) else {
                     return;
                 };
-                // Sent before the actor got the newest configuration: only the learned names and
-                // the form of the tuner presets are taken, the rest would undo a setup or the
-                // options. The actor learns it again at the next connect.
+                // Sent before the actor got the newest configuration: only what the receiver
+                // showed is taken (see `DeviceConfig::take_found`), the rest would undo a setup or
+                // the options. The actor learns it again at the next connect.
                 let current = version == device.cfg_version;
                 if !current {
                     debug!("[{}] old configuration of the actor", device.cfg.name);

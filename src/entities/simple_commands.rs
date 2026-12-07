@@ -298,11 +298,22 @@ mod tests {
         assert_eq!(Some(2), quick_select_slot("QUICK_SELECT_MEMORY_2"));
         assert_eq!(Some(6), quick_select_slot("SMART_SELECT_6"));
         assert_eq!(None, quick_select_slot("ZONE_FAVORITE_1"));
+        // A listed count below 5 counts as 5.
         let c = crate::config_store::read_with_quick_selects(cfg(true, true), Some(3));
         let names = supported(&c);
-        assert!(names.contains(&"QUICK_SELECT_3"));
-        assert!(!names.contains(&"QUICK_SELECT_4"));
-        assert!(!names.contains(&"QUICK_SELECT_MEMORY_4"));
+        assert!(names.contains(&"QUICK_SELECT_5"));
+        assert!(!names.contains(&"QUICK_SELECT_6"));
+        assert!(!names.contains(&"QUICK_SELECT_MEMORY_6"));
+        // A quick select that the probe found counts too.
+        let c = c.with_probe(Some(crate::config_store::ProbeResult {
+            quick_selects: Some(6),
+            ..Default::default()
+        }));
+        let names = supported(&c);
+        assert!(names.contains(&"QUICK_SELECT_6"));
+        assert!(names.contains(&"QUICK_SELECT_MEMORY_6"));
+        let none = crate::config_store::read_with_quick_selects(cfg(true, true), Some(0));
+        assert!(!supported(&none).contains(&"QUICK_SELECT_1"));
     }
 
     #[test]

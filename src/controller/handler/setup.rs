@@ -582,21 +582,31 @@ fn set_options(cfg: &mut DeviceConfig, address: Option<&Entered>, options: Optio
 
 /// Copy from the configured device `old` the fields that the setup does not read from the
 /// receiver: the id and its kind, the names and the form of the tuner presets that the receiver
-/// reported, the names of the network favorites, and a newer probe result (see
-/// `DeviceConfig::keep_newer_probe`). [`take_stored`] takes the same fields.
+/// reported, the names of the network favorites, a newer probe result and a higher reported quick
+/// select (see `DeviceConfig::keep_learned`). [`take_stored`] takes the same fields.
 fn keep_stored(cfg: &mut DeviceConfig, old: &DeviceConfig) {
     keep_stored_values(cfg, old);
-    cfg.keep_newer_probe(old);
+    cfg.keep_learned(old);
     cfg.id.clone_from(&old.id);
     cfg.tuner_preset_names.clone_from(&old.tuner_preset_names);
     cfg.network_favorite_names
         .clone_from(&old.network_favorite_names);
 }
 
+/// Store the receiver values `info` of a setup, then copy from `old` what [`keep_stored`]
+/// copies. The values come first: `keep_stored` raises their reported quick selects. The probe of
+/// `old` adds to the absent values of the earlier probes. Without a new probe they stay.
+fn take_identified(cfg: &mut DeviceConfig, info: denon_marantz::Info, old: Option<&DeviceConfig>) {
+    cfg.set_info(info);
+    if let Some(old) = old {
+        keep_stored(cfg, old);
+    }
+}
+
 /// The same as [`keep_stored`], but moves the id and the names out of `old`.
 fn take_stored(cfg: &mut DeviceConfig, old: DeviceConfig) {
     keep_stored_values(cfg, &old);
-    cfg.keep_newer_probe(&old);
+    cfg.keep_learned(&old);
     cfg.id = old.id;
     cfg.tuner_preset_names = old.tuner_preset_names;
     cfg.network_favorite_names = old.network_favorite_names;
@@ -1092,12 +1102,7 @@ impl Controller {
                         values: crate::config_store::ReceiverValues::default(),
                     };
                     let update = old.is_some();
-                    // The probe adds to the absent values of the earlier probes. Without a new
-                    // probe they stay.
-                    if let Some(old) = old {
-                        keep_stored(&mut cfg, old);
-                    }
-                    cfg.set_info(identified.info);
+                    take_identified(&mut cfg, identified.info, old);
                     let use_telnet = cfg.use_telnet;
                     let probed = Probed::Add {
                         cfg: Box::new(cfg),
@@ -1462,14 +1467,15 @@ impl Controller {
                         .map(|(_, d)| &d.cfg)
                         .collect()
                 };
-                // The actor can have stored a newer probe since the setup read the device.
+                // The actor can have stored a newer probe or a higher reported quick select since
+                // the setup read the device.
                 merged = self
                     .devices
                     .get(cfg.key())
-                    .filter(|d| *update && d.cfg.probe() != cfg.probe())
+                    .filter(|d| *update && cfg.lacks_learned(&d.cfg))
                     .map(|d| {
                         let mut merged = DeviceConfig::clone(cfg);
-                        merged.keep_newer_probe(&d.cfg);
+                        merged.keep_learned(&d.cfg);
                         merged
                     });
                 devices.push(merged.as_ref().unwrap_or(cfg));
@@ -2196,7 +2202,35 @@ const fn setup_error(e: &AvrError) -> IntegrationSetupError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use proptest::prelude::*;
+
+    #[test]
+    fn a_new_setup_keeps_what_the_receiver_showed() {
+        use crate::config_store::{ProbeResult, read_with_quick_selects};
+        use denon_marantz::QuerySet;
+        use denon_marantz::proto::telnet::Query;
+        let base = || read_with_quick_selects(crate::entities::tests::cfg(true, false), Some(4));
+        let absent = QuerySet::EMPTY.with(Query::VerticalStretch);
+        let mut old = base();
+        old.add_probe(ProbeResult {
+            absent,
+            ..Default::default()
+        });
+        old.raise_reported_quick_selects(6);
+        let info = base().info().cloned().expect("info");
+        for take in [false, true] {
+            let mut cfg = crate::entities::tests::cfg(true, false);
+            if take {
+                cfg.set_info(info.clone());
+                take_stored(&mut cfg, old.clone());
+            } else {
+                take_identified(&mut cfg, info.clone(), Some(&old));
+            }
+            assert!(cfg.has_quick_select(6), "{take}");
+            assert_eq!(Some(absent), cfg.info().map(|info| info.absent), "{take}");
+        }
+    }
 
     #[test]
     fn addresses() {

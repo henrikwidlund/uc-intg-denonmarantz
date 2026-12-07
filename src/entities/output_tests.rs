@@ -941,13 +941,19 @@ fn the_max_resolution_shows_the_label() {
 
 #[test]
 fn the_quick_select_offers_the_slots_of_the_receiver() {
+    // A listed count below 5 counts as 5.
     let cfg = read_with_quick_selects(cfg(), Some(3));
     let state = state(&["PWON"]);
     let v = view(&state, &cfg);
-    assert_eq!(
-        json!(["Quick Select 1", "Quick Select 2", "Quick Select 3"]),
-        select(&v, SelectKind::QuickSelect)["options"]
-    );
+    let options = |n: usize| -> Value { (1..=n).map(|i| format!("Quick Select {i}")).collect() };
+    assert_eq!(options(5), select(&v, SelectKind::QuickSelect)["options"]);
+    // A quick select that the probe found counts too.
+    let probed = cfg.with_probe(Some(crate::config_store::ProbeResult {
+        quick_selects: Some(6),
+        ..Default::default()
+    }));
+    let v = view(&state, &probed);
+    assert_eq!(options(6), select(&v, SelectKind::QuickSelect)["options"]);
     let none = read_with_quick_selects(self::cfg(), Some(0));
     assert!(!EntityKind::all(&none).any(|k| k == EntityKind::Select(SelectKind::QuickSelect)));
 }
