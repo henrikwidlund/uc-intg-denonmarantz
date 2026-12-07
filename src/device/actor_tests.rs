@@ -7,7 +7,8 @@
 
 use super::actor::test_hooks::{
     CommandLockFree, CurrentAvr, FailPollRead, GetProbeStatus, HoldCommandLock, LoseConnection,
-    LoseProbe, ProbeStatus, Refreshing, RelinkSyncedNow, SkipLinkEvents, WantState, Wants,
+    LoseProbe, ProbeStatus, Refreshing, RelinkSyncedNow, SkipLinkEvents, TakeReceiverInfo,
+    WantState, Wants,
 };
 use super::actor::{FailedPages, RELOAD_DELAY, Resend, read_differently, send_again, send_command};
 use super::commands;
@@ -2575,6 +2576,45 @@ async fn a_higher_reported_quick_select_keeps_the_missing_sources() {
     .await;
     after_the_extra_values(&rig).await;
     rig.telnet.send("SSQS6QSN Party");
+    until("the quick selects saved", || {
+        configs(&rig.events)
+            .iter()
+            .any(|c| c.info().is_some_and(|i| i.reported_quick_selects == 6))
+    })
+    .await;
+    let sent = configs(&rig.events);
+    assert!(
+        sent.iter().all(|c| c.missing.tone_control),
+        "{:?}",
+        sent.iter().map(|c| c.missing).collect::<Vec<_>>()
+    );
+}
+
+#[actix::test]
+async fn receiver_values_with_only_a_higher_quick_select_keep_the_missing_sources() {
+    let info = fake_info().await;
+    let missing = denon_marantz::MissingSources {
+        tone_control: true,
+        ..denon_marantz::MissingSources::default()
+    };
+    let rig = rig_with(
+        |port| DeviceConfig {
+            missing,
+            ..probed_cfg(&info, port, "1.0", "1.0")
+        },
+        answers_all,
+        QUICK,
+    )
+    .await;
+    after_the_extra_values(&rig).await;
+    until("the stored values", || stored_info(&rig.events).is_some()).await;
+    let mut higher = stored_info(&rig.events).expect("info");
+    assert_eq!(0, higher.reported_quick_selects);
+    higher.reported_quick_selects = 6;
+    rig.actor
+        .send(TakeReceiverInfo(higher))
+        .await
+        .expect("send");
     until("the quick selects saved", || {
         configs(&rig.events)
             .iter()

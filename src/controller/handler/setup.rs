@@ -595,7 +595,8 @@ fn keep_stored(cfg: &mut DeviceConfig, old: &DeviceConfig) {
 
 /// Store the receiver values `info` of a setup, then copy from `old` what [`keep_stored`]
 /// copies. The values come first: `keep_stored` raises their reported quick selects. The probe of
-/// `old` adds to the absent values of the earlier probes. Without a new probe they stay.
+/// `old` is kept: a new probe of the setup adds to its absent values. Without a new probe they
+/// stay.
 fn take_identified(cfg: &mut DeviceConfig, info: denon_marantz::Info, old: Option<&DeviceConfig>) {
     cfg.set_info(info);
     if let Some(old) = old {

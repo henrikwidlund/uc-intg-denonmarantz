@@ -418,10 +418,7 @@ fn quick_select_labels(v: &View<'_>) -> Vec<String> {
     let names = &v.state.device().quick_select_names;
     let kind = if v.cfg.is_denon { "Quick" } else { "Smart" };
     let reported = u8::try_from(names.len()).unwrap_or(u8::MAX);
-    let count = v
-        .cfg
-        .quick_select_slots(reported)
-        .unwrap_or_else(|| denon_marantz::quick_select_slots(None, reported));
+    let count = v.cfg.quick_select_slots(reported);
     slot_labels(names, usize::from(count), kind)
 }
 

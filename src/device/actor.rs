@@ -3429,6 +3429,22 @@ pub(super) mod test_hooks {
         }
     }
 
+    /// Take `info` as the receiver values that a connect gave, and send the configuration if it
+    /// changed. For tests.
+    #[derive(Message)]
+    #[rtype(result = "()")]
+    pub struct TakeReceiverInfo(pub Info);
+
+    impl Handler<TakeReceiverInfo> for DenonActor {
+        type Result = ();
+
+        fn handle(&mut self, msg: TakeReceiverInfo, _: &mut Self::Context) {
+            if self.update_receiver_info(&msg.0, self.cfg_version) {
+                self.send_config();
+            }
+        }
+    }
+
     /// Handle the connection as lost, like a check that finds another receiver. For tests.
     #[derive(Message)]
     #[rtype(result = "()")]

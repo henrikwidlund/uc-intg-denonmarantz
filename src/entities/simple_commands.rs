@@ -349,23 +349,34 @@ mod tests {
                 })
                 .count()
         };
-        assert_eq!(368, python(&dirac(true)));
-        assert_eq!(380, python(&dirac(false)));
+        // The Python integration also offers quick select 6 and its memory on all receivers.
+        assert_eq!(368, 2 + python(&dirac(true)));
+        assert_eq!(380, 2 + python(&dirac(false)));
+        for (is_denon, names) in [
+            (true, ["QUICK_SELECT_6", "QUICK_SELECT_MEMORY_6"]),
+            (false, ["SMART_SELECT_6", "SMART_SELECT_MEMORY_6"]),
+        ] {
+            let offered = supported(&dirac(is_denon));
+            assert!(
+                names.iter().all(|name| !offered.contains(name)),
+                "{names:?}"
+            );
+        }
         assert_eq!(
             4 + supported(&cfg(true, true)).len(),
             supported(&dirac(true)).len()
         );
         // Before the receiver is read, and without `CommApiVers`, the commands of older receivers
         // are offered too.
-        assert_eq!(433, supported(&cfg(true, true)).len());
+        assert_eq!(431, supported(&cfg(true, true)).len());
         let missing = |is_denon| DeviceConfig {
             comm_api_version: Some(crate::config_store::CommApiVersion::MISSING),
             ..cfg(true, is_denon)
         };
-        assert_eq!(433, supported(&missing(true)).len());
-        assert_eq!(445, supported(&missing(false)).len());
+        assert_eq!(431, supported(&missing(true)).len());
+        assert_eq!(443, supported(&missing(false)).len());
         assert_eq!(ENTRIES.len(), 462);
-        assert!(supported(&cfg(false, true)).len() < 433);
+        assert!(supported(&cfg(false, true)).len() < 431);
     }
 
     /// The reader takes an unknown protocol or brand as `all`, so the table must have only the

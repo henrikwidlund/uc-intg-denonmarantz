@@ -267,16 +267,21 @@ impl From<StoredValues> for ReceiverValues {
 }
 
 impl ReceiverValues {
-    /// Store the receiver values in the stored form, see [`Self::stored_form`]. A higher stored
-    /// `Info::reported_quick_selects` stays.
+    /// Store the receiver values in the stored form, see [`Self::stored_form`]. Their
+    /// `Info::reported_quick_selects` is at least [`Self::known_quick_selects`].
     fn set_info(&mut self, mut info: denon_marantz::Info) {
         self.stored_form(&mut info);
-        if let Some(stored) = &self.info {
-            info.reported_quick_selects = info
-                .reported_quick_selects
-                .max(stored.reported_quick_selects);
-        }
+        info.reported_quick_selects = info
+            .reported_quick_selects
+            .max(self.known_quick_selects().unwrap_or(0));
         self.info = Some(info);
+    }
+
+    /// The highest quick select that the stored receiver values or the probe report. `None` if
+    /// neither has a value.
+    fn known_quick_selects(&self) -> Option<u8> {
+        let probed = self.probe.as_ref().and_then(|p| p.quick_selects);
+        probed.max(self.info.as_ref().map(|i| i.reported_quick_selects))
     }
 
     /// Put `info` in the stored form: the absent values are the ones of the probe, and the host is
@@ -323,26 +328,20 @@ impl ReceiverValues {
                 };
             }
         }
-        let info = self.kept_form(info);
-        if self.info.as_ref() == Some(&info) {
-            return InfoTaken::Same;
-        }
-        self.info = Some(info);
+        self.info = Some(self.kept_form(info));
         InfoTaken::Values
     }
 
     /// A copy of `info` in the stored form (see [`Self::stored_form`]) with the stored web
-    /// interface port, and at least the stored `Info::reported_quick_selects`. Only
-    /// [`Self::set_web_interface_port`] changes the port.
+    /// interface port, and at least [`Self::known_quick_selects`] as
+    /// `Info::reported_quick_selects`. Only [`Self::set_web_interface_port`] changes the port.
     fn kept_form(&self, info: &denon_marantz::Info) -> denon_marantz::Info {
         let mut info = info.clone();
         self.stored_form(&mut info);
         info.web_interface_port = self.info.as_ref().and_then(|i| i.web_interface_port);
-        if let Some(stored) = &self.info {
-            info.reported_quick_selects = info
-                .reported_quick_selects
-                .max(stored.reported_quick_selects);
-        }
+        info.reported_quick_selects = info
+            .reported_quick_selects
+            .max(self.known_quick_selects().unwrap_or(0));
         info
     }
 
@@ -351,10 +350,20 @@ impl ReceiverValues {
         self.info.as_ref() != Some(&self.kept_form(info))
     }
 
-    /// Store the result of a probe, and its absent values in the receiver values.
-    fn set_probe(&mut self, probe: ProbeResult) {
+    /// Store the result of a probe, and its absent values in the receiver values. A later probe
+    /// does not lower the number of quick selects: a [`ProbeResult::quick_selects`] with a value
+    /// is at least the one of the stored probe, and it raises `Info::reported_quick_selects`.
+    fn set_probe(&mut self, mut probe: ProbeResult) {
+        let stored = self.probe.as_ref().and_then(|p| p.quick_selects);
+        // `None` stays: a probe is due for it.
+        probe.quick_selects = probe
+            .quick_selects
+            .map(|count| count.max(stored.unwrap_or(0)));
         if let Some(info) = &mut self.info {
             info.absent = probe.absent;
+            info.reported_quick_selects = info
+                .reported_quick_selects
+                .max(probe.quick_selects.unwrap_or(0));
         }
         self.probe = Some(probe);
     }
@@ -433,8 +442,9 @@ pub struct ProbeResult {
     /// The receiver handled all queries before the time limit.
     pub complete: bool,
     /// The highest quick select in the telnet quick select names (`Probe::quick_selects`). `Some(0)`
-    /// if the receiver did not answer the names query or reported no names. `None` in a result of
-    /// an older driver version: a new probe is due, see [`DeviceConfig::probe_due`].
+    /// if the receiver did not answer the names query or reported no names. A stored result
+    /// with a value has at least the value of the stored result before it. `None` in a result of an older driver
+    /// version: a new probe is due, see [`DeviceConfig::probe_due`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quick_selects: Option<u8>,
 }
@@ -870,20 +880,20 @@ impl DeviceConfig {
 
     /// The number of quick selects, see `denon_marantz::quick_select_slots`. `reported` is the
     /// number of quick select names in the state. `Info::reported_quick_selects` and the probe
-    /// result also count. `None` before the receiver is read.
-    pub fn quick_select_slots(&self, reported: u8) -> Option<u8> {
+    /// result also count. Before the receiver is read, the count is taken as not listed and the
+    /// stored value as 0.
+    pub fn quick_select_slots(&self, reported: u8) -> u8 {
         let probed = self.probe().and_then(|p| p.quick_selects).unwrap_or(0);
-        self.info().map(|info| {
-            let reported = reported.max(probed).max(info.reported_quick_selects);
-            denon_marantz::quick_select_slots(info.quick_select_count, reported)
-        })
+        let (listed, stored) = self.info().map_or((None, 0), |info| {
+            (info.quick_select_count, info.reported_quick_selects)
+        });
+        denon_marantz::quick_select_slots(listed, reported.max(probed).max(stored))
     }
 
     /// The highest quick select that is known to be reported: from the stored receiver values
     /// or the probe. `None` if neither has a value.
     pub fn known_quick_selects(&self) -> Option<u8> {
-        let probed = self.probe().and_then(|p| p.quick_selects);
-        probed.max(self.info().map(|info| info.reported_quick_selects))
+        self.values.known_quick_selects()
     }
 
     /// Store `reported` as `Info::reported_quick_selects` if it is higher than the stored value.
@@ -899,10 +909,9 @@ impl DeviceConfig {
     }
 
     /// The receiver has this quick select slot, counted from 1: the slot is at most
-    /// [`Self::quick_select_slots`] without telnet names. True for all slots from 1 before the
-    /// receiver is read.
+    /// [`Self::quick_select_slots`] without telnet names.
     pub fn has_quick_select(&self, slot: u8) -> bool {
-        slot >= 1 && self.quick_select_slots(0).is_none_or(|count| slot <= count)
+        slot >= 1 && slot <= self.quick_select_slots(0)
     }
 
     /// The receiver may accept the command text (see `Info::offers_line`). True before the
@@ -930,7 +939,8 @@ impl DeviceConfig {
 
     /// Store the receiver values. Their absent values (`Info::absent`) are replaced with the ones
     /// of the probe, and the host is empty. The web interface port is taken as given, see
-    /// [`Self::take_info`]. A higher stored `Info::reported_quick_selects` stays.
+    /// [`Self::take_info`]. Their `Info::reported_quick_selects` is at least
+    /// [`Self::known_quick_selects`].
     pub fn set_info(&mut self, info: denon_marantz::Info) {
         self.values.set_info(info);
     }
@@ -1067,9 +1077,9 @@ impl DeviceConfig {
         }
     }
 
-    /// Store the result of a probe, and its absent values in the receiver values. Returns true if
-    /// the absent values or the number of quick selects changed: then the receiver can have other
-    /// entities. Its number stays: use [`Self::add_probe`] or [`Self::keep_newer_probe`].
+    /// Store the result of a probe, see `ReceiverValues::set_probe`. Returns true if the absent
+    /// values or the number of quick selects changed: then the receiver can have other entities.
+    /// Its number stays: use [`Self::add_probe`] or [`Self::keep_newer_probe`].
     fn set_probe(&mut self, probe: ProbeResult) -> bool {
         let slots = self.quick_select_slots(0);
         let changed = self.absent() != probe.absent;
@@ -1848,14 +1858,38 @@ mod tests {
     #[test]
     fn quick_select_slots_use_the_info_and_the_probe() {
         let unread = crate::entities::tests::cfg(true, false);
-        assert_eq!(None, unread.quick_select_slots(0));
-        assert!(unread.has_quick_select(6));
+        assert_eq!(5, unread.quick_select_slots(0));
+        assert_eq!(6, unread.quick_select_slots(6));
+        assert!(unread.has_quick_select(5));
+        assert!(!unread.has_quick_select(6));
         assert!(!unread.has_quick_select(0));
+        let six = ProbeResult {
+            quick_selects: Some(6),
+            ..Default::default()
+        };
+        let mut unread = unread.with_probe(Some(six));
+        assert_eq!(6, unread.quick_select_slots(0));
+        assert!(unread.has_quick_select(6));
+        // Without receiver values, a later probe without quick selects does not lower the number.
+        assert!(!unread.add_probe(ProbeResult::default()));
+        assert_eq!(Some(6), unread.probe().and_then(|p| p.quick_selects));
+        assert!(unread.has_quick_select(6));
+        // Receiver values that come after the probe take its number: a later probe without
+        // quick selects does not lower it.
+        unread.set_info(
+            read_with_quick_selects(device(), None)
+                .info()
+                .cloned()
+                .expect("info"),
+        );
+        assert_eq!(Some(6), unread.info().map(|i| i.reported_quick_selects));
+        assert!(!unread.add_probe(ProbeResult::default()));
+        assert!(unread.has_quick_select(6));
         let unlisted = read_with_quick_selects(crate::entities::tests::cfg(true, false), None);
-        assert_eq!(Some(5), unlisted.quick_select_slots(0));
+        assert_eq!(5, unlisted.quick_select_slots(0));
         let cfg = read_with_quick_selects(crate::entities::tests::cfg(true, false), Some(4));
-        assert_eq!(Some(5), cfg.quick_select_slots(0));
-        assert_eq!(Some(6), cfg.quick_select_slots(6));
+        assert_eq!(5, cfg.quick_select_slots(0));
+        assert_eq!(6, cfg.quick_select_slots(6));
         assert!(cfg.has_quick_select(5));
         assert!(!cfg.has_quick_select(6));
         assert!(!cfg.has_quick_select(0));
@@ -1867,10 +1901,10 @@ mod tests {
                 }),
             )
         };
-        assert_eq!(Some(0), probed(None).quick_select_slots(0));
+        assert_eq!(0, probed(None).quick_select_slots(0));
         assert!(!probed(None).has_quick_select(1));
-        assert_eq!(Some(3), probed(Some(3)).quick_select_slots(0));
-        assert_eq!(Some(4), probed(Some(3)).quick_select_slots(4));
+        assert_eq!(3, probed(Some(3)).quick_select_slots(0));
+        assert_eq!(4, probed(Some(3)).quick_select_slots(4));
         assert!(probed(Some(3)).has_quick_select(3));
         assert!(!probed(Some(3)).has_quick_select(4));
     }
@@ -2164,7 +2198,7 @@ mod tests {
         assert!(cfg.raise_reported_quick_selects(6));
         assert!(!cfg.raise_reported_quick_selects(5));
         assert_eq!(Some(6), cfg.known_quick_selects());
-        assert_eq!(Some(6), cfg.quick_select_slots(0));
+        assert_eq!(6, cfg.quick_select_slots(0));
         assert!(cfg.has_quick_select(6));
         let mut probed = read_with_quick_selects(crate::entities::tests::cfg(true, false), Some(4))
             .with_probe(Some(ProbeResult {
@@ -2172,8 +2206,27 @@ mod tests {
                 ..Default::default()
             }));
         assert_eq!(Some(6), probed.known_quick_selects());
-        assert!(probed.raise_reported_quick_selects(5));
+        // The probe raised the stored value.
+        assert!(!probed.raise_reported_quick_selects(6));
+        // A later probe without quick selects does not lower the number.
+        assert!(!probed.add_probe(ProbeResult::default()));
         assert_eq!(Some(6), probed.known_quick_selects());
+        assert!(probed.has_quick_select(6));
+        // Receiver values with a lower value are the same as the stored ones.
+        let mut lower = probed.info().cloned().expect("info");
+        lower.reported_quick_selects = 0;
+        assert!(!probed.info_differs(&lower));
+        assert_eq!(InfoTaken::Same, probed.take_info(&lower));
+        // A file with a lower value in the receiver values than in the probe.
+        probed.add_probe(ProbeResult {
+            quick_selects: Some(6),
+            ..Default::default()
+        });
+        let mut device = serde_json::to_value(&probed).expect("json");
+        assert_eq!(6, device["info"]["reported_quick_selects"]);
+        device["info"]["reported_quick_selects"] = serde_json::json!(0);
+        let loaded: DeviceConfig = serde_json::from_value(device).expect("json");
+        assert_eq!(Some(6), loaded.info().map(|i| i.reported_quick_selects));
     }
 
     #[test]
