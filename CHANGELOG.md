@@ -9,6 +9,8 @@ so add the section before you push the tag.
 
 ## [Unreleased]
 
+## [0.0.8] - 2026-12-07
+
 ### Changed
 
 - A receiver that does not list its number of quick selects (smart selects on Marantz) gets 5, not 6.
@@ -121,7 +123,8 @@ First public release. The notes of the previews `0.0.1-pre01` to `0.0.1-pre14` a
   closed.
 - Debug log on the Remote, and release files for the Remote and for Linux, macOS and Windows.
 
-[Unreleased]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.7...HEAD
+[Unreleased]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.8...HEAD
+[0.0.8]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.8
 [0.0.7]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.7
 [0.0.6]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.6
 [0.0.5]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.5
