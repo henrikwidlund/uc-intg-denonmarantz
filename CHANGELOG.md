@@ -16,6 +16,7 @@ so add the section before you push the tag. `tools/release.sh` does both, see [B
 - An empty `command` of the remote entity answers `Invalid parameter: command`. An empty command in a sequence
   answers `Invalid command in sequence`.
 - The number entities accept a value that is a number as text.
+- On a stop signal, the driver closes the connections to the Remote with the close code 1001 and stops fast.
 
 ## [0.0.8] - 2026-12-07
 

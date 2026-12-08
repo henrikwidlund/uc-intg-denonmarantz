@@ -15,6 +15,7 @@ use log::{Level, debug, error, info, log, warn};
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 use tokio::time::timeout;
 use uc_api::ws::{WsMessage, WsResultMsgData};
 
@@ -152,10 +153,12 @@ impl WsConn {
     /// - Registers the session with the controller.
     /// - Sends ping frames and closes the connection if the client does not answer.
     /// - Forwards requests, responses and events to the controller.
+    /// - Closes the connection with the close code 1001 when `stop` becomes true.
     pub(crate) async fn run(
         mut self,
         mut session: Session,
         mut stream: actix_ws::AggregatedMessageStream,
+        mut stop: watch::Receiver<bool>,
     ) {
         use actix_web::rt::time;
 
@@ -198,9 +201,21 @@ impl WsConn {
 
         debug!("[{}] started", self.id);
 
+        // `stop` is dropped when this function returns: that tells `Shutdown` that the
+        // connection has ended.
+        let stopping = driver_stops(&mut stop);
+        tokio::pin!(stopping);
         let mut hb_interval = time::interval(self.heartbeat.interval);
         loop {
             tokio::select! {
+                () = &mut stopping => {
+                    info!("[{}] Closing connection: the driver stops", self.id);
+                    close(session, Some(CloseReason {
+                        code: CloseCode::Away,
+                        description: Some("driver stops".into()),
+                    })).await;
+                    break;
+                }
                 _ = hb_interval.tick() => {
                     if Instant::now().duration_since(self.hb) > self.heartbeat.timeout {
                         info!("[{}] Closing connection due to failed heartbeat", self.id);
@@ -229,20 +244,7 @@ impl WsConn {
                         }
                         Some(Err(e)) => {
                             let reply = if let Some(reason) = buffered_close(&mut stream).await {
-                                // An I/O error is the normal case, see `buffered_close`. Invalid
-                                // UTF-8 text is also an `Io` error, but is a protocol error. A too
-                                // large message is an `Io` error of kind `Other` and stays at debug.
-                                if matches!(&e, ProtocolError::Io(io) if io.kind() != std::io::ErrorKind::InvalidData) {
-                                    debug!("[{}] Read error before the close frame: {e:?}", self.id);
-                                } else {
-                                    info!("[{}] Read error before the close frame: {e:?}", self.id);
-                                }
-                                info!(
-                                    "[{}] Remote closed connection. Reason: {reason:?}",
-                                    self.id
-                                );
-                                // Answered like a close in `handle_stream_message`.
-                                Some(reason.unwrap_or_else(|| CloseCode::Normal.into()))
+                                Some(self.close_after_read_error(&e, reason))
                             } else {
                                 info!("[{}] Closing WebSocket: {e:?}", self.id);
                                 None
@@ -264,6 +266,26 @@ impl WsConn {
             id: self.id.clone(),
         });
         debug!("[{}] stopped", self.id);
+    }
+
+    /// Log the read error `e` and the close frame that [`buffered_close`] found after it.
+    /// Returns the close reason to answer with.
+    fn close_after_read_error(
+        &self,
+        e: &ProtocolError,
+        reason: Option<CloseReason>,
+    ) -> CloseReason {
+        // An I/O error is the normal case, see `buffered_close`. Invalid UTF-8 text is also an
+        // `Io` error, but is a protocol error. A too large message is an `Io` error of kind
+        // `Other` and stays at debug.
+        if matches!(e, ProtocolError::Io(io) if io.kind() != std::io::ErrorKind::InvalidData) {
+            debug!("[{}] Read error before the close frame: {e:?}", self.id);
+        } else {
+            info!("[{}] Read error before the close frame: {e:?}", self.id);
+        }
+        info!("[{}] Remote closed connection. Reason: {reason:?}", self.id);
+        // Answered like a close in `handle_stream_message`.
+        reason.unwrap_or_else(|| CloseCode::Normal.into())
     }
 
     /// Process a received WebSocket message.
@@ -462,6 +484,13 @@ fn route(msg: &WsMessage) -> Route<'_> {
         (Some("event"), _) => Route::Event,
         (Some(kind), req_id) => Route::UnknownKind { kind, req_id },
         (None, req_id) => Route::MissingKind { req_id },
+    }
+}
+
+/// Ready when the driver stops. Never ready if it does not stop.
+async fn driver_stops(stop: &mut watch::Receiver<bool>) {
+    if stop.wait_for(|stop| *stop).await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -867,6 +896,18 @@ mod tests {
         actix_web::dev::ServerHandle,
         crate::controller::test_util::TestController,
     ) {
+        server_with(name, crate::server::Shutdown::default())
+    }
+
+    /// [`server`] with the `shutdown` that closes its connections.
+    fn server_with(
+        name: &str,
+        shutdown: crate::server::Shutdown,
+    ) -> (
+        std::net::SocketAddr,
+        actix_web::dev::ServerHandle,
+        crate::controller::test_util::TestController,
+    ) {
         use crate::configuration::HeartbeatSettings;
         use crate::controller::test_util::controller;
         use crate::server::{Authentication, ws_index};
@@ -874,6 +915,7 @@ mod tests {
 
         let made = controller(name, None);
         let controller = web::Data::new(actix::Addr::clone(&made));
+        let shutdown = web::Data::new(shutdown);
         let heartbeat = web::Data::new(HeartbeatSettings::default());
         let metadata = serde_json::from_value(serde_json::json!({})).expect("metadata");
         let auth = web::Data::new(Authentication::new(&metadata));
@@ -882,6 +924,7 @@ mod tests {
                 .app_data(heartbeat.clone())
                 .app_data(auth.clone())
                 .app_data(controller.clone())
+                .app_data(shutdown.clone())
                 .service(ws_index)
         })
         .workers(1)
@@ -1072,6 +1115,56 @@ mod tests {
         handle.stop(false).await;
 
         assert_eq!(raw::close_payload(4001, b"bye"), answer);
+    }
+
+    /// A driver stop closes each connection with the close code 1001. The wait for the
+    /// connections ends after each one has told the controller that it left. A connection that
+    /// comes after the stop is closed at once.
+    #[actix::test]
+    async fn driver_stop_closes_connections_with_going_away() {
+        use crate::controller::test_util::{SessionCount, settle};
+        use crate::server::Shutdown;
+        use crate::test_support::{WAIT_LIMIT, until_async};
+
+        assert!(
+            Shutdown::default().close_connections(WAIT_LIMIT).await,
+            "no connection"
+        );
+
+        let shutdown = Shutdown::default();
+        let (addr, handle, controller) = server_with("ws-driver-stop", shutdown.clone());
+        let mut clients = tokio::task::spawn_blocking(move || {
+            let mut clients = [raw::connect(addr), raw::connect(addr)];
+            for s in &mut clients {
+                // The authentication message.
+                assert_eq!(1, raw::read(s).0);
+            }
+            clients
+        })
+        .await
+        .expect("clients");
+        until_async(
+            "both sessions",
+            async || controller.send(SessionCount).await.expect("send"),
+            |count| *count == 2,
+        )
+        .await;
+        assert!(shutdown.close_connections(WAIT_LIMIT).await, "all closed");
+        // Each connection sent its disconnect before the wait ended.
+        settle(&controller, &[]).await;
+        assert_eq!(0, controller.send(SessionCount).await.expect("send"));
+        let expected = raw::close_payload(1001, b"driver stops");
+        let closes = tokio::task::spawn_blocking(move || {
+            let closes = clients.each_mut().map(raw::read_close);
+            // After the stop.
+            let late = raw::read_close(&mut raw::connect(addr));
+            (closes, late)
+        })
+        .await
+        .expect("clients");
+        assert_eq!([expected.clone(), expected.clone()], closes.0);
+        assert_eq!(expected, closes.1);
+        handle.stop(false).await;
     }
 
     /// After a failed send, the sender is marked closed.

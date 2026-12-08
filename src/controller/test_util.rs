@@ -102,6 +102,18 @@ impl Handler<SubscribesAll> for Controller {
     }
 }
 
+/// The number of Remote sessions of the controller.
+#[derive(Message)]
+#[rtype(result = "usize")]
+pub(crate) struct SessionCount;
+
+impl Handler<SessionCount> for Controller {
+    type Result = usize;
+    fn handle(&mut self, _: SessionCount, _: &mut Context<Self>) -> usize {
+        self.sessions.len()
+    }
+}
+
 /// The number of entities in the state cache of the controller. Has no side effect.
 #[derive(Message)]
 #[rtype(result = "usize")]

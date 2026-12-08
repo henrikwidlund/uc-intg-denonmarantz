@@ -46,6 +46,12 @@ flowchart LR
 - `logging` turns the debug log on and off from the setup. `RUST_LOG` overrides it.
 - `tools/remote-sim` runs the driver against a simulated Remote for tests.
 
+Stop: at SIGTERM, SIGINT or SIGQUIT (Ctrl-C on Windows), the driver tells each Remote connection
+to close with the WebSocket close code 1001. It waits up to 2 s until each connection has queued
+its close frame and told the controller that it left. Then it stops the server, which waits up to
+3 s for its connections to end. A second signal ends the driver at once. The connections to the
+receivers are not closed: they end with the process.
+
 ## Operation mode
 
 The `operation_mode` state machine in `src/controller/mod.rs` (`rust_fsm`). Labels on the arrows
@@ -188,7 +194,7 @@ stateDiagram-v2
 - Dropping the last `Arc<Avr>` closes telnet and HEOS gracefully in the background, up to 1 s
   each, while the runtime runs. The library does this. It is the same for the connection of the
   actor and for the own connection of the setup probe.
-- At driver exit, open connections are not closed gracefully.
+- At driver exit, open connections to the receiver are not closed gracefully.
 - After a `Disconnect` that came while the receiver answered, the entities keep their state
   until the next connect.
 - Otherwise the entities become unavailable when the receiver does not answer on telnet or

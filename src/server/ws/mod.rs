@@ -14,7 +14,9 @@ use std::env;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+use tokio::time::timeout;
 use uc_api::intg::IntegrationDriverUpdate;
 use uc_api::ws::WsMessage;
 
@@ -53,6 +55,20 @@ impl Authentication {
             r#"{"kind":"resp","req_id":0,"code":200,"msg":"authentication"}"#.into()
         });
         Self(text.into())
+    }
+}
+
+/// Tells the WebSocket connections that the driver stops.
+#[derive(Clone, Default)]
+pub struct Shutdown(watch::Sender<bool>);
+
+impl Shutdown {
+    /// Close each connection with the close code 1001. Returns `false` if a connection is still
+    /// open after `limit`. A connection that comes later is closed at once.
+    pub async fn close_connections(&self, limit: Duration) -> bool {
+        self.0.send_replace(true);
+        // Each connection holds a receiver until it has ended.
+        timeout(limit, self.0.closed()).await.is_ok()
     }
 }
 
@@ -100,6 +116,7 @@ pub async fn ws_index(
     heartbeat: web::Data<HeartbeatSettings>,
     controller: web::Data<Addr<Controller>>,
     authentication: web::Data<Authentication>,
+    shutdown: web::Data<Shutdown>,
 ) -> Result<HttpResponse, Error> {
     let client_id = session_id(request.peer_addr());
     debug!("New WebSocket connection from: {client_id}");
@@ -116,8 +133,9 @@ pub async fn ws_index(
         authentication.0.clone(),
     );
 
+    let stop = shutdown.0.subscribe();
     actix_web::rt::spawn(async move {
-        conn.run(session, stream).await;
+        conn.run(session, stream, stop).await;
     });
 
     Ok(resp)
@@ -125,8 +143,21 @@ pub async fn ws_index(
 
 #[cfg(test)]
 mod tests {
-    use super::{Authentication, session_id};
+    use super::{Authentication, Shutdown, session_id};
     use serde_json::{Value, json};
+    use std::time::Duration;
+
+    #[actix::test]
+    async fn close_connections_waits_for_each_connection() {
+        let shutdown = Shutdown::default();
+        let connection = shutdown.0.subscribe();
+        // Own limit: the connection does not end, so the wait must reach its limit.
+        let limit = Duration::from_millis(10);
+        assert!(!shutdown.close_connections(limit).await, "still open");
+        assert!(*connection.borrow(), "told to stop");
+        drop(connection);
+        assert!(shutdown.close_connections(limit).await, "ended");
+    }
 
     #[test]
     fn two_connections_from_the_same_address_have_different_ids() {
