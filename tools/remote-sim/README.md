@@ -790,8 +790,11 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `values`
     must show within 3 s that the session ended.
 - `ws_driver_restart` (after `ws_close`) opens another WebSocket connection, stops the driver and starts it
   again, like a driver update. The client must see the end of its connection within 5 s, connect again within
-  10 s (it tries every 0.5 s) and get the entity states. The driver is started again also when the check
-  fails, and the main connection is opened again.
+  10 s (it tries every 0.5 s) and get the entity states. On macOS and Linux, the driver must stop by itself
+  after SIGTERM: close code 1001 on the connection and exit code 0. The driver is started again also when the
+  check fails, and the main connection is opened again.
+- The tool stops the driver with SIGTERM on macOS and Linux and waits up to 6 s for its end. A driver that
+  still runs is killed. On other systems the driver is killed at once.
 - `remote_ui` checks the remote entity: more than 300 simple commands, the number of pages, a button mapping
   and the `send_cmd` feature. It must offer no tuner, Dirac or picture mode commands for a receiver without
   them, and the number of quick select buttons must fit the receiver.

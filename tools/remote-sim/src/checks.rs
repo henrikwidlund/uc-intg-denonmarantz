@@ -4874,12 +4874,13 @@ pub async fn ws_close(ctx: &mut Ctx) -> Check {
 
 /// A Remote connects again after the driver was stopped and started, like a Remote after a driver
 /// update. Another WebSocket connection must see the end of its connection, connect again as the
-/// same client (see [`Client::reconnect`]) and get the entity states. The driver is started also
-/// when the check fails, and the main connection is opened again.
+/// same client (see [`Client::reconnect`]) and get the entity states. On unix the driver must
+/// stop by itself after SIGTERM: close code 1001 on the connection and exit code 0. The driver
+/// is started also when the check fails, and the main connection is opened again.
 pub async fn ws_driver_restart(ctx: &mut Ctx) -> Check {
     let mut client = Client::connect(ctx.driver.port).await?;
     let stopped = Instant::now();
-    ctx.driver.stop().await;
+    let exit = ctx.driver.stop().await;
     let ended = client.wait_closed(Duration::from_secs(5)).await;
     if let Err(e) = ctx.driver.start().await {
         // Start once more, else all later steps fail without a driver.
@@ -4894,6 +4895,16 @@ pub async fn ws_driver_restart(ctx: &mut Ctx) -> Check {
                 "the client did not see the end of the connection in 5 s",
             ));
         };
+        if cfg!(unix) {
+            ensure!(
+                ended.starts_with("close frame 1001 "),
+                "no close code 1001 after SIGTERM: {ended}"
+            );
+            ensure!(
+                exit.is_some_and(|e| e.success()),
+                "the driver did not end by itself with exit code 0 after SIGTERM: {exit:?}"
+            );
+        }
         let connected = client
             .reconnect(ctx.driver.port, Duration::from_secs(10))
             .await?;
