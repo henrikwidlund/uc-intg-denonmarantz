@@ -24,9 +24,9 @@ use crate::entities::sensor::EMPTY;
 use crate::entities::{EntityKind, SelectKind, SensorKind, SwitchKind};
 use crate::errors::ServiceError;
 use crate::test_support::{
-    Fake, FakeHeos, FakeTelnet, FakeWeb, HEOS_VERSION, HeosItem, Hold, WAIT_LIMIT, quick_http,
-    quick_http_with_timeout, refused_web_http, test_builder, test_cfg, until, until_async,
-    until_with,
+    Fake, FakeHeos, FakeTelnet, FakeWeb, HEOS_VERSION, HeosItem, Hold, WAIT_LIMIT, plain_listener,
+    quick_http, quick_http_with_timeout, refused_web_http, test_builder, test_cfg, until,
+    until_async, until_with,
 };
 use actix::{Actor, Addr, Context, Handler};
 use denon_marantz::proto::telnet::answer_prefix;
@@ -1819,10 +1819,7 @@ async fn hang_first(target: u16) -> u16 {
 /// A port that holds the first `n` connections without an answer and passes the others to
 /// `target`. Also gives the number of connections so far.
 async fn hang_first_n(target: u16, n: usize) -> (u16, Arc<AtomicUsize>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
-    let port = listener.local_addr().expect("address").port();
+    let (listener, port) = plain_listener("127.0.0.1").await;
     let connections = Arc::new(AtomicUsize::new(0));
     let counted = connections.clone();
     tokio::spawn(async move {
@@ -3960,8 +3957,8 @@ async fn a_stored_web_interface_port_that_does_not_answer_is_looked_up_again() {
         .find_map(|c| c.info().cloned())
         .expect("info");
     // A port that refuses the connection.
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    info.web_interface_port = Some(closed.local_addr().expect("address").port());
+    let (closed, closed_port) = plain_listener("127.0.0.1").await;
+    info.web_interface_port = Some(closed_port);
     drop(closed);
     WEB_CONFIG.set(Some(refused_web_http()));
     let (_actor, events, _http) = http_actor_with_web(cfg().with_info(info), &web).await;
@@ -3981,8 +3978,7 @@ async fn a_stored_web_interface_port_that_does_not_answer_is_looked_up_again() {
 async fn a_stored_web_interface_port_that_does_not_answer_is_looked_up_again_with_telnet() {
     let mut info = fake_info().await;
     // A port that refuses the connection.
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let closed_port = closed.local_addr().expect("address").port();
+    let (closed, closed_port) = plain_listener("127.0.0.1").await;
     drop(closed);
     info.web_interface_port = Some(closed_port);
     WEB_CONFIG.set(Some(refused_web_http()));
@@ -4005,7 +4001,7 @@ async fn a_stored_web_interface_port_that_does_not_answer_is_looked_up_again_wit
 #[actix::test]
 async fn a_receiver_without_web_interface_connects_again_only_once() {
     // The stored port is also the port that the library looks at.
-    let web = FakeWeb::closed();
+    let web = FakeWeb::closed().await;
     let mut info = fake_info().await;
     info.web_interface_port = Some(web.port());
     WEB_CONFIG.set(Some(refused_web_http()));
@@ -4047,7 +4043,7 @@ async fn refused_before() -> DeviceConfig {
 
 #[actix::test]
 async fn a_web_interface_that_refuses_on_two_connects_is_stored_as_missing() {
-    let web = FakeWeb::closed();
+    let web = FakeWeb::closed().await;
     // The stored mark stands for the first connect.
     let cfg = refused_before().await;
     WEB_CONFIG.set(Some(refused_web_http()));

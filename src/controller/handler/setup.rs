@@ -5165,10 +5165,7 @@ mod tests {
         /// A port of the loopback address that takes connections and never answers. Abort the
         /// task to close it.
         async fn silent_port() -> (u16, tokio::task::JoinHandle<()>) {
-            let listener = tokio::net::TcpListener::bind((FAKE_HOST, 0))
-                .await
-                .expect("bind");
-            let port = listener.local_addr().expect("address").port();
+            let (listener, port) = crate::test_support::plain_listener(FAKE_HOST).await;
             let task = tokio::spawn(async move {
                 #[expect(
                     clippy::collection_is_never_read,
@@ -5191,10 +5188,7 @@ mod tests {
             std::sync::Arc<tokio::sync::Notify>,
             tokio::task::JoinHandle<()>,
         ) {
-            let listener = tokio::net::TcpListener::bind((FAKE_HOST, 0))
-                .await
-                .expect("bind");
-            let port = listener.local_addr().expect("address").port();
+            let (listener, port) = crate::test_support::plain_listener(FAKE_HOST).await;
             let connected = std::sync::Arc::new(tokio::sync::Notify::new());
             let release = std::sync::Arc::new(tokio::sync::Notify::new());
             let (first, released) = (connected.clone(), release.clone());
@@ -5222,10 +5216,7 @@ mod tests {
         /// fails at once on all systems. A closed port does not do this on Windows, where a
         /// refused connect is tried again. Abort the task to close it.
         async fn closing_port() -> (u16, tokio::task::JoinHandle<()>) {
-            let listener = tokio::net::TcpListener::bind((FAKE_HOST, 0))
-                .await
-                .expect("bind");
-            let port = listener.local_addr().expect("address").port();
+            let (listener, port) = crate::test_support::plain_listener(FAKE_HOST).await;
             let task = tokio::spawn(async move {
                 while let Ok((socket, _)) = listener.accept().await {
                     drop(socket);

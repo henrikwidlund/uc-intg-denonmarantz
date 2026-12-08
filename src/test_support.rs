@@ -60,9 +60,9 @@ pub async fn until_with(what: &str, mut cond: impl FnMut() -> bool, detail: impl
 /// Wait until `done` is true for the value from `read`, for a value that needs `.await`, for
 /// example the answer of an actor. Returns that value. Fails the test after [`WAIT_LIMIT`]; the
 /// message has the last value. A `read` that does not end is not stopped.
-pub async fn until_async<T: Debug, F: Future<Output = T>>(
+pub async fn until_async<T: Debug>(
     what: &str,
-    mut read: impl FnMut() -> F,
+    mut read: impl AsyncFnMut() -> T,
     mut done: impl FnMut(&T) -> bool,
 ) -> T {
     let end = Instant::now() + WAIT_LIMIT;
@@ -514,12 +514,37 @@ impl Fake {
     }
 }
 
+/// A listener on a free port of `ip` and its port. The port does not end in 443: the library
+/// uses HTTPS for such a web interface port, and the fakes speak plain HTTP.
+pub async fn plain_listener(ip: &str) -> (TcpListener, u16) {
+    // Held until the end, so that the next bind gets another port.
+    #[expect(
+        clippy::collection_is_never_read,
+        reason = "keeps the skipped ports bound"
+    )]
+    let mut skipped = Vec::new();
+    loop {
+        let listener = TcpListener::bind((ip, 0)).await.expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        if port % 1000 != 443 {
+            return (listener, port);
+        }
+        skipped.push(listener);
+    }
+}
+
 /// Listeners on the IPv4 loopback address and, if the system has it, on the IPv6 one, with the same
-/// port. A connect to `localhost` then works at once on every system: Windows tries `::1` first and
-/// waits about 2 seconds when nothing listens there.
+/// port. Port 0 picks a free port, see [`plain_listener`]. A connect to `localhost` then works at
+/// once on every system: Windows tries `::1` first and waits about 2 seconds when nothing listens
+/// there.
 async fn bind_loopback(port: u16, what: &str) -> (u16, Vec<TcpListener>) {
-    let v4 = TcpListener::bind(("127.0.0.1", port)).await.expect(what);
-    let port = v4.local_addr().expect("address").port();
+    let (v4, port) = if port == 0 {
+        plain_listener("127.0.0.1").await
+    } else {
+        let v4 = TcpListener::bind(("127.0.0.1", port)).await.expect(what);
+        let port = v4.local_addr().expect("address").port();
+        (v4, port)
+    };
     let mut listeners = vec![v4];
     if let Ok(v6) = TcpListener::bind(("::1", port)).await {
         listeners.push(v6);
@@ -686,9 +711,8 @@ impl FakeWeb {
     }
 
     /// A web interface that refuses the connection.
-    pub fn closed() -> Self {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("address").port();
+    pub async fn closed() -> Self {
+        let (_, port) = plain_listener("127.0.0.1").await;
         Self {
             port,
             paths: Arc::default(),
@@ -726,10 +750,7 @@ impl FakeWeb {
         slow_wait: Slow,
         slow_after: Option<(&'static str, usize)>,
     ) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind the fake web interface");
-        let port = listener.local_addr().expect("address").port();
+        let (listener, port) = plain_listener("127.0.0.1").await;
         let paths = Arc::new(Mutex::new(Vec::new()));
         let seen = paths.clone();
         let page_requests = Arc::new(AtomicUsize::new(0));
@@ -1162,6 +1183,7 @@ fn take_line(buffer: &mut Vec<u8>) -> Option<String> {
 const DRAIN_WAIT: Duration = Duration::from_secs(1);
 
 /// The settings of the library for a test: the fake receiver and a fast telnet connection.
+/// `http_port` is also the web interface probe port: take it from [`plain_listener`] or a fake.
 pub fn test_builder(
     http_port: u16,
     telnet_port: u16,
