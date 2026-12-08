@@ -1819,7 +1819,7 @@ fn restore_choice_page(settings: DriverSettings, configured: usize) -> Value {
         "settings": [
             {
                 "id": "info",
-                "label": { "en": "Integration upgrade" },
+                "label": { "en": "Backup" },
                 "field": { "label": { "value": { "en": text } } }
             },
             {

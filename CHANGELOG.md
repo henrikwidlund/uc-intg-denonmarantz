@@ -11,6 +11,7 @@ so add the section before you push the tag.
 
 ### Changed
 
+- The first item of the _Restore_ setup page has the label _Backup_, not _Integration upgrade_.
 - A command parameter with a wrong type answers `Invalid parameter: <name>`, not `Missing parameter: <name>`.
 - An empty `command` of the remote entity answers `Invalid parameter: command`. An empty command in a sequence
   answers `Invalid command in sequence`.
