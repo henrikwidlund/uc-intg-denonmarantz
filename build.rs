@@ -2,15 +2,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
 // Build scripts fail on errors.
-#![allow(
-    clippy::unwrap_used,
-    clippy::unnecessary_wraps,
-    clippy::uninlined_format_args
-)]
+#![allow(clippy::unwrap_used)]
 
 use std::env;
 use std::fs::File;
-use std::io::{Result, Write};
+use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 
@@ -18,7 +14,7 @@ use std::process::Command;
 /// and sets the dirty flag.
 const BUILD_INPUTS: [&str; 5] = ["build.rs", "Cargo.toml", "Cargo.lock", "src", "resources"];
 
-fn main() -> Result<()> {
+fn main() {
     rerun_if_git_changed();
 
     // A build without git, for example in Docker, gets the version from `UC_VERSION`.
@@ -33,9 +29,11 @@ fn main() -> Result<()> {
     built::write_built_file().expect("Failed to acquire build-time information");
 
     // Write additional git info to git_built.rs file to supplement what built crate provides
-    write_git_info(git_version, git_dirty, release_date);
-
-    Ok(())
+    write_git_info(
+        git_version.as_deref(),
+        git_dirty,
+        release_date.as_deref().map(str::trim),
+    );
 }
 
 fn get_git_version() -> Option<String> {
@@ -124,34 +122,21 @@ fn is_git_dirty() -> bool {
         .is_ok_and(|s| s.code() == Some(1))
 }
 
-fn write_git_info(git_version: Option<String>, git_dirty: bool, release_date: Option<String>) {
+fn write_git_info(git_version: Option<&str>, git_dirty: bool, release_date: Option<&str>) {
     let out_dir = env::var("OUT_DIR").unwrap();
     let dest_path = Path::new(&out_dir).join("git_built.rs");
     let mut f = File::create(&dest_path).unwrap();
 
     writeln!(f, "// Git information generated at build time").unwrap();
-
-    if let Some(git_version) = git_version {
-        writeln!(
-            f,
-            "pub const GIT_VERSION: Option<&'static str> = Some({:?});",
-            git_version
-        )
-        .unwrap();
-    } else {
-        writeln!(f, "pub const GIT_VERSION: Option<&'static str> = None;").unwrap();
-    }
-
-    if git_dirty {
-        writeln!(f, "pub const GIT_DIRTY: Option<bool> = Some(true);").unwrap();
-    } else {
-        writeln!(f, "pub const GIT_DIRTY: Option<bool> = None;").unwrap();
-    }
-
     writeln!(
         f,
-        "pub const RELEASE_DATE: Option<&'static str> = {:?};",
-        release_date.as_deref().map(str::trim)
+        "pub const GIT_VERSION: Option<&'static str> = {git_version:?};"
+    )
+    .unwrap();
+    writeln!(f, "pub const GIT_DIRTY: bool = {git_dirty};").unwrap();
+    writeln!(
+        f,
+        "pub const RELEASE_DATE: Option<&'static str> = {release_date:?};"
     )
     .unwrap();
 }

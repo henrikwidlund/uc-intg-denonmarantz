@@ -12,7 +12,8 @@ use std::sync::Arc;
 use uc_api::intg::ws::{R2Event, R2Request, R2Response};
 use uc_api::ws::WsMessage;
 
-/// Send a WebSocket message to a Remote. Best effort only.
+/// Send a WebSocket message to a Remote. It is lost if the connection is closed or the Remote
+/// does not read. An event is also lost if the queue of the connection is full.
 #[derive(Message)]
 #[rtype(result = "()")]
 pub enum SendWsMessage {

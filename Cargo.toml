@@ -80,7 +80,8 @@ multiple_crate_versions = "allow"
 significant_drop_tightening = "allow"
 # Needs `repository` and other fields that are not set.
 cargo_common_metadata = "allow"
-# The driver runs on one thread (actix), so futures do not need to be `Send`.
+# Each actix runtime has one thread: the controller and the devices run on the main thread, the
+# connections on the server worker thread. Futures do not need to be `Send`.
 future_not_send = "allow"
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"

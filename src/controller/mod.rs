@@ -73,7 +73,7 @@ state_machine! {
 struct R2Session {
     recipient: Recipient<SendWsMessage>,
     /// Id of the last request message from the driver to the Remote.
-    ws_id: u32,
+    last_req_id: u32,
     standby: bool,
     /// The Remote sent `disconnect`: it does not use the receivers until `connect`.
     paused: bool,
@@ -94,7 +94,7 @@ impl R2Session {
     fn new(recipient: Recipient<SendWsMessage>) -> Self {
         Self {
             recipient,
-            ws_id: 0,
+            last_req_id: 0,
             standby: false,
             paused: false,
             subscribed_entities: HashSet::default(),
@@ -130,8 +130,8 @@ impl R2Session {
     }
 
     const fn new_msg_id(&mut self) -> u32 {
-        self.ws_id += 1;
-        self.ws_id
+        self.last_req_id += 1;
+        self.last_req_id
     }
 }
 
