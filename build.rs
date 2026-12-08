@@ -11,8 +11,15 @@ use std::path::Path;
 use std::process::Command;
 
 /// The files and folders that go into the build. A change in one of them runs this script again
-/// and sets the dirty flag.
-const BUILD_INPUTS: [&str; 5] = ["build.rs", "Cargo.toml", "Cargo.lock", "src", "resources"];
+/// and sets the dirty flag. `.cargo` holds the compiler flags and the linker.
+const BUILD_INPUTS: [&str; 6] = [
+    "build.rs",
+    "Cargo.toml",
+    "Cargo.lock",
+    "src",
+    "resources",
+    ".cargo",
+];
 
 fn main() {
     rerun_if_git_changed();
