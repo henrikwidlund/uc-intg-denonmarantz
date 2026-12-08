@@ -16,6 +16,7 @@ use crate::entities::{
     self, EntityKind, SelectKind, SensorKind, View, media_player, remote, select,
 };
 use crate::errors::ServiceError;
+use crate::logging::{RemoteError, RemoteText};
 use actix::WeakAddr;
 use actix::prelude::*;
 use denon_marantz::HeosPlayerStatus;
@@ -2986,14 +2987,17 @@ impl Handler<UpdateConfig> for DenonActor {
     }
 }
 
-/// The name of a command for the log: the command of a remote entity, else the command id.
-fn command_name(msg: &Command) -> &str {
-    msg.params
-        .as_ref()
-        .filter(|_| msg.kind == EntityKind::Remote)
-        .and_then(|p| p.get("command"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or(&msg.cmd_id)
+/// The name of a command for the log: the command of a remote entity, else the command id. The
+/// name comes from the Remote, so it is written as [`RemoteText`].
+fn command_name(msg: &Command) -> RemoteText<'_> {
+    RemoteText(
+        msg.params
+            .as_ref()
+            .filter(|_| msg.kind == EntityKind::Remote)
+            .and_then(|p| p.get("command"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(&msg.cmd_id),
+    )
 }
 
 /// Run a command. With `attempt`, the command stops once another connect attempt starts or the
@@ -3172,7 +3176,7 @@ pub(super) async fn send_again(
 fn sent(
     result: Result<(), ServiceError>,
     name: &str,
-    cmd_name: &str,
+    cmd_name: RemoteText<'_>,
     late: bool,
 ) -> Result<(), ServiceError> {
     let after = if late { " after the answer" } else { "" };
@@ -3180,7 +3184,10 @@ fn sent(
         // The command is not possible, see `ServiceError::Blocked`. The answer to the Remote is OK,
         // see `ServiceError::answers_ok`.
         Err(ServiceError::Blocked(reason)) => {
-            info!("[{name}] {cmd_name} ignored{after}: {reason}");
+            info!(
+                "[{name}] {cmd_name} ignored{after}: {}",
+                RemoteError(&reason)
+            );
             Err(ServiceError::Blocked(reason))
         }
         // The request or the receiver state does not allow it. This is not a fault of the driver,
@@ -3818,11 +3825,24 @@ mod tests {
             )
         };
         let remote = cmd(EntityKind::Remote, "send_cmd", Some("MUTE_TOGGLE"));
-        assert_eq!("MUTE_TOGGLE", command_name(&remote));
+        assert_eq!(r#""MUTE_TOGGLE""#, command_name(&remote).to_string());
         let sequence = cmd(EntityKind::Remote, "send_cmd_sequence", None);
-        assert_eq!("send_cmd_sequence", command_name(&sequence));
+        assert_eq!(
+            r#""send_cmd_sequence""#,
+            command_name(&sequence).to_string()
+        );
         let media = cmd(EntityKind::MediaPlayer, "volume", Some("x"));
-        assert_eq!("volume", command_name(&media));
+        assert_eq!(r#""volume""#, command_name(&media).to_string());
+        // A name from the Remote is cut and stays on one line.
+        let long = format!("a\n{}", "x".repeat(60_000));
+        let name = command_name(&cmd(EntityKind::Remote, "send_cmd", Some(&long))).to_string();
+        assert!(name.starts_with(r#""a\nxxx"#), "{name}");
+        assert!(name.ends_with(r#"x"..."#), "{name}");
+        // 100 characters, one of them escaped, the quotes and `...`. All are ASCII, so the
+        // length in bytes is the count of characters.
+        assert_eq!(100 + 1 + 2 + 3, name.len(), "{name}");
+        let name = command_name(&cmd(EntityKind::MediaPlayer, &long, None)).to_string();
+        assert_eq!(100 + 1 + 2 + 3, name.len(), "{name}");
     }
 
     #[test]
@@ -4067,7 +4087,7 @@ mod tests {
     #[test]
     fn sent_passes_each_error_on() {
         for late in [false, true] {
-            assert_eq!(Ok(()), sent(Ok(()), "A", "c", late));
+            assert_eq!(Ok(()), sent(Ok(()), "A", RemoteText("c"), late));
             let errors: [fn() -> ServiceError; 4] = [
                 || ServiceError::Blocked("x".into()),
                 || ServiceError::NotSupported("x".into()),
@@ -4075,7 +4095,7 @@ mod tests {
                 || ServiceError::ServiceUnavailable("x".into()),
             ];
             for e in errors {
-                assert_eq!(Err(e()), sent(Err(e()), "A", "c", late));
+                assert_eq!(Err(e()), sent(Err(e()), "A", RemoteText("c"), late));
             }
         }
     }

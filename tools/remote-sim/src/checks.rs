@@ -1843,7 +1843,7 @@ pub async fn selects(ctx: &mut Ctx) -> Check {
 }
 
 /// Part of the driver line when `stop_send` stops a run of the remote entity. The command name
-/// comes before it and the number of sent steps after it.
+/// in quotes comes before it and the number of sent steps after it.
 const RUN_STOPPED_LINE: &str = " stopped, steps sent: ";
 
 /// The number of steps in the first driver line of `log` that says that a run of `command` was
@@ -1851,7 +1851,8 @@ const RUN_STOPPED_LINE: &str = " stopped, steps sent: ";
 fn steps_sent(log: &LogText, command: &str) -> Option<u64> {
     log.driver_lines().find_map(|l| {
         let (head, steps) = l.message.split_once(RUN_STOPPED_LINE)?;
-        head.ends_with(command)
+        head.strip_suffix('"')
+            .is_some_and(|head| head.ends_with(command))
             .then(|| steps.trim().parse().ok())
             .flatten()
     })
@@ -6682,7 +6683,7 @@ async fn sweep_back(
 
 /// Part of the driver line when a select option is not run because of the receiver state. The
 /// reason follows.
-const IGNORED_LINE: &str = "select_option ignored: ";
+const IGNORED_LINE: &str = "\"select_option\" ignored: ";
 
 /// Parts of the driver line when a command was not done and the answer is OK. The entity id goes
 /// between them, the reason follows.
@@ -9083,7 +9084,7 @@ mod tests {
             ),
             (
                 "IGNORED_LINE",
-                format!("\"{command}\""),
+                command.to_owned(),
                 (
                     "src/device/commands.rs",
                     include_str!("../../../src/device/commands.rs"),
@@ -10391,19 +10392,31 @@ mod tests {
     #[test]
     fn steps_sent_reads_the_stop_line_of_the_command() {
         let actor = "uc_intg_denonmarantz::device::actor";
-        let other = test_line("DEBUG", actor, "[A] MUTE_TOGGLE stopped, steps sent: 7");
-        let sending = test_line("DEBUG", actor, "[A] sending DIMMER_TOGGLE after 0 ms");
-        let stop = test_line("DEBUG", actor, "[A] DIMMER_TOGGLE stopped, steps sent: 1");
+        let other = test_line(
+            "DEBUG",
+            actor,
+            r#"[A] "MUTE_TOGGLE" stopped, steps sent: 7"#,
+        );
+        let sending = test_line("DEBUG", actor, r#"[A] sending "DIMMER_TOGGLE" after 0 ms"#);
+        let stop = test_line(
+            "DEBUG",
+            actor,
+            r#"[A] "DIMMER_TOGGLE" stopped, steps sent: 1"#,
+        );
         let library = test_line(
             "DEBUG",
             "denon_marantz",
-            "[A] DIMMER_TOGGLE stopped, steps sent: 9",
+            r#"[A] "DIMMER_TOGGLE" stopped, steps sent: 9"#,
         );
         let log = LogText::of(&format!("{other}{sending}{library}{stop}"));
         assert_eq!(Some(1), steps_sent(&log, "DIMMER_TOGGLE"));
         assert_eq!(Some(7), steps_sent(&log, "MUTE_TOGGLE"));
         assert_eq!(None, steps_sent(&log, "DIMMER_DIM"));
-        let cut = test_line("DEBUG", actor, "[A] DIMMER_TOGGLE stopped, steps sent: x");
+        let cut = test_line(
+            "DEBUG",
+            actor,
+            r#"[A] "DIMMER_TOGGLE" stopped, steps sent: x"#,
+        );
         assert_eq!(None, steps_sent(&LogText::of(&cut), "DIMMER_TOGGLE"));
     }
 
@@ -11370,7 +11383,7 @@ mod tests {
         assert_eq!(REFUSED_CODES, [501]);
         let src = code_part(include_str!("../../../src/server/ws/connection.rs"));
         assert!(src.contains(
-            r#"ServiceError::NotSupported(e) => (501, WsResultMsgData::new("NOT_IMPLEMENTED", e)),"#
+            r#"ServiceError::NotSupported(e) => (501, "NOT_IMPLEMENTED", Cow::Owned(e)),"#
         ));
         // The errors that the driver answers with OK. White space is left out: the test does not
         // depend on the line breaks.

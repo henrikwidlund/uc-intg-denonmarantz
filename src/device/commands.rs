@@ -11,6 +11,7 @@ use crate::entities::{
     EntityKind, SelectKind, View, is_off, number, remote, select, simple_commands, switch,
 };
 use crate::errors::ServiceError;
+use crate::logging::RemoteText;
 use denon_marantz::heos::PlayState;
 use denon_marantz::proto::{PlayingKind, Power};
 use denon_marantz::{Avr, Command, RemoteKey, State, Toggle, Zone};
@@ -209,7 +210,7 @@ impl Job {
                 }
             }
             EntityKind::Sensor(_) => {
-                let e = ServiceError::NotSupported(msg.cmd_id.clone());
+                let e = ServiceError::NotSupported(RemoteText(&msg.cmd_id).to_string());
                 return Parsed::Invalid(e, msg);
             }
             EntityKind::Remote => match remote::command(&msg.cmd_id, msg.params.as_ref()) {
@@ -321,7 +322,7 @@ pub async fn run(
             select_command(avr, &view, select_kind, cmd_id, params).await
         }
         // `Job::parse` gives no job for a sensor.
-        EntityKind::Sensor(_) => Err(ServiceError::NotSupported(cmd_id.into())),
+        EntityKind::Sensor(_) => Err(ServiceError::NotSupported(RemoteText(cmd_id).to_string())),
         EntityKind::Switch(switch_kind) => {
             // The receiver ignores most settings while it is off.
             if receiver_off(avr) {
@@ -366,7 +367,7 @@ async fn select_command(
             let forward = cmd_id == "select_next";
             step(&choices, forward, cycle).ok_or_else(no_option)?
         }
-        _ => return Err(ServiceError::NotSupported(cmd_id.into())),
+        _ => return Err(ServiceError::NotSupported(RemoteText(cmd_id).to_string())),
     };
     select::select_option(avr, view, kind, &option).await
 }
@@ -811,7 +812,7 @@ mod tests {
         }
         let sensor = EntityKind::Sensor(crate::entities::SensorKind::SleepTimer);
         assert_eq!(
-            ServiceError::NotSupported("on".into()),
+            ServiceError::NotSupported(r#""on""#.into()),
             invalid(sensor, "on")
         );
     }

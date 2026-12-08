@@ -6,12 +6,13 @@
 
 use crate::controller::{NewR2Session, R2SessionDisconnect, SendWsMessage};
 use crate::errors::ServiceError;
-use crate::logging::{RemoteError, RemoteText};
+use crate::logging::{RemoteError, RemoteText, error_text};
 use crate::server::ws::WsConn;
 use actix::{Actor, ActorFutureExt, Addr, AsyncContext, Handler, WrapFuture};
 use actix_ws::{AggregatedMessage, CloseCode, CloseReason, ProtocolError, Session};
 use futures::{Stream, StreamExt};
 use log::{Level, debug, error, info, log, warn};
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -551,6 +552,8 @@ fn is_backup_message(text: &str) -> bool {
 
 /// Log the text of a message for the message tracing. `direction` is `->` for a message from the
 /// Remote and `<-` for a message to it. The text of a message with backup data is not logged.
+/// The text is written as it came, with no limit and no escaping: the tracing shows the full
+/// message.
 fn trace(id: &str, direction: &str, text: &str) {
     if is_backup_message(text) {
         debug!("[{id}] {direction} <backup data hidden>");
@@ -595,29 +598,34 @@ fn send_error_response(id: &str, req_id: u32, error: ServiceError, sender: &Addr
 }
 
 fn service_error_to_ws_message(id: &str, req_id: u32, error: ServiceError) -> WsMessage {
-    debug!("[{id}] Sending error response for: {error:?}");
+    debug!(
+        "[{id}] Sending error response for: {}",
+        RemoteError(&format_args!("{error:?}"))
+    );
 
-    let (code, ws_err) = match error {
+    // The code, the name and the text of the answer. `Owned` is the text of the error.
+    let (code, name, text) = match error {
         ServiceError::InternalServerError(_) => {
-            (500, WsResultMsgData::new("ERROR", "Internal server error"))
+            (500, "ERROR", Cow::Borrowed("Internal server error"))
         }
         ServiceError::SerializationError(e) | ServiceError::BadRequest(e) => {
-            (400, WsResultMsgData::new("BAD_REQUEST", e))
+            (400, "BAD_REQUEST", Cow::Owned(e))
         }
         ServiceError::NotConnected => (
             503,
-            WsResultMsgData::new("SERVICE_UNAVAILABLE", "Receiver is not connected"),
+            "SERVICE_UNAVAILABLE",
+            Cow::Borrowed("Receiver is not connected"),
         ),
-        ServiceError::ServiceUnavailable(e) => {
-            (503, WsResultMsgData::new("SERVICE_UNAVAILABLE", e))
-        }
-        ServiceError::Timeout => (408, WsResultMsgData::new("TIMEOUT", "Command timed out")),
-        ServiceError::NotFound(e) => (404, WsResultMsgData::new("NOT_FOUND", e)),
-        ServiceError::NotSupported(e) => (501, WsResultMsgData::new("NOT_IMPLEMENTED", e)),
-        ServiceError::Blocked(e) => (409, WsResultMsgData::new("CONFLICT", e)),
+        ServiceError::ServiceUnavailable(e) => (503, "SERVICE_UNAVAILABLE", Cow::Owned(e)),
+        ServiceError::Timeout => (408, "TIMEOUT", Cow::Borrowed("Command timed out")),
+        ServiceError::NotFound(e) => (404, "NOT_FOUND", Cow::Owned(e)),
+        ServiceError::NotSupported(e) => (501, "NOT_IMPLEMENTED", Cow::Owned(e)),
+        ServiceError::Blocked(e) => (409, "CONFLICT", Cow::Owned(e)),
     };
+    // An error text can hold text from the Remote. Each text goes through `error_text`.
+    let text = error_text(text.into_owned());
 
-    WsMessage::error(req_id, code, ws_err)
+    WsMessage::error(req_id, code, WsResultMsgData::new(name, text))
 }
 
 #[cfg(test)]
@@ -740,15 +748,106 @@ mod tests {
         };
         assert!(text.starts_with(r"unknown variant `a\nb\rxxx"), "{text}");
         assert!(text.ends_with("x..."), "{text}");
-        // 100 characters, two of them escaped, and `...`.
-        assert_eq!(100 + 2 + 3, text.chars().count(), "{text}");
+        // 300 characters, two of them escaped, and `...`.
+        assert_eq!(300 + 2 + 3, text.chars().count(), "{text}");
         assert!(!text.contains(char::is_control), "{text}");
-        let text = text.clone();
 
+        // The answer cuts the text at 300 characters.
         let answer = service_error_to_ws_message("a", 5, error);
         assert_eq!(Some(400), answer.code);
         let message = answer.msg_data.map(|data| data["message"].clone());
+        let text = format!(r"unknown variant `a\nb\r{}...", "x".repeat(300 - 23));
         assert_eq!(Some(json!(text)), message);
+    }
+
+    #[test]
+    fn each_error_has_its_answer_code_name_and_text() {
+        use strum::IntoEnumIterator;
+        type Variant = fn(String) -> ServiceError;
+        // The variant for an error with a text, and the code, the name and the text of the
+        // answer. `None`: the text of the error. No `_` arm: a new variant must be added here.
+        let expected = |e: &ServiceError| -> (Option<Variant>, u16, &str, Option<&str>) {
+            match e {
+                ServiceError::InternalServerError(_) => (
+                    Some(ServiceError::InternalServerError),
+                    500,
+                    "ERROR",
+                    Some("Internal server error"),
+                ),
+                ServiceError::SerializationError(_) => (
+                    Some(ServiceError::SerializationError),
+                    400,
+                    "BAD_REQUEST",
+                    None,
+                ),
+                ServiceError::BadRequest(_) => {
+                    (Some(ServiceError::BadRequest), 400, "BAD_REQUEST", None)
+                }
+                ServiceError::NotFound(_) => (Some(ServiceError::NotFound), 404, "NOT_FOUND", None),
+                ServiceError::NotConnected => (
+                    None,
+                    503,
+                    "SERVICE_UNAVAILABLE",
+                    Some("Receiver is not connected"),
+                ),
+                ServiceError::ServiceUnavailable(_) => (
+                    Some(ServiceError::ServiceUnavailable),
+                    503,
+                    "SERVICE_UNAVAILABLE",
+                    None,
+                ),
+                ServiceError::Timeout => (None, 408, "TIMEOUT", Some("Command timed out")),
+                ServiceError::NotSupported(_) => (
+                    Some(ServiceError::NotSupported),
+                    501,
+                    "NOT_IMPLEMENTED",
+                    None,
+                ),
+                ServiceError::Blocked(_) => (Some(ServiceError::Blocked), 409, "CONFLICT", None),
+            }
+        };
+        let inner = "the inner text";
+        let mut count = 0;
+        for variant in ServiceError::iter() {
+            count += 1;
+            let (with_text, code, name, fixed) = expected(&variant);
+            let error = with_text.map_or(variant, |v| v(inner.into()));
+            let answer = service_error_to_ws_message("a", 5, error.clone());
+            assert_eq!(Some(code), answer.code, "{error:?}");
+            let data = answer.msg_data.expect("data");
+            assert_eq!(json!(name), data["code"], "{error:?}");
+            assert_eq!(json!(fixed.unwrap_or(inner)), data["message"], "{error:?}");
+            // The text of an internal error stays in the driver.
+            if matches!(error, ServiceError::InternalServerError(_)) {
+                assert!(!data.to_string().contains(inner), "{data}");
+            }
+        }
+        assert_eq!(9, count);
+    }
+
+    #[test]
+    fn an_error_answer_with_text_of_the_remote_is_short_and_on_one_line() {
+        let cmd_id = format!("a\nb\r\u{2028}{}", "x".repeat(60_000));
+        let text = format!("Unknown command: {cmd_id}");
+        let errors = [
+            (400, ServiceError::BadRequest(text.clone())),
+            (400, ServiceError::SerializationError(text.clone())),
+            (503, ServiceError::ServiceUnavailable(text.clone())),
+            (404, ServiceError::NotFound(text.clone())),
+            (501, ServiceError::NotSupported(text.clone())),
+            (409, ServiceError::Blocked(text)),
+        ];
+        // 300 characters, three of them escaped, and `...`.
+        let short = format!(
+            r"Unknown command: a\nb\r\u{{2028}}{}...",
+            "x".repeat(300 - 22)
+        );
+        for (code, error) in errors {
+            let answer = service_error_to_ws_message("a", 5, error);
+            assert_eq!(Some(code), answer.code);
+            let message = answer.msg_data.map(|data| data["message"].clone());
+            assert_eq!(Some(json!(short)), message);
+        }
     }
 
     #[test]

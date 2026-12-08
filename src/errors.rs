@@ -10,32 +10,37 @@ use log::error;
 use std::io::ErrorKind;
 
 /// Errors returned to the Remote as WebSocket error responses.
+///
+/// The `Display` text is safe for a log line: each variant writes its text through
+/// [`RemoteError`], which cuts it and escapes control characters. A new variant with a text must
+/// do the same. The `Debug` text and the inner text are raw.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[cfg_attr(test, derive(strum::EnumIter))]
 pub enum ServiceError {
-    #[error("Internal server error: {0}")]
+    #[error("Internal server error: {}", RemoteError(.0))]
     InternalServerError(String),
-    #[error("Serialization error: {0}")]
+    #[error("Serialization error: {}", RemoteError(.0))]
     SerializationError(String),
-    #[error("Bad request: {0}")]
+    #[error("Bad request: {}", RemoteError(.0))]
     BadRequest(String),
-    #[error("Not found: {0}")]
+    #[error("Not found: {}", RemoteError(.0))]
     NotFound(String),
     /// Nothing was sent: there is no receiver, or its connection is not open. A single entity
     /// command (not a remote run with more than one step) that gets it on the first try can be sent
     /// once more, see `actor::send_again`.
     #[error("Receiver is not connected")]
     NotConnected,
-    #[error("Service unavailable: {0}")]
+    #[error("Service unavailable: {}", RemoteError(.0))]
     ServiceUnavailable(String),
     #[error("Timeout")]
     Timeout,
-    #[error("Not supported: {0}")]
+    #[error("Not supported: {}", RemoteError(.0))]
     NotSupported(String),
     /// The state of the receiver does not allow the command, for example a Dirac filter blocks the
     /// tone control. Also an option that is not in the list, a select with no option to step to,
     /// and a command name without a receiver command. The text says why. For the receiver, nothing
     /// was sent. HEOS can have got the command and refused it.
-    #[error("Not possible now: {0}")]
+    #[error("Not possible now: {}", RemoteError(.0))]
     Blocked(String),
 }
 
@@ -178,6 +183,7 @@ impl From<denon_marantz::heos::Error> for ServiceError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logging::{ERROR_TEXT_CHARS, breaks_line};
     use denon_marantz::Error;
     use std::time::Duration;
 
@@ -370,5 +376,46 @@ mod tests {
     fn a_closed_heos_connection_is_unavailable_and_not_sent_again() {
         let e = ServiceError::from(denon_marantz::heos::Error::NotConnected);
         assert!(matches!(e, ServiceError::ServiceUnavailable(_)), "{e:?}");
+    }
+
+    #[test]
+    fn the_display_text_is_short_and_on_one_line() {
+        use strum::IntoEnumIterator;
+        type Variant = fn(String) -> ServiceError;
+        // For a variant with a text: the text before it, and the variant. No `_` arm: a new
+        // variant must be added here.
+        let with_text = |e: ServiceError| -> Option<(&str, Variant)> {
+            match e {
+                ServiceError::InternalServerError(_) => {
+                    Some(("Internal server error: ", ServiceError::InternalServerError))
+                }
+                ServiceError::SerializationError(_) => {
+                    Some(("Serialization error: ", ServiceError::SerializationError))
+                }
+                ServiceError::BadRequest(_) => Some(("Bad request: ", ServiceError::BadRequest)),
+                ServiceError::NotFound(_) => Some(("Not found: ", ServiceError::NotFound)),
+                ServiceError::ServiceUnavailable(_) => {
+                    Some(("Service unavailable: ", ServiceError::ServiceUnavailable))
+                }
+                ServiceError::NotSupported(_) => {
+                    Some(("Not supported: ", ServiceError::NotSupported))
+                }
+                ServiceError::Blocked(_) => Some(("Not possible now: ", ServiceError::Blocked)),
+                ServiceError::NotConnected | ServiceError::Timeout => None,
+            }
+        };
+        // `iter` gives each variant once.
+        let variants: Vec<(&str, Variant)> = ServiceError::iter().filter_map(with_text).collect();
+        assert_eq!(7, variants.len());
+        let long = format!("a\nb\r\u{2028}{}", "x".repeat(60_000));
+        // The first characters of `long` up to the limit, with three escapes, and `...`.
+        let short = format!(r"a\nb\r\u{{2028}}{}...", "x".repeat(ERROR_TEXT_CHARS - 5));
+        for (start, variant) in variants {
+            let text = variant(long.clone()).to_string();
+            assert_eq!(format!("{start}{short}"), text);
+            assert!(!text.contains(breaks_line), "{text}");
+            // A short text without control characters is written as it is.
+            assert_eq!(format!("{start}a b"), variant("a b".into()).to_string());
+        }
     }
 }

@@ -6,7 +6,7 @@
 
 use crate::config_store::{
     DEFAULT_SIGNAL_SECS, DeviceConfig, DriverSettings, Feature, MIN_SIGNAL_SECS, ProbeResult,
-    SaveWait, VolumeStep, backup_json, is_ip, parse_backup,
+    SaveWait, VolumeStep, backup_json, is_address_text, is_ip, parse_backup,
 };
 use crate::controller::devices::{ConnectTrigger, sorted_configs};
 use crate::controller::handler::AbortDriverSetup;
@@ -623,7 +623,11 @@ impl Handler<SetupDriverMsg> for Controller {
     type Result = Result<(), ServiceError>;
 
     fn handle(&mut self, msg: SetupDriverMsg, ctx: &mut Self::Context) -> Self::Result {
-        debug!("[{}] {:?}", msg.ws_id, msg.data);
+        debug!(
+            "[{}] {}",
+            msg.ws_id,
+            logging::RemoteError(&format_args!("{:?}", msg.data))
+        );
         if self
             .sm_consume(&msg.ws_id, &operation_mode::Input::SetupDriverRequest, ctx)
             .is_err()
@@ -1279,7 +1283,12 @@ impl Controller {
             ),
             "restore" => ConfigAction::Restore,
             "reset" => ConfigAction::Reset,
-            _ => return Err(invalid(format!("Unknown action: {action}"))),
+            _ => {
+                return Err(invalid(format!(
+                    "Unknown action: {}",
+                    logging::RemoteText(action)
+                )));
+            }
         })
     }
 
@@ -2147,8 +2156,6 @@ async fn identify_host(host: &str) -> Result<discovery::Identified, IntegrationS
     })
 }
 
-/// Longest address of a setup page in bytes: the longest host name.
-const MAX_ADDRESS_LEN: usize = 253;
 /// The number of characters of a refused address in the error message, before the escape of
 /// control characters.
 const ADDRESS_ECHO_LEN: usize = 60;
@@ -2156,8 +2163,9 @@ const ADDRESS_ECHO_LEN: usize = 60;
 /// Address of a setup page. An empty text is no address. An IPv6 address is stored without
 /// brackets, as `Info::host` gives it: a connect compares the stored address with it.
 ///
-/// Refused: white space, more than [`MAX_ADDRESS_LEN`] bytes, `/` (a URL or a prefix length), and
-/// `:` in a text that is not an IP address (a port after the address).
+/// Refused: a text that fails [`is_address_text`] (white space, control characters, too long),
+/// `/` (a URL or a prefix length), and `:` in a text that is not an IP address (a port after the
+/// address).
 fn parse_address(value: Option<&str>) -> Result<Option<String>, String> {
     let v = match value.map(str::trim) {
         None | Some("") => return Ok(None),
@@ -2167,7 +2175,7 @@ fn parse_address(value: Option<&str>) -> Result<Option<String>, String> {
         .strip_prefix('[')
         .and_then(|v| v.strip_suffix(']'))
         .unwrap_or(v);
-    if v.len() > MAX_ADDRESS_LEN || bare.is_empty() || v.contains(char::is_whitespace) {
+    if bare.is_empty() || !is_address_text(v) {
         return Err(format!("Invalid address: {}", echo(v)));
     }
     if bare.contains('/') || (bare.contains(':') && !is_ip(bare)) {
@@ -2204,6 +2212,7 @@ const fn setup_error(e: &AvrError) -> IntegrationSetupError {
 mod tests {
     use super::*;
 
+    use crate::config_store::MAX_ADDRESS_LEN;
     use proptest::prelude::*;
 
     #[test]
@@ -2287,6 +2296,29 @@ mod tests {
         );
         let message = parse_address(Some("avr\u{7}:23")).expect_err("control character");
         assert!(message.ends_with(r#": "avr\u{7}:23""#), "{message}");
+    }
+
+    #[test]
+    fn an_address_with_a_control_character_is_refused() {
+        // These are not white space.
+        for refused in [
+            "avr\u{0}local",
+            "avr\u{7}",
+            "\u{1b}[0mavr",
+            "192.0.2.6\u{7f}",
+            "avr\u{9b}local",
+            "[fe80::1%eth0\u{1}]",
+        ] {
+            assert_eq!(
+                Err(format!("Invalid address: {refused:?}")),
+                parse_address(Some(refused))
+            );
+        }
+        // Other characters that are not ASCII are not control characters.
+        assert_eq!(
+            Some("avr-\u{e5}.local".into()),
+            parse_address(Some("avr-\u{e5}.local")).expect("ok")
+        );
     }
 
     #[test]
@@ -2590,8 +2622,8 @@ mod tests {
         use crate::config_store::DeviceConfig;
         use crate::config_store::backup_json;
         use crate::controller::handler::setup::{
-            DeviceChange, Entered, Found, Options, SetDriverUserDataMsg, SetupDriverMsg,
-            SetupState, StoredIds, TEST_RESOLVE, identify_entered,
+            DeviceChange, Entered, Found, InputError, Options, SetDriverUserDataMsg,
+            SetupDriverMsg, SetupState, StoredIds, TEST_RESOLVE, identify_entered,
         };
         use crate::controller::test_util::{
             AvailableEntityIds, DeviceAddr, FlushStore, Subscribed, SubscribesAll, TestRemote,
@@ -3405,6 +3437,39 @@ mod tests {
                 serde_json::from_str(&std::fs::read_to_string(&settings).expect("settings"))
                     .expect("json");
             assert_eq!(json!(true), saved["debug_log"]);
+        }
+
+        /// The text of the invalid input answer for an action of the configuration mode page.
+        #[derive(actix::Message)]
+        #[rtype(result = "Option<String>")]
+        struct CheckAction(String);
+
+        impl actix::Handler<CheckAction> for Controller {
+            type Result = Option<String>;
+            fn handle(&mut self, msg: CheckAction, _: &mut actix::Context<Self>) -> Self::Result {
+                match self.check_config_action(&msg.0, "") {
+                    Err(InputError::Invalid(_, message)) => Some(message),
+                    _ => None,
+                }
+            }
+        }
+
+        #[actix::test]
+        async fn an_unknown_action_is_cut_and_on_one_line_in_the_answer() {
+            let controller = controller("unknown-action", None);
+            let text = |action: String| {
+                let controller = controller.clone();
+                async move { controller.send(CheckAction(action)).await.expect("send") }
+            };
+            assert_eq!(
+                Some(r#"Unknown action: "a\nb""#),
+                text("a\nb".into()).await.as_deref()
+            );
+            assert_eq!(
+                Some(format!(r#"Unknown action: "{}"..."#, "x".repeat(100))),
+                text("x".repeat(60_000)).await
+            );
+            assert_eq!(None, text("settings".into()).await);
         }
 
         /// The configuration of a device in memory.
@@ -5307,13 +5372,19 @@ mod tests {
     proptest! {
         #[test]
         fn parse_address_never_panics(
-            value in proptest::option::of(prop_oneof!["\\PC{0,40}", "[a-z0-9.:/%\\[\\] ]{0,300}"]),
+            value in proptest::option::of(prop_oneof![
+                "\\PC{0,40}",
+                "[a-z0-9.:/%\\[\\] ]{0,300}",
+                // With control characters and line separators.
+                "[a-z0-9.:\\x00-\\x1f\\x7f-\\u{9f}\\u{2028}\\u{2029}]{0,40}",
+            ]),
         ) {
             match parse_address(value.as_deref()) {
                 Ok(Some(address)) => {
                     prop_assert!(!address.is_empty());
                     prop_assert!(address.len() <= MAX_ADDRESS_LEN);
                     prop_assert!(!address.contains(char::is_whitespace));
+                    prop_assert!(!address.contains(char::is_control));
                     prop_assert!(!address.contains('/'));
                     prop_assert!(!address.contains(':') || is_ip(&address));
                 }
@@ -5322,7 +5393,7 @@ mod tests {
                 // escaped character takes at most 10 characters.
                 Err(message) => {
                     prop_assert!(message.chars().count() <= 80 + 2 + 10 * ADDRESS_ECHO_LEN);
-                    prop_assert!(!message.contains(char::is_control));
+                    prop_assert!(!message.contains(logging::breaks_line));
                 }
             }
         }

@@ -233,9 +233,12 @@ async fn an_unknown_option_is_refused_and_nothing_is_sent() {
     ] {
         let (result, commands) =
             send(true, EntityKind::Select(kind), "select_option", Some(&bad)).await;
-        assert!(
-            matches!(result, Err(ServiceError::Blocked(_))),
-            "{kind:?}: {result:?}"
+        assert_eq!(
+            Err(ServiceError::Blocked(
+                r#"Unknown option: "Nonsense""#.into()
+            )),
+            result,
+            "{kind:?}"
         );
         assert!(commands.is_empty(), "{kind:?}: {commands:?}");
     }
@@ -321,7 +324,7 @@ fn a_sensor_has_no_commands() {
     let kind = EntityKind::Sensor(crate::entities::SensorKind::DiracFilter);
     let parsed = Job::parse(Command::new(kind, "on".into(), None));
     assert!(
-        matches!(parsed, Parsed::Invalid(ServiceError::NotSupported(_), _)),
+        matches!(&parsed, Parsed::Invalid(ServiceError::NotSupported(text), _) if text == r#""on""#),
         "{parsed:?}"
     );
 }

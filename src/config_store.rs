@@ -9,6 +9,7 @@
 //! The data is serialized on the caller thread. One background thread writes the files in order,
 //! so the actor thread does not wait for the disk.
 
+use crate::logging::breaks_line;
 use denon_marantz::proto::PresetForm;
 use denon_marantz::{
     Brand, FirmwareIds, HttpReads, MacAddress, MissingSources, Probe, Query, QuerySet, ReceiverIds,
@@ -1406,20 +1407,95 @@ pub fn backup_json(devices: &[&DeviceConfig]) -> Option<String> {
     .ok()
 }
 
+/// Longest address or host name in bytes: the longest host name.
+pub const MAX_ADDRESS_LEN: usize = 253;
+
+/// True if `text` has the form of an address: at most [`MAX_ADDRESS_LEN`] bytes, no white space
+/// and no control character. An empty text passes: the caller decides about an empty address.
+pub fn is_address_text(text: &str) -> bool {
+    text.len() <= MAX_ADDRESS_LEN && !text.contains(|c: char| c.is_whitespace() || c.is_control())
+}
+
+/// Longest `name`, `id` and `serial` of a receiver in a backup, in characters.
+const MAX_BACKUP_TEXT_CHARS: usize = 100;
+
 /// Read the devices of a backup. Returns `None` if the text is not a valid backup.
+///
+/// The backup comes from the Remote, and its texts go to log lines. So a backup is refused if a
+/// text or a field name of a receiver has a character that breaks a log line (see
+/// [`breaks_line`]), if `name`, `id` or `serial` has more than [`MAX_BACKUP_TEXT_CHARS`]
+/// characters, or if `address` or `host` fails [`is_address_text`]. The log has the number of
+/// the receiver, and the field for a text that is too long or not an address. It never has the
+/// value.
+///
+/// The backup must be a JSON object with `devices`. The form of an array, which the reader of
+/// `Backup` also takes, is refused.
 pub fn parse_backup(text: &str) -> Option<Vec<DeviceConfig>> {
-    let backup: Backup = serde_json::from_str(text.trim()).ok()?;
+    let text = text.trim();
+    let backup: Backup = serde_json::from_str(text).ok()?;
     if backup.version != BACKUP_VERSION || backup.devices.is_empty() {
         return None;
     }
     let mut keys: Vec<&str> = Vec::with_capacity(backup.devices.len());
-    for device in &backup.devices {
+    for (index, device) in backup.devices.iter().enumerate() {
         if device.id.is_empty() || keys.contains(&device.id.as_str()) {
             return None;
         }
         keys.push(&device.id);
+        if let Some(field) = refused_field(device) {
+            warn!(
+                "backup refused: {field} of receiver {} is not valid",
+                index + 1
+            );
+            return None;
+        }
+    }
+    // All texts of the receivers, also the ones inside `info` and `probe`. The list has the
+    // same receivers in the same order as `backup.devices`.
+    let all: serde_json::Value = serde_json::from_str(text).ok()?;
+    let devices = all.get("devices")?.as_array()?;
+    if devices.len() != backup.devices.len() {
+        return None;
+    }
+    if let Some(index) = devices.iter().position(breaks_a_line) {
+        warn!(
+            "backup refused: a text of receiver {} has a control character",
+            index + 1
+        );
+        return None;
     }
     Some(backup.devices)
+}
+
+/// The name of the first field of a device of a backup that is too long or not an address.
+fn refused_field(device: &DeviceConfig) -> Option<&'static str> {
+    let long = |text: &str| text.chars().nth(MAX_BACKUP_TEXT_CHARS).is_some();
+    if long(&device.name) {
+        Some("name")
+    } else if long(&device.id) {
+        Some("id")
+    } else if device.serial.as_deref().is_some_and(long) {
+        Some("serial")
+    } else if !is_address_text(&device.address) {
+        Some("address")
+    } else if !device.host.as_deref().is_none_or(is_address_text) {
+        Some("host")
+    } else {
+        None
+    }
+}
+
+/// True if a text or a field name in `value` has a character that breaks a log line.
+fn breaks_a_line(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => text.contains(breaks_line),
+        Value::Array(values) => values.iter().any(breaks_a_line),
+        Value::Object(fields) => fields
+            .iter()
+            .any(|(name, value)| name.contains(breaks_line) || breaks_a_line(value)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
 }
 
 /// Driver settings that are not part of a device.
@@ -3227,6 +3303,96 @@ mod tests {
         let one = serde_json::to_string(&device()).expect("device");
         let twice = format!(r#"{{"version":1,"devices":[{one},{one}]}}"#);
         assert_eq!(None, parse_backup(&twice));
+
+        // The form of an array is refused, with and without a control character.
+        assert_eq!(None, parse_backup(&format!("[1,[{one}]]")));
+        let hostile = r#"[1,[{"id":"a","name":"A\nB","address":"192.0.2.1"}]]"#;
+        assert_eq!(None, parse_backup(hostile));
+        let object = r#"{"version":1,"devices":[{"id":"a","name":"AB","address":"192.0.2.1"}]}"#;
+        assert!(parse_backup(object).is_some());
+    }
+
+    /// The backup of `device()` with the JSON fields of `change` set.
+    fn changed_backup(change: &serde_json::Value) -> String {
+        let mut device = serde_json::to_value(device()).expect("device");
+        for (field, value) in change.as_object().expect("object") {
+            device[field] = value.clone();
+        }
+        serde_json::json!({ "version": BACKUP_VERSION, "devices": [device] }).to_string()
+    }
+
+    #[test]
+    fn a_backup_with_a_text_that_breaks_a_log_line_or_is_too_long_is_rejected() {
+        use serde_json::json;
+        let read = |change| parse_backup(&changed_backup(&change));
+        // Other letters than ASCII and a text at the limit are valid.
+        let name = "Wohnzimmer \u{e5}";
+        assert_eq!(
+            Some(name),
+            read(json!({ "name": name }))
+                .map(|d| d[0].name.clone())
+                .as_deref()
+        );
+        let limit = "\u{e5}".repeat(MAX_BACKUP_TEXT_CHARS);
+        assert!(read(json!({ "name": limit, "id": limit, "serial": limit })).is_some());
+        assert!(read(json!({ "address": "a".repeat(MAX_ADDRESS_LEN) })).is_some());
+        assert!(read(json!({ "address": "fe80::1%eth0", "host": "avr.local" })).is_some());
+
+        let long = "x".repeat(MAX_BACKUP_TEXT_CHARS + 1);
+        for change in [
+            json!({ "name": "A\nB" }),
+            json!({ "name": "A\u{2028}B" }),
+            json!({ "name": long }),
+            json!({ "id": "A\rB" }),
+            json!({ "id": long }),
+            json!({ "serial": "A\u{7f}B" }),
+            json!({ "serial": long }),
+            json!({ "address": "192.0.2.1 x" }),
+            json!({ "address": "192.0.2.1\n" }),
+            json!({ "address": "a".repeat(MAX_ADDRESS_LEN + 1) }),
+            json!({ "host": "avr local" }),
+            json!({ "host": "a".repeat(MAX_ADDRESS_LEN + 1) }),
+            json!({ "tuner_preset_names": ["P1", "P\n2"] }),
+            json!({ "network_favorite_names": ["Radio\u{1b}"] }),
+            // A text inside the receiver values.
+            json!({ "info": { "friendly_name": "A\nB" } }),
+            json!({ "probe": { "firmware": { "a\nb": "x" } } }),
+            json!({ "other\n": 1 }),
+        ] {
+            assert_eq!(None, read(change.clone()), "{change}");
+        }
+    }
+
+    #[test]
+    fn a_backup_is_rejected_for_a_text_of_a_later_receiver() {
+        use serde_json::json;
+        // A valid first receiver, and a second one with the fields of `change`.
+        let read = |change: serde_json::Value| {
+            let first = serde_json::to_value(device()).expect("device");
+            let mut second = first.clone();
+            second["id"] = json!("OTHER0000002");
+            for (field, value) in change.as_object().expect("object") {
+                second[field] = value.clone();
+            }
+            let backup = json!({ "version": BACKUP_VERSION, "devices": [first, second] });
+            parse_backup(&backup.to_string())
+        };
+        assert_eq!(Some(2), read(json!({})).map(|d| d.len()));
+        assert_eq!(
+            Some(2),
+            read(json!({ "name": "Wohnzimmer \u{e5}" })).map(|d| d.len())
+        );
+        let long = "x".repeat(MAX_BACKUP_TEXT_CHARS + 1);
+        for change in [
+            // Found by the walk over all texts.
+            json!({ "name": "A\nB" }),
+            json!({ "network_favorite_names": ["Radio\u{2028}"] }),
+            // Found by the check of the fields.
+            json!({ "name": long }),
+            json!({ "address": "192.0.2.1 x" }),
+        ] {
+            assert_eq!(None, read(change.clone()), "{change}");
+        }
     }
 
     #[test]
@@ -3359,15 +3525,18 @@ mod tests {
     fn device_config(id: String) -> impl Strategy<Value = DeviceConfig> {
         use proptest::option::of;
         use proptest::sample::select;
-        let text = || "\\PC{0,20}";
+        // No line or paragraph separator: a backup with one is refused.
+        let text = || "[^\\p{C}\\u{2028}\\u{2029}]{0,20}";
+        // An address has no white space.
+        let address = || "[^\\p{C}\\p{White_Space}]{0,20}";
         let ids = (
             select(&[IdKind::Serial, IdKind::Mac][..]),
             // A blank serial number reads as `None`.
             of(text()).prop_map(|s| s.filter(|s| !s.trim().is_empty())),
             of("[0-9A-F]{12}"),
             text(),
-            text(),
-            of(text()),
+            address(),
+            of(address()),
         );
         let flags = proptest::array::uniform4(any::<bool>());
         let numbers = (
@@ -3439,9 +3608,40 @@ mod tests {
         )
     }
 
+    /// The fields that `a_backup_with_one_hostile_text_is_refused_by_the_rule` changes. `info`
+    /// gets a `friendly_name`, `unknown` is a field with the text in its name.
+    const HOSTILE_FIELDS: &[&str] = &[
+        "name",
+        "id",
+        "serial",
+        "address",
+        "host",
+        "tuner_preset_names",
+        "network_favorite_names",
+        "info",
+        "unknown",
+    ];
+
+    /// A text that a backup must not have in some or all fields, or a valid text.
+    fn hostile_text() -> impl Strategy<Value = String> {
+        let breaks = proptest::sample::select(
+            &[
+                '\n', '\r', '\0', '\u{1b}', '\u{7f}', '\u{85}', '\u{2028}', '\u{2029}',
+            ][..],
+        );
+        prop_oneof![
+            ("[a-z]{0,5}", breaks, "[a-z]{0,5}").prop_map(|(a, c, b)| format!("{a}{c}{b}")),
+            // At the limits and over them.
+            (MAX_BACKUP_TEXT_CHARS..=MAX_BACKUP_TEXT_CHARS + 1).prop_map(|n| "\u{e5}".repeat(n)),
+            (MAX_ADDRESS_LEN..=MAX_ADDRESS_LEN + 1).prop_map(|n| "a".repeat(n)),
+            "[a-z]{1,5}[ \t\u{a0}][a-z]{1,5}",
+            "[a-z0-9.]{1,20}",
+        ]
+    }
+
     /// 1 to 3 valid device configurations with different ids.
     fn device_configs() -> impl Strategy<Value = Vec<DeviceConfig>> {
-        proptest::collection::btree_set("\\PC{1,12}", 1..4)
+        proptest::collection::btree_set("[^\\p{C}\\u{2028}\\u{2029}]{1,12}", 1..4)
             .prop_flat_map(|ids| ids.into_iter().map(device_config).collect::<Vec<_>>())
     }
 
@@ -3514,6 +3714,38 @@ mod tests {
                 prop_assert!(!devices.is_empty());
                 prop_assert!(devices.iter().all(|d| !d.id.is_empty()));
             }
+        }
+
+        #[test]
+        fn a_backup_with_one_hostile_text_is_refused_by_the_rule(
+            device in device_config("ID".into()),
+            field in proptest::sample::select(HOSTILE_FIELDS),
+            text in hostile_text(),
+        ) {
+            let mut json = serde_json::to_value(&device).expect("device");
+            match field {
+                "tuner_preset_names" | "network_favorite_names" => {
+                    json[field] = serde_json::json!(["A", text]);
+                }
+                "info" => json[field] = serde_json::json!({ "friendly_name": text }),
+                "unknown" => json[format!("x_{text}")] = serde_json::json!(1),
+                _ => json[field] = serde_json::json!(text),
+            }
+            let has_break = text.contains(breaks_line);
+            let refused = has_break
+                || match field {
+                    "name" | "id" | "serial" => text.chars().count() > MAX_BACKUP_TEXT_CHARS,
+                    "address" | "host" => {
+                        text.len() > MAX_ADDRESS_LEN || text.contains(char::is_whitespace)
+                    }
+                    _ => false,
+                };
+            let object = serde_json::json!({ "version": BACKUP_VERSION, "devices": [json] });
+            let read = parse_backup(&object.to_string());
+            prop_assert_eq!(refused, read.is_none(), "{} {:?}", field, text);
+            // The form of an array is always refused.
+            let array = serde_json::json!([BACKUP_VERSION, [json]]);
+            prop_assert_eq!(None, parse_backup(&array.to_string()));
         }
 
         #[test]

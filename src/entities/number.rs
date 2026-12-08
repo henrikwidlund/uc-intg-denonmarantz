@@ -6,6 +6,7 @@
 use crate::config_store::{BeforeRead, DeviceConfig};
 use crate::entities::{NumberKind, View, availability, media_player};
 use crate::errors::ServiceError;
+use crate::logging::RemoteText;
 use denon_marantz::{Avr, Query, State, ToneLevel, Zone};
 #[cfg(test)]
 use serde_json::json;
@@ -86,8 +87,8 @@ fn change(
     params: Option<&Map<String, Value>>,
     current: Option<i8>,
 ) -> Result<Change, ServiceError> {
-    let cmd =
-        NumberCommand::from_str(cmd_id).map_err(|_| ServiceError::NotSupported(cmd_id.into()))?;
+    let cmd = NumberCommand::from_str(cmd_id)
+        .map_err(|_| ServiceError::NotSupported(RemoteText(cmd_id).to_string()))?;
     let up = match cmd {
         NumberCommand::SetValue => {
             let value = media_player::param_f64(params, "value")?;
@@ -232,9 +233,9 @@ mod tests {
 
     #[test]
     fn other_commands_are_not_supported() {
-        assert!(matches!(
-            change("toggle", None, Some(0)),
-            Err(ServiceError::NotSupported(_))
-        ));
+        assert_eq!(
+            Some(ServiceError::NotSupported(r#""toggle""#.into())),
+            change("toggle", None, Some(0)).err()
+        );
     }
 }

@@ -7,6 +7,7 @@ use crate::config_store::{BeforeRead, DeviceConfig, Feature};
 use crate::entities::sensor::EMPTY;
 use crate::entities::{SelectKind, View, availability, is_off};
 use crate::errors::ServiceError;
+use crate::logging::RemoteText;
 use denon_marantz::proto::NetworkAudioCommand;
 use denon_marantz::proto::SourceInfo;
 use denon_marantz::proto::{
@@ -612,7 +613,7 @@ fn find<T: Copy>(all: &[T], label: fn(T) -> &'static str, option: &str) -> Optio
 
 /// The error for an option that is not in the list.
 fn unknown_option(option: &str) -> ServiceError {
-    ServiceError::Blocked(format!("Unknown option: {option}"))
+    ServiceError::Blocked(format!("Unknown option: {}", RemoteText(option)))
 }
 
 /// Select an option. Setters return when the line is written. An option that is not in the list

@@ -17,6 +17,11 @@ so add the section before you push the tag. `tools/release.sh` does both, see [B
   answers `Invalid command in sequence`.
 - The number entities accept a value that is a number as text.
 - On a stop signal, the driver closes the connections to the Remote with the close code 1001 and stops fast.
+- A restore refuses a backup with control characters, with a name, id or serial number over 100 characters, or with
+  an address or host name that is too long or has white space.
+- An address with a control character on a setup page answers `Invalid address: ...`.
+- Error answers and log lines cut and escape text from the Remote. Values that the driver does not know, and command
+  names in log lines, are in quotes.
 
 ## [0.0.8] - 2026-12-07
 

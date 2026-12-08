@@ -410,6 +410,8 @@ restart. Turn it off the same way when you are done. `RUST_LOG` overrides this s
 - Restore: run the setup again, choose _Restore configuration from backup_ and paste the text. Or turn on
   _Restore from backup_ on the _Restore_ page of a new setup.
 - A restore replaces all configured receivers.
+- A restore refuses a backup with control characters, with a name, id or serial number over 100 characters, or with
+  an address that is too long or has white space.
 - The driver never writes the backup data to the log.
 
 ## Details

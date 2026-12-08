@@ -10,6 +10,7 @@ use crate::entities::View;
 use crate::entities::media_player::{self, Action};
 use crate::entities::simple_commands;
 use crate::errors::ServiceError;
+use crate::logging::RemoteText;
 use denon_marantz::Zone;
 use denon_marantz::proto::Power;
 use serde_json::{Map, Value, json};
@@ -215,7 +216,8 @@ pub fn command(
 fn map_command(command: &str) -> Result<Action, ServiceError> {
     if command.starts_with("remote.") {
         return Err(ServiceError::BadRequest(format!(
-            "Unsupported command: {command}"
+            "Unsupported command: {}",
+            RemoteText(command)
         )));
     }
     match IntgRemoteCommand::from_str(command) {
@@ -550,8 +552,13 @@ mod tests {
 
     #[test]
     fn rejects_remote_prefix_and_empty_commands() {
-        let p = params(json!({ "command": "remote.on" }));
-        assert!(command("send_cmd", Some(&p)).is_err());
+        let p = params(json!({ "command": "remote.on\n" }));
+        assert_eq!(
+            Some(ServiceError::BadRequest(
+                r#"Unsupported command: "remote.on\n""#.into()
+            )),
+            command("send_cmd", Some(&p)).err()
+        );
         let p = params(json!({ "command": "" }));
         assert!(command("send_cmd", Some(&p)).is_err());
     }

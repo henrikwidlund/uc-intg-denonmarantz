@@ -7,6 +7,7 @@ use crate::config_store::{DeviceConfig, Feature};
 use crate::entities::sensor::{self, absolute_volume};
 use crate::entities::{View, is_off, select, simple_commands};
 use crate::errors::ServiceError;
+use crate::logging::RemoteText;
 use denon_marantz::heos::{MediaType, NowPlaying, PlayState, PlayerState, RepeatMode};
 use denon_marantz::proto::PlayingKind;
 use denon_marantz::proto::Power;
@@ -415,7 +416,8 @@ fn other_command(cmd_id: &str) -> Result<Action, ServiceError> {
     }
     if cmd_id.len() > MAX_RAW_LEN || !cmd_id.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
         return Err(ServiceError::BadRequest(format!(
-            "Unknown command: {cmd_id}"
+            "Unknown command: {}",
+            RemoteText(cmd_id)
         )));
     }
     Ok(Action::Raw(cmd_id.to_owned()))
@@ -563,7 +565,12 @@ mod tests {
         assert!(command(&"X".repeat(29), None).is_err());
         assert!(command("caf\u{e9}", None).is_err());
         assert!(command("PW\u{7f}", None).is_err());
-        assert!(command("PW\rZMOFF", None).is_err());
+        assert_eq!(
+            Some(ServiceError::BadRequest(
+                r#"Unknown command: "PW\rZMOFF""#.into()
+            )),
+            command("PW\rZMOFF", None).err()
+        );
     }
 
     /// A command name of the Remote is never sent to the receiver as text.

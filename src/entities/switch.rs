@@ -6,6 +6,7 @@
 use crate::config_store::{BeforeRead, DeviceConfig};
 use crate::entities::{SwitchKind, View, availability};
 use crate::errors::ServiceError;
+use crate::logging::RemoteText;
 use denon_marantz::proto::Trigger;
 use denon_marantz::{Avr, Query, State};
 use serde_json::{Map, Value};
@@ -84,7 +85,7 @@ fn target(cmd_id: &str, current: Option<bool>) -> Result<bool, ServiceError> {
         Ok(SwitchCommand::Toggle) => current
             .map(|on| !on)
             .ok_or_else(|| ServiceError::Blocked("the state of the switch is not known".into())),
-        Err(_) => Err(ServiceError::NotSupported(cmd_id.into())),
+        Err(_) => Err(ServiceError::NotSupported(RemoteText(cmd_id).to_string())),
     }
 }
 
@@ -131,9 +132,18 @@ mod tests {
 
     #[test]
     fn other_commands_are_not_supported() {
-        assert!(matches!(
-            target("select_option", None),
-            Err(ServiceError::NotSupported(_))
-        ));
+        assert_eq!(
+            Err(ServiceError::NotSupported(r#""select_option""#.into())),
+            target("select_option", None)
+        );
+        // A name from the Remote is cut and stays on one line.
+        let long = format!("a\n{}", "x".repeat(60_000));
+        assert_eq!(
+            Err(ServiceError::NotSupported(format!(
+                r#""a\n{}"..."#,
+                "x".repeat(98)
+            ))),
+            target(&long, None)
+        );
     }
 }
