@@ -5,8 +5,6 @@
 
 mod actor;
 #[cfg(test)]
-mod actor_tests;
-#[cfg(test)]
 mod command_tests;
 mod commands;
 pub mod discovery;
@@ -14,9 +12,9 @@ pub mod heos;
 
 pub use actor::DenonActor;
 #[cfg(test)]
-pub use actor::test_hooks::GetProbeStatus;
+pub use actor::tests::test_hooks::GetProbeStatus;
 #[cfg(test)]
-pub use actor::test_hooks::Wants;
+pub use actor::tests::test_hooks::Wants;
 
 use crate::config_store::{DeviceConfig, ProbeResult};
 use crate::entities::EntityKind;

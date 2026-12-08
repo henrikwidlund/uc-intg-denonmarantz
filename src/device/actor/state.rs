@@ -1,0 +1,768 @@
+// Copyright (c) 2026 Henrik Widlund
+// SPDX-License-Identifier: MPL-2.0
+
+//! State changes of the receiver, entity updates, HTTP poll and signal reads.
+
+use super::probe::ProbeEvent;
+use super::{Changed, DenonActor};
+use crate::config_store::DeviceConfig;
+use crate::device::DeviceEvent;
+use crate::device::discovery;
+use crate::entities::media_player::Action;
+use crate::entities::{self, EntityKind, SelectKind, SensorKind, View, media_player, select};
+use actix::prelude::*;
+use denon_marantz::heos::PlayerState;
+use denon_marantz::{Ask, Change, Error as AvrError, Query, Setting};
+use log::{debug, info};
+use serde_json::Map;
+use std::time::Duration;
+
+/// Changes come in bursts. Entity attributes are sent once, this long after the first change.
+const EMIT_DELAY: Duration = Duration::from_millis(50);
+/// Some changes make the receiver change values that it does not send, see
+/// [`Setting::quiet_changes`]. They are read after the burst of events is over.
+pub(super) const RELOAD_DELAY: Duration = Duration::from_millis(1500);
+/// Reads over HTTP that fail in a row, while telnet is down, before the receiver is searched
+/// again.
+const POLL_FAILURES_BEFORE_RECONNECT: u32 = 3;
+/// Time between reads of the state over HTTP, while telnet does not run. The Python integration
+/// reads every 10 seconds too.
+pub(super) const HTTP_POLL_INTERVAL: Duration = Duration::from_secs(10);
+
+impl DenonActor {
+    /// Send the attributes of all entities to the controller. It sends only the changed ones on.
+    pub(super) fn emit(&mut self) {
+        self.dirty_labels = true;
+        self.emit_changed();
+    }
+
+    /// Send the attributes of all entities. The selects with many options give only their current
+    /// option, unless their options changed.
+    fn emit_changed(&mut self) {
+        self.dirty_full = false;
+        self.dirty_part = 0;
+        let labels = std::mem::take(&mut self.dirty_labels);
+        self.emit_kinds(|_| true, labels, false);
+    }
+
+    /// Send the attributes of the entities that `keep` takes. Without `labels`, the selects with
+    /// many options give only their current option. With `levels`, the media player gives only
+    /// its volume and mute.
+    fn emit_kinds(&mut self, keep: impl Fn(EntityKind) -> bool, labels: bool, levels: bool) {
+        let with_player = keep(EntityKind::MediaPlayer);
+        if let Some(avr) = &self.avr {
+            // Only the media player with all attributes shows the picture.
+            if with_player && !levels {
+                self.last_artwork = avr.artwork_url();
+            }
+            // The volume and the mute do not use the sound mode.
+            if !levels {
+                avr.with_state(
+                    |state| match select::active_sound_mode(state, self.sound_groups) {
+                        select::ActiveSoundMode::Option(mode)
+                            if self.sound_mode.as_deref() != Some(mode) =>
+                        {
+                            self.sound_mode = Some(mode.to_owned());
+                        }
+                        select::ActiveSoundMode::NoOption => self.sound_mode = None,
+                        select::ActiveSoundMode::Option(_) | select::ActiveSoundMode::Unknown => {}
+                    },
+                );
+            }
+        }
+        let player = |kind| kind == EntityKind::MediaPlayer;
+        // The media player is the first entity of the send.
+        let mut changes = Vec::new();
+        if with_player {
+            // Only the media player reads HEOS: the HEOS state is locked while it is built. The
+            // volume and the mute do not read it.
+            let built = self.heos.as_ref().filter(|_| !levels).and_then(|link| {
+                link.with_player(|heos| {
+                    self.build(Some(heos), player, labels, levels, &mut changes);
+                })
+            });
+            if built.is_none() {
+                self.build(None, player, labels, levels, &mut changes);
+            }
+        }
+        let others = |kind| !player(kind) && keep(kind);
+        self.build(None, others, labels, levels, &mut changes);
+        self.controller.do_send(DeviceEvent::Changes {
+            key: self.key.clone(),
+            changes,
+        });
+    }
+
+    /// Add the attributes of the entities that `keep` takes to `out`. See [`build_changes`].
+    fn build(
+        &self,
+        heos: Option<&PlayerState>,
+        keep: impl Fn(EntityKind) -> bool,
+        labels: bool,
+        levels: bool,
+        out: &mut Vec<(EntityKind, Map<String, serde_json::Value>)>,
+    ) {
+        let connected = self.linked() || self.keep_state;
+        let artwork = self.last_artwork.as_deref();
+        let sound_mode = self.sound_mode.as_deref();
+        if let Some(avr) = &self.avr {
+            // A borrow of the state: no copy. It is not held longer than this call.
+            avr.with_state(|state| {
+                let view = View {
+                    state,
+                    cfg: &self.cfg,
+                    connected,
+                    artwork_url: artwork,
+                    paused: self.paused,
+                    sound_mode,
+                    sound_groups: self.sound_groups,
+                    heos,
+                    position: self.heos_position.map(|p| p.shown),
+                };
+                build_changes(&view, keep, labels, levels, out);
+            });
+        } else {
+            let view = View {
+                state: &self.last,
+                cfg: &self.cfg,
+                connected,
+                artwork_url: artwork,
+                paused: self.paused,
+                sound_mode,
+                sound_groups: self.sound_groups,
+                heos: None,
+                position: None,
+            };
+            build_changes(&view, keep, labels, levels, out);
+        }
+    }
+
+    /// Send what the changes since the last send can have changed. A volume, mute or title change
+    /// builds only the entities that show them: this is most of the events. A volume or mute
+    /// change alone builds only these two attributes of the media player. Nothing is sent if a
+    /// send since the change has sent all entities.
+    pub(super) fn flush_emit(&mut self) {
+        if self.dirty_full {
+            self.emit_changed();
+            return;
+        }
+        let part = std::mem::take(&mut self.dirty_part);
+        if part == 0 {
+            return;
+        }
+        let levels = part & PART_PLAYER == 0;
+        self.emit_kinds(|kind| part_bit(kind) & part != 0, false, levels);
+    }
+
+    /// Changes do not come as events: the state is read over HTTP.
+    fn needs_poll(&self) -> bool {
+        !self.cfg.use_telnet || !self.telnet_up
+    }
+
+    /// Read the values `queries` again, after a change that makes the receiver change them
+    /// without sending them, see [`Setting::quiet_changes`]. Nothing is read while telnet is down:
+    /// after a reconnect the values are read again.
+    fn schedule_reload(&mut self, ctx: &mut Context<Self>, queries: &[Query]) {
+        if !self.telnet_up {
+            return;
+        }
+        for &query in queries {
+            if !self.reload_queries.contains(&query) {
+                self.reload_queries.push(query);
+            }
+        }
+        if self.reload_due {
+            return;
+        }
+        self.reload_due = true;
+        ctx.run_later(RELOAD_DELAY, |act, _| {
+            act.reload_due = false;
+            let Some(avr) = act.gated().filter(|_| act.telnet_up) else {
+                act.reload_queries.clear();
+                return;
+            };
+            let info = avr.avr().info();
+            let asks: Vec<Ask<'static>> = act
+                .reload_queries
+                .drain(..)
+                .filter(|&query| info.offers(query))
+                .map(Ask::from)
+                .collect();
+            actix::spawn(async move {
+                if let Err(e) = avr.ask(asks).await {
+                    debug!("values not read: {e}");
+                }
+            });
+        });
+    }
+
+    /// Send all entities soon.
+    pub(super) fn schedule_emit(&mut self, ctx: &mut Context<Self>) {
+        self.dirty_full = true;
+        self.dirty_labels = true;
+        self.arm_emit(ctx);
+    }
+
+    /// Send the entities of a changed setting soon.
+    fn schedule_emit_for(&mut self, change: Change, ctx: &mut Context<Self>) {
+        match setting_parts(change.setting) {
+            Some(part) => self.dirty_part |= part,
+            None => self.dirty_full = true,
+        }
+        // The selects with many options have no options while the main zone is off. New names
+        // come with `save_names`.
+        if change.setting == Setting::Power && is_main(change.zone) {
+            self.dirty_labels = true;
+        }
+        self.arm_emit(ctx);
+    }
+
+    pub(super) fn arm_emit(&mut self, ctx: &mut Context<Self>) {
+        if !self.emit_due {
+            self.emit_due = true;
+            ctx.run_later(EMIT_DELAY, |act, _| {
+                act.emit_due = false;
+                act.flush_emit();
+            });
+        }
+    }
+
+    /// Read the state over HTTP and show if the receiver answers. It does nothing while telnet
+    /// reports the changes, or while an earlier read runs. The signal has its own timer, see
+    /// `poll_signal`.
+    pub(super) fn poll_http(&mut self, ctx: &mut Context<Self>) {
+        if !self.needs_poll() || self.polling {
+            return;
+        }
+        let Some(avr) = self.gated() else { return };
+        self.polling = true;
+        let generation = self.generation;
+        let read = async move { avr.update().await };
+        let handle = ctx.spawn(read.into_actor(self).map(move |result, act, ctx| {
+            // A result of an older connection must not clear the flag of the new one.
+            if act.generation != generation {
+                return;
+            }
+            if let Err(e) = &result {
+                debug!("[{}] read over HTTP failed: {e}", act.cfg.name);
+            }
+            act.poll_read_done(result.is_ok(), ctx);
+        }));
+        self.timers.poll_read = Some(handle);
+    }
+
+    /// Take the result of the read of [`Self::poll_http`]: `ok` if the receiver answered.
+    pub(super) fn poll_read_done(&mut self, ok: bool, ctx: &mut Context<Self>) {
+        self.polling = false;
+        self.timers.poll_read = None;
+        self.note_http_reads();
+        // Changes of the values come as events. The entities show the link too.
+        let flipped = self.http_ok != ok;
+        self.http_ok = ok;
+        if ok {
+            self.poll_failures = 0;
+            self.http_checked = true;
+        } else if self.needs_poll() {
+            // A read that ends after telnet came back is not counted.
+            self.poll_failures += 1;
+            // The receiver can have a new address. Connect again: this searches for its
+            // serial number.
+            if self.poll_failures >= POLL_FAILURES_BEFORE_RECONNECT && self.want {
+                self.poll_failures = 0;
+                info!(
+                    "[{}] the receiver does not answer, searching it again",
+                    self.cfg.name
+                );
+                self.lost_connection(ctx);
+                self.attempts = 0;
+                self.connect(ctx);
+                return;
+            }
+        }
+        if flipped {
+            self.schedule_emit(ctx);
+        }
+    }
+
+    /// The time of the signal timer, see [`signal_every`].
+    pub(super) fn signal_every(&self) -> Option<Duration> {
+        let every = signal_every(&self.cfg, self.poll_interval)?;
+        Some(self.signal_interval.unwrap_or(every))
+    }
+
+    /// Read the signal over HTTP: Audyssey, the signal and the HDMI output
+    /// (`update_signal_and_settings`, only on receivers that use `AppCommand`) and the signal
+    /// pages. HDR, pixel depth, color space and FRL come only from the video page. With a signal
+    /// time of 0, only `update_signal_and_settings`. `POLL_READS` in `config_store` names these
+    /// reads: keep them the same.
+    ///
+    /// In telnet mode it reads only while telnet is down: telnet reports the signal, and on
+    /// receivers with `CommApiVers` 0301 or higher the library checks it
+    /// (`TelnetConfig::signal_check`). While telnet is down, a blank answer clears values that
+    /// telnet gave, for example the Audyssey values of a receiver with Dirac Live; telnet gives
+    /// them again after a reconnect. It reads only while the state read works; in telnet mode,
+    /// only after a state read that worked since telnet went down. It runs on its own, so a web
+    /// interface that does not answer does not delay the state. One read runs at a time.
+    pub(super) fn poll_signal(&mut self, ctx: &mut Context<Self>) {
+        // A slow receiver must not get a new read before the old one is done.
+        if self.signal_polling
+            || !self.http_ok
+            || (self.cfg.use_telnet && (self.telnet_up || !self.http_checked))
+        {
+            return;
+        }
+        let Some(avr) = self.gated() else { return };
+        self.signal_polling = true;
+        let generation = self.generation;
+        let pages = self.cfg.signal_secs() > 0;
+        let handle = ctx.spawn(
+            async move {
+                if pages {
+                    avr.refresh_signal_pages().await
+                } else {
+                    avr.update_signal_and_settings().await.map(|_| ())
+                }
+            }
+            .into_actor(self)
+            .map(move |result, act, _| {
+                // `NothingRead`: no page gave values, for example all answered 404.
+                if let Err(e) = result
+                    && !matches!(e, AvrError::NothingRead)
+                {
+                    debug!("[{}] signal not read: {e}", act.cfg.name);
+                }
+                if act.generation == generation {
+                    act.signal_polling = false;
+                    act.timers.signal_read = None;
+                    act.note_http_reads();
+                }
+            }),
+        );
+        self.timers.signal_read = Some(handle);
+    }
+
+    /// A new main-zone source, a change of the source list, a main-zone power change, or a title
+    /// that plays again ends the pause.
+    fn clear_pause(&mut self, change: Change) {
+        if !self.paused {
+            return;
+        }
+        if ends_pause(change.setting, change.zone, self.net_audio_playing()) {
+            self.paused = false;
+        }
+    }
+
+    /// Whether network audio plays now.
+    pub(super) fn net_audio_playing(&self) -> bool {
+        self.avr.as_ref().is_some_and(|avr| {
+            avr.with_state(|state| state.device().now_playing.is_playing()) == Some(true)
+        })
+    }
+
+    /// Remember the pause after a media command. The receiver sends its own changes: only the
+    /// media player is sent, and only if the pause changed.
+    pub(super) fn track_pause(
+        &mut self,
+        change: PauseChange,
+        was_playing: bool,
+        ctx: &mut Context<Self>,
+    ) {
+        let paused = match change {
+            PauseChange::Flip => !self.paused && was_playing,
+            PauseChange::End => false,
+        };
+        if paused != self.paused {
+            self.paused = paused;
+            self.dirty_part |= PART_PLAYER;
+            self.arm_emit(ctx);
+        }
+    }
+}
+
+/// The entities that a volume, mute or title change can change, as bits.
+const fn setting_parts(setting: Setting) -> Option<u8> {
+    match setting {
+        Setting::Volume => Some(PART_LEVELS | PART_VOLUME_DB | PART_VOLUME_ABSOLUTE),
+        Setting::Muted => Some(PART_LEVELS | PART_MUTE),
+        Setting::NowPlaying => Some(PART_PLAYER),
+        _ => None,
+    }
+}
+
+/// The media player with all attributes.
+pub(super) const PART_PLAYER: u8 = 1;
+const PART_VOLUME_DB: u8 = 2;
+const PART_VOLUME_ABSOLUTE: u8 = 4;
+const PART_MUTE: u8 = 8;
+/// The media player with its volume and mute only, see `media_player::level_attributes`.
+/// `PART_PLAYER` includes them.
+const PART_LEVELS: u8 = 16;
+
+/// The bits of an entity in `setting_parts`. Zero: the entity is in no part.
+const fn part_bit(kind: EntityKind) -> u8 {
+    match kind {
+        EntityKind::MediaPlayer => PART_PLAYER | PART_LEVELS,
+        EntityKind::Sensor(SensorKind::VolumeDb) => PART_VOLUME_DB,
+        EntityKind::Sensor(SensorKind::VolumeAbsolute) => PART_VOLUME_ABSOLUTE,
+        EntityKind::Sensor(SensorKind::Mute) => PART_MUTE,
+        _ => 0,
+    }
+}
+
+/// The selects with many options: their options change only with the main-zone power or new
+/// stored names.
+const fn has_many_options(kind: EntityKind) -> bool {
+    matches!(
+        kind,
+        EntityKind::Select(SelectKind::NetworkFavorite | SelectKind::TunerPreset)
+    )
+}
+
+/// Add the attributes of the entities that `keep` takes to `out`. Without `labels`, the selects
+/// with many options give only their current option. With `levels`, the media player gives only
+/// its volume and mute: the controller keeps its other attributes.
+fn build_changes(
+    view: &View<'_>,
+    keep: impl Fn(EntityKind) -> bool,
+    labels: bool,
+    levels: bool,
+    out: &mut Vec<(EntityKind, Map<String, serde_json::Value>)>,
+) {
+    let kinds = EntityKind::all(view.cfg).filter(|kind| keep(*kind));
+    out.extend(kinds.map(|kind| {
+        let mut attrs = Map::new();
+        if levels && kind == EntityKind::MediaPlayer {
+            media_player::level_attributes(view, &mut attrs);
+        } else if labels || !has_many_options(kind) {
+            entities::attributes(view, kind, &mut attrs);
+        } else {
+            entities::current_attributes(view, kind, &mut attrs);
+        }
+        (kind, attrs)
+    }));
+}
+
+/// Whether a change is of the main zone or of the whole receiver.
+const fn is_main(zone: Option<denon_marantz::Zone>) -> bool {
+    matches!(zone, None | Some(denon_marantz::Zone::Main))
+}
+
+/// What a command that worked does to the remembered pause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PauseChange {
+    /// Play or pause: network audio that plays is paused, a pause ends.
+    Flip,
+    /// The pause ends.
+    End,
+}
+
+/// What an action does to the remembered pause. `None`: nothing.
+pub(super) const fn pause_change(action: &Action) -> Option<PauseChange> {
+    match action {
+        Action::PlayPause => Some(PauseChange::Flip),
+        Action::Stop | Action::Next | Action::Previous | Action::Off | Action::Toggle => {
+            Some(PauseChange::End)
+        }
+        _ => None,
+    }
+}
+
+/// A new main-zone source, a change of the source list or a main-zone power change ends a pause.
+/// So does a title that plays again. A new source name can change what the source plays.
+const fn ends_pause(setting: Setting, zone: Option<denon_marantz::Zone>, playing: bool) -> bool {
+    match setting {
+        Setting::Source | Setting::Power => is_main(zone),
+        Setting::Sources => true,
+        Setting::NowPlaying => playing,
+        _ => false,
+    }
+}
+
+impl Handler<Changed> for DenonActor {
+    type Result = ();
+
+    fn handle(&mut self, msg: Changed, ctx: &mut Self::Context) {
+        if msg.0 != self.generation {
+            return;
+        }
+        if let Some(change) = msg.1 {
+            let quiet = change.setting.quiet_changes(change.zone);
+            if !quiet.is_empty() {
+                self.schedule_reload(ctx, quiet);
+            }
+            self.clear_pause(change);
+            // The kept sound mode can be missing from a new list.
+            if change.setting == Setting::SoundModes {
+                self.sound_mode = None;
+            }
+            match change.setting {
+                Setting::Tuner => {
+                    self.save_preset_form();
+                    self.schedule_names_save(discovery::Names::TunerPresets, ctx);
+                }
+                Setting::NetworkPresetNames => {
+                    self.schedule_names_save(discovery::Names::NetworkFavorites, ctx);
+                }
+                Setting::Source | Setting::Power if is_main(change.zone) => {
+                    if change.setting == Setting::Power {
+                        self.on_probe(ProbeEvent::Power, ctx);
+                    }
+                    // The library sends a change only when the value changed, or for the
+                    // source, when its kind changed.
+                    if let Some(avr) = &self.avr {
+                        let main = denon_marantz::Zone::Main;
+                        if change.setting == Setting::Power {
+                            debug!(
+                                "[{}] power: {:?}",
+                                self.cfg.name,
+                                avr.with_state(|state| state.zone(main).power)
+                            );
+                        } else {
+                            debug!(
+                                "[{}] source: {}",
+                                self.cfg.name,
+                                avr.with_state(|state| format!("{:?}", state.zone(main).source))
+                            );
+                        }
+                    }
+                    self.ask_names();
+                }
+                // A new name can change what the main source plays.
+                Setting::Sources => self.ask_names(),
+                Setting::QuickSelectNames => self.save_reported_quick_selects(),
+                _ => {}
+            }
+            self.schedule_emit_for(change, ctx);
+        } else {
+            // Changes were lost.
+            self.save_reported_quick_selects();
+            self.schedule_emit(ctx);
+        }
+    }
+}
+
+/// The time of the signal timer, see `DeviceConfig::signal_secs`, rounded up to a multiple of the
+/// HTTP poll time (`poll`), at least one. It reads over HTTP, so the reads of the state and of the
+/// signal stay apart. In telnet mode, 0 turns it off.
+fn signal_every(cfg: &DeviceConfig, poll: Duration) -> Option<Duration> {
+    let secs = cfg.signal_secs();
+    if cfg.use_telnet && secs == 0 {
+        return None;
+    }
+    let poll_ms = u64::try_from(poll.as_millis()).unwrap_or(u64::MAX).max(1);
+    let steps = (u64::from(secs) * 1000).div_ceil(poll_ms).max(1);
+    Some(Duration::from_millis(steps.saturating_mul(poll_ms)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use denon_marantz::State;
+
+    #[test]
+    fn the_signal_timer_is_a_multiple_of_the_http_poll() {
+        let every = |use_telnet, secs| {
+            let cfg: DeviceConfig =
+                serde_json::from_str(r#"{"id":"A","name":"N","address":"h"}"#).expect("json");
+            let cfg = DeviceConfig {
+                use_telnet,
+                signal_poll_secs: secs,
+                ..cfg
+            };
+            signal_every(&cfg, HTTP_POLL_INTERVAL)
+        };
+        let secs = |s| Some(Duration::from_secs(s));
+        assert_eq!(None, every(true, Some(0)));
+        assert_eq!(secs(10), every(true, None));
+        assert_eq!(secs(30), every(true, Some(30)));
+        // A multiple of the poll time.
+        assert_eq!(secs(20), every(true, Some(15)));
+        assert_eq!(secs(20), every(false, Some(11)));
+        // In HTTP mode 0 still reads `AppCommand0300`.
+        assert_eq!(secs(10), every(false, Some(0)));
+        assert_eq!(secs(10), every(false, Some(5)));
+        assert_eq!(secs(30), every(false, Some(30)));
+    }
+
+    fn test_state(lines: &[&str]) -> State {
+        use denon_marantz::proto::telnet::Message;
+        let mut state = State::new(true);
+        for line in lines {
+            let message = Message::parse(line).expect("message");
+            state.apply_message(&message);
+        }
+        state
+    }
+
+    /// The entities whose attributes differ between two states.
+    fn changed_kinds(before: &State, after: &State) -> Vec<EntityKind> {
+        let cfg = DeviceConfig {
+            address: "192.0.2.1".into(),
+            ..crate::test_support::test_cfg()
+        };
+        let all = |state: &State| {
+            let mode = select::active_sound_mode(state, true).option();
+            let view = View {
+                state,
+                cfg: &cfg,
+                connected: true,
+                artwork_url: None,
+                paused: false,
+                sound_mode: mode,
+                sound_groups: true,
+                heos: None,
+                position: None,
+            };
+            let mut changes = Vec::new();
+            build_changes(&view, |_| true, true, false, &mut changes);
+            changes
+        };
+        all(before)
+            .into_iter()
+            .zip(all(after))
+            .filter(|((_, a), (_, b))| a != b)
+            .map(|((kind, _), _)| kind)
+            .collect()
+    }
+
+    /// A partial send must contain every entity that the change can change: a missed entity would
+    /// show an old value.
+    #[test]
+    fn a_partial_send_has_all_the_entities_that_the_change_changes() {
+        let base = [
+            "PWON",
+            "MV45",
+            "MUOFF",
+            "SINET",
+            "NSE0Now Playing",
+            "NSE1A Title",
+        ];
+        for (setting, change) in [
+            (Setting::Volume, "MV46"),
+            (Setting::Muted, "MUON"),
+            (Setting::NowPlaying, "NSE1Another Title"),
+            (Setting::NowPlaying, "NSE2An Artist"),
+        ] {
+            let before = test_state(&base);
+            let mut lines = base.to_vec();
+            lines.push(change);
+            let after = test_state(&lines);
+            let part = setting_parts(setting).expect("a partial setting");
+            let changed = changed_kinds(&before, &after);
+            assert!(!changed.is_empty(), "{change} changes nothing");
+            for kind in changed {
+                assert!(
+                    part_bit(kind) & part != 0,
+                    "{change} changes {kind:?}, which is not sent"
+                );
+            }
+        }
+    }
+
+    /// The media player of a volume or mute change has only the volume and the mute. They must be
+    /// all the attributes that such a change changes: the controller keeps the other ones.
+    #[test]
+    fn a_volume_or_mute_change_changes_only_the_attributes_that_are_sent() {
+        let cfg = DeviceConfig {
+            address: "192.0.2.1".into(),
+            ..crate::test_support::test_cfg()
+        };
+        let player = |state: &State, levels: bool| {
+            let view = View {
+                state,
+                cfg: &cfg,
+                connected: true,
+                artwork_url: None,
+                paused: false,
+                sound_mode: None,
+                sound_groups: true,
+                heos: None,
+                position: None,
+            };
+            let mut changes = Vec::new();
+            let keep = |kind| kind == EntityKind::MediaPlayer;
+            build_changes(&view, keep, false, levels, &mut changes);
+            assert_eq!(1, changes.len());
+            let (kind, attrs) = changes.pop().expect("the media player");
+            assert_eq!(EntityKind::MediaPlayer, kind);
+            attrs
+        };
+        let base = ["PWON", "MV45", "MUOFF", "SINET"];
+        for (setting, change) in [(Setting::Volume, "MV46"), (Setting::Muted, "MUON")] {
+            let part = setting_parts(setting).expect("a partial setting");
+            assert_eq!(0, part & PART_PLAYER, "{change}");
+            assert_ne!(0, part & PART_LEVELS, "{change}");
+            let before = test_state(&base);
+            let mut lines = base.to_vec();
+            lines.push(change);
+            let after = test_state(&lines);
+            let (old, new) = (player(&before, false), player(&after, false));
+            let sent = player(&after, true);
+            let keys: Vec<&str> = sent.keys().map(String::as_str).collect();
+            assert_eq!(vec!["muted", "volume"], keys);
+            let mut changed = 0;
+            for (key, value) in &new {
+                if old.get(key) != Some(value) {
+                    assert_eq!(Some(value), sent.get(key), "{change} changes {key}");
+                    changed += 1;
+                }
+            }
+            assert_eq!(1, changed, "{change}");
+        }
+        // A title change sends all attributes.
+        assert_eq!(Some(PART_PLAYER), setting_parts(Setting::NowPlaying));
+    }
+
+    #[test]
+    fn only_the_actions_that_end_or_flip_a_pause_change_it() {
+        assert_eq!(Some(PauseChange::Flip), pause_change(&Action::PlayPause));
+        for action in [
+            Action::Stop,
+            Action::Next,
+            Action::Previous,
+            Action::Off,
+            Action::Toggle,
+        ] {
+            assert_eq!(Some(PauseChange::End), pause_change(&action), "{action:?}");
+        }
+        for action in [Action::On, Action::VolumeUp, Action::Mute(true)] {
+            assert_eq!(None, pause_change(&action), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn other_settings_send_all_entities() {
+        for setting in [
+            Setting::Power,
+            Setting::Source,
+            Setting::SoundMode,
+            Setting::Signal,
+        ] {
+            assert_eq!(None, setting_parts(setting), "{setting:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_source_a_source_list_change_or_a_power_change_end_the_pause() {
+        let main = Some(denon_marantz::Zone::Main);
+        assert!(ends_pause(Setting::Source, main, false));
+        assert!(ends_pause(Setting::Source, None, false));
+        assert!(ends_pause(Setting::Sources, None, false));
+        assert!(ends_pause(Setting::Power, main, false));
+    }
+
+    #[test]
+    fn a_change_in_another_zone_does_not_end_the_pause() {
+        for zone in [denon_marantz::Zone::Zone2, denon_marantz::Zone::Zone3] {
+            assert!(!ends_pause(Setting::Source, Some(zone), false));
+            assert!(!ends_pause(Setting::Power, Some(zone), false));
+        }
+    }
+
+    #[test]
+    fn a_title_that_plays_again_ends_the_pause() {
+        assert!(ends_pause(Setting::NowPlaying, None, true));
+        assert!(!ends_pause(Setting::NowPlaying, None, false));
+        assert!(!ends_pause(Setting::Volume, None, true));
+    }
+}

@@ -2824,8 +2824,8 @@ fn start_source_ok(rule: &SourceRule<'_>, old: &str, list: &[String]) -> Result<
     Ok(())
 }
 
-/// The HTTP poll time of the driver (`HTTP_POLL_INTERVAL` in `src/device/actor.rs`). In HTTP mode
-/// the driver shows a change of the receiver only after its next poll.
+/// The HTTP poll time of the driver (`HTTP_POLL_INTERVAL` in `src/device/actor/state.rs`). In HTTP
+/// mode the driver shows a change of the receiver only after its next poll.
 const HTTP_POLL_SECS: u64 = 10;
 /// Time for the driver to show a change after its signal check, after its poll or after a report
 /// of the receiver.
@@ -8982,10 +8982,18 @@ mod tests {
     #[test]
     fn driver_texts_are_in_the_driver_source() {
         use lookup::{ADDRESS_LINE, HOST_LINE, RESOLVED_LINE};
-        let actor = (
-            "src/device/actor.rs",
-            include_str!("../../../src/device/actor.rs"),
-        );
+        let actor_src = [
+            include_str!("../../../src/device/actor/mod.rs"),
+            include_str!("../../../src/device/actor/command.rs"),
+            include_str!("../../../src/device/actor/config.rs"),
+            include_str!("../../../src/device/actor/connect.rs"),
+            include_str!("../../../src/device/actor/heos_player.rs"),
+            include_str!("../../../src/device/actor/probe.rs"),
+            include_str!("../../../src/device/actor/state.rs"),
+        ]
+        .map(code_part)
+        .join("\n");
+        let actor = ("src/device/actor/", actor_src.as_str());
         let setup = (
             "src/controller/handler/setup.rs",
             include_str!("../../../src/controller/handler/setup.rs"),
@@ -10636,8 +10644,8 @@ mod tests {
 
     #[test]
     fn driver_times_are_the_same_as_in_the_driver() {
-        let actor = code_part(include_str!("../../../src/device/actor.rs"));
-        assert!(actor.contains(&format!(
+        let state = code_part(include_str!("../../../src/device/actor/state.rs"));
+        assert!(state.contains(&format!(
             "const HTTP_POLL_INTERVAL: Duration = Duration::from_secs({HTTP_POLL_SECS});"
         )));
         let store = code_part(include_str!("../../../src/config_store.rs"));

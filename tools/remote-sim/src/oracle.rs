@@ -162,7 +162,7 @@ impl Oracle {
 
     /// Ask again for the values that a speaker preset change changes: the receiver does not send
     /// them. The same values (`Setting::quiet_changes`) and wait as the driver (`RELOAD_DELAY` in
-    /// `src/device/actor.rs`): the receiver needs time to take the preset.
+    /// `src/device/actor/state.rs`): the receiver needs time to take the preset.
     pub async fn ask_after_preset(&self) -> Result<(), Fail> {
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let info = self.avr.info();

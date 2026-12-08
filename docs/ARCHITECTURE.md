@@ -12,7 +12,7 @@ flowchart LR
         mdns["mDNS publish<br/>server/mdns.rs"]
         ctrl["Controller actor<br/>controller/*<br/>sessions, operation mode,<br/>setup, entity state cache"]
         store[("config.json, settings.json<br/>config_store.rs")]
-        dev["DenonActor<br/>one per receiver<br/>device/actor.rs"]
+        dev["DenonActor<br/>one per receiver<br/>device/actor/"]
         disc["Discovery, identify<br/>device/discovery.rs"]
         heos["HEOS player<br/>device/heos.rs"]
     end
@@ -153,7 +153,7 @@ stateDiagram-v2
 
 ## Device connection
 
-`DeviceStatus` in `src/device/mod.rs`, changed by `DenonActor` in `src/device/actor.rs`.
+`DeviceStatus` in `src/device/mod.rs`, changed by `DenonActor` in `src/device/actor/`.
 
 ```mermaid
 stateDiagram-v2
