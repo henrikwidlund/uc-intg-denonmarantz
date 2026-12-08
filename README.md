@@ -348,6 +348,9 @@ Files in the configuration folder:
 - `config.json.bad-<time>`: a `config.json` that could not be read is kept with this name (`<time>` is the Unix
   time in seconds).
 
+The driver does not check who connects. Each client that can reach the port can send commands, run the setup
+and read the backup. Run the driver only on a network that you trust.
+
 ### Docker
 
 Tags publish the image `henrikwidlund/uc-intg-denonmarantz` on Docker Hub, for amd64 and arm64. The tag commit
@@ -678,6 +681,11 @@ See `.github/workflows/build.yml`.
 - A tag with `-`, for example `v1.2.0-beta.1`, creates a pre-release.
 - The release notes are the section of the tag in `CHANGELOG.md`. The build fails when the section is missing.
 - The tag commit must be on `main`: push `main` before the tag.
+- `tools/release.sh [--dry-run] <version>` does these steps: it moves `[Unreleased]` in `CHANGELOG.md` to a
+  section for the version, opens the editor, commits, adds the tag, and after a yes pushes `main` and the tag.
+  `--dry-run` shows the change to `CHANGELOG.md` and changes no file.
+- Push the tag with git and let the workflow create the release. Do not publish the release in the GitHub
+  release page: with immutable releases a published release takes no new files, so the workflow cannot add them.
 - The release is a draft until all files are uploaded, then it is published. This works with immutable
   releases. If the job fails before the release is published, run it again: it uses the same draft.
 

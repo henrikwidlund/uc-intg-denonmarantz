@@ -5,7 +5,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 A version tag creates a GitHub release. The release notes are the section of the tag in this file,
-so add the section before you push the tag.
+so add the section before you push the tag. `tools/release.sh` does both, see [Build](README.md#build).
 
 ## [Unreleased]
 

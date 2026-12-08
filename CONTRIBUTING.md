@@ -45,19 +45,21 @@ Describe breaking changes in the PR and explain why they are needed.
 2. Create a fork of the repository on GitHub, if you do not have one.
 3. In your fork, create a branch from `main` (`git checkout -b mybranch`).
     - Use a name that shows the purpose, for example `githubhandle/bug-description` or `githubhandle/feat-issue_id`.
-4. Make and commit your changes to the branch.
+4. Make your changes on the branch.
     - See [Build](README.md#build) for how to build.
-    - Follow [Commit Messages](#commit-messages).
 5. Add tests for your change, if applicable.
+    - A test that waits uses `until`, `until_with` or `until_async` and `WAIT_LIMIT` from `src/test_support.rs`. `src/wait_limit_tests.rs` checks this.
     - Add a line under `## [Unreleased]` in `CHANGELOG.md` for a change that users can see.
     - When a property test fails, commit the new file in `proptest-regressions/`, so the failure runs again in CI.
 6. Run the checks in [Development](README.md#development).
     - All checks must pass.
-7. Create a PR against the **main** branch.
+7. Commit your changes to the branch.
+    - Follow [Commit Messages](#commit-messages).
+8. Create a PR against the **main** branch.
     - Describe the issue or improvement, the type of change and linked issues.
     - Check that all CI checks pass.
-8. Wait for feedback from the maintainers.
-9. When the maintainers approve and all checks pass, the PR is merged.
+9. Wait for feedback from the maintainers.
+10. When the maintainers approve and all checks pass, the PR is merged.
     - You can delete your branch after the merge.
 
 ## Lock files
@@ -77,7 +79,7 @@ Some changes need a real receiver. [`tools/remote-sim`](tools/remote-sim/README.
 
 ## Commit Messages
 
-Format commit messages like this (based on [A Note About Git Commit Messages](http://tbaggery.com/2008/04/19/a-note-about-git-commit-messages.html)):
+Format commit messages like this (based on [A Note About Git Commit Messages](https://tbaggery.com/2008/04/19/a-note-about-git-commit-messages.html)):
 
 ```
 Summarize change in 50 characters or less
