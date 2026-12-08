@@ -2,7 +2,10 @@
 # Makes a release: moves the [Unreleased] section of CHANGELOG.md to the
 # given version, commits, tags and pushes main and the tag.
 #
-# Usage: tools/release.sh 1.2.0        (or v1.2.0, 1.2.0-pre01)
+# Usage: tools/release.sh [--dry-run] 1.2.0   (or v1.2.0, 1.2.0-pre01)
+#
+# --dry-run shows the change to CHANGELOG.md and changes nothing. The checks
+# of the branch and the working tree only warn.
 #
 # For a stable version, the sections of its pre-releases (1.2.0-*) are merged
 # with [Unreleased] into one section, ordered by heading, and then removed.
@@ -17,7 +20,12 @@ die() {
     exit 1
 }
 
-[ $# -eq 1 ] || die "usage: tools/release.sh <version>"
+dry_run=0
+if [ "${1:-}" = --dry-run ]; then
+    dry_run=1
+    shift
+fi
+[ $# -eq 1 ] || die "usage: tools/release.sh [--dry-run] <version>"
 version="${1#v}"
 tag="v$version"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] ||
@@ -26,11 +34,20 @@ stable=1
 [[ "$version" == *-* ]] && stable=0
 
 changelog=CHANGELOG.md
-[ "$(git branch --show-current)" = main ] || die "not on main"
-[ -z "$(git status --porcelain)" ] || die "the working tree has changes"
-git fetch --quiet --tags origin
-git merge-base --is-ancestor origin/main HEAD || die "main is behind origin/main"
+# Stops the release. In a dry run, only warns.
+check_failed() {
+    if [ "$dry_run" = 1 ]; then
+        echo "warning: $*" >&2
+    else
+        die "$*"
+    fi
+}
+[ "$(git branch --show-current)" = main ] || check_failed "not on main"
+[ -z "$(git status --porcelain)" ] || check_failed "the working tree has changes"
+git fetch --quiet origin main || die "git fetch of origin main failed"
+git merge-base --is-ancestor origin/main HEAD || check_failed "main is behind origin/main"
 ! git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null || die "tag $tag exists"
+[ -z "$(git ls-remote --tags origin "refs/tags/$tag")" ] || die "tag $tag exists on origin"
 grep -q '^## \[Unreleased\]' "$changelog" || die "$changelog has no [Unreleased] section"
 ! grep -qF "## [$version]" "$changelog" || die "$changelog has a section for $version"
 
@@ -39,6 +56,7 @@ repo_url=$(sed -n 's|^\[Unreleased\]: \(.*\)/compare/.*|\1|p' "$changelog")
 [ -n "$repo_url" ] || die "$changelog has no [Unreleased] compare link"
 
 tmp=$(mktemp)
+trap 'rm -f "$tmp"' EXIT
 restore() {
     if ! git diff --quiet HEAD -- "$changelog"; then
         cp "$changelog" "$tmp"
@@ -48,8 +66,6 @@ restore() {
     fi
     git checkout --quiet HEAD -- "$changelog"
 }
-trap restore EXIT
-
 awk -v version="$version" -v stable="$stable" -v date="$(date +%F)" -v url="$repo_url" '
     function flush_links() {
         if (links_done) return
@@ -175,6 +191,14 @@ awk -v version="$version" -v stable="$stable" -v date="$(date +%F)" -v url="$rep
         flush_links()
     }
 ' "$changelog" >"$tmp"
+
+if [ "$dry_run" = 1 ]; then
+    git --no-pager diff --no-index -- "$changelog" "$tmp" || true
+    echo "Dry run: nothing changed. A release would commit 'Release $tag', add tag $tag and push."
+    exit 0
+fi
+
+trap restore EXIT
 cp "$tmp" "$changelog"
 
 "${VISUAL:-${EDITOR:-vi}}" "$changelog" || die "editor exited with an error"
