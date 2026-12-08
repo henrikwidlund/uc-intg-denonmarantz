@@ -878,12 +878,13 @@ mod tests {
     use super::*;
     use crate::config_store::DriverSettings;
     use crate::configuration::{HeartbeatSettings, Settings};
-    use crate::controller::R2Session;
     use crate::controller::test_util::TestDir;
+    use crate::controller::{R2EventMsg, R2Session};
     use denon_marantz::WebPages;
     use serde_json::json;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use uc_api::intg::ws::R2Event;
 
     /// Collects the texts sent to a Remote.
     struct Remote(Arc<Mutex<Vec<String>>>);
@@ -1861,6 +1862,66 @@ mod tests {
         let got = json_texts(&other);
         assert_eq!(1, got.len(), "{got:?}");
         assert_eq!(json!(8), got[0]["req_id"]);
+    }
+
+    /// A change that the held Remote did not get as an event is in the answer of the timer.
+    #[actix::test]
+    async fn the_answer_after_the_wait_has_the_changes_of_the_wait() {
+        let (mut controller, _dir) = new_controller();
+        let mut ctx = Context::new();
+        add_idle_device(&mut controller, "A");
+        let ids = ["sensor.mute.A"];
+        let texts = subscribed_remote(&mut controller, &ids);
+        controller.hold_states("a".into(), 7, "entity_states", &mut ctx);
+        // The connect did not end: these states do not answer the request.
+        let event = states(&controller, &ids, &json!({ "state": "ON" }));
+        controller.handle(event, &mut ctx);
+        assert_eq!(1, controller.held_states.len());
+        // Time for an event that must not come.
+        pause().await;
+        assert_eq!(Vec::<String>::new(), sent(&texts), "no event");
+        let id = controller.held_states[0].id;
+        controller.states_wait_over(id, &mut ctx);
+        until_sent(&texts, 1).await;
+        let got = json_texts(&texts);
+        assert_eq!(1, got.len(), "{got:?}");
+        assert_eq!(json!(7), got[0]["req_id"]);
+        assert_eq!("ON", got[0]["msg_data"][0]["attributes"]["state"]);
+    }
+
+    /// The receiver is not used any more, so its states do not answer the request. The timer
+    /// does, and the answer is sent to the Remote in standby.
+    #[actix::test]
+    async fn standby_leaves_a_held_request_to_the_timer() {
+        let (mut controller, _dir) = new_controller();
+        let mut ctx = Context::new();
+        add_idle_device(&mut controller, "A");
+        let ids = ["sensor.mute.A"];
+        let texts = subscribed_remote(&mut controller, &ids);
+        controller.hold_states("a".into(), 7, "entity_states", &mut ctx);
+        let standby = R2EventMsg {
+            ws_id: "a".into(),
+            event: R2Event::EnterStandby,
+        };
+        controller.handle(standby, &mut ctx);
+        assert_eq!(Settling::No, controller.devices["A"].settling);
+        assert_eq!(1, controller.held_states.len());
+        let event = status(&controller, DeviceStatus::Connected);
+        controller.handle(event, &mut ctx);
+        let event = states(&controller, &ids, &json!({ "state": "ON" }));
+        controller.handle(event, &mut ctx);
+        assert_eq!(1, controller.held_states.len(), "only the timer answers");
+        // Time for a message that must not come.
+        pause().await;
+        assert_eq!(Vec::<String>::new(), sent(&texts));
+        let id = controller.held_states[0].id;
+        controller.states_wait_over(id, &mut ctx);
+        assert!(controller.held_states.is_empty());
+        assert!(controller.sessions["a"].standby);
+        until_sent(&texts, 1).await;
+        let got = json_texts(&texts);
+        assert_eq!(1, got.len(), "{got:?}");
+        assert_eq!(json!(7), got[0]["req_id"]);
     }
 
     #[test]
