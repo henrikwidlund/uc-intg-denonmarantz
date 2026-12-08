@@ -379,10 +379,10 @@ fn no_option() -> ServiceError {
 
 /// The option of a select command. The speaker preset has numbers.
 fn option_param(params: Option<&Map<String, Value>>) -> Result<String, ServiceError> {
-    match params.and_then(|p| p.get("option")) {
-        Some(Value::String(s)) => Ok(s.clone()),
-        Some(Value::Number(n)) => Ok(n.to_string()),
-        _ => Err(ServiceError::BadRequest("Missing parameter: option".into())),
+    match media_player::param(params, "option")? {
+        Value::String(s) => Ok(s.clone()),
+        Value::Number(n) => Ok(n.to_string()),
+        _ => Err(media_player::invalid_param("option")),
     }
 }
 
@@ -691,6 +691,29 @@ mod tests {
             current: current.map(Into::into),
             numeric: false,
         }
+    }
+
+    #[test]
+    fn the_option_of_a_select_command_is_text_or_a_number() {
+        let bad = |text: &str| Err(ServiceError::BadRequest(text.into()));
+        let option = |value: Value| option_param(value.as_object());
+        assert_eq!(
+            Ok("CD".to_owned()),
+            option(serde_json::json!({ "option": "CD" }))
+        );
+        assert_eq!(
+            Ok("2".to_owned()),
+            option(serde_json::json!({ "option": 2 }))
+        );
+        assert_eq!(bad("Missing parameter: option"), option_param(None));
+        assert_eq!(
+            bad("Missing parameter: option"),
+            option(serde_json::json!({}))
+        );
+        assert_eq!(
+            bad("Invalid parameter: option"),
+            option(serde_json::json!({ "option": true }))
+        );
     }
 
     #[test]

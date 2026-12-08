@@ -9,6 +9,13 @@ so add the section before you push the tag.
 
 ## [Unreleased]
 
+### Changed
+
+- A command parameter with a wrong type answers `Invalid parameter: <name>`, not `Missing parameter: <name>`.
+- An empty `command` of the remote entity answers `Invalid parameter: command`. An empty command in a sequence
+  answers `Invalid command in sequence`.
+- The number entities accept a value that is a number as text.
+
 ## [0.0.8] - 2026-12-07
 
 ### Changed

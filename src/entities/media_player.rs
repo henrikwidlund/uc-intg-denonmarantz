@@ -358,7 +358,7 @@ pub fn command(cmd_id: &str, params: Option<&Map<String, Value>>) -> Result<Acti
         Cmd::Volume => {
             let v = param_f64(params, "volume")?;
             if !(0.0..=100.0).contains(&v) {
-                return Err(ServiceError::BadRequest("Invalid parameter: volume".into()));
+                return Err(invalid_param("volume"));
             }
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             Action::Volume(v.round() as u8)
@@ -383,7 +383,7 @@ pub fn command(cmd_id: &str, params: Option<&Map<String, Value>>) -> Result<Acti
         Cmd::SelectSoundMode => Action::SelectSoundMode(param_str(params, "mode")?.into()),
         Cmd::Repeat => {
             let mode = MediaPlayerRepeatMode::from_str(param_str(params, "repeat")?)
-                .map_err(|_| ServiceError::BadRequest("Invalid parameter: repeat".into()))?;
+                .map_err(|_| invalid_param("repeat"))?;
             Action::Repeat(match mode {
                 MediaPlayerRepeatMode::Off => RepeatMode::Off,
                 MediaPlayerRepeatMode::All => RepeatMode::OnAll,
@@ -391,10 +391,9 @@ pub fn command(cmd_id: &str, params: Option<&Map<String, Value>>) -> Result<Acti
             })
         }
         Cmd::Shuffle => Action::Shuffle(
-            params
-                .and_then(|p| p.get("shuffle"))
-                .and_then(Value::as_bool)
-                .ok_or_else(|| ServiceError::BadRequest("Missing parameter: shuffle".into()))?,
+            param(params, "shuffle")?
+                .as_bool()
+                .ok_or_else(|| invalid_param("shuffle"))?,
         ),
         // A command of the Remote that the receiver does not have, for example `fast_forward`:
         // nothing is sent, and the answer is OK, see `ServiceError::answers_ok`.
@@ -422,26 +421,42 @@ fn other_command(cmd_id: &str) -> Result<Action, ServiceError> {
     Ok(Action::Raw(cmd_id.to_owned()))
 }
 
+/// Value of a required parameter. The rule for all required command parameters: a parameter that
+/// is absent gives "Missing parameter: {name}". A parameter that is present with a wrong type or
+/// a bad value gives [`invalid_param`]. JSON `null` is present.
+pub fn param<'a>(
+    params: Option<&'a Map<String, Value>>,
+    name: &str,
+) -> Result<&'a Value, ServiceError> {
+    params
+        .and_then(|p| p.get(name))
+        .ok_or_else(|| ServiceError::BadRequest(format!("Missing parameter: {name}")))
+}
+
+/// Error "Invalid parameter: {name}", see [`param`].
+pub fn invalid_param(name: &str) -> ServiceError {
+    ServiceError::BadRequest(format!("Invalid parameter: {name}"))
+}
+
+/// Text parameter, see [`param`].
 pub fn param_str<'a>(
     params: Option<&'a Map<String, Value>>,
     name: &str,
 ) -> Result<&'a str, ServiceError> {
-    params
-        .and_then(|p| p.get(name))
-        .and_then(Value::as_str)
-        .ok_or_else(|| ServiceError::BadRequest(format!("Missing parameter: {name}")))
+    param(params, name)?
+        .as_str()
+        .ok_or_else(|| invalid_param(name))
 }
 
-/// Number parameter. `NaN` and infinite values are rejected.
-fn param_f64(params: Option<&Map<String, Value>>, name: &str) -> Result<f64, ServiceError> {
-    let value = params
-        .and_then(|p| p.get(name))
-        .ok_or_else(|| ServiceError::BadRequest(format!("Missing parameter: {name}")))?;
+/// Number parameter, see [`param`]. A number as text is accepted. `NaN` and infinite values are
+/// rejected.
+pub fn param_f64(params: Option<&Map<String, Value>>, name: &str) -> Result<f64, ServiceError> {
+    let value = param(params, name)?;
     value
         .as_f64()
         .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
         .filter(|v: &f64| v.is_finite())
-        .ok_or_else(|| ServiceError::BadRequest(format!("Invalid parameter: {name}")))
+        .ok_or_else(|| invalid_param(name))
 }
 
 #[cfg(test)]
@@ -449,6 +464,39 @@ mod tests {
     use super::*;
     use crate::entities::tests::json_params;
     use proptest::prelude::*;
+
+    #[test]
+    fn a_required_parameter_is_missing_or_invalid() {
+        let bad = |text: &str| Some(ServiceError::BadRequest(text.into()));
+        let params = |value: Value| value.as_object().cloned();
+        let shuffle = |value| command("shuffle", params(value).as_ref()).err();
+        assert_eq!(
+            bad("Missing parameter: shuffle"),
+            command("shuffle", None).err()
+        );
+        assert_eq!(bad("Missing parameter: shuffle"), shuffle(json!({})));
+        assert_eq!(
+            bad("Invalid parameter: shuffle"),
+            shuffle(json!({ "shuffle": "on" }))
+        );
+        assert_eq!(
+            bad("Invalid parameter: shuffle"),
+            shuffle(json!({ "shuffle": null }))
+        );
+        assert_eq!(None, shuffle(json!({ "shuffle": true })));
+
+        let text = |value| param_str(params(value).as_ref(), "source").map(str::to_owned);
+        assert_eq!(
+            bad("Missing parameter: source"),
+            param_str(None, "source").err()
+        );
+        assert_eq!(bad("Missing parameter: source"), text(json!({})).err());
+        assert_eq!(
+            bad("Invalid parameter: source"),
+            text(json!({ "source": 1 })).err()
+        );
+        assert_eq!(Ok("CD".to_owned()), text(json!({ "source": "CD" })));
+    }
 
     #[test]
     fn volume_maps_to_db() {

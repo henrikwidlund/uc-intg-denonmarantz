@@ -4,7 +4,7 @@
 //! Number entities: the bass and treble levels of the main zone.
 
 use crate::config_store::{BeforeRead, DeviceConfig};
-use crate::entities::{NumberKind, View, availability};
+use crate::entities::{NumberKind, View, availability, media_player};
 use crate::errors::ServiceError;
 use denon_marantz::{Avr, Query, State, ToneLevel, Zone};
 #[cfg(test)]
@@ -90,10 +90,7 @@ fn change(
         NumberCommand::from_str(cmd_id).map_err(|_| ServiceError::NotSupported(cmd_id.into()))?;
     let up = match cmd {
         NumberCommand::SetValue => {
-            let value = params
-                .and_then(|p| p.get("value"))
-                .and_then(Value::as_f64)
-                .ok_or_else(|| ServiceError::BadRequest("Missing parameter: value".into()))?;
+            let value = media_player::param_f64(params, "value")?;
             return Ok(Change::Set(
                 value.round().clamp(f64::from(MIN), f64::from(MAX)) as i8,
             ));
@@ -179,6 +176,26 @@ mod tests {
             change("set_value", None, Some(0)),
             Err(ServiceError::BadRequest(_))
         ));
+    }
+
+    #[test]
+    fn set_value_takes_a_number_or_a_number_as_text() {
+        let bad = |text: &str| Err(ServiceError::BadRequest(text.into()));
+        let set = |value: &Value| change("set_value", Some(&params(value)), Some(0));
+        assert_eq!(
+            bad("Missing parameter: value"),
+            change("set_value", None, Some(0))
+        );
+        assert_eq!(bad("Missing parameter: value"), set(&json!({})));
+        assert_eq!(Ok(Change::Set(3)), set(&json!({ "value": "3" })));
+        assert_eq!(
+            bad("Invalid parameter: value"),
+            set(&json!({ "value": "x" }))
+        );
+        assert_eq!(
+            bad("Invalid parameter: value"),
+            set(&json!({ "value": null }))
+        );
     }
 
     #[test]

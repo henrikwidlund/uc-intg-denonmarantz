@@ -167,6 +167,9 @@ pub fn command(
         IntgRemoteCommand::Toggle => Ok(single(Action::Toggle)),
         IntgRemoteCommand::SendCmd => {
             let command = media_player::param_str(params, "command")?;
+            if command.is_empty() {
+                return Err(media_player::invalid_param("command"));
+            }
             Ok(RemoteRun {
                 actions: vec![map_command(command)?],
                 repeat: repeat(params),
@@ -174,10 +177,9 @@ pub fn command(
             })
         }
         IntgRemoteCommand::SendCmdSequence => {
-            let sequence = params
-                .and_then(|p| p.get("sequence"))
-                .and_then(Value::as_array)
-                .ok_or_else(|| ServiceError::BadRequest("Missing parameter: sequence".into()))?;
+            let sequence = media_player::param(params, "sequence")?
+                .as_array()
+                .ok_or_else(|| media_player::invalid_param("sequence"))?;
             if sequence.is_empty() || sequence.len() > MAX_SEQUENCE {
                 return Err(ServiceError::BadRequest(format!(
                     "A sequence must have 1 to {MAX_SEQUENCE} commands"
@@ -187,6 +189,7 @@ pub fn command(
                 .iter()
                 .map(|c| {
                     c.as_str()
+                        .filter(|c| !c.is_empty())
                         .ok_or_else(|| {
                             ServiceError::BadRequest("Invalid command in sequence".into())
                         })
@@ -210,11 +213,6 @@ pub fn command(
 /// Map a command name. The names of the media player commands are in lower case. A command name
 /// of the remote entity that the media player mapping does not have is `Blocked`.
 fn map_command(command: &str) -> Result<Action, ServiceError> {
-    if command.is_empty() {
-        return Err(ServiceError::BadRequest(
-            "The command parameter is missing".into(),
-        ));
-    }
     if command.starts_with("remote.") {
         return Err(ServiceError::BadRequest(format!(
             "Unsupported command: {command}"
@@ -502,6 +500,37 @@ mod tests {
             run.actions.as_slice(),
             [Action::Back, Action::CursorDown]
         ));
+    }
+
+    #[test]
+    fn a_sequence_or_command_of_a_wrong_type_is_missing_or_invalid() {
+        let bad = |text: &str| Some(ServiceError::BadRequest(text.into()));
+        let run = |p: Value| command("send_cmd_sequence", Some(&params(p))).err();
+        assert_eq!(
+            bad("Missing parameter: sequence"),
+            command("send_cmd_sequence", None).err()
+        );
+        assert_eq!(bad("Missing parameter: sequence"), run(json!({})));
+        assert_eq!(
+            bad("Invalid parameter: sequence"),
+            run(json!({ "sequence": "back" }))
+        );
+        assert_eq!(
+            bad("Missing parameter: command"),
+            command("send_cmd", None).err()
+        );
+        assert_eq!(bad("Invalid parameter: command"), {
+            let p = params(json!({ "command": 1 }));
+            command("send_cmd", Some(&p)).err()
+        });
+        assert_eq!(bad("Invalid parameter: command"), {
+            let p = params(json!({ "command": "" }));
+            command("send_cmd", Some(&p)).err()
+        });
+        assert_eq!(
+            bad("Invalid command in sequence"),
+            run(json!({ "sequence": ["back", ""] }))
+        );
     }
 
     #[test]
