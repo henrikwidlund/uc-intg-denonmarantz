@@ -37,6 +37,9 @@ impl Handler<DeviceEvent> for Collector {
     }
 }
 
+/// The entities of one update of the actor, with their attributes.
+pub(super) type Changes = Vec<(EntityKind, Map<String, Value>)>;
+
 /// The MAC address and serial number of the fake receiver.
 pub(super) const FAKE_MAC: &str = "0123456789AB";
 pub(super) const FAKE_SERIAL: &str = "XXX";
@@ -318,6 +321,93 @@ pub(super) fn first_states(events: &Mutex<Vec<DeviceEvent>>) -> Map<String, Valu
             _ => None,
         })
         .expect("states")
+}
+
+/// The entities of the first event that the actor sent after its first status `end`, a stored
+/// configuration not counted. `None` until that event came. `Err` with the event if it is not a
+/// change with the state of each of its entities.
+pub(super) fn states_after(
+    events: &Mutex<Vec<DeviceEvent>>,
+    end: DeviceStatus,
+) -> Option<Result<Vec<EntityKind>, String>> {
+    let events = events.lock().expect("lock");
+    let at = events
+        .iter()
+        .position(|event| matches!(event, DeviceEvent::Status { status, .. } if *status == end))?;
+    let next = events[at + 1..]
+        .iter()
+        .find(|event| !matches!(event, DeviceEvent::Config { .. }))?;
+    Some(match next {
+        DeviceEvent::Changes { changes, .. }
+            if changes.iter().all(|(_, attrs)| attrs.contains_key("state")) =>
+        {
+            Ok(changes.iter().map(|(kind, _)| *kind).collect())
+        }
+        other => Err(format!("{other:?}")),
+    })
+}
+
+/// The controller answers a held `get_entity_states` request with the first change after the
+/// end status of a connect. This change must have all entities, see
+/// `DenonActor::start_first_emit`.
+pub(super) fn assert_all_entities(kinds: &[EntityKind]) {
+    assert_eq!(Some(&EntityKind::MediaPlayer), kinds.first());
+    assert!(kinds.contains(&EntityKind::Remote), "{kinds:?}");
+    let others = |kind: &&EntityKind| !matches!(kind, EntityKind::MediaPlayer | EntityKind::Remote);
+    assert!(kinds.iter().filter(others).count() > 1, "{kinds:?}");
+}
+
+/// The entity updates that the actor sent after its status `wanted` number `nth`, counted from
+/// 1, in order, each with its `start_pending` mark. Empty until that status and an update after
+/// it came.
+pub(super) fn marked_changes_after(
+    events: &Mutex<Vec<DeviceEvent>>,
+    wanted: DeviceStatus,
+    nth: usize,
+) -> Vec<(bool, Changes)> {
+    let mut seen = 0;
+    let mut out = Vec::new();
+    for event in events.lock().expect("lock").iter() {
+        match event {
+            DeviceEvent::Status { status, .. } if *status == wanted => seen += 1,
+            DeviceEvent::Changes {
+                changes,
+                start_pending,
+                ..
+            } if seen >= nth => out.push((*start_pending, changes.clone())),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// As [`marked_changes_after`], for the status `Connected` number `nth`.
+pub(super) fn marked_changes_of_connection(
+    events: &Mutex<Vec<DeviceEvent>>,
+    nth: usize,
+) -> Vec<(bool, Changes)> {
+    marked_changes_after(events, DeviceStatus::Connected, nth)
+}
+
+/// The entity updates of [`marked_changes_of_connection`], without their marks.
+pub(super) fn changes_of_connection(events: &Mutex<Vec<DeviceEvent>>, nth: usize) -> Vec<Changes> {
+    marked_changes_of_connection(events, nth)
+        .into_iter()
+        .map(|(_, changes)| changes)
+        .collect()
+}
+
+/// The entities of an entity update, in order.
+pub(super) fn kinds_of(changes: &Changes) -> Vec<EntityKind> {
+    changes.iter().map(|(kind, _)| *kind).collect()
+}
+
+/// The attributes of `kind` in an entity update, if the update has the entity.
+pub(super) fn attrs_of(changes: &Changes, kind: EntityKind) -> Option<&Map<String, Value>> {
+    changes
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .map(|(_, attrs)| attrs)
 }
 
 /// The last state of an entity that the actor sent.
@@ -732,9 +822,16 @@ pub(in crate::device) mod test_hooks {
             self
         }
 
-        /// Set the longest hold of the first send of a connection. For tests.
+        /// Set the longest wait of the first send of a connection for HEOS. For tests.
         pub const fn with_first_emit_limit(mut self, limit: Duration) -> Self {
             self.first_emit_limit = limit;
+            self
+        }
+
+        /// Set the longest time that the sends of a connection are marked as not complete. For
+        /// tests.
+        pub const fn with_start_answer_limit(mut self, limit: Duration) -> Self {
+            self.start_answer_limit = limit;
             self
         }
 

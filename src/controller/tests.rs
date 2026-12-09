@@ -161,6 +161,7 @@ fn title_change(key: Arc<str>, title: &str) -> DeviceEvent {
     DeviceEvent::Changes {
         key,
         changes: vec![(EntityKind::MediaPlayer, attrs)],
+        start_pending: false,
     }
 }
 

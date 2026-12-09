@@ -45,6 +45,9 @@ pub enum DeviceEvent {
     Changes {
         key: Arc<str>,
         changes: Vec<(EntityKind, Map<String, Value>)>,
+        /// The receiver has not answered all queries of the start: a value that is not known
+        /// does not replace a known one, see `entities::keep_known`.
+        start_pending: bool,
     },
     /// The configuration changed and must be saved. `version` counts the `UpdateConfig`
     /// messages that the actor got before it sent this.

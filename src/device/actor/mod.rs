@@ -36,7 +36,7 @@ use denon_marantz::heos::NowPlaying;
 use denon_marantz::{Avr, Change, Info, Query, StartStopper, Started, State};
 use log::debug;
 use probe::{PROBE_LINK_WAIT, SetupAsk};
-use state::{FIRST_EMIT_LIMIT, HTTP_POLL_INTERVAL};
+use state::{FIRST_EMIT_LIMIT, HTTP_POLL_INTERVAL, START_ANSWER_LIMIT};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, oneshot, watch};
@@ -152,8 +152,10 @@ struct Timers {
     heos: Option<SpawnHandle>,
     /// The save of the names of the tuner presets and network favorites, after their answers stop.
     names: Option<SpawnHandle>,
-    /// The time limit of the held first send, see `DenonActor::hold_first_emit`.
-    first_emit: Option<SpawnHandle>,
+    /// The time limit of the wait of the first send for HEOS, see `DenonActor::start_first_emit`.
+    heos_limit: Option<SpawnHandle>,
+    /// The time limit of the answers of the start, see `DenonActor::start_first_emit`.
+    start_limit: Option<SpawnHandle>,
 }
 
 #[expect(
@@ -257,11 +259,13 @@ pub struct DenonActor {
     /// Incremented on each connect and disconnect. Results of older connections are ignored.
     generation: u64,
     connected_at: Option<Instant>,
-    /// What the first send of a connection waits for, as bits of `HOLD_START` and `HOLD_HEOS`.
-    /// Zero: no send is held. See `hold_first_emit`.
-    emit_hold: u8,
-    /// The longest hold of the first send of a connection.
+    /// What the first values of a connection wait for, as bits of `START_PENDING` and
+    /// `HEOS_PENDING`. Only `HEOS_PENDING` stops the sends. See `start_first_emit`.
+    first_emit: u8,
+    /// The longest wait of the first send of a connection for HEOS.
     first_emit_limit: Duration,
+    /// The longest time that the sends of a connection are marked as not complete.
+    start_answer_limit: Duration,
     /// An emit is scheduled.
     emit_due: bool,
     /// All entities must be sent at the next emit.
@@ -347,8 +351,9 @@ impl DenonActor {
             connect_times: discovery::ConnectTimes::default(),
             generation: 0,
             connected_at: None,
-            emit_hold: 0,
+            first_emit: 0,
             first_emit_limit: FIRST_EMIT_LIMIT,
+            start_answer_limit: START_ANSWER_LIMIT,
             emit_due: false,
             dirty_full: true,
             dirty_part: 0,

@@ -5,7 +5,7 @@
 
 use super::command::{command_name, sent};
 use super::probe::ProbeEvent;
-use super::state::{HOLD_HEOS, PART_PLAYER};
+use super::state::{HEOS_PENDING, PART_PLAYER};
 use super::{DenonActor, HeosPosition};
 use crate::device::commands;
 use crate::device::heos;
@@ -125,17 +125,17 @@ impl DenonActor {
         }
     }
 
-    /// While the first send is held: make it wait for HEOS, or end that wait, as
+    /// Until the time limit of the first send: make the sends wait for HEOS, or end that wait, as
     /// [`Self::heos_pending`] says. Call it after each change of the HEOS status, the HEOS
     /// player, the main-zone power or the main-zone source.
-    pub(super) fn check_heos_hold(&mut self, ctx: &mut Context<Self>) {
-        if self.emit_hold == 0 {
+    pub(super) fn check_heos_wait(&mut self, ctx: &mut Context<Self>) {
+        if self.timers.heos_limit.is_none() {
             return;
         }
         if self.heos_pending() {
-            self.emit_hold |= HOLD_HEOS;
+            self.first_emit |= HEOS_PENDING;
         } else {
-            let _ = self.release_emit(HOLD_HEOS, ctx);
+            self.end_heos_wait(ctx);
         }
     }
 
@@ -241,7 +241,7 @@ impl Handler<HeosChanged> for DenonActor {
             self.dirty_part |= PART_PLAYER;
         }
         // After the flag: a first send that goes out here also covers this change.
-        self.check_heos_hold(ctx);
+        self.check_heos_wait(ctx);
         if send {
             self.arm_emit(ctx);
         }
@@ -282,7 +282,7 @@ impl Handler<HeosStatusChanged> for DenonActor {
         };
         let ready = link.is_some();
         self.set_heos(link, ctx);
-        self.check_heos_hold(ctx);
+        self.check_heos_wait(ctx);
         // The HEOS version shows a firmware update.
         if ready {
             self.on_probe(ProbeEvent::HeosReady, ctx);

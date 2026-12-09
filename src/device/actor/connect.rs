@@ -4,6 +4,7 @@
 //! Connect, reconnect, look up and close of the receiver connection.
 
 use super::probe::ProbeEvent;
+use super::state::HEOS_PENDING;
 use super::{AbsentChanged, Changed, Connected, Connecting, DenonActor, InfoChanged, Timers};
 use crate::config_store::DeviceConfig;
 use crate::device::discovery::{self, GatedAvr};
@@ -202,7 +203,7 @@ impl DenonActor {
                         act.note_http_reads();
                         // Without telnet, no `StartSynced` comes: the pages of the start are in.
                         if !telnet {
-                            let _ = act.release_start_hold(ctx);
+                            let _ = act.start_answered(ctx);
                         }
                     }
                 }),
@@ -241,7 +242,7 @@ impl DenonActor {
         // A probe can have been stored during the connect.
         self.absent_changed();
         self.set_status(DeviceStatus::Connected);
-        self.hold_first_emit(ctx);
+        self.start_first_emit(ctx);
         self.watch_heos(ctx);
         self.on_probe(ProbeEvent::Connected, ctx);
     }
@@ -264,17 +265,19 @@ impl DenonActor {
     /// last task that holds it ends. Commands, telnet asks and the other tasks of the library end
     /// on their own. A remote run is stopped: it ends before its next step.
     ///
-    /// It ends the hold of the first send: a send after it is not held. With `keep_state` and
-    /// without `want`, the held send goes out first, so that the entities keep the state of this
-    /// connection.
+    /// It ends the wait for HEOS. Without `want`, a first send that waits for HEOS goes out
+    /// first: with a link or `keep_state` it has the state of this connection, else the
+    /// entities are unavailable.
     pub(super) fn close(&mut self, ctx: &mut Context<Self>) {
         // Names that came before the close are saved now: the next connection may not ask again.
         if let Some(handle) = self.timers.names.take() {
             ctx.cancel_future(handle);
             self.save_names();
         }
-        // After the names: their send is held too.
-        if std::mem::take(&mut self.emit_hold) != 0 && self.keep_state && !self.want {
+        // After the names: their send waits for HEOS too.
+        let waited = self.first_emit & HEOS_PENDING != 0;
+        self.first_emit &= !HEOS_PENDING;
+        if waited && !self.want {
             self.emit();
         }
         self.generation += 1;
@@ -322,10 +325,12 @@ impl DenonActor {
             heos: _,
             // Cancelled at the start of `close`.
             names: _,
-            first_emit,
+            heos_limit,
+            start_limit,
         } = &mut self.timers;
         for handle in [
-            first_emit.take(),
+            heos_limit.take(),
+            start_limit.take(),
             poll.take(),
             poll_read.take(),
             signal.take(),
@@ -349,7 +354,7 @@ impl DenonActor {
     }
 
     /// Cancel the timers and reads of the receiver connection. It does not reset the flags of the
-    /// reads: call `close` first.
+    /// reads: call `close` first. It ends the wait for HEOS and sends nothing.
     fn cancel_timers(&mut self, ctx: &mut Context<Self>) {
         // No `..`: a new timer field must be handled here.
         let Timers {
@@ -364,8 +369,12 @@ impl DenonActor {
             telnet,
             heos,
             names,
-            first_emit,
+            heos_limit,
+            start_limit,
         } = std::mem::take(&mut self.timers);
+        // The time limit of the wait for HEOS is cancelled below: the wait ends here, so that
+        // it cannot stop the sends.
+        self.first_emit &= !HEOS_PENDING;
         for handle in [
             connect,
             reconnect,
@@ -378,7 +387,8 @@ impl DenonActor {
             telnet,
             heos,
             names,
-            first_emit,
+            heos_limit,
+            start_limit,
         ]
         .into_iter()
         .flatten()
@@ -736,8 +746,8 @@ impl Handler<StartSynced> for DenonActor {
         self.sound_groups = true;
         self.note_http_reads();
         self.ask_names();
-        // A held first send that goes out now has all entities.
-        if !self.release_start_hold(ctx) {
+        // The send at the end of the start has all entities.
+        if !self.start_answered(ctx) {
             self.schedule_emit(ctx);
         }
         self.on_probe(ProbeEvent::Synced, ctx);

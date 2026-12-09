@@ -12,7 +12,8 @@ use crate::entities::media_player::Action;
 use crate::entities::{self, EntityKind, SelectKind, SensorKind, View, media_player, select};
 use actix::prelude::*;
 use denon_marantz::heos::PlayerState;
-use denon_marantz::{Ask, Change, Error as AvrError, Query, Setting};
+use denon_marantz::proto::Power;
+use denon_marantz::{Ask, Change, Error as AvrError, Query, Setting, State};
 use log::{debug, info};
 use serde_json::Map;
 use std::sync::Arc;
@@ -30,79 +31,86 @@ const POLL_FAILURES_BEFORE_RECONNECT: u32 = 3;
 /// reads every 10 seconds too.
 pub(super) const HTTP_POLL_INTERVAL: Duration = Duration::from_secs(10);
 
-/// The longest hold of the first send of a connection, see [`DenonActor::hold_first_emit`]. It is
-/// much shorter than the longest wait for the telnet answers of the start. The connect and the
-/// hold together must end in `STATES_WAIT` of the controller: after it, a held
-/// `get_entity_states` request is answered without the values of the connection.
+/// The longest wait of the first send of a connection for HEOS, see
+/// [`DenonActor::start_first_emit`]. The connect and this wait together must end in `STATES_WAIT`
+/// of the controller: after it, a held `get_entity_states` request is answered without the
+/// values of the connection.
 pub(super) const FIRST_EMIT_LIMIT: Duration = Duration::from_secs(1);
-/// The first send waits for the answers of the start.
-pub(super) const HOLD_START: u8 = 1;
-/// The first send waits for HEOS, see [`DenonActor::heos_pending`].
-pub(super) const HOLD_HEOS: u8 = 2;
+/// The longest time that the sends of a connection are marked as not complete, see
+/// [`DenonActor::start_first_emit`]. It is longer than the longest wait for the telnet
+/// answers of the start. A probe can make the start wait longer.
+pub(super) const START_ANSWER_LIMIT: Duration = Duration::from_secs(30);
+/// The answers of the start are not in: the sends are marked, see
+/// [`DenonActor::start_pending`]. The bit stays after the connection is closed: the last state
+/// is not complete either.
+pub(super) const START_PENDING: u8 = 1;
+/// The sends wait for HEOS, see [`DenonActor::heos_pending`]. Nothing is sent.
+pub(super) const HEOS_PENDING: u8 = 2;
 
 impl DenonActor {
     /// Send the attributes of all entities to the controller. It sends only the changed ones on.
-    /// Nothing is sent while the first send of a connection is held: that send has all entities.
+    /// Nothing is sent while the first send of a connection waits for HEOS: that send has all
+    /// entities.
     pub(super) fn emit(&mut self) {
-        if self.emit_hold == 0 {
+        if self.first_emit & HEOS_PENDING == 0 {
             self.emit_now();
         }
     }
 
-    /// Send the attributes of all entities, also while the first send is held.
+    /// Send the attributes of all entities, also while the first send waits for HEOS.
     fn emit_now(&mut self) {
         self.dirty_labels = true;
         self.emit_changed();
     }
 
-    /// Hold the sends of a new connection until the answers of the start are in and HEOS is
-    /// ready, or until [`FIRST_EMIT_LIMIT`] is over. Right after the connect, most values are not
-    /// known: a send would give them as empty, and the values would follow a moment later. The
-    /// controller keeps what it has until the send.
-    pub(super) fn hold_first_emit(&mut self, ctx: &mut Context<Self>) {
-        self.emit_hold = HOLD_START;
+    /// Start the wait for HEOS and the mark of a new connection, and send the first values.
+    ///
+    /// The answers of the start take some seconds. Until they are in, the sends are marked, see
+    /// [`Self::start_pending`]: the controller keeps a value that it has when the send has none,
+    /// and the value follows when the receiver gives it. All entities are sent at once. After
+    /// [`START_ANSWER_LIMIT`], the sends are not marked.
+    ///
+    /// With HEOS on a network source, the first send waits until HEOS is ready, at most
+    /// [`FIRST_EMIT_LIMIT`].
+    pub(super) fn start_first_emit(&mut self, ctx: &mut Context<Self>) {
+        self.first_emit = START_PENDING;
         if self.heos_pending() {
-            self.emit_hold |= HOLD_HEOS;
+            self.first_emit |= HEOS_PENDING;
         }
         let limit = ctx.run_later(self.first_emit_limit, |act, _| {
-            act.timers.first_emit = None;
-            if act.emit_hold != 0 {
+            act.timers.heos_limit = None;
+            if act.first_emit & HEOS_PENDING != 0 {
                 debug!(
-                    "[{}] the first values are sent before all are known",
+                    "[{}] the first values are sent before HEOS is ready",
                     act.cfg.name
                 );
-                act.emit_hold = 0;
-                act.emit_now();
+                act.first_emit &= !HEOS_PENDING;
+                act.first_send();
             }
         });
-        if let Some(old) = self.timers.first_emit.replace(limit) {
+        if let Some(old) = self.timers.heos_limit.replace(limit) {
             ctx.cancel_future(old);
         }
+        let limit = ctx.run_later(self.start_answer_limit, |act, ctx| {
+            act.timers.start_limit = None;
+            if act.first_emit & START_PENDING != 0 {
+                debug!(
+                    "[{}] the answers of the start are not in at the time limit",
+                    act.cfg.name
+                );
+                let _ = act.start_answered(ctx);
+            }
+        });
+        if let Some(old) = self.timers.start_limit.replace(limit) {
+            ctx.cancel_future(old);
+        }
+        if self.first_emit & HEOS_PENDING == 0 {
+            self.first_send();
+        }
     }
 
-    /// The answers of the start are in: end this wait of the held first send. The source can come
-    /// with these answers, so the wait for HEOS is checked first. Returns true if it sent all
-    /// entities.
-    #[must_use]
-    pub(super) fn release_start_hold(&mut self, ctx: &mut Context<Self>) -> bool {
-        self.check_heos_hold(ctx);
-        self.release_emit(HOLD_START, ctx)
-    }
-
-    /// End the wait `wait` of the held first send. The send goes out when no wait is left.
-    /// Returns true if it sent all entities.
-    #[must_use]
-    pub(super) fn release_emit(&mut self, wait: u8, ctx: &mut Context<Self>) -> bool {
-        if self.emit_hold & wait == 0 {
-            return false;
-        }
-        self.emit_hold &= !wait;
-        if self.emit_hold != 0 {
-            return false;
-        }
-        if let Some(limit) = self.timers.first_emit.take() {
-            ctx.cancel_future(limit);
-        }
+    /// Send all entities at the start of a connection or at the end of a wait for HEOS.
+    fn first_send(&mut self) {
         if let Some(at) = self.connected_at {
             debug!(
                 "[{}] first values sent {} ms after the connect",
@@ -111,7 +119,50 @@ impl DenonActor {
             );
         }
         self.emit_now();
+    }
+
+    /// The answers of the start are in, or their time limit is over: send all entities without
+    /// the mark. The source can come with these answers, so the wait for HEOS is checked before
+    /// the send. Returns true if it sent all entities.
+    #[must_use]
+    pub(super) fn start_answered(&mut self, ctx: &mut Context<Self>) -> bool {
+        if self.first_emit & START_PENDING == 0 {
+            return false;
+        }
+        self.first_emit &= !START_PENDING;
+        if let Some(limit) = self.timers.start_limit.take() {
+            ctx.cancel_future(limit);
+        }
+        if let Some(at) = self.connected_at {
+            debug!(
+                "[{}] the start has ended {} ms after the connect",
+                self.cfg.name,
+                at.elapsed().as_millis()
+            );
+        }
+        let waited = self.first_emit & HEOS_PENDING != 0;
+        self.check_heos_wait(ctx);
+        if self.first_emit != 0 {
+            return false;
+        }
+        // The end of a wait for HEOS has sent all entities.
+        if !waited {
+            self.emit_now();
+        }
         true
+    }
+
+    /// The wait for HEOS is over: send all entities. The time limit of the wait ends too: a
+    /// later change does not start the wait again.
+    pub(super) fn end_heos_wait(&mut self, ctx: &mut Context<Self>) {
+        if self.first_emit & HEOS_PENDING == 0 {
+            return;
+        }
+        self.first_emit &= !HEOS_PENDING;
+        if let Some(limit) = self.timers.heos_limit.take() {
+            ctx.cancel_future(limit);
+        }
+        self.first_send();
     }
 
     /// Send the attributes of all entities. The selects with many options give only their current
@@ -177,7 +228,29 @@ impl DenonActor {
         self.controller.do_send(DeviceEvent::Changes {
             key: self.key.clone(),
             changes,
+            start_pending: self.start_pending(),
         });
+    }
+
+    /// The entities show the values of the receiver: it is connected, or the state is kept.
+    fn available(&self) -> bool {
+        self.linked() || self.keep_state
+    }
+
+    /// The values of a send are not complete: the answers of the start are not in, the entities
+    /// are available and the main zone is on. The controller then keeps a value that it has
+    /// when the send has none, see [`entities::keep_known`]. While the entities are not
+    /// available or the main zone is not on, most values are empty by rule and must go out. A
+    /// switch or a number that is not known then goes out too.
+    fn start_pending(&self) -> bool {
+        let main_on =
+            |state: &State| state.zone(denon_marantz::Zone::Main).power == Some(Power::On);
+        self.first_emit & START_PENDING != 0
+            && self.available()
+            && self
+                .avr
+                .as_ref()
+                .map_or_else(|| main_on(&self.last), |avr| avr.with_state(main_on))
     }
 
     /// Add the attributes of the entities that `keep` takes to `out`. See [`build_changes`].
@@ -189,7 +262,7 @@ impl DenonActor {
         levels: bool,
         out: &mut Vec<(EntityKind, Map<String, serde_json::Value>)>,
     ) {
-        let connected = self.linked() || self.keep_state;
+        let connected = self.available();
         let artwork = self.last_artwork.as_deref();
         let sound_mode = self.sound_mode.as_deref();
         if let Some(avr) = &self.avr {
@@ -237,8 +310,8 @@ impl DenonActor {
     /// change alone builds only these two attributes of the media player. Nothing is sent if a
     /// send since the change has sent all entities.
     pub(super) fn flush_emit(&mut self) {
-        // The held first send has all entities.
-        if self.emit_hold != 0 {
+        // A first send that waits for HEOS has all entities.
+        if self.first_emit & HEOS_PENDING != 0 {
             return;
         }
         if self.dirty_full {
@@ -635,14 +708,14 @@ impl Handler<Changed> for DenonActor {
             // HEOS is waited for only while the main zone plays network audio. After the line
             // above: a first send that goes out here also covers this change.
             if matches!(change.setting, Setting::Source | Setting::Power) && is_main(change.zone) {
-                self.check_heos_hold(ctx);
+                self.check_heos_wait(ctx);
             }
         } else {
             // Changes were lost.
             self.save_reported_quick_selects();
             self.schedule_emit(ctx);
             // A lost change can be the main-zone power or source.
-            self.check_heos_hold(ctx);
+            self.check_heos_wait(ctx);
         }
     }
 }

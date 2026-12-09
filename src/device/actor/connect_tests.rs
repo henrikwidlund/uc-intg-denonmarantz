@@ -4,21 +4,26 @@
 //! Tests of connect, reconnect, look up and close against a fake receiver.
 
 use super::DenonActor;
-use super::tests::test_hooks::{CurrentAvr, HoldCommandLock, LoseConnection, Refreshing, Wants};
+use super::tests::test_hooks::{
+    CurrentAvr, FailPollRead, HoldCommandLock, LoseConnection, Refreshing, Wants,
+};
 use super::tests::{
-    ANSWER_QUIET, Collector, FAKE_MAC, FAKE_SERIAL, PORT_PAGE, QUICK, Rig, VIDEO_PAGE, answers_all,
-    avr_on, cfg, changes_count, configs, connect_http_only, connect_http_only_to,
-    dynamic_eq_queries_after_the_start, failed_connect_rig, fake_info, first_states, forward,
-    http_actor_with_timeout, leaves_out_the_dynamic_eq, lock_free, media_state, on_port,
-    probe_status, rig, rig_on_timeout, rig_with, rig_with_telnet,
-    setup_change_during_the_disconnect_wait, status_count, stored_info, until_probe_idle, wants,
+    ANSWER_QUIET, Changes, Collector, FAKE_MAC, FAKE_SERIAL, PORT_PAGE, QUICK, Rig, VIDEO_PAGE,
+    answers_all, assert_all_entities, attrs_of, avr_on, cfg, changes_count, changes_of_connection,
+    configs, connect_http_only, connect_http_only_to, dynamic_eq_queries_after_the_start,
+    entity_state, failed_connect_rig, fake_info, first_states, forward, http_actor_with_timeout,
+    kinds_of, leaves_out_the_dynamic_eq, lock_free, marked_changes_after,
+    marked_changes_of_connection, media_state, on_port, probe_status, rig, rig_on_timeout,
+    rig_with, rig_with_telnet, setup_change_during_the_disconnect_wait, states_after, status_count,
+    stored_info, until_probe_idle, until_quiet, wants,
 };
 use crate::config_store::{self, DeviceConfig};
 use crate::device::discovery::{
     self, Known, TEST_BUILDER, TEST_DISCOVERY, TEST_SIGNAL_CHECKS, TestBuilder,
 };
 use crate::device::{Command, Connect, DeviceEvent, DeviceStatus, Disconnect, UpdateConfig};
-use crate::entities::EntityKind;
+use crate::entities::sensor::EMPTY;
+use crate::entities::{EntityKind, SelectKind, SensorKind};
 use crate::test_support::{
     Fake, FakeTelnet, FakeWeb, plain_listener, quick_http, quick_http_with_timeout, test_builder,
     until, until_async, until_with,
@@ -753,40 +758,6 @@ async fn another_receiver_at_the_stored_address_is_not_used() {
     assert!(!statuses().contains(&DeviceStatus::Connected));
 }
 
-/// The entities of the first event that the actor sent after its first status `end`, a stored
-/// configuration not counted. `None` until that event came. `Err` with the event if it is not a
-/// change with the state of each of its entities.
-fn states_after(
-    events: &Mutex<Vec<DeviceEvent>>,
-    end: DeviceStatus,
-) -> Option<Result<Vec<EntityKind>, String>> {
-    let events = events.lock().expect("lock");
-    let at = events
-        .iter()
-        .position(|event| matches!(event, DeviceEvent::Status { status, .. } if *status == end))?;
-    let next = events[at + 1..]
-        .iter()
-        .find(|event| !matches!(event, DeviceEvent::Config { .. }))?;
-    Some(match next {
-        DeviceEvent::Changes { changes, .. }
-            if changes.iter().all(|(_, attrs)| attrs.contains_key("state")) =>
-        {
-            Ok(changes.iter().map(|(kind, _)| *kind).collect())
-        }
-        other => Err(format!("{other:?}")),
-    })
-}
-
-/// The controller answers a held `get_entity_states` request with the first change after the
-/// end status of a connect. This change must have all entities. With a connection, it comes
-/// when the first values are known, see `DenonActor::hold_first_emit`.
-fn assert_all_entities(kinds: &[EntityKind]) {
-    assert_eq!(Some(&EntityKind::MediaPlayer), kinds.first());
-    assert!(kinds.contains(&EntityKind::Remote), "{kinds:?}");
-    let others = |kind: &&EntityKind| !matches!(kind, EntityKind::MediaPlayer | EntityKind::Remote);
-    assert!(kinds.iter().filter(others).count() > 1, "{kinds:?}");
-}
-
 #[actix::test]
 async fn all_states_come_first_after_the_status_of_a_connection() {
     let rig = rig(answers_all, Duration::from_secs(60)).await;
@@ -801,71 +772,388 @@ async fn all_states_come_first_after_the_status_of_a_connection() {
 }
 
 /// A rig whose receiver holds the answer to the sound mode query of the start back. The start
-/// waits for the answer during the test. The first send of a connection waits `limit` at most.
-async fn rig_with_held_start(limit: Duration) -> (Rig, crate::test_support::Hold) {
-    // Below the signal check time of the library, as its settings need.
+/// waits for the answer during the test.
+async fn rig_with_held_start() -> (Rig, crate::test_support::Hold) {
+    held_start_rig(Fake::start(true).await, answers_all, |actor| actor).await
+}
+
+/// As [`rig_with_held_start`], with this fake receiver, the telnet answers `answers` and the
+/// actor that `actor` makes of the new one.
+async fn held_start_rig(
+    http: Fake,
+    answers: impl Fn(&str) -> Vec<String> + Send + Sync + 'static,
+    actor: impl FnOnce(DenonActor) -> DenonActor,
+) -> (Rig, crate::test_support::Hold) {
+    // Own limit: the answer wait of the library. It is below the signal check time of the
+    // library, as its settings need.
     ANSWER_QUIET.set(Some(Duration::from_secs(4)));
-    let telnet = FakeTelnet::start(answers_all).await;
+    let telnet = FakeTelnet::start(answers).await;
     let hold = telnet.hold_after("PW?", "MS?");
-    let http = Fake::start(true).await;
     let timeout = quick_http().request_timeout;
-    let rig = rig_with_telnet(
-        http,
-        telnet,
-        |_| cfg(),
-        timeout,
-        |actor| actor.with_first_emit_limit(limit),
-    )
-    .await;
+    let rig = rig_with_telnet(http, telnet, |_| cfg(), timeout, actor).await;
     (rig, hold)
 }
 
-#[actix::test]
-async fn the_first_states_of_a_connection_wait_for_the_answers_of_the_start() {
-    let (rig, hold) = rig_with_held_start(Duration::from_secs(60)).await;
-    until("the connection", || {
-        status_count(&rig.events, DeviceStatus::Connected) == 1
+/// Wait until the sound mode of the first connection of a rig with a held start is sent and
+/// the actor stops sending. The hold must be released.
+async fn until_first_values(rig: &Rig) {
+    until("the sound mode", || {
+        !sound_modes_of_connection(&rig.events, 1).is_empty()
     })
     .await;
-    // Time for states that must not come.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(states_after(&rig.events, DeviceStatus::Connected).is_none());
+    until_quiet(&rig.events).await;
+}
+
+/// Disconnect, and connect again once the disconnect is done. Returns when the first states of
+/// the second connection are sent.
+async fn connect_again_after_a_disconnect(rig: &Rig) {
+    rig.actor.send(Disconnect).await.expect("disconnect");
+    until("the disconnect", || {
+        status_count(&rig.events, DeviceStatus::Disconnected) > 0
+    })
+    .await;
+    rig.actor.send(Connect).await.expect("connect");
+    until("the states of the second connection", || {
+        !changes_of_connection(&rig.events, 2).is_empty()
+    })
+    .await;
+}
+
+const SOUND_SELECT: EntityKind = EntityKind::Select(SelectKind::SoundMode);
+
+/// The known sound modes of the media player in the changes of the connection `nth`, in order.
+fn sound_modes_of_connection(events: &Mutex<Vec<DeviceEvent>>, nth: usize) -> Vec<Value> {
+    changes_of_connection(events, nth)
+        .iter()
+        .filter_map(|changes| attrs_of(changes, EntityKind::MediaPlayer))
+        .filter_map(|attrs| attrs.get("sound_mode").cloned())
+        .filter(|mode| mode != "")
+        .collect()
+}
+
+/// The first change of the connection `nth` that has the entities `all` and no `start_pending`
+/// mark.
+fn unmarked_full_send(
+    events: &Mutex<Vec<DeviceEvent>>,
+    nth: usize,
+    all: &[EntityKind],
+) -> Option<Changes> {
+    marked_changes_of_connection(events, nth)
+        .into_iter()
+        .find(|(pending, changes)| !pending && kinds_of(changes) == all)
+        .map(|(_, changes)| changes)
+}
+
+/// True if the change gives the media player as unavailable.
+fn unavailable(changes: &Changes) -> bool {
+    attrs_of(changes, EntityKind::MediaPlayer)
+        .is_some_and(|attrs| attrs.get("state") == Some(&Value::from("UNAVAILABLE")))
+}
+
+/// Asserts that a change has all entities, with the main zone on and without the values of the
+/// start: the sound mode is not known.
+fn assert_unknown_values(changes: &Changes) {
+    assert_all_entities(&kinds_of(changes));
+    let player = attrs_of(changes, EntityKind::MediaPlayer).expect("the media player");
+    assert_eq!(Some(&Value::from("ON")), player.get("state"));
+    assert_eq!(Some(&Value::from("")), player.get("sound_mode"));
+    let select = attrs_of(changes, SOUND_SELECT).expect("the sound mode select");
+    assert_eq!(Some(&Value::from(EMPTY)), select.get("current_option"));
+}
+
+#[actix::test]
+async fn the_first_states_of_a_connection_do_not_wait_for_the_answers_of_the_start() {
+    let (rig, hold) = rig_with_held_start().await;
+    until("the states of the connection", || {
+        states_after(&rig.events, DeviceStatus::Connected).is_some()
+    })
+    .await;
+    assert!(!probe_status(&rig).await.synced, "the start has ended");
+    let kinds = states_after(&rig.events, DeviceStatus::Connected)
+        .expect("event")
+        .expect("states");
+    assert_all_entities(&kinds);
+    // The unknown values are sent, and the send is marked: the controller can keep its values.
+    let (pending, first) = marked_changes_of_connection(&rig.events, 1).remove(0);
+    assert!(pending);
+    assert_unknown_values(&first);
     hold.release();
-    until("the states of the connection", || {
-        states_after(&rig.events, DeviceStatus::Connected).is_some()
+    until("the sound mode", || {
+        !sound_modes_of_connection(&rig.events, 1).is_empty()
     })
     .await;
-    let kinds = states_after(&rig.events, DeviceStatus::Connected)
-        .expect("event")
-        .expect("states");
-    assert_all_entities(&kinds);
-    // The first states have the values of the start.
-    let first = first_states(&rig.events);
+}
+
+#[actix::test]
+async fn a_connection_after_a_disconnect_marks_its_states_until_the_start_answers() {
+    let (rig, hold) = rig_with_held_start().await;
+    hold.release();
+    until_first_values(&rig).await;
+    hold.hold();
+    // The entities keep the values of the connection.
+    connect_again_after_a_disconnect(&rig).await;
+    assert!(!probe_status(&rig).await.synced, "the start has ended");
+    let (pending, first) = marked_changes_of_connection(&rig.events, 2).remove(0);
+    assert!(pending);
+    assert_unknown_values(&first);
+    let all = kinds_of(&first);
+    // The value follows when the receiver gives it.
+    hold.release();
+    until("the sound mode of the second connection", || {
+        !sound_modes_of_connection(&rig.events, 2).is_empty()
+    })
+    .await;
+    // The send at the end of the start has all entities and no mark.
+    until("the states at the end of the start", || {
+        unmarked_full_send(&rig.events, 2, &all).is_some()
+    })
+    .await;
+    assert!(probe_status(&rig).await.synced);
+    // The sends are marked until the end of the start, and no send after it.
+    let marks: Vec<bool> = marked_changes_of_connection(&rig.events, 2)
+        .iter()
+        .map(|(pending, _)| *pending)
+        .collect();
     assert!(
-        first.get("sound_mode").is_some_and(|mode| mode != ""),
-        "{first:?}"
+        marks
+            .iter()
+            .skip_while(|pending| **pending)
+            .all(|pending| !pending),
+        "{marks:?}"
     );
 }
 
 #[actix::test]
-async fn the_first_states_of_a_connection_come_after_the_limit_without_the_answers() {
-    let (rig, _hold) = rig_with_held_start(Duration::from_millis(200)).await;
-    until("the states of the connection", || {
-        states_after(&rig.events, DeviceStatus::Connected).is_some()
+async fn a_lost_connection_sends_its_unavailable_states_without_the_mark() {
+    let (rig, hold) = rig_with_held_start().await;
+    hold.release();
+    until_first_values(&rig).await;
+    // The entities lose the values of the connection.
+    rig.actor.send(LoseConnection).await.expect("lose");
+    until("the unavailable states", || {
+        media_state(&rig.events) == Some(Value::from("UNAVAILABLE"))
     })
     .await;
-    let kinds = states_after(&rig.events, DeviceStatus::Connected)
-        .expect("event")
-        .expect("states");
-    assert_all_entities(&kinds);
-    assert_eq!(
-        Some(&Value::from("")),
-        first_states(&rig.events).get("sound_mode")
-    );
+    // Not marked: the controller takes the unknown values.
+    let (pending, _) = marked_changes_of_connection(&rig.events, 1)
+        .into_iter()
+        .rfind(|(_, changes)| unavailable(changes))
+        .expect("the unavailable states");
+    assert!(!pending);
+    hold.hold();
+    rig.actor.send(Connect).await.expect("connect");
+    until("the states of the second connection", || {
+        !changes_of_connection(&rig.events, 2).is_empty()
+    })
+    .await;
+    assert!(!probe_status(&rig).await.synced, "the start has ended");
+    // The first states of the next connection are marked, as the ones of each connection.
+    let (pending, first) = marked_changes_of_connection(&rig.events, 2).remove(0);
+    assert!(pending);
+    assert_unknown_values(&first);
 }
 
 #[actix::test]
-async fn the_first_states_without_telnet_come_when_the_pages_of_the_start_are_in() {
+async fn a_connection_after_a_disconnect_does_not_mark_its_states_while_the_main_zone_is_off() {
+    // The receiver reports the main zone as off over HTTP and over telnet.
+    let off = |line: &str| match line {
+        "PW?" => vec!["PWSTANDBY".into()],
+        "ZM?" => vec!["ZMOFF".into()],
+        _ => answers_all(line),
+    };
+    let (rig, hold) = held_start_rig(Fake::start(false).await, off, |actor| actor).await;
+    hold.release();
+    until_probe_idle(&rig).await;
+    until_quiet(&rig.events).await;
+    assert_eq!(Some(Value::from("OFF")), media_state(&rig.events));
+    hold.hold();
+    connect_again_after_a_disconnect(&rig).await;
+    assert!(!probe_status(&rig).await.synced, "the start has ended");
+    let first = changes_of_connection(&rig.events, 2).remove(0);
+    assert_all_entities(&kinds_of(&first));
+    // Most values are empty while the main zone is off: they are sent.
+    let player = attrs_of(&first, EntityKind::MediaPlayer).expect("the media player");
+    assert_eq!(Some(&Value::from("OFF")), player.get("state"));
+    assert_eq!(Some(&Value::from("")), player.get("sound_mode"));
+    let select = attrs_of(&first, SOUND_SELECT).expect("the sound mode select");
+    assert_eq!(Some(&Value::from(EMPTY)), select.get("current_option"));
+    // No send of the two connections is marked: the controller takes the empty values.
+    let marks: Vec<bool> = marked_changes_of_connection(&rig.events, 1)
+        .iter()
+        .map(|(pending, _)| *pending)
+        .collect();
+    assert!(marks.len() > 1, "{marks:?}");
+    assert!(marks.iter().all(|pending| !pending), "{marks:?}");
+}
+
+#[actix::test]
+async fn the_states_are_not_marked_while_the_main_zone_is_off_during_the_start() {
+    let state_of = |changes: &Changes| {
+        attrs_of(changes, EntityKind::MediaPlayer).and_then(|attrs| attrs.get("state").cloned())
+    };
+    // The place of the first send of the second connection that gives the media player state
+    // `state`, at or after the place `from`.
+    let send_with = |rig: &Rig, state: &str, from: usize| {
+        marked_changes_of_connection(&rig.events, 2)
+            .iter()
+            .skip(from)
+            .position(|(_, changes)| state_of(changes) == Some(Value::from(state)))
+            .map(|at| at + from)
+    };
+    let (rig, hold) = rig_with_held_start().await;
+    hold.release();
+    until_first_values(&rig).await;
+    hold.hold();
+    connect_again_after_a_disconnect(&rig).await;
+    let (pending, first) = marked_changes_of_connection(&rig.events, 2).remove(0);
+    assert!(pending);
+    let all = kinds_of(&first);
+
+    // The main zone goes off: most values are empty by rule, and the controller takes them.
+    rig.telnet.send("PWSTANDBY");
+    rig.telnet.send("ZMOFF");
+    until("the off state", || send_with(&rig, "OFF", 0).is_some()).await;
+    let off = send_with(&rig, "OFF", 0).expect("the off state");
+    let (pending, changes) = marked_changes_of_connection(&rig.events, 2).remove(off);
+    assert!(!pending);
+    assert_eq!(all, kinds_of(&changes));
+
+    // The main zone goes on again and the start still waits: the sends are marked again.
+    rig.telnet.send("PWON");
+    rig.telnet.send("ZMON");
+    until("the on state", || send_with(&rig, "ON", off).is_some()).await;
+    let on = send_with(&rig, "ON", off).expect("the on state");
+    let sends = marked_changes_of_connection(&rig.events, 2);
+    let marks: Vec<bool> = sends.iter().map(|(pending, _)| *pending).collect();
+    assert!(marks[off..on].iter().all(|pending| !pending), "{marks:?}");
+    assert!(marks[on], "{marks:?}");
+    assert_eq!(all, kinds_of(&sends[on].1));
+    assert!(!probe_status(&rig).await.synced, "the start has ended");
+}
+
+/// A receiver that answers every query, except the one for the audio delay.
+fn leaves_out_the_audio_delay(line: &str) -> Vec<String> {
+    if line == "PSDELAY ?" {
+        Vec::new()
+    } else {
+        answers_all(line)
+    }
+}
+
+#[actix::test]
+async fn the_states_at_the_end_of_the_start_are_not_marked_and_have_the_unknown_values() {
+    let delay = EntityKind::Sensor(SensorKind::AudioDelay);
+    let delay_of = |changes: &Changes| {
+        attrs_of(changes, delay)
+            .expect("the audio delay sensor")
+            .get("value")
+            .cloned()
+    };
+    // The start waits 4 s for the answer that does not come.
+    let http = Fake::start(true).await;
+    let (rig, hold) = held_start_rig(http, leaves_out_the_audio_delay, |actor| actor).await;
+    hold.release();
+    until_probe_idle(&rig).await;
+    until_quiet(&rig.events).await;
+    assert_eq!(
+        Some(Value::from(EMPTY)),
+        entity_state(&rig.events, delay, "value")
+    );
+    connect_again_after_a_disconnect(&rig).await;
+    assert!(!probe_status(&rig).await.synced, "the start has ended");
+    // The first states are marked: the controller keeps a value that it has.
+    let (pending, first) = marked_changes_of_connection(&rig.events, 2).remove(0);
+    assert!(pending);
+    assert_eq!(Some(Value::from(EMPTY)), delay_of(&first));
+    let all = kinds_of(&first);
+    // The send at the end of the start is not marked: the controller takes the value that is
+    // still unknown.
+    until("the states at the end of the start", || {
+        unmarked_full_send(&rig.events, 2, &all).is_some()
+    })
+    .await;
+    let last = unmarked_full_send(&rig.events, 2, &all).expect("states");
+    assert_eq!(Some(Value::from(EMPTY)), delay_of(&last));
+}
+
+#[actix::test]
+async fn the_states_are_not_marked_after_the_time_limit_of_the_start_answers() {
+    let http = Fake::start(true).await;
+    let (rig, hold) = held_start_rig(http, answers_all, |actor| {
+        // Own limit: the time that the test checks.
+        actor.with_start_answer_limit(Duration::from_millis(300))
+    })
+    .await;
+    hold.release();
+    until_first_values(&rig).await;
+    hold.hold();
+    connect_again_after_a_disconnect(&rig).await;
+    // The first send goes out in the connect, before the limit is over.
+    let (pending, first) = marked_changes_of_connection(&rig.events, 2).remove(0);
+    assert!(pending);
+    let all = kinds_of(&first);
+    // The limit sends all entities without the mark.
+    until("the states of the time limit", || {
+        unmarked_full_send(&rig.events, 2, &all).is_some()
+    })
+    .await;
+    assert!(!probe_status(&rig).await.synced, "the start has ended");
+    let sent = unmarked_full_send(&rig.events, 2, &all).expect("states");
+    assert_unknown_values(&sent);
+}
+
+#[actix::test]
+async fn a_link_that_is_lost_before_the_start_answers_makes_all_entities_unavailable() {
+    let http = Fake::start(true).await;
+    let (rig, hold) = held_start_rig(http, answers_all, |actor| {
+        // Own limit: the timer starts no read over HTTP in the test. Only the test ends reads.
+        actor.with_poll_interval(Duration::from_secs(3600))
+    })
+    .await;
+    hold.release();
+    until_first_values(&rig).await;
+    let all = kinds_of(&changes_of_connection(&rig.events, 1).remove(0));
+    hold.hold();
+    connect_again_after_a_disconnect(&rig).await;
+    let before = changes_of_connection(&rig.events, 2).len();
+    // Telnet goes down and the read over HTTP fails: no link is left.
+    rig.http.reads().hold();
+    rig.telnet.leave();
+    until_async("the telnet link", || wants(&rig), |s| !s.telnet_up).await;
+    rig.actor.send(FailPollRead).await.expect("send");
+    until("the unavailable states", || {
+        changes_of_connection(&rig.events, 2)[before..]
+            .iter()
+            .any(unavailable)
+    })
+    .await;
+    let state = wants(&rig).await;
+    assert_eq!(DeviceStatus::Connected, state.status, "{state:?}");
+    assert!(!probe_status(&rig).await.synced, "the start has ended");
+    let (pending, sent) = marked_changes_of_connection(&rig.events, 2)
+        .into_iter()
+        .skip(before)
+        .find(|(_, changes)| unavailable(changes))
+        .expect("the unavailable states");
+    // All entities, without the mark: the controller must not keep a value of them.
+    assert!(!pending);
+    assert_eq!(all, kinds_of(&sent));
+    for (kind, attrs) in &sent {
+        assert_eq!(
+            Some(&Value::from("UNAVAILABLE")),
+            attrs.get("state"),
+            "{kind:?}"
+        );
+    }
+    let select = attrs_of(&sent, SOUND_SELECT).expect("the sound mode select");
+    assert_eq!(Some(&Value::from(EMPTY)), select.get("current_option"));
+    let sensor = EntityKind::Sensor(SensorKind::AudioDelay);
+    let sensor = attrs_of(&sent, sensor).expect("the audio delay sensor");
+    assert_eq!(Some(&Value::from(EMPTY)), sensor.get("value"));
+}
+
+#[actix::test]
+async fn the_states_without_telnet_are_marked_until_the_pages_of_the_start_are_in() {
     let http = Fake::start(true).await;
     let http_port = http.port();
     let setup: TestBuilder = Rc::new(move |_, builder| test_builder(http_port, 1, builder));
@@ -877,9 +1165,10 @@ async fn the_first_states_without_telnet_come_when_the_pages_of_the_start_are_in
         use_telnet: false,
         ..cfg()
     };
-    // The limit does not end the hold in the time of the test.
     let actor = DenonActor::new(cfg.id.as_str().into(), cfg, collector.recipient())
-        .with_first_emit_limit(Duration::from_secs(60))
+        // Own limit: the time limit of the start answers does not end in the test. Only the end
+        // of the pages of the start takes the mark away.
+        .with_start_answer_limit(Duration::from_secs(3600))
         .start();
     actor.send(Connect).await.expect("connect");
     until("the states of the connection", || {
@@ -890,21 +1179,37 @@ async fn the_first_states_without_telnet_come_when_the_pages_of_the_start_are_in
         .expect("event")
         .expect("states");
     assert_all_entities(&kinds);
+    // The first send goes out in the connect, before the pages of the start are read.
+    let (pending, first) = marked_changes_of_connection(&events, 1).remove(0);
+    assert!(pending);
+    let all = kinds_of(&first);
+    until("the states at the end of the start", || {
+        unmarked_full_send(&events, 1, &all).is_some()
+    })
+    .await;
 }
 
 #[actix::test]
-async fn a_connection_that_is_lost_before_the_first_states_sends_unavailable_only() {
-    let (rig, hold) = rig_with_held_start(Duration::from_secs(60)).await;
-    until("the connection", || {
-        status_count(&rig.events, DeviceStatus::Connected) == 1
+async fn a_lost_connection_sends_no_states_of_it_after_the_loss() {
+    let (rig, hold) = rig_with_held_start().await;
+    until("the states of the connection", || {
+        states_after(&rig.events, DeviceStatus::Connected).is_some()
     })
     .await;
     rig.actor.send(LoseConnection).await.expect("lose");
-    until("the states", || changes_count(&rig.events) > 1).await;
-    assert_eq!(
-        Some(Value::from("UNAVAILABLE")),
-        first_states(&rig.events).get("state").cloned()
-    );
+    // The states of the connection are not unavailable: these are the ones of the loss.
+    until("the unavailable states", || {
+        changes_of_connection(&rig.events, 1)
+            .iter()
+            .any(unavailable)
+    })
+    .await;
+    // The start has not ended, but the entities are not available: the send is not marked.
+    let (pending, _) = marked_changes_of_connection(&rig.events, 1)
+        .into_iter()
+        .find(|(_, changes)| unavailable(changes))
+        .expect("the unavailable states");
+    assert!(!pending);
     let sent = changes_count(&rig.events);
     hold.release();
     // Time for states of the lost connection that must not come.
@@ -913,8 +1218,8 @@ async fn a_connection_that_is_lost_before_the_first_states_sends_unavailable_onl
 }
 
 #[actix::test]
-async fn a_disconnect_before_the_first_states_sends_them_at_once() {
-    let (rig, _hold) = rig_with_held_start(Duration::from_secs(60)).await;
+async fn a_disconnect_right_after_a_connect_keeps_the_states_of_the_connection() {
+    let (rig, _hold) = rig_with_held_start().await;
     until("the connection", || {
         status_count(&rig.events, DeviceStatus::Connected) == 1
     })
@@ -933,6 +1238,45 @@ async fn a_disconnect_before_the_first_states_sends_them_at_once() {
         Some(Value::from("ON")),
         first_states(&rig.events).get("state").cloned()
     );
+    // Time for states that must not come.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(Some(Value::from("ON")), media_state(&rig.events));
+}
+
+#[actix::test]
+async fn a_disconnect_during_the_start_keeps_the_mark_of_the_states() {
+    let (rig, hold) = rig_with_held_start().await;
+    hold.release();
+    until_first_values(&rig).await;
+    hold.hold();
+    connect_again_after_a_disconnect(&rig).await;
+    assert!(!probe_status(&rig).await.synced, "the start has ended");
+    // A change right before the disconnect: its send can come after the close.
+    rig.telnet.send("MV50");
+    rig.actor.send(Disconnect).await.expect("disconnect");
+    until("the second disconnect", || {
+        status_count(&rig.events, DeviceStatus::Disconnected) == 2
+    })
+    .await;
+    // The entities keep their state, and the actor sends them with a new name.
+    let renamed = DeviceConfig {
+        name: "New name".into(),
+        ..cfg()
+    };
+    rig.actor.send(UpdateConfig(renamed)).await.expect("update");
+    let after = || marked_changes_after(&rig.events, DeviceStatus::Disconnected, 2);
+    until("the states after the disconnect", || {
+        after().iter().any(|(_, changes)| {
+            attrs_of(changes, EntityKind::MediaPlayer)
+                .is_some_and(|attrs| attrs.get("state") == Some(&Value::from("ON")))
+        })
+    })
+    .await;
+    // Time for states without the mark that must not come.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The answers of the start did not come: the last state is not complete.
+    let marks: Vec<bool> = after().iter().map(|(pending, _)| *pending).collect();
+    assert!(marks.iter().all(|pending| *pending), "{marks:?}");
 }
 
 #[actix::test]

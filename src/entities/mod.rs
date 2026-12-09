@@ -327,6 +327,71 @@ pub fn attributes(v: &View<'_>, kind: EntityKind, out: &mut Map<String, Value>) 
     }
 }
 
+/// Take the values that are not known out of the new attributes `attrs` of an entity, where
+/// `cache` has a known value: an empty select option or option list, an empty sensor value
+/// with its unit, the switch state `UNKNOWN`, a number without a value, and an empty sound
+/// mode or sound mode list of the media player. For attributes that come while the receiver
+/// has not answered all queries of its start. The other attributes stay, also the `state` of
+/// an entity that is not a switch. Attributes with the state `UNAVAILABLE` stay as they are.
+pub fn keep_known(kind: EntityKind, cache: &Map<String, Value>, attrs: &mut Map<String, Value>) {
+    let text = |map: &Map<String, Value>, name: &str, unknown: &str| {
+        map.get(name).and_then(Value::as_str) == Some(unknown)
+    };
+    if text(attrs, "state", "UNAVAILABLE") {
+        return;
+    }
+    // `name` of `attrs` is the text `unknown`, and `cache` has another value for it.
+    let lost = |attrs: &Map<String, Value>, name: &str, unknown: &str| {
+        text(attrs, name, unknown) && cache.contains_key(name) && !text(cache, name, unknown)
+    };
+    let empty_list = |map: &Map<String, Value>, name: &str| {
+        map.get(name)
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+    };
+    // `name` of `attrs` is an empty list, and `cache` has a list with entries for it.
+    let lost_list = |attrs: &Map<String, Value>, name: &str| {
+        empty_list(attrs, name) && cache.contains_key(name) && !empty_list(cache, name)
+    };
+    match kind {
+        EntityKind::MediaPlayer => {
+            if lost(attrs, "sound_mode", "") {
+                attrs.remove("sound_mode");
+            }
+            if lost_list(attrs, "sound_mode_list") {
+                attrs.remove("sound_mode_list");
+            }
+        }
+        EntityKind::Remote => {}
+        EntityKind::Select(_) => {
+            if lost(attrs, "current_option", sensor::EMPTY) {
+                attrs.remove("current_option");
+            }
+            if lost_list(attrs, "options") {
+                attrs.remove("options");
+            }
+        }
+        EntityKind::Sensor(_) => {
+            if lost(attrs, "value", sensor::EMPTY) {
+                attrs.remove("value");
+                attrs.remove("unit");
+            }
+        }
+        EntityKind::Switch(_) => {
+            let known = ["ON", "OFF"].iter().any(|on| text(cache, "state", on));
+            if known && text(attrs, "state", "UNKNOWN") {
+                attrs.remove("state");
+            }
+        }
+        EntityKind::Number(_) => {
+            let null = |map: &Map<String, Value>| map.get("value").is_some_and(Value::is_null);
+            if null(attrs) && cache.contains_key("value") && !null(cache) {
+                attrs.remove("value");
+            }
+        }
+    }
+}
+
 /// Insert the attributes of an entity, but only the current option of a select with many
 /// options. See [`select::current_attributes`].
 pub fn current_attributes(v: &View<'_>, kind: EntityKind, out: &mut Map<String, Value>) {
@@ -373,6 +438,7 @@ pub const fn availability(v: &View<'_>) -> &'static str {
 pub(crate) mod tests {
     use super::*;
     use proptest::prelude::*;
+    use serde_json::json;
 
     pub(crate) fn cfg(use_telnet: bool, dirac: bool) -> DeviceConfig {
         DeviceConfig {
@@ -795,6 +861,332 @@ pub(crate) mod tests {
         assert_eq!(None, EntityKind::parse("select.KEY"));
         assert_eq!(None, EntityKind::parse("select.unknown.KEY"));
         assert_eq!(None, EntityKind::parse("light.KEY"));
+    }
+
+    /// The object of a JSON value.
+    fn map(v: Value) -> Map<String, Value> {
+        v.as_object().cloned().expect("object")
+    }
+
+    /// The attributes `attrs` of an entity after [`keep_known`] with the cache `cache`.
+    fn kept(kind: EntityKind, cache: Value, attrs: Value) -> Value {
+        let mut attrs = map(attrs);
+        keep_known(kind, &map(cache), &mut attrs);
+        Value::Object(attrs)
+    }
+
+    #[test]
+    fn keep_known_keeps_the_option_of_a_select() {
+        let select = EntityKind::Select(SelectKind::SoundMode);
+        let unknown = json!({ "state": "ON", "current_option": "--", "options": ["--"] });
+        // The options stay: they are not a value of the receiver that comes later.
+        assert_eq!(
+            json!({ "state": "ON", "options": ["--"] }),
+            kept(
+                select,
+                json!({ "state": "ON", "current_option": "Stereo", "options": ["Stereo"] }),
+                unknown.clone()
+            )
+        );
+        assert_eq!(
+            json!({ "state": "ON", "options": ["--"] }),
+            kept(select, json!({ "current_option": 1 }), unknown.clone())
+        );
+        // The cache has no known option.
+        for cache in [json!({ "current_option": "--" }), json!({ "state": "ON" })] {
+            assert_eq!(unknown, kept(select, cache, unknown.clone()));
+        }
+        // An empty option list does not replace a list with entries.
+        assert_eq!(
+            json!({ "state": "ON" }),
+            kept(
+                select,
+                json!({ "current_option": "Stereo", "options": ["Stereo"] }),
+                json!({ "state": "ON", "current_option": "--", "options": [] })
+            )
+        );
+        let empty = json!({ "state": "ON", "options": [] });
+        for cache in [json!({ "options": [] }), json!({ "state": "ON" })] {
+            assert_eq!(empty, kept(select, cache, empty.clone()));
+        }
+        // A known option, also a number.
+        for option in [json!("Movie"), json!(2)] {
+            let known = json!({ "state": "ON", "current_option": option, "options": [option] });
+            let cache = json!({ "current_option": "Stereo", "options": ["Stereo"] });
+            assert_eq!(known, kept(select, cache, known.clone()));
+        }
+        // The state `UNAVAILABLE` takes all values.
+        assert_eq!(
+            json!({ "state": "UNAVAILABLE", "current_option": "--" }),
+            kept(
+                select,
+                json!({ "state": "ON", "current_option": "Stereo" }),
+                json!({ "state": "UNAVAILABLE", "current_option": "--" })
+            )
+        );
+    }
+
+    #[test]
+    fn keep_known_keeps_the_value_and_the_unit_of_a_sensor() {
+        let sensor = EntityKind::Sensor(SensorKind::AudioDelay);
+        let unknown = json!({ "state": "ON", "value": "--", "unit": null });
+        for cache in [
+            json!({ "state": "ON", "value": "55", "unit": "ms" }),
+            json!({ "value": 55 }),
+        ] {
+            assert_eq!(
+                json!({ "state": "ON" }),
+                kept(sensor, cache, unknown.clone())
+            );
+        }
+        // The cache has no known value.
+        for cache in [
+            json!({ "value": "--", "unit": "ms" }),
+            json!({ "state": "ON", "unit": "ms" }),
+        ] {
+            assert_eq!(unknown, kept(sensor, cache, unknown.clone()));
+        }
+        // A known value, also a number.
+        for value in [json!("Dolby"), json!(20)] {
+            let known = json!({ "state": "ON", "value": value, "unit": null });
+            let cache = json!({ "value": "55", "unit": "ms" });
+            assert_eq!(known, kept(sensor, cache, known.clone()));
+        }
+        // The state `UNAVAILABLE` takes all values.
+        assert_eq!(
+            json!({ "state": "UNAVAILABLE", "value": "--", "unit": null }),
+            kept(
+                sensor,
+                json!({ "state": "ON", "value": "55", "unit": "ms" }),
+                json!({ "state": "UNAVAILABLE", "value": "--", "unit": null })
+            )
+        );
+    }
+
+    #[test]
+    fn keep_known_keeps_the_state_of_a_switch() {
+        use strum::VariantArray;
+        let switch = EntityKind::Switch(SwitchKind::VARIANTS[0]);
+        let unknown = json!({ "state": "UNKNOWN" });
+        for state in ["ON", "OFF"] {
+            assert_eq!(
+                json!({}),
+                kept(switch, json!({ "state": state }), unknown.clone())
+            );
+        }
+        // The cache has no known state.
+        for cache in [
+            json!({ "state": "UNAVAILABLE" }),
+            json!({ "state": "UNKNOWN" }),
+            json!({}),
+        ] {
+            assert_eq!(unknown, kept(switch, cache, unknown.clone()));
+        }
+        // A known state, and the state of a receiver that is not available.
+        for state in ["ON", "OFF", "UNAVAILABLE"] {
+            let known = json!({ "state": state });
+            for cache in ["ON", "OFF"] {
+                let cache = json!({ "state": cache });
+                assert_eq!(known, kept(switch, cache, known.clone()));
+            }
+        }
+    }
+
+    #[test]
+    fn keep_known_keeps_the_value_of_a_number() {
+        use strum::VariantArray;
+        let number = EntityKind::Number(NumberKind::VARIANTS[0]);
+        let unknown = json!({ "state": "ON", "value": null });
+        assert_eq!(
+            json!({ "state": "ON" }),
+            kept(
+                number,
+                json!({ "state": "ON", "value": 5 }),
+                unknown.clone()
+            )
+        );
+        // The cache has no known value.
+        for cache in [json!({ "value": null }), json!({ "state": "ON" })] {
+            assert_eq!(unknown, kept(number, cache, unknown.clone()));
+        }
+        let known = json!({ "state": "ON", "value": 3 });
+        assert_eq!(known, kept(number, json!({ "value": 5 }), known.clone()));
+        // The state `UNAVAILABLE` takes all values.
+        assert_eq!(
+            json!({ "state": "UNAVAILABLE", "value": null }),
+            kept(
+                number,
+                json!({ "state": "ON", "value": 5 }),
+                json!({ "state": "UNAVAILABLE", "value": null })
+            )
+        );
+    }
+
+    #[test]
+    fn keep_known_keeps_the_sound_mode_and_its_list_of_the_media_player() {
+        let player = EntityKind::MediaPlayer;
+        // The other attributes stay, also an empty text and the state.
+        let unknown = json!({
+            "state": "ON",
+            "sound_mode": "",
+            "sound_mode_list": [],
+            "volume": 0,
+            "media_title": "",
+        });
+        let cache = json!({
+            "state": "PLAYING",
+            "sound_mode": "Stereo",
+            "sound_mode_list": ["Stereo"],
+            "volume": 40,
+            "media_title": "Song",
+        });
+        assert_eq!(
+            json!({ "state": "ON", "volume": 0, "media_title": "" }),
+            kept(player, cache.clone(), unknown.clone())
+        );
+        // The cache has no known sound mode and no known list.
+        for empty in [
+            json!({ "sound_mode": "", "sound_mode_list": [] }),
+            json!({ "state": "ON" }),
+        ] {
+            assert_eq!(unknown, kept(player, empty, unknown.clone()));
+        }
+        // Each of the two attributes is checked alone.
+        assert_eq!(
+            json!({ "sound_mode": "" }),
+            kept(
+                player,
+                json!({ "sound_mode": "", "sound_mode_list": ["Stereo"] }),
+                json!({ "sound_mode": "", "sound_mode_list": [] })
+            )
+        );
+        assert_eq!(
+            json!({ "sound_mode_list": [] }),
+            kept(
+                player,
+                json!({ "sound_mode": "Stereo", "sound_mode_list": [] }),
+                json!({ "sound_mode": "", "sound_mode_list": [] })
+            )
+        );
+        let known = json!({ "sound_mode": "Movie", "sound_mode_list": ["Movie"] });
+        assert_eq!(known, kept(player, cache, known.clone()));
+    }
+
+    #[test]
+    fn keep_known_keeps_the_attributes_of_the_remote() {
+        let attrs = json!({ "state": "UNKNOWN", "value": "--" });
+        assert_eq!(
+            attrs,
+            kept(EntityKind::Remote, json!({ "state": "ON" }), attrs.clone())
+        );
+    }
+
+    /// True if `attrs` has a value that [`keep_known`] takes as not known.
+    fn has_unknown(kind: EntityKind, attrs: &Map<String, Value>) -> bool {
+        let is = |name: &str, unknown: &Value| attrs.get(name) == Some(unknown);
+        match kind {
+            EntityKind::MediaPlayer => {
+                is("sound_mode", &json!("")) || is("sound_mode_list", &json!([]))
+            }
+            EntityKind::Remote => false,
+            EntityKind::Select(_) => {
+                is("current_option", &json!(sensor::EMPTY)) || is("options", &json!([]))
+            }
+            EntityKind::Sensor(_) => is("value", &json!(sensor::EMPTY)),
+            EntityKind::Switch(_) => is("state", &json!("UNKNOWN")),
+            EntityKind::Number(_) => is("value", &Value::Null),
+        }
+    }
+
+    /// `attrs` with a known value in place of each value that is not known.
+    fn with_known_values(kind: EntityKind, attrs: &Map<String, Value>) -> Map<String, Value> {
+        let mut cache = attrs.clone();
+        let mut set = |name: &str, known: Value| {
+            if let Some(value) = cache.get_mut(name) {
+                *value = known;
+            }
+        };
+        match kind {
+            EntityKind::MediaPlayer => {
+                set("sound_mode", json!("Stereo"));
+                set("sound_mode_list", json!(["Stereo"]));
+            }
+            EntityKind::Remote => {}
+            EntityKind::Select(_) => {
+                set("current_option", json!("Known"));
+                // Only an empty list is not known.
+                if attrs.get("options") == Some(&json!([])) {
+                    set("options", json!(["Known"]));
+                }
+            }
+            EntityKind::Sensor(_) => {
+                set("value", json!("55"));
+                set("unit", json!("%"));
+            }
+            EntityKind::Switch(_) => set("state", json!("ON")),
+            EntityKind::Number(_) => set("value", json!(1)),
+        }
+        cache
+    }
+
+    /// The names of the builders and of [`keep_known`] must be the same ones: the attributes of
+    /// a receiver that gave only its power have values that are not known, and none of them is
+    /// left after [`keep_known`].
+    #[test]
+    fn keep_known_takes_each_unknown_value_that_the_entities_build() {
+        use denon_marantz::proto::telnet::Message;
+        let cfg = cfg(true, true);
+        let mut state = State::new(true);
+        state.apply_message(&Message::parse("PWON").expect("message"));
+        let view = View {
+            state: &state,
+            cfg: &cfg,
+            connected: true,
+            artwork_url: None,
+            paused: false,
+            sound_mode: select::active_sound_mode(&state, false).option(),
+            // As after a connect with telnet: the receiver gave no list of sound modes.
+            sound_groups: false,
+            heos: None,
+            position: None,
+            keep_position: false,
+        };
+        // These entities have a value by rule when the receiver gave only its power.
+        let known = [
+            EntityKind::Sensor(SensorKind::Mute),
+            EntityKind::Sensor(SensorKind::SleepTimer),
+        ];
+        // The number of entities that lost an attribute: selects, sensors, switches, numbers.
+        let mut lost = [0; 4];
+        for kind in EntityKind::all(&cfg) {
+            let mut attrs = Map::new();
+            attributes(&view, kind, &mut attrs);
+            let before = attrs.len();
+            let cache = with_known_values(kind, &attrs);
+            assert!(!has_unknown(kind, &cache), "{kind:?}: {cache:?}");
+            keep_known(kind, &cache, &mut attrs);
+            assert!(!has_unknown(kind, &attrs), "{kind:?}: {attrs:?}");
+            let at = match kind {
+                EntityKind::MediaPlayer => {
+                    // The sound mode and its list are not known.
+                    assert_eq!(before - 2, attrs.len(), "{attrs:?}");
+                    continue;
+                }
+                EntityKind::Remote => continue,
+                EntityKind::Select(_) => 0,
+                EntityKind::Sensor(_) => 1,
+                EntityKind::Switch(_) => 2,
+                EntityKind::Number(_) => 3,
+            };
+            // Each other entity has no value: `keep_known` must take an attribute of it.
+            assert_eq!(
+                known.contains(&kind),
+                attrs.len() == before,
+                "{kind:?}: {attrs:?}"
+            );
+            lost[at] += usize::from(attrs.len() < before);
+        }
+        assert!(lost.iter().all(|count| *count > 0), "{lost:?}");
     }
 
     /// Any JSON value, with short strings, arrays and objects.

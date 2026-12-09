@@ -114,8 +114,8 @@ enum Settling {
     /// The device was asked to connect, and the connect did not end yet.
     Connect,
     /// The connect ended, with or without a connection. The next states of the actor are the
-    /// ones of the connect. With a connection they come when the first values are known: at most
-    /// `FIRST_EMIT_LIMIT` of the actor later.
+    /// ones of the connect. With a connection they come at once, or after the wait for HEOS: at
+    /// most `FIRST_EMIT_LIMIT` of the actor later.
     States,
 }
 
@@ -595,8 +595,14 @@ impl Controller {
         }
     }
 
-    /// Store changed attributes and send them to the subscribed Remotes.
-    fn apply_changes(&mut self, key: &str, updates: Vec<(EntityKind, Map<String, Value>)>) {
+    /// Store changed attributes and send them to the subscribed Remotes. With `start_pending`,
+    /// a value that is not known does not replace a known one, see [`entities::keep_known`].
+    fn apply_changes(
+        &mut self,
+        key: &str,
+        updates: Vec<(EntityKind, Map<String, Value>)>,
+        start_pending: bool,
+    ) {
         // Late event of a removed device.
         let Some(device) = self.devices.get(key) else {
             return;
@@ -612,6 +618,9 @@ impl Controller {
                 .values()
                 .any(|s| s.read_all || s.subscribed(&entity_id));
             let known = if let Some(cache) = self.entities.get(&entity_id) {
+                if start_pending {
+                    entities::keep_known(kind, cache, &mut attrs);
+                }
                 keep_changes(kind, cache, &mut attrs);
                 true
             } else {
@@ -821,8 +830,12 @@ impl Handler<DeviceEvent> for Controller {
             return;
         }
         match msg {
-            DeviceEvent::Changes { key, changes } => {
-                self.apply_changes(&key, changes);
+            DeviceEvent::Changes {
+                key,
+                changes,
+                start_pending,
+            } => {
+                self.apply_changes(&key, changes, start_pending);
                 if let Some(device) = self.devices.get_mut(&*key)
                     && device.settling == Settling::States
                 {
@@ -865,9 +878,8 @@ impl Handler<DeviceEvent> for Controller {
                     return;
                 };
                 device.status = status;
-                // The connect ended. The actor sends the states after this status: with a
-                // connection, when the first values are known, and without one at once, while a
-                // Remote uses the device.
+                // The connect ended. The actor sends the states after this status: at once, or
+                // with a connection after its wait for HEOS, while a Remote uses the device.
                 if status != DeviceStatus::Connecting && device.settling == Settling::Connect {
                     device.settling = Settling::States;
                 }
@@ -1347,6 +1359,7 @@ mod tests {
         controller.apply_changes(
             "B",
             vec![(EntityKind::MediaPlayer, map(json!({ "state": "ON" })))],
+            false,
         );
         until_sent(&texts, 1).await;
         // Time for more texts that must not come.
@@ -1502,6 +1515,7 @@ mod tests {
                 .iter()
                 .map(|id| (EntityKind::parse(id).expect("id").1, map(attrs.clone())))
                 .collect(),
+            start_pending: false,
         }
     }
 
@@ -1709,6 +1723,7 @@ mod tests {
                 EntityKind::parse(id).expect("id").1,
                 map(json!({ "state": "ON", "value": "on" })),
             )],
+            start_pending: false,
         };
         let event = change(&controller, "B", ids[1]);
         controller.handle(event, &mut ctx);
@@ -2015,7 +2030,7 @@ mod tests {
         controller.sessions.insert("a".into(), session);
         for position in [1, 2] {
             let attrs = map(json!({ "media_position": position, "state": "PLAYING" }));
-            controller.apply_changes("A", vec![(EntityKind::MediaPlayer, attrs)]);
+            controller.apply_changes("A", vec![(EntityKind::MediaPlayer, attrs)], false);
         }
         let cache = &controller.entities["media_player.A"];
         assert_eq!(Some(&json!(2)), cache.get("media_position"));
@@ -2035,7 +2050,7 @@ mod tests {
         controller.sessions.insert("a".into(), session);
         for volume in [1, 2, 2] {
             let attrs = map(json!({ "state": "ON", "volume": volume }));
-            controller.apply_changes("A", vec![(EntityKind::MediaPlayer, attrs)]);
+            controller.apply_changes("A", vec![(EntityKind::MediaPlayer, attrs)], false);
         }
         until_sent(&texts, 2).await;
         // Time for more texts that must not come.
@@ -2058,6 +2073,125 @@ mod tests {
             map(json!({ "state": "ON", "volume": 2 })),
             controller.entities["media_player.A"]
         );
+    }
+
+    /// The id of a sensor of the device `A`.
+    const SENSOR: &str = "sensor.mute.A";
+
+    /// The attributes of the sensor with the known value "55".
+    fn known_value() -> Map<String, Value> {
+        map(json!({ "state": "ON", "value": "55", "unit": "%" }))
+    }
+
+    /// A change of [`SENSOR`] to the attributes `attrs`, as the actor sends it.
+    fn sensor_change(attrs: Value) -> Vec<(EntityKind, Map<String, Value>)> {
+        let (_, sensor) = EntityKind::parse(SENSOR).expect("id");
+        vec![(sensor, map(attrs))]
+    }
+
+    /// The attributes of the `entity_change` texts.
+    fn sent_attributes(texts: &Mutex<Vec<String>>) -> Vec<Value> {
+        json_texts(texts)
+            .iter()
+            .map(|event| event["msg_data"]["attributes"].clone())
+            .collect()
+    }
+
+    #[actix::test]
+    async fn a_marked_change_without_a_value_keeps_the_value_of_the_cache() {
+        let (mut controller, _dir) = new_controller();
+        add_idle_device(&mut controller, "A");
+        let texts = subscribed_remote(&mut controller, &[SENSOR]);
+        controller.entities.insert(SENSOR.into(), known_value());
+        let unknown = json!({ "state": "ON", "value": "--", "unit": null });
+        controller.apply_changes("A", sensor_change(unknown.clone()), true);
+        // Time for a text that must not come.
+        pause().await;
+        assert_eq!(0, sent(&texts).len());
+        assert_eq!(known_value(), controller.entities[SENSOR]);
+        // The same change without the mark replaces the value.
+        controller.apply_changes("A", sensor_change(unknown.clone()), false);
+        until_sent(&texts, 1).await;
+        assert_eq!(vec![unknown.clone()], sent_attributes(&texts));
+        assert_eq!(map(unknown), controller.entities[SENSOR]);
+    }
+
+    #[actix::test]
+    async fn a_marked_change_of_an_entity_without_a_cache_entry_is_stored_as_it_is() {
+        let (mut controller, _dir) = new_controller();
+        add_idle_device(&mut controller, "A");
+        let unknown = json!({ "state": "ON", "value": "--", "unit": null });
+        controller.apply_changes("A", sensor_change(unknown.clone()), true);
+        assert_eq!(map(unknown), controller.entities[SENSOR]);
+    }
+
+    #[actix::test]
+    async fn a_marked_change_to_unavailable_replaces_the_value() {
+        let (mut controller, _dir) = new_controller();
+        add_idle_device(&mut controller, "A");
+        let texts = subscribed_remote(&mut controller, &[SENSOR]);
+        controller.entities.insert(SENSOR.into(), known_value());
+        let unavailable = json!({ "state": "UNAVAILABLE", "value": "--", "unit": null });
+        controller.apply_changes("A", sensor_change(unavailable.clone()), true);
+        until_sent(&texts, 1).await;
+        // Time for more texts that must not come.
+        pause().await;
+        assert_eq!(vec![unavailable.clone()], sent_attributes(&texts));
+        assert_eq!(map(unavailable), controller.entities[SENSOR]);
+    }
+
+    #[actix::test]
+    async fn a_marked_change_to_available_changes_the_state_and_keeps_the_value() {
+        let (mut controller, _dir) = new_controller();
+        add_idle_device(&mut controller, "A");
+        let texts = subscribed_remote(&mut controller, &[SENSOR]);
+        let lost = map(json!({ "state": "UNAVAILABLE", "value": "55", "unit": "%" }));
+        controller.entities.insert(SENSOR.into(), lost);
+        let connected = json!({ "state": "ON", "value": "--", "unit": null });
+        controller.apply_changes("A", sensor_change(connected), true);
+        until_sent(&texts, 1).await;
+        // Time for more texts that must not come.
+        pause().await;
+        assert_eq!(vec![json!({ "state": "ON" })], sent_attributes(&texts));
+        assert_eq!(known_value(), controller.entities[SENSOR]);
+    }
+
+    #[actix::test]
+    async fn a_marked_change_without_a_new_value_answers_a_held_request_with_the_cache() {
+        let (mut controller, _dir) = new_controller();
+        let mut ctx = Context::new();
+        add_idle_device(&mut controller, "A");
+        let texts = subscribed_remote(&mut controller, &[SENSOR]);
+        controller.entities.insert(SENSOR.into(), known_value());
+        controller.hold_states("a".into(), 7, "entity_states", &mut ctx);
+        let event = status(&controller, DeviceStatus::Connecting);
+        controller.handle(event, &mut ctx);
+        let event = status(&controller, DeviceStatus::Connected);
+        controller.handle(event, &mut ctx);
+        assert_eq!(Settling::States, controller.devices["A"].settling);
+        assert_eq!(1, controller.held_states.len(), "the states did not come");
+
+        // No attribute of the change is left: the value is not known and the state is the same.
+        let event = DeviceEvent::Changes {
+            key: device_key(&controller, "A"),
+            changes: sensor_change(json!({ "state": "ON", "value": "--", "unit": null })),
+            start_pending: true,
+        };
+        controller.handle(event, &mut ctx);
+        assert_eq!(Settling::No, controller.devices["A"].settling);
+        assert!(controller.held_states.is_empty());
+        assert_eq!(known_value(), controller.entities[SENSOR]);
+
+        until_sent(&texts, 1).await;
+        // Time for an `entity_change` that must not come.
+        pause().await;
+        let got = json_texts(&texts);
+        assert_eq!(1, got.len(), "{got:?}");
+        assert_eq!(json!(7), got[0]["req_id"]);
+        let answer = got[0]["msg_data"].as_array().expect("list");
+        assert_eq!(1, answer.len(), "{answer:?}");
+        assert_eq!(json!(SENSOR), answer[0]["entity_id"]);
+        assert_eq!(Value::Object(known_value()), answer[0]["attributes"]);
     }
 
     /// The text of a volume event and of an event with a new title: the buffer and the shared

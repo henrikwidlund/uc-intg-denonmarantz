@@ -243,10 +243,24 @@ sequenceDiagram
 - The library sends a `Change` for each changed receiver value. HEOS sends its own changes.
 - The actor collects changes for 50 ms (`EMIT_DELAY`). Then it builds the attributes of the
   entities that the changes can touch, from the library `State` (`View`, `build_changes`).
-- After a connect, the actor sends no entity attributes until the answers of the start are in
-  (`StartSynced`, or the end of the page reads without telnet). With HEOS, while the main zone
-  is on and plays network audio, it also waits until HEOS has the play mode, the last value
-  that HEOS gives. It waits 1 s at most (`FIRST_EMIT_LIMIT`). Then it sends all entities.
+- After a connect, the actor sends all entities at once. The answers of the start take some
+  seconds (`StartSynced`, or the end of the page reads without telnet). Until they are in, the
+  actor marks its sends (`start_pending`) while the entities are available and the main zone
+  is on.
+  - For a marked send, the controller keeps a value of its cache when the send has none for
+    it (`entities::keep_known`): an empty select option or option list, an empty sensor value
+    with its unit, the switch state `UNKNOWN`, a number without a value, an empty sound mode
+    or sound mode list. So after a standby of the Remote, an entity keeps its value until the
+    receiver gives the new one.
+  - An entity that gets the state `UNAVAILABLE` takes all values of the send.
+  - While the main zone is not on, no send is marked: most values are empty by rule then, and
+    a switch or number without a value loses its value too.
+  - When the answers are in, or after 30 s (`START_ANSWER_LIMIT`), the actor sends all entities
+    without the mark.
+- With HEOS, while the main zone is on and plays network audio, the first send waits until HEOS
+  has the play mode, the last value that HEOS gives. It waits 1 s at most (`FIRST_EMIT_LIMIT`).
+  A change to network audio in this time makes the next sends wait too, unless a wait has
+  ended before. The end of the wait sends all entities.
 - The controller merges the attributes into its cache and sends only the changed ones as
   `entity_change`.
 - A Remote in standby gets the missed entities at `exit_standby`, at `connect` or with its next
