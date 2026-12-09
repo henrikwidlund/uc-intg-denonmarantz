@@ -327,12 +327,23 @@ pub fn attributes(v: &View<'_>, kind: EntityKind, out: &mut Map<String, Value>) 
     }
 }
 
+/// The media player attributes for what plays. The receiver gives the tuner and network audio
+/// values for them late in its start.
+const MEDIA_TEXTS: [&str; 4] = [
+    "media_title",
+    "media_artist",
+    "media_album",
+    "media_image_url",
+];
+
 /// Take the values that are not known out of the new attributes `attrs` of an entity, where
 /// `cache` has a known value: an empty select option or option list, an empty sensor value
 /// with its unit, the switch state `UNKNOWN`, a number without a value, and an empty sound
-/// mode or sound mode list of the media player. For attributes that come while the receiver
-/// has not answered all queries of its start. The other attributes stay, also the `state` of
-/// an entity that is not a switch. Attributes with the state `UNAVAILABLE` stay as they are.
+/// mode or sound mode list of the media player. An empty text of [`MEDIA_TEXTS`] of the media
+/// player is taken out only if `attrs` and `cache` have the same `source`. For attributes that
+/// come while the receiver has not answered all queries of its start. The other attributes
+/// stay, also the `state` of an entity that is not a switch. Attributes with the state
+/// `UNAVAILABLE` stay as they are.
 pub fn keep_known(kind: EntityKind, cache: &Map<String, Value>, attrs: &mut Map<String, Value>) {
     let text = |map: &Map<String, Value>, name: &str, unknown: &str| {
         map.get(name).and_then(Value::as_str) == Some(unknown)
@@ -360,6 +371,14 @@ pub fn keep_known(kind: EntityKind, cache: &Map<String, Value>, attrs: &mut Map<
             }
             if lost_list(attrs, "sound_mode_list") {
                 attrs.remove("sound_mode_list");
+            }
+            // The texts of another source are not kept.
+            if attrs.get("source") == cache.get("source") {
+                for name in MEDIA_TEXTS {
+                    if lost(attrs, name, "") {
+                        attrs.remove(name);
+                    }
+                }
             }
         }
         EntityKind::Remote => {}
@@ -1025,23 +1044,23 @@ pub(crate) mod tests {
     #[test]
     fn keep_known_keeps_the_sound_mode_and_its_list_of_the_media_player() {
         let player = EntityKind::MediaPlayer;
-        // The other attributes stay, also an empty text and the state.
+        // The other attributes stay, also an empty media type and the state.
         let unknown = json!({
             "state": "ON",
             "sound_mode": "",
             "sound_mode_list": [],
             "volume": 0,
-            "media_title": "",
+            "media_type": "",
         });
         let cache = json!({
             "state": "PLAYING",
             "sound_mode": "Stereo",
             "sound_mode_list": ["Stereo"],
             "volume": 40,
-            "media_title": "Song",
+            "media_type": "MUSIC",
         });
         assert_eq!(
-            json!({ "state": "ON", "volume": 0, "media_title": "" }),
+            json!({ "state": "ON", "volume": 0, "media_type": "" }),
             kept(player, cache.clone(), unknown.clone())
         );
         // The cache has no known sound mode and no known list.
@@ -1073,6 +1092,81 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn keep_known_keeps_the_media_texts_of_the_same_source() {
+        let player = EntityKind::MediaPlayer;
+        let empty = json!({
+            "source": "Tuner",
+            "media_title": "",
+            "media_artist": "",
+            "media_album": "",
+            "media_image_url": "",
+        });
+        let cache = json!({
+            "source": "Tuner",
+            "media_title": "Song",
+            "media_artist": "Band",
+            "media_album": "Station",
+            "media_image_url": "http://host/image",
+        });
+        assert_eq!(
+            json!({ "source": "Tuner" }),
+            kept(player, cache.clone(), empty.clone())
+        );
+        // Each text is checked alone: the other texts of the cache do not change the result.
+        for name in MEDIA_TEXTS {
+            let mut one = empty.clone();
+            one[name] = cache[name].clone();
+            assert_eq!(
+                json!({ "source": "Tuner" }),
+                kept(player, one, json!({ "source": "Tuner", name: "" })),
+                "{name}"
+            );
+            let mut other = cache.clone();
+            other[name] = json!("");
+            assert_eq!(
+                json!({ "source": "Tuner", name: "" }),
+                kept(player, other, json!({ "source": "Tuner", name: "" })),
+                "{name}"
+            );
+            // A new text goes out.
+            let mut new = empty.clone();
+            new[name] = json!("New");
+            assert_eq!(
+                json!({ "source": "Tuner", name: "New" }),
+                kept(player, cache.clone(), new),
+                "{name}"
+            );
+        }
+        // Another source, or a source on one side only: the empty texts go out.
+        let mut other = empty.clone();
+        other["source"] = json!("CD");
+        assert_eq!(other, kept(player, cache.clone(), other.clone()));
+        let no_source = json!({ "media_title": "" });
+        assert_eq!(no_source, kept(player, cache.clone(), no_source.clone()));
+        let mut cache_only = cache.clone();
+        cache_only.as_object_mut().expect("object").remove("source");
+        assert_eq!(empty, kept(player, cache_only, empty.clone()));
+        // No source on both sides counts as the same source.
+        assert_eq!(
+            json!({}),
+            kept(
+                player,
+                json!({ "media_title": "Song" }),
+                json!({ "media_title": "" })
+            )
+        );
+        // A media player that is not available takes all values.
+        let mut unavailable = empty.clone();
+        unavailable["state"] = json!("UNAVAILABLE");
+        assert_eq!(unavailable, kept(player, cache, unavailable.clone()));
+        // The cache has no text.
+        assert_eq!(
+            empty,
+            kept(player, json!({ "source": "Tuner" }), empty.clone())
+        );
+    }
+
+    #[test]
     fn keep_known_keeps_the_attributes_of_the_remote() {
         let attrs = json!({ "state": "UNKNOWN", "value": "--" });
         assert_eq!(
@@ -1086,7 +1180,9 @@ pub(crate) mod tests {
         let is = |name: &str, unknown: &Value| attrs.get(name) == Some(unknown);
         match kind {
             EntityKind::MediaPlayer => {
-                is("sound_mode", &json!("")) || is("sound_mode_list", &json!([]))
+                is("sound_mode", &json!(""))
+                    || is("sound_mode_list", &json!([]))
+                    || MEDIA_TEXTS.iter().any(|name| is(name, &json!("")))
             }
             EntityKind::Remote => false,
             EntityKind::Select(_) => {
@@ -1110,6 +1206,9 @@ pub(crate) mod tests {
             EntityKind::MediaPlayer => {
                 set("sound_mode", json!("Stereo"));
                 set("sound_mode_list", json!(["Stereo"]));
+                for name in MEDIA_TEXTS {
+                    set(name, json!("Known"));
+                }
             }
             EntityKind::Remote => {}
             EntityKind::Select(_) => {
@@ -1168,8 +1267,8 @@ pub(crate) mod tests {
             assert!(!has_unknown(kind, &attrs), "{kind:?}: {attrs:?}");
             let at = match kind {
                 EntityKind::MediaPlayer => {
-                    // The sound mode and its list are not known.
-                    assert_eq!(before - 2, attrs.len(), "{attrs:?}");
+                    // The sound mode, its list and the media texts are not known.
+                    assert_eq!(before - 2 - MEDIA_TEXTS.len(), attrs.len(), "{attrs:?}");
                     continue;
                 }
                 EntityKind::Remote => continue,

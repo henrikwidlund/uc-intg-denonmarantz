@@ -250,8 +250,9 @@ sequenceDiagram
   - For a marked send, the controller keeps a value of its cache when the send has none for
     it (`entities::keep_known`): an empty select option or option list, an empty sensor value
     with its unit, the switch state `UNKNOWN`, a number without a value, an empty sound mode
-    or sound mode list. So after a standby of the Remote, an entity keeps its value until the
-    receiver gives the new one.
+    or sound mode list, and an empty title, artist, album or image of the media player while
+    the source is the same. So after a standby of the Remote, an entity keeps its value until
+    the receiver gives the new one.
   - An entity that gets the state `UNAVAILABLE` takes all values of the send.
   - While the main zone is not on, no send is marked: most values are empty by rule then, and
     a switch or number without a value loses its value too.

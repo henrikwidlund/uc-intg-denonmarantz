@@ -2157,6 +2157,28 @@ mod tests {
     }
 
     #[actix::test]
+    async fn a_marked_change_keeps_a_media_text_until_a_change_without_the_mark() {
+        const PLAYER: &str = "media_player.A";
+        let (mut controller, _dir) = new_controller();
+        add_idle_device(&mut controller, "A");
+        let texts = subscribed_remote(&mut controller, &[PLAYER]);
+        let known = map(json!({ "state": "ON", "source": "Tuner", "media_title": "Song" }));
+        controller.entities.insert(PLAYER.into(), known.clone());
+        let (_, player) = EntityKind::parse(PLAYER).expect("id");
+        let empty = map(json!({ "state": "ON", "source": "Tuner", "media_title": "" }));
+        controller.apply_changes("A", vec![(player, empty.clone())], true);
+        // Time for a text that must not come.
+        pause().await;
+        assert_eq!(Vec::<Value>::new(), sent_attributes(&texts));
+        assert_eq!(known, controller.entities[PLAYER]);
+
+        controller.apply_changes("A", vec![(player, empty.clone())], false);
+        until_sent(&texts, 1).await;
+        assert_eq!(vec![json!({ "media_title": "" })], sent_attributes(&texts));
+        assert_eq!(empty, controller.entities[PLAYER]);
+    }
+
+    #[actix::test]
     async fn a_marked_change_without_a_new_value_answers_a_held_request_with_the_cache() {
         let (mut controller, _dir) = new_controller();
         let mut ctx = Context::new();
