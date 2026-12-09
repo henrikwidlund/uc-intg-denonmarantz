@@ -1431,15 +1431,27 @@ pub async fn standby(ctx: &mut Ctx) -> Check {
         ctx.client.listen(1).await?;
     }
     ctx.client.listen(1).await?;
-    let unknown = unknown_changes(&ctx.client, count);
+    // A value of [`NOT_REPORTED`] can be known from an event before the standby. The new
+    // connection cannot read it, so it goes to unknown at the end of the start.
+    let (not_reported, unknown): (Vec<String>, Vec<String>) = unknown_changes(&ctx.client, count)
+        .into_iter()
+        .partition(|change| NOT_REPORTED.iter().any(|kind| change.starts_with(kind)));
     let first = first_values_note(&ctx.driver.log_from(mark).await);
     ensure!(
         unknown.is_empty(),
         "unknown values after the wake-up: {}; {first}",
         unknown.join(", ")
     );
+    let note = if not_reported.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ", values that the receiver does not report went to unknown: {}",
+            not_reported.join(", ")
+        )
+    };
     Ok(format!(
-        "connected {took} ms after exit_standby, state {state}, {first}, no unknown values sent"
+        "connected {took} ms after exit_standby, state {state}, {first}, no unknown values sent{note}"
     ))
 }
 
