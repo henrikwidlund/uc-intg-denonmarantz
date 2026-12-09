@@ -804,9 +804,10 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `values`
   them, and the number of quick select buttons must fit the receiver.
 - `standby` sends the standby event: the media player must not become unavailable. Then it sends the wake-up
   event: the driver must connect again within 8 s and show the values of the receiver. Until the driver has the
-  answers of its start (at most 30 s), no entity may get an unknown value: an empty sensor or select value, the
-  state `UNKNOWN`, an empty sound mode or source, or a volume or mute state without a value. The note shows how long after the connect the driver sent the first
-  values and had the answers of the start.
+  answers of its start (at most 30 s), no entity may get an unknown value: an empty sensor or select value, a
+  number without a value, the state `UNKNOWN`, an empty sound mode or source, or a volume or mute state without
+  a value. The note shows how long after the connect the driver sent the first values and had the answers of
+  the start.
 - `remote_wake` connects a new Remote. The first state of the media player must be known and not unavailable.
 - `unused_receiver` adds a second receiver to `config.json`, with an address where nothing answers. The driver
   must not try to connect it without subscribed entities. It must try once an entity is subscribed, and stop

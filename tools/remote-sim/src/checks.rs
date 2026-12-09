@@ -1456,13 +1456,14 @@ pub async fn standby(ctx: &mut Ctx) -> Check {
 }
 
 /// The unknown values in the `entity_change` events after the first `from` watched values, see
-/// [`Client::change_count`]: an empty sensor or select value, an unknown state, an empty sound
-/// mode or source and a volume or mute state without a value.
+/// [`Client::change_count`]: an empty sensor or select value, a number without a value, an
+/// unknown state, an empty sound mode or source and a volume or mute state without a value.
 fn unknown_changes(client: &Client, from: usize) -> Vec<String> {
     client
         .changes_from(from)
         .filter(|(_, name, value)| match *name {
-            "value" | "current_option" => *value == "--",
+            "value" => *value == "--" || *value == "null",
+            "current_option" => *value == "--",
             "state" => *value == "UNKNOWN",
             "sound_mode" | "source" => value.is_empty(),
             "volume" | "muted" => *value == "null",
@@ -1507,8 +1508,8 @@ fn first_values_note(log: &LogText) -> String {
 
 /// The Remote goes to standby and wakes up while HEOS plays `title` on a network source. The
 /// media player must get no empty title, artist, album or image and no other state than
-/// `PLAYING` after the wake-up. A title that is not `title` is only a note: the item can end. Returns the note of
-/// [`first_values_note`] and the values that came.
+/// `PLAYING` after the wake-up. A title that is not `title` is only a note: the item can end.
+/// Returns the note of [`first_values_note`] and the values that came.
 async fn heos_wake(ctx: &mut Ctx, mp: &str, title: &str) -> Check {
     let from = ctx.driver.line_end().await;
     ctx.client.send_event("enter_standby").await?;
