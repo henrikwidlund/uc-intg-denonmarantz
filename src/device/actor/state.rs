@@ -229,6 +229,10 @@ impl DenonActor {
                 Some(None) => {}
                 None => self.build(None, player, labels, levels, &mut changes),
             }
+            // A send of the volume and the mute has no position.
+            if !levels {
+                self.position_moved = false;
+            }
         }
         let others = |kind| !player(kind) && keep(kind);
         self.build(None, others, labels, levels, &mut changes);
@@ -292,6 +296,7 @@ impl DenonActor {
                                 .as_ref()
                                 .is_some_and(|sent| Arc::ptr_eq(sent, now) || sent == now)
                         }),
+                    position_moved: self.position_moved,
                 };
                 build_changes(&view, keep, labels, levels, out);
             });
@@ -307,6 +312,7 @@ impl DenonActor {
                 heos: None,
                 position: None,
                 keep_position: false,
+                position_moved: false,
             };
             build_changes(&view, keep, labels, levels, out);
         }
@@ -862,6 +868,7 @@ mod tests {
                 heos: None,
                 position: None,
                 keep_position: false,
+                position_moved: false,
             };
             let mut changes = Vec::new();
             build_changes(&view, |_| true, true, false, &mut changes);
@@ -929,6 +936,7 @@ mod tests {
                 heos: None,
                 position: None,
                 keep_position: false,
+                position_moved: false,
             };
             let mut changes = Vec::new();
             let keep = |kind| kind == EntityKind::MediaPlayer;

@@ -180,6 +180,10 @@ pub struct DenonActor {
     heos_generation: u64,
     /// The position that the media player shows. See `View::position`.
     heos_position: Option<HeosPosition>,
+    /// `update_position` took a new `heos_position` after the last send of the media player
+    /// with all attributes.
+    /// See `View::position_moved`.
+    position_moved: bool,
     /// The HEOS item at the last send of the media player that read HEOS. A send without HEOS
     /// keeps it. It stays after the connection is closed. See `View::keep_position`.
     sent_item: Option<Arc<NowPlaying<'static>>>,
@@ -323,6 +327,7 @@ impl DenonActor {
             heos: None,
             heos_generation: 0,
             heos_position: None,
+            position_moved: false,
             sent_item: None,
             last: State::new(true),
             last_artwork: None,

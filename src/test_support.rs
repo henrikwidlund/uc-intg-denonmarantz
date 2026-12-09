@@ -1455,6 +1455,13 @@ impl FakeHeos {
             let _ = self.events.send(line);
         }
     }
+
+    /// Send the event with the position and the length of what plays, in ms.
+    pub fn progress(&self, position: u64, duration: u64) {
+        let _ = self.events.send(format!(
+            r#"{{"heos": {{"command": "event/player_now_playing_progress", "message": "pid={HEOS_PID}&cur_pos={position}&duration={duration}"}}}}"#
+        ));
+    }
 }
 
 /// What one connection of the fake HEOS port uses.

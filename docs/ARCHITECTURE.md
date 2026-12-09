@@ -263,7 +263,10 @@ sequenceDiagram
   A change to network audio in this time makes the next sends wait too, unless a wait has
   ended before. The end of the wait sends all entities.
 - The controller merges the attributes into its cache and sends only the changed ones as
-  `entity_change`.
+  `entity_change`. A `media_position` that comes with a time from the actor is always sent, with
+  that time: the Remote counts on from the last position while playing, so it can show another
+  position than the cache has. The actor gives the time for a position that HEOS reported and
+  for the 0 of a new item.
 - A Remote in standby gets the missed entities at `exit_standby`, at `connect` or with its next
   request:
   - At `exit_standby`, `connect` and `get_device_state` they come after `device_state`.

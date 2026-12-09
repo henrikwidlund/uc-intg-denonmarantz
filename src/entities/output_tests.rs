@@ -72,6 +72,7 @@ fn view<'a>(state: &'a State, cfg: &'a DeviceConfig) -> View<'a> {
         heos: None,
         position: None,
         keep_position: false,
+        position_moved: false,
     }
 }
 
@@ -399,6 +400,27 @@ async fn heos_shows_a_station_as_radio_with_the_station_as_album() {
     assert_eq!(json!("OFF"), player_attrs["repeat"]);
     assert_eq!(json!(false), player_attrs["shuffle"]);
 
+    // A position that is new since the last send has its time.
+    let moved = View {
+        heos: Some(&player),
+        position: Some(position),
+        position_moved: true,
+        ..view(&state, &cfg)
+    };
+    let moved = attrs(&moved, EntityKind::MediaPlayer);
+    assert_eq!(json!(65), moved["media_position"]);
+    assert!(moved["media_position_updated_at"].is_string(), "{moved:?}");
+    // No position in the send: no time.
+    let left_out = View {
+        heos: Some(&player),
+        keep_position: true,
+        position_moved: true,
+        ..view(&state, &cfg)
+    };
+    let left_out = attrs(&left_out, EntityKind::MediaPlayer);
+    assert!(left_out.get("media_position").is_none());
+    assert_eq!(Value::Null, left_out["media_position_updated_at"]);
+
     // The item of the last send: the position is left out until HEOS reports it.
     let no_position = View {
         heos: Some(&player),
@@ -419,6 +441,10 @@ async fn heos_shows_a_station_as_radio_with_the_station_as_album() {
     let new_item = attrs(&new_item, EntityKind::MediaPlayer);
     assert_eq!(json!(0), new_item["media_position"]);
     assert_eq!(json!(0), new_item["media_duration"]);
+    assert!(
+        new_item["media_position_updated_at"].is_string(),
+        "{new_item:?}"
+    );
 
     // A renamed network source still shows HEOS.
     let mut renamed = self::state(&["PWON"]);

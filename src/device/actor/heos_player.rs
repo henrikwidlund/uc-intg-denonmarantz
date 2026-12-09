@@ -173,6 +173,7 @@ impl DenonActor {
         let changed = position_moved(self.heos_position.as_ref(), now.as_ref());
         if changed {
             self.heos_position = now;
+            self.position_moved = true;
         }
         changed
     }

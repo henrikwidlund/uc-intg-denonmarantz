@@ -535,6 +535,39 @@ fn sends_with_title(rig: &Rig, title: &str) -> Vec<serde_json::Map<String, Value
 }
 
 #[actix::test]
+async fn a_position_that_heos_reports_is_sent_once_with_its_time() {
+    let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+    TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
+    let rig = rig(answers_all, QUICK).await;
+    until("HEOS asked", || heos.count("player/get_players") > 0).await;
+    rig.telnet.send("PWON");
+    rig.telnet.send("SINET");
+    until("the song", || !sends_with_title(&rig, "A Song").is_empty()).await;
+    // The sends with this position and the length of 200 s.
+    let with_position = |position: u64| {
+        sends_with_title(&rig, "A Song")
+            .into_iter()
+            .filter(|attrs| {
+                attrs.get("media_position") == Some(&Value::from(position))
+                    && attrs.get("media_duration") == Some(&Value::from(200))
+            })
+            .collect::<Vec<_>>()
+    };
+    for position in [100, 0] {
+        heos.progress(position * 1000, 200_000);
+        until("the position", || !with_position(position).is_empty()).await;
+        let moved = with_position(position).remove(0);
+        assert!(moved["media_position_updated_at"].is_string(), "{moved:?}");
+    }
+    // The next send has the same position and no time.
+    let before = with_position(0).len();
+    rig.telnet.send("PSTONE CTRL ON");
+    until("the next send", || with_position(0).len() > before).await;
+    let next = with_position(0).remove(before);
+    assert!(next["media_position_updated_at"].is_null(), "{next:?}");
+}
+
+#[actix::test]
 async fn a_new_heos_item_gets_the_position_0_and_keeps_it_until_heos_reports_one() {
     let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
     TEST_HEOS.with(|slot| slot.set(Some(heos.config())));

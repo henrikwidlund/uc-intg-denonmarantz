@@ -762,6 +762,7 @@ mod tests {
                 heos: None,
                 position: None,
                 keep_position: false,
+                position_moved: false,
             };
             network_favorite_labels(&v).collect::<Vec<_>>()
         };
@@ -806,6 +807,7 @@ mod tests {
                 heos: None,
                 position: None,
                 keep_position: false,
+                position_moved: false,
             };
             tuner_preset_labels(&v).collect()
         };
@@ -861,6 +863,7 @@ mod tests {
             heos: None,
             position: None,
             keep_position: false,
+            position_moved: false,
         };
         let choices = choices(&view, SelectKind::TunerPreset);
         assert_eq!(Some("3 KEXP".to_owned()), choices.current);
@@ -905,6 +908,7 @@ mod tests {
             heos: None,
             position: None,
             keep_position: false,
+            position_moved: false,
         };
         let labels = quick_select_labels(&view);
         // The slots with their own name keep it.
@@ -1041,6 +1045,7 @@ mod tests {
             heos: None,
             position: None,
             keep_position: false,
+            position_moved: false,
         };
         let kind = SelectKind::SpeakerPreset;
         assert!(choices(&view, kind).numeric);

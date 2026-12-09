@@ -59,6 +59,9 @@ pub struct View<'a> {
     /// position and a length that are not known are then left out: the controller keeps what it
     /// has.
     pub keep_position: bool,
+    /// `position` is new since the last send of the media player with all attributes: it goes
+    /// out with its time, also when the value is the one of the last send.
+    pub position_moved: bool,
 }
 
 /// Select entities of a receiver. The names are the ones of the Python integration.
@@ -1249,6 +1252,7 @@ pub(crate) mod tests {
             heos: None,
             position: None,
             keep_position: false,
+            position_moved: false,
         };
         // These entities have a value by rule when the receiver gave only its power.
         let known = [

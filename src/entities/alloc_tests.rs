@@ -104,6 +104,7 @@ fn build_some(state: &State, cfg: &DeviceConfig, keep: impl Fn(EntityKind) -> bo
         heos: None,
         position: None,
         keep_position: false,
+        position_moved: false,
     };
     let mut keys = 0;
     for kind in EntityKind::all(cfg).filter(|k| keep(*k)) {
