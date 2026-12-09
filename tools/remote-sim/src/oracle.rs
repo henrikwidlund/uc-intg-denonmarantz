@@ -30,9 +30,6 @@ const VOLUME_ANSWER: Duration = Duration::from_secs(10).saturating_add(ANSWER_LI
 /// answer for more than 20 s.
 pub const PRESET_QUIET: Duration = Duration::from_secs(45);
 
-/// The query for the digital codec.
-const DIGITAL_CODEC: &str = "DC?";
-
 /// The result of [`ask_wait`] and [`ask_again`].
 #[derive(Debug)]
 pub struct Asked {
@@ -57,15 +54,10 @@ enum AskStep {
 /// [`AskWait::waited`]. `limit_reached` tells if the limit of the caller is reached. A receiver
 /// that answers no query in the quiet time is busy, so the queries are asked again until the limit.
 /// A query that counts as not answered while other queries got answers is not late: a receiver does
-/// not answer some queries in some modes. [`DIGITAL_CODEC`] does not count: the library does not
-/// list it in [`AskWait::unanswered`] after the quiet time.
+/// not answer some queries in some modes. A read with no query in [`AskWait::unanswered`] has
+/// nothing to ask again: the library leaves out a `DC?` that counted as not answered.
 fn ask_step(wait: &AskWait, limit_reached: bool) -> AskStep {
-    let mut waited = wait
-        .waited
-        .iter()
-        .filter(|q| *q != DIGITAL_CODEC)
-        .peekable();
-    let none_answered = waited.peek().is_some() && waited.all(|q| wait.unanswered.contains(q));
+    let none_answered = wait.none_answered() && !wait.unanswered.is_empty();
     if wait.timed_out {
         AskStep::Done { late: true }
     } else if !none_answered {
@@ -636,17 +628,6 @@ mod tests {
         let silent = wait(&["MV?", "PSPAN ?"], false);
         assert_eq!(ask_step(&silent, false), AskStep::Again);
         assert_eq!(ask_step(&silent, true), AskStep::Done { late: true });
-    }
-
-    #[test]
-    fn the_digital_codec_query_does_not_count_as_an_answer() {
-        let mut silent = wait(&["MV?", "PSPAN ?"], false);
-        silent.waited.push(Cow::Borrowed(DIGITAL_CODEC));
-        assert_eq!(ask_step(&silent, false), AskStep::Again);
-        // A read of only this query is done.
-        let mut alone = wait(&[], false);
-        alone.waited = vec![Cow::Borrowed(DIGITAL_CODEC)];
-        assert_eq!(ask_step(&alone, false), AskStep::Done { late: false });
     }
 
     #[test]
