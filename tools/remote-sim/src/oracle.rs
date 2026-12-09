@@ -645,6 +645,22 @@ mod tests {
     }
 
     #[test]
+    fn a_silent_digital_codec_query_does_not_count_as_an_answer() {
+        let dc = Cow::Borrowed("DC?");
+        // `MV?` got no answer, and the library leaves the silent `DC?` out of `unanswered`.
+        let mut silent = wait(&["MV?"], false);
+        silent.waited = vec![Cow::Borrowed("MV?"), dc.clone()];
+        silent.quiet_missed = vec![dc.clone()];
+        assert_eq!(ask_step(&silent, false), AskStep::Again);
+        assert_eq!(ask_step(&silent, true), AskStep::Done { late: true });
+        // Only `DC?` was asked: there is nothing to ask again.
+        let mut only_dc = wait(&[], false);
+        only_dc.waited = vec![dc.clone()];
+        only_dc.quiet_missed = vec![dc];
+        assert_eq!(ask_step(&only_dc, false), AskStep::Done { late: false });
+    }
+
+    #[test]
     fn unanswered_queries_at_the_library_limit_are_late() {
         assert_eq!(
             ask_step(&wait(&["PSPAN ?"], true), false),
