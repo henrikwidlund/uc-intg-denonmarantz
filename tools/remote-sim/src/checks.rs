@@ -1407,6 +1407,7 @@ pub async fn standby(ctx: &mut Ctx) -> Check {
         return first_error(Err(e), wake_again(ctx).await);
     }
     let mark = ctx.driver.log_size().await;
+    let count = ctx.client.change_count();
     ctx.client.send_event("exit_standby").await?;
     let start = Instant::now();
     while !ctx.driver.log_from(mark).await.driver_has(CONNECTED_LINE) {
@@ -1421,8 +1422,116 @@ pub async fn standby(ctx: &mut Ctx) -> Check {
     let state = wait_available(ctx, 5).await?;
     ctx.client.listen(3).await?;
     verify_fresh(ctx).await?;
+    // The start of the driver takes some seconds. Until its end, no value may go to unknown.
+    let synced = Instant::now();
+    while !ctx.driver.log_from(mark).await.driver_has(START_ANSWERS) {
+        if synced.elapsed() > Duration::from_secs(30) {
+            break;
+        }
+        ctx.client.listen(1).await?;
+    }
+    ctx.client.listen(1).await?;
+    let unknown = unknown_changes(&ctx.client, count);
+    let first = first_values_note(&ctx.driver.log_from(mark).await);
+    ensure!(
+        unknown.is_empty(),
+        "unknown values after the wake-up: {}; {first}",
+        unknown.join(", ")
+    );
     Ok(format!(
-        "connected {took} ms after exit_standby, state {state}"
+        "connected {took} ms after exit_standby, state {state}, {first}, no unknown values sent"
+    ))
+}
+
+/// The unknown values in the `entity_change` events after the first `from` watched values, see
+/// [`Client::change_count`]: an empty sensor or select value, an unknown state, an empty sound
+/// mode or source and a volume or mute state without a value.
+fn unknown_changes(client: &Client, from: usize) -> Vec<String> {
+    client
+        .changes_from(from)
+        .filter(|(_, name, value)| match *name {
+            "value" | "current_option" => *value == "--",
+            "state" => *value == "UNKNOWN",
+            "sound_mode" | "source" => value.is_empty(),
+            "volume" | "muted" => *value == "null",
+            _ => false,
+        })
+        .map(|(id, name, value)| format!("{id} {name} {value:?}"))
+        .collect()
+}
+
+/// Part of the driver line for the first send of a connection. The time in ms follows.
+const FIRST_VALUES: &str = "] first values sent ";
+
+/// Part of the driver line for a first send that the time limit of the wait for HEOS started.
+const FIRST_LIMIT: &str = "] the first values are sent before HEOS is ready";
+
+/// Part of the driver line for the end of the start. The time in ms follows.
+const START_ANSWERS: &str = "] the start has ended ";
+
+/// The time in ms after `part` in the last driver line of `log` with it.
+fn ms_after<'a>(log: &'a LogText, part: &str) -> Option<&'a str> {
+    log.driver_lines()
+        .filter_map(|l| l.message.rsplit_once(part))
+        .last()
+        .and_then(|(_, rest)| rest.split_once(" ms"))
+        .map(|(ms, _)| ms)
+}
+
+/// What the driver lines of `log` say about the first send of the last connection.
+fn first_values_note(log: &LogText) -> String {
+    let first = match ms_after(log, FIRST_VALUES) {
+        Some(ms) if log.driver_has(FIRST_LIMIT) => {
+            format!("first values {ms} ms after the connect, before HEOS was ready")
+        }
+        Some(ms) => format!("first values {ms} ms after the connect"),
+        None => "no line for the first values".to_owned(),
+    };
+    match ms_after(log, START_ANSWERS) {
+        Some(ms) => format!("{first}, answers of the start after {ms} ms"),
+        None => format!("{first}, the answers of the start are not in"),
+    }
+}
+
+/// The Remote goes to standby and wakes up while HEOS plays `title` on a network source. The
+/// media player must get no empty title, artist, album or image and no other state than
+/// `PLAYING` after the wake-up. A title that is not `title` is only a note: the item can end. Returns the note of
+/// [`first_values_note`] and the values that came.
+async fn heos_wake(ctx: &mut Ctx, mp: &str, title: &str) -> Check {
+    let from = ctx.driver.line_end().await;
+    ctx.client.send_event("enter_standby").await?;
+    let asleep = wait_status(ctx, from, "Disconnected", Duration::from_secs(5)).await;
+    let mark = match asleep {
+        Ok(mark) => mark,
+        Err(e) => return first_error(Err(e), wake_again(ctx).await),
+    };
+    let count = ctx.client.change_count();
+    ctx.client.send_event("exit_standby").await?;
+    wait_status(ctx, mark, "Connected", Duration::from_secs(8)).await?;
+    ctx.client.listen(3).await?;
+    let of_player: Vec<(&str, &str)> = ctx
+        .client
+        .changes_from(count)
+        .filter(|(id, name, _)| *id == mp && (*name == "state" || name.starts_with("media_")))
+        .map(|(_, name, value)| (name, value))
+        .collect();
+    let changes: Vec<String> = of_player
+        .iter()
+        .map(|(name, value)| format!("{name} {value:?}"))
+        .collect();
+    let bad = of_player.iter().any(|(name, value)| match *name {
+        "state" => *value != "PLAYING",
+        _ => value.is_empty(),
+    });
+    let first = first_values_note(&ctx.driver.log_from(mark).await);
+    ensure!(
+        !bad,
+        "after a wake-up while HEOS played {title:?}: {}; {first}",
+        changes.join(", ")
+    );
+    Ok(format!(
+        "wake-up while HEOS played: {first}, item and state values sent: [{}]",
+        changes.join(", ")
     ))
 }
 
@@ -8542,8 +8651,9 @@ async fn heos_playing_checks(
     } else {
         "the item cannot pause: not paused".to_owned()
     };
+    let note_wake = heos_wake(ctx, &mp, title).await?;
     Ok(format!(
-        "{title:?}, {note_position}, {events} position events in {HEOS_QUIET_SECS} s, {note_pause}"
+        "{title:?}, {note_position}, {events} position events in {HEOS_QUIET_SECS} s, {note_pause}, {note_wake}"
     ))
 }
 
@@ -9029,6 +9139,17 @@ mod tests {
                 actor,
             ),
             ("CANCEL_LINE", CANCEL_LINE.to_owned(), actor),
+            (
+                "FIRST_VALUES",
+                format!("{FIRST_VALUES}{{}} ms after the connect"),
+                actor,
+            ),
+            ("FIRST_LIMIT", FIRST_LIMIT.to_owned(), actor),
+            (
+                "START_ANSWERS",
+                format!("{START_ANSWERS}{{}} ms after the connect"),
+                actor,
+            ),
             (
                 "RUN_STOPPED_LINE",
                 format!("{{}}{RUN_STOPPED_LINE}{{steps}}\","),

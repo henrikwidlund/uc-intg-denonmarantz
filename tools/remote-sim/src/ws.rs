@@ -46,7 +46,25 @@ pub struct Client {
     setup: VecDeque<Value>,
     /// Number of `entity_change` events with `media_position`, per entity.
     position_changes: HashMap<String, usize>,
+    /// The values of the attributes [`WATCHED`] in the `entity_change` events, in the order they
+    /// came: entity, attribute name, value.
+    media_changes: Vec<(String, &'static str, String)>,
 }
+
+/// The attributes whose values [`Client::changes_from`] gives.
+const WATCHED: [&str; 11] = [
+    "media_title",
+    "media_artist",
+    "media_album",
+    "media_image_url",
+    "state",
+    "value",
+    "current_option",
+    "sound_mode",
+    "volume",
+    "muted",
+    "source",
+];
 
 /// The parts of a [`Client`] that belong to one connection.
 struct Link {
@@ -105,6 +123,7 @@ impl Client {
             attrs: HashMap::new(),
             setup: VecDeque::new(),
             position_changes: HashMap::new(),
+            media_changes: Vec::new(),
         };
         // The driver sends the authentication answer at once.
         client
@@ -272,6 +291,14 @@ impl Client {
                     if attrs.contains_key("media_position") {
                         *self.position_changes.entry(id.to_owned()).or_default() += 1;
                     }
+                    for name in WATCHED {
+                        if let Some(value) = attrs.get(name) {
+                            let text = value
+                                .as_str()
+                                .map_or_else(|| value.to_string(), str::to_owned);
+                            self.media_changes.push((id.to_owned(), name, text));
+                        }
+                    }
                 }
             }
             Some("driver_setup_change") => self.setup.push_back(data.clone()),
@@ -397,6 +424,20 @@ impl Client {
     /// Number of `entity_change` events with `media_position` of an entity so far.
     pub fn position_count(&self, entity: &str) -> usize {
         self.position_changes.get(entity).copied().unwrap_or(0)
+    }
+
+    /// Number of values of the watched attributes in `entity_change` events so far.
+    pub fn change_count(&self) -> usize {
+        self.media_changes.len()
+    }
+
+    /// The values of the watched attributes in `entity_change` events after the first `from`
+    /// values, see [`Self::change_count`]: entity, attribute name and value.
+    pub fn changes_from(&self, from: usize) -> impl Iterator<Item = (&str, &'static str, &str)> {
+        self.media_changes
+            .iter()
+            .skip(from)
+            .map(|(id, name, value)| (id.as_str(), *name, value.as_str()))
     }
 
     pub fn attr(&self, entity: &str, attr: &str) -> Option<&Value> {

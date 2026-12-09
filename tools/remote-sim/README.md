@@ -588,6 +588,9 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `values`
   - Once HEOS plays, a volume above -40 dB is lowered to -40 dB and the check fails; if that lowering or the
     volume read fails, it asks you to set the source back if it changed.
   - Repeat and shuffle are compared with the HEOS state read just before.
+  - At the end of the compare, it sends the standby event and the wake-up event while HEOS plays. After the
+    wake-up, the media player must get no empty title, artist, album or image and no state other than
+    `PLAYING`.
   - The question, the wait for HEOS and the compare while HEOS plays are watched (see the
     [volume watch](#volume-watch)).
   - When HEOS already plays at the start, the compare is also watched, and right after it a receiver volume
@@ -799,7 +802,10 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `values`
   and the `send_cmd` feature. It must offer no tuner, Dirac or picture mode commands for a receiver without
   them, and the number of quick select buttons must fit the receiver.
 - `standby` sends the standby event: the media player must not become unavailable. Then it sends the wake-up
-  event: the driver must connect again within 8 s and show the values of the receiver.
+  event: the driver must connect again within 8 s and show the values of the receiver. Until the driver has the
+  answers of its start (at most 30 s), no entity may get an unknown value: an empty sensor or select value, the
+  state `UNKNOWN`, an empty sound mode or source, or a volume or mute state without a value. The note shows how long after the connect the driver sent the first
+  values and had the answers of the start.
 - `remote_wake` connects a new Remote. The first state of the media player must be known and not unavailable.
 - `unused_receiver` adds a second receiver to `config.json`, with an address where nothing answers. The driver
   must not try to connect it without subscribed entities. It must try once an entity is subscribed, and stop
