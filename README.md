@@ -312,7 +312,7 @@ Which connection the probe uses:
 
 The driver can also run on a computer as an external integration. The Remote finds it with mDNS.
 
-Each release has binaries for Linux, macOS and Windows, for amd64 and arm64.
+Each release has binaries for Linux and Windows, for amd64 and arm64.
 The Linux binaries are static and run on any distribution.
 Unpack the archive and start `uc-intg-denonmarantz` (`uc-intg-denonmarantz.exe` on Windows).
 To build and run it from the source code:
@@ -679,7 +679,7 @@ The release build for the Remote uses the [UCR2 toolchain](https://github.com/un
 See `.github/workflows/build.yml`.
 
 - A version tag, for example `v1.2.0`, creates a GitHub release with the archive for the Remote and binaries for
-  Linux, macOS and Windows, for amd64 and arm64.
+  Linux and Windows, for amd64 and arm64.
 - A tag with `-`, for example `v1.2.0-beta.1`, creates a pre-release.
 - The release notes are the section of the tag in `CHANGELOG.md`. The build fails when the section is missing or has no text.
 - The tag commit must be on `main`: push `main` before the tag.
@@ -726,7 +726,7 @@ cargo audit --file tools/remote-sim/Cargo.lock
 ```
 
 These are the checks of CI. CI sets `RUSTFLAGS=-D warnings` for its jobs, in place of `-- -D warnings`. CI also
-runs the tests on the computer targets of the release, except macOS, and `cargo check --locked --all-targets`
+runs the tests on the computer targets of the release, and `cargo check --locked --all-targets`
 with the minimum Rust version (`rust-version` in `Cargo.toml`).
 
 With the `sensitive-logs` feature, the trace logs show the full telnet and HEOS lines, not only the

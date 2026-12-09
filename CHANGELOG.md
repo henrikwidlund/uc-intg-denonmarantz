@@ -28,6 +28,7 @@ A section without text stops the release.
 - With HEOS on a network source, the first values of the media player after a connect have what HEOS plays.
 - After a wake-up from standby, the media player keeps `media_position` and `media_duration` of an item that still
   plays until HEOS reports the position. Before, both were 0 for a moment.
+- Releases have no macOS binaries.
 
 ### Fixed
 
