@@ -598,7 +598,8 @@ impl<'a> Answered<'a> {
 /// Send the saved lines of `saved` that differ from the receiver. The reads ask the queries of the
 /// lines, and `SI?` when the lines hold a source (also a marked one). Lines that did not come back
 /// are sent once more. A source and a speaker preset that differ are sent first, each alone, and
-/// the receiver is read again after each. The source line is sent with the mute guard (see
+/// the receiver is read again after each. After the speaker preset, [`oracle::wait_after_preset`]
+/// waits first until the receiver answers again. The source line is sent with the mute guard (see
 /// [`guard::select_telnet`]), which waits until the receiver reports the source. Nothing is sent,
 /// or nothing more, if the source differs and `source` is [`SourceSend::Never`] or the main zone is
 /// not on, if the saved source does not pass the guard (the guard then selects the source before
@@ -708,6 +709,10 @@ pub async fn write(avr: &Avr, saved: &Saved<'_>, source: SourceSend) -> Result<M
                 .await?;
             }
             tokio::time::sleep(SLOW_WAIT).await;
+            if prefix == PRESET {
+                // The receiver answers no query for a while after a speaker preset change.
+                oracle::wait_after_preset(avr).await?;
+            }
             now = read(avr, &ask).await?.lines;
             if not_start_source(marked, start, &now) {
                 return Ok(Missed::NotSent(lines.to_vec(), NOT_START_SOURCE));

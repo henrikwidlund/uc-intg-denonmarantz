@@ -26,6 +26,10 @@ pub const ANSWER_LIMIT: Duration = Duration::from_secs(15);
 /// waits [`ANSWER_LIMIT`] for the queries before it and 10 s for its own answer.
 const VOLUME_ANSWER: Duration = Duration::from_secs(10).saturating_add(ANSWER_LIMIT);
 
+/// The longest wait for a receiver that is busy after a speaker preset change. An AVC-A10H gave no
+/// answer for more than 20 s.
+pub const PRESET_QUIET: Duration = Duration::from_secs(45);
+
 /// The result of [`ask_wait`] and [`ask_again`].
 #[derive(Debug)]
 pub struct Asked {
@@ -99,6 +103,30 @@ async fn ask_again(
     }
 }
 
+/// Ask the values that a speaker preset change changes (`Setting::quiet_changes`) and wait until
+/// the receiver answers, at most [`PRESET_QUIET`], with the rule of [`ask_again`]. The receiver
+/// answers no query for a while after a speaker preset change. Queries that are late are printed
+/// and are not an error.
+pub async fn wait_after_preset(avr: &Avr) -> Result<(), Fail> {
+    let info = avr.info();
+    let asks: Vec<Ask<'_>> = Setting::SpeakerPreset
+        .quiet_changes(Some(Zone::Main))
+        .iter()
+        .copied()
+        .filter(|&q| info.offers(q))
+        .map(Ask::from)
+        .collect();
+    let asked = ask_wait(avr, &asks, PRESET_QUIET).await?;
+    if asked.late && !asked.unanswered.is_empty() {
+        crate::say(format_args!(
+            "      no answer within {} s after the speaker preset to {:?}",
+            PRESET_QUIET.as_secs(),
+            asked.unanswered
+        ));
+    }
+    Ok(())
+}
+
 /// The second connection. A clone shares the connection.
 #[derive(Clone)]
 pub struct Oracle {
@@ -161,20 +189,11 @@ impl Oracle {
     }
 
     /// Ask again for the values that a speaker preset change changes: the receiver does not send
-    /// them. The same values (`Setting::quiet_changes`) and wait as the driver (`RELOAD_DELAY` in
-    /// `src/device/actor/state.rs`): the receiver needs time to take the preset.
+    /// them. It waits 1.5 s, then asks with [`wait_after_preset`], so the receiver answers again
+    /// when this returns, or [`PRESET_QUIET`] is over.
     pub async fn ask_after_preset(&self) -> Result<(), Fail> {
         tokio::time::sleep(Duration::from_millis(1500)).await;
-        let info = self.avr.info();
-        let asks: Vec<Ask<'_>> = Setting::SpeakerPreset
-            .quiet_changes(Some(Zone::Main))
-            .iter()
-            .copied()
-            .filter(|&q| info.offers(q))
-            .map(Ask::from)
-            .collect();
-        self.avr.telnet_ask(&asks).await?;
-        Ok(())
+        wait_after_preset(&self.avr).await
     }
 
     /// What the library says about a setting, from the values of the second connection.

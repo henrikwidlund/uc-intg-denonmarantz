@@ -64,6 +64,7 @@ After a signal, the exit code is the code of the signal, also if a check failed.
   it answers others counts as not answered after a short quiet time. While the receiver answers none of the
   queries, they are asked again; the note "no answer within 15 s" names the queries that still have no answer
   at 15 s. While the main zone is not on, the first read does not wait.
+- After a speaker preset change the receiver can be busy: the tool waits up to 45 s until it answers again.
 - The tool reads the WebSocket of the driver all the time, also during long telnet or HTTP work, so it answers
   the pings of the driver and the driver does not close the connection.
 - Some checks ask you to do something. See [Questions on the terminal](#questions-on-the-terminal).

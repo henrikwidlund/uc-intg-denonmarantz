@@ -6814,6 +6814,10 @@ fn not_done<'a>(log: &'a LogText, entity_id: &str, since: LogMark) -> Option<&'a
         })
 }
 
+/// The longest wait of [`sweep_one`] for the driver to show a new speaker preset, in seconds:
+/// [`PRESET_QUIET`](crate::oracle::PRESET_QUIET), the time that the receiver can be busy.
+const PRESET_ECHO_SECS: u64 = crate::oracle::PRESET_QUIET.as_secs();
+
 /// Set one option, wait for the select and its sensor, then compare with the receiver.
 async fn sweep_one(ctx: &mut Ctx, kind: &str, option: &Value) -> Result<Outcome, Fail> {
     let select = ctx.select(kind);
@@ -6852,7 +6856,11 @@ async fn sweep_one(ctx: &mut Ctx, kind: &str, option: &Value) -> Result<Outcome,
     );
     let wanted = shown(Some(option));
     // A preset change reloads many values: many events follow.
-    let wait = if kind == "speaker_preset" { 20 } else { 8 };
+    let wait = if kind == "speaker_preset" {
+        PRESET_ECHO_SECS
+    } else {
+        8
+    };
     let reached = ctx
         .client
         .wait_attr(&select, "current_option", wait, |v| {
