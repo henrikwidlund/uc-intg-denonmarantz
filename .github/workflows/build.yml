@@ -41,6 +41,9 @@ jobs:
     # Runs first, so a tag without a CHANGELOG.md section fails before the builds start.
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
+    # A step that hangs fails the job at this limit, not at the 6 hour
+    # default.
+    timeout-minutes: 30
     steps:
       - name: Checkout the changelog
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -90,6 +93,9 @@ jobs:
     needs: [release-notes]
     if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-24.04
+    # A step that hangs fails the job at this limit, not at the 6 hour
+    # default.
+    timeout-minutes: 30
     env:
       # The pushed tag on tag runs, else empty. build.rs uses it as the version when it is set.
       UC_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
@@ -219,6 +225,9 @@ jobs:
             target: aarch64-pc-windows-msvc
             bin_ext: .exe
     runs-on: ${{ matrix.runner }}
+    # A step that hangs fails the job at this limit, not at the 6 hour
+    # default.
+    timeout-minutes: 30
     env:
       # The pushed tag on tag runs, else empty. build.rs uses it as the version when it is set.
       UC_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
@@ -296,6 +305,9 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [build, native]
     runs-on: ubuntu-24.04
+    # A step that hangs fails the job at this limit, not at the 6 hour
+    # default.
+    timeout-minutes: 30
     permissions:
       contents: read
       # For the Sigstore signing certificate.
@@ -323,6 +335,9 @@ jobs:
     # Runs after the attest job, so each released file has an attestation.
     needs: [release-notes, build, native, attest]
     runs-on: ubuntu-24.04
+    # A step that hangs fails the job at this limit, not at the 6 hour
+    # default.
+    timeout-minutes: 30
     permissions:
       contents: write
     steps:
