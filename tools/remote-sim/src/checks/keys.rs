@@ -420,8 +420,10 @@ fn same_track(a: &NowPlaying<'_>, b: &NowPlaying<'_>) -> bool {
 /// known, previous can go to another item than the start item.
 fn track_skip(player: &PlayerState, media: &NowPlaying<'_>) -> Option<&'static str> {
     let controls = player.controls();
-    if media.media_type != MediaType::Song || media.qid.is_none() {
-        Some("the HEOS item is not a track of the queue")
+    if media.media_type != MediaType::Song {
+        Some("the HEOS item is not a track of the queue: HEOS does not report it as a song")
+    } else if media.qid.is_none() {
+        Some("the HEOS item is not a track of the queue: it has no queue id")
     } else if heos_title(media).is_empty() {
         Some("the HEOS item has no title")
     } else if !controls.next || !controls.previous {
