@@ -48,7 +48,8 @@ impl HeosPosition {
     }
 }
 
-/// The shown position must change: it jumped, or the play state or the length changed.
+/// The shown position must change: it is the first one or it is gone, it jumped, or the play
+/// state or the length changed.
 fn position_moved(old: Option<&HeosPosition>, new: Option<&HeosPosition>) -> bool {
     match (old, new) {
         (None, None) => false,

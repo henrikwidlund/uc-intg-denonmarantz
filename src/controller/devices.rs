@@ -26,6 +26,7 @@ use uc_api::EntityType;
 use uc_api::intg::{AvailableIntgEntity, EntityCommand};
 use uc_api::ws::EventCategory;
 
+/// Attribute with the playback position in seconds.
 const MEDIA_POSITION: &str = "media_position";
 
 /// Attribute that changes with each new position.

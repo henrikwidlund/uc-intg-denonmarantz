@@ -154,10 +154,10 @@ awk -v version="$version" -v stable="$stable" -v date="$(date +%F)" -v url="$rep
         print "## [" version "] - " date
         print ""
         if (n_pres == 1) {
-            print "The notes of the preview `" pres[1] "` are in the [GitHub releases](" url "/releases)."
+            print "The notes of the pre-release `" pres[1] "` are in the [GitHub releases](" url "/releases)."
             print ""
         } else if (n_pres > 1) {
-            print "The notes of the previews `" pres[n_pres] "` to `" pres[1] "` are in the [GitHub releases](" url "/releases)."
+            print "The notes of the pre-releases `" pres[n_pres] "` to `" pres[1] "` are in the [GitHub releases](" url "/releases)."
             print ""
         }
         if ("" in text) {

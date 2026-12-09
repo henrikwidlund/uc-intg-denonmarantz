@@ -681,7 +681,7 @@ See `.github/workflows/build.yml`.
 - A version tag, for example `v1.2.0`, creates a GitHub release with the archive for the Remote and binaries for
   Linux, macOS and Windows, for amd64 and arm64.
 - A tag with `-`, for example `v1.2.0-beta.1`, creates a pre-release.
-- The release notes are the section of the tag in `CHANGELOG.md`. The build fails when the section is missing.
+- The release notes are the section of the tag in `CHANGELOG.md`. The build fails when the section is missing or has no text.
 - The tag commit must be on `main`: push `main` before the tag.
 - `tools/release.sh [--dry-run] <version>` does these steps: it moves `[Unreleased]` in `CHANGELOG.md` to a
   section for the version, opens the editor, commits, adds the tag, and after a yes pushes `main` and the tag.

@@ -57,10 +57,10 @@ enum AskStep {
 /// not answer some queries in some modes. A read with no query in [`AskWait::unanswered`] has
 /// nothing to ask again: the library leaves out a `DC?` that counted as not answered.
 fn ask_step(wait: &AskWait, limit_reached: bool) -> AskStep {
-    let none_answered = wait.none_answered() && !wait.unanswered.is_empty();
+    let all_silent = wait.none_answered() && !wait.unanswered.is_empty();
     if wait.timed_out {
         AskStep::Done { late: true }
-    } else if !none_answered {
+    } else if !all_silent {
         AskStep::Done { late: false }
     } else if limit_reached {
         AskStep::Done { late: true }

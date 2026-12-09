@@ -6,6 +6,7 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 A version tag creates a GitHub release. The release notes are the section of the tag in this file,
 so add the section before you push the tag. `tools/release.sh` does both, see [Build](README.md#build).
+A section without text stops the release.
 
 ## [Unreleased]
 
