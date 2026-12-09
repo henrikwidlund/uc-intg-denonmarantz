@@ -30,8 +30,9 @@ so add the section before you push the tag. `tools/release.sh` does both, see [B
 
 ### Fixed
 
-- With HEOS, the position of an item that starts again at the position that was sent last is sent to the Remote,
-  for example after a restart of the track. Before, the Remote showed a wrong position.
+- With HEOS, the position is sent to the Remote when an item starts again at the position that was sent last,
+  for example after a restart of the track. The position 0 of a new item without a position is sent in the
+  same way. Before, the Remote showed a wrong position.
 - An answer of the receiver that belongs to another request does not clear or change the active speakers. This
   happened when another client, for example Home Assistant, read the receiver at the same time.
 - After a change of the speaker preset, the Dirac filter, MultEQ, Dynamic EQ or the source, the driver asks the

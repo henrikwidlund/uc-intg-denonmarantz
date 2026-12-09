@@ -584,6 +584,7 @@ async fn a_new_heos_item_gets_the_position_0_and_keeps_it_until_heos_reports_one
     let first = sends_with_title(&rig, "A Stream").remove(0);
     assert_eq!(Some(&Value::from(0)), first.get("media_position"));
     assert_eq!(Some(&Value::from(0)), first.get("media_duration"));
+    assert!(first["media_position_updated_at"].is_string(), "{first:?}");
     // The next send of the same item has no position: the fake reports none.
     rig.telnet.send("PSTONE CTRL ON");
     until("the next send", || {

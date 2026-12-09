@@ -26,6 +26,8 @@ use uc_api::EntityType;
 use uc_api::intg::{AvailableIntgEntity, EntityCommand};
 use uc_api::ws::EventCategory;
 
+const MEDIA_POSITION: &str = "media_position";
+
 /// Attribute that changes with each new position.
 const POSITION_UPDATED_AT: &str = "media_position_updated_at";
 
@@ -743,14 +745,14 @@ fn keep_changes(kind: EntityKind, cache: &Map<String, Value>, attrs: &mut Map<St
         if name == POSITION_UPDATED_AT {
             return true;
         }
-        if moved && name == "media_position" {
+        if moved && name == MEDIA_POSITION {
             new_position = true;
             return true;
         }
         let changed = cache.get(name.as_str()) != Some(&*value);
         // The Remote counts on from the time while playing, so a resume needs a new one.
         new_position |=
-            changed && matches!(name.as_str(), "media_position" | "media_duration" | "state");
+            changed && matches!(name.as_str(), MEDIA_POSITION | "media_duration" | "state");
         if with_state && name == "state" {
             // Decided below.
             same_state = !changed;
@@ -777,7 +779,7 @@ fn keep_changes(kind: EntityKind, cache: &Map<String, Value>, attrs: &mut Map<St
 /// The first attributes of an entity: a position gets its time, so that the Remote counts on
 /// from the start.
 fn stamp_first_position(attrs: &mut Map<String, Value>) {
-    if attrs.contains_key(POSITION_UPDATED_AT) && attrs.contains_key("media_position") {
+    if attrs.contains_key(POSITION_UPDATED_AT) && attrs.contains_key(MEDIA_POSITION) {
         attrs.insert(
             POSITION_UPDATED_AT.into(),
             media_player::position_timestamp().into(),
@@ -2043,6 +2045,31 @@ mod tests {
         let mut other = map(json!({ "state": "ON" }));
         stamp_first_position(&mut other);
         assert_eq!(None, other.get(POSITION_UPDATED_AT));
+    }
+
+    /// The Remote counts the position on, so it also needs a position that is equal to the
+    /// cached one when the actor gave its time.
+    #[actix::test]
+    async fn a_moved_position_equal_to_the_cache_is_sent() {
+        let (mut controller, _dir) = new_controller();
+        let mut ctx = Context::new();
+        add_idle_device(&mut controller, "A");
+        let ids = ["media_player.A"];
+        let texts = subscribed_remote(&mut controller, &ids);
+        let attrs = json!({ MEDIA_POSITION: 30, POSITION_UPDATED_AT: "T" });
+        for _ in 0..2 {
+            let event = states(&controller, &ids, &attrs);
+            controller.handle(event, &mut ctx);
+        }
+        until_sent(&texts, 2).await;
+        let got = json_texts(&texts);
+        assert_eq!(2, got.len(), "{got:?}");
+        for event in &got {
+            assert_eq!("entity_change", event["msg"]);
+            let attrs = &event["msg_data"]["attributes"];
+            assert_eq!(json!(30), attrs[MEDIA_POSITION]);
+            assert_eq!(json!("T"), attrs[POSITION_UPDATED_AT]);
+        }
     }
 
     #[actix::test]

@@ -216,6 +216,28 @@ async fn a_query_of_a_read_after_a_change_that_gets_no_answer_is_asked_once_more
 }
 
 #[actix::test]
+async fn a_digital_codec_query_that_gets_no_answer_is_not_asked_once_more() {
+    let (rig, unanswered) = quiet_rig(Duration::from_millis(500)).await;
+    // The source of the start also reads the codec again, after a wait.
+    stable_count(&rig, "DC?", RELOAD_DELAY + Duration::from_millis(300)).await;
+    unanswered
+        .lock()
+        .expect("lock")
+        .extend(["PSREFLEV ?", "DC?"]);
+    let (level, codec) = (rig.telnet.count("PSREFLEV ?"), rig.telnet.count("DC?"));
+    // One read asks both queries.
+    rig.telnet.send("SPPR 2");
+    rig.telnet.send("SIGAME");
+    until("the second ask", || {
+        rig.telnet.count("PSREFLEV ?") >= level + 2
+    })
+    .await;
+    // Time for a second `DC?` that must not come: the second ask sends its queries in one go.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(codec + 1, rig.telnet.count("DC?"));
+}
+
+#[actix::test]
 async fn a_change_before_the_second_ask_leaves_its_queries_to_the_new_read() {
     let (rig, unanswered) = quiet_rig(Duration::from_millis(500)).await;
     unanswered
