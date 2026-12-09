@@ -43,6 +43,9 @@ A section without text stops the release.
   receiver for the values that depend on it. A busy receiver does not answer every query: the driver asks these
   queries once more after 4 seconds. The digital codec is asked once. Before, the values stayed old until the
   next connect.
+- A busy receiver, for example one that plays from HEOS, can answer a query some seconds late. The setup and
+  the start of a connection wait while the receiver still answers older queries, so they read all values of the
+  receiver. Before, they could end without some values.
 
 ## [0.0.8] - 2026-12-07
 
