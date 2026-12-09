@@ -152,8 +152,8 @@ impl DenonActor {
         self.arm_emit(ctx);
     }
 
-    /// Take the HEOS position if it jumped, or if the play state or the length changed. Returns
-    /// true if the shown position changed.
+    /// Take the HEOS position if [`position_moved`] is true. Returns true if the shown position
+    /// changed.
     fn update_position(&mut self) -> bool {
         let now = self.heos.as_ref().and_then(|link| {
             link.with_player(|player| {

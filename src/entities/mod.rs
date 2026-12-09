@@ -52,8 +52,9 @@ pub struct View<'a> {
     pub sound_groups: bool,
     /// The HEOS player, while HEOS is connected.
     pub heos: Option<&'a PlayerState>,
-    /// Position in what plays on HEOS. It changes only when it jumps or the play state changes:
-    /// the Remote counts on from `media_position_updated_at`.
+    /// Position in what plays on HEOS. It changes only when `position_moved` in
+    /// `device/actor/heos_player.rs` is true: the Remote counts on from
+    /// `media_position_updated_at`.
     pub position: Option<media_player::Position>,
     /// The item on HEOS is the one of the last send of the media player that read HEOS. A
     /// position and a length that are not known are then left out: the controller keeps what it

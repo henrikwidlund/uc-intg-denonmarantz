@@ -68,8 +68,10 @@ jobs:
           VERSION: ${{ github.ref_name }}
         run: |
           version="${VERSION#v}"
+          # The same awk as in tools/release.sh.
           awk -v head="## [$version]" '
             /^## \[/ { if (found) exit; if (index($0, head) == 1) { found = 1; next } }
+            # Link lines like `[1.0.0]: https://...` are not part of a section.
             /^\[[^]]+\]: / { next }
             found
           ' CHANGELOG.md > release-notes.md

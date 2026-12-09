@@ -671,7 +671,8 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `values`
     - The receiver is not put back to standby here: `restore_power` does it at the end.
     - If the driver does not show the HEOS title within 8 s (4 s when HEOS already played at the start), the
       part is skipped. A wrong driver title after next fails the part also when previous is not sent.
-      The same goes for the length: the driver must show the HEOS length of the next item within 4 s.
+      The same goes for the length: while HEOS plays the next item, the driver must show its HEOS
+      length within 4 s.
     - The keys are watched (see the [volume watch](#volume-watch)); if the watch ends them, the report says that
       next and previous may not be done and that the HEOS item may not be set back.
     - When HEOS already plays at the start, the part is skipped without the second connection or if no volume
