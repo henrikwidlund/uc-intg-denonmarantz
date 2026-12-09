@@ -15,6 +15,7 @@ use denon_marantz::heos::PlayerState;
 use denon_marantz::{Ask, Change, Error as AvrError, Query, Setting};
 use log::{debug, info};
 use serde_json::Map;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Changes come in bursts. Entity attributes are sent once, this long after the first change.
@@ -29,11 +30,88 @@ const POLL_FAILURES_BEFORE_RECONNECT: u32 = 3;
 /// reads every 10 seconds too.
 pub(super) const HTTP_POLL_INTERVAL: Duration = Duration::from_secs(10);
 
+/// The longest hold of the first send of a connection, see [`DenonActor::hold_first_emit`]. It is
+/// much shorter than the longest wait for the telnet answers of the start. The connect and the
+/// hold together must end in `STATES_WAIT` of the controller: after it, a held
+/// `get_entity_states` request is answered without the values of the connection.
+pub(super) const FIRST_EMIT_LIMIT: Duration = Duration::from_secs(1);
+/// The first send waits for the answers of the start.
+pub(super) const HOLD_START: u8 = 1;
+/// The first send waits for HEOS, see [`DenonActor::heos_pending`].
+pub(super) const HOLD_HEOS: u8 = 2;
+
 impl DenonActor {
     /// Send the attributes of all entities to the controller. It sends only the changed ones on.
+    /// Nothing is sent while the first send of a connection is held: that send has all entities.
     pub(super) fn emit(&mut self) {
+        if self.emit_hold == 0 {
+            self.emit_now();
+        }
+    }
+
+    /// Send the attributes of all entities, also while the first send is held.
+    fn emit_now(&mut self) {
         self.dirty_labels = true;
         self.emit_changed();
+    }
+
+    /// Hold the sends of a new connection until the answers of the start are in and HEOS is
+    /// ready, or until [`FIRST_EMIT_LIMIT`] is over. Right after the connect, most values are not
+    /// known: a send would give them as empty, and the values would follow a moment later. The
+    /// controller keeps what it has until the send.
+    pub(super) fn hold_first_emit(&mut self, ctx: &mut Context<Self>) {
+        self.emit_hold = HOLD_START;
+        if self.heos_pending() {
+            self.emit_hold |= HOLD_HEOS;
+        }
+        let limit = ctx.run_later(self.first_emit_limit, |act, _| {
+            act.timers.first_emit = None;
+            if act.emit_hold != 0 {
+                debug!(
+                    "[{}] the first values are sent before all are known",
+                    act.cfg.name
+                );
+                act.emit_hold = 0;
+                act.emit_now();
+            }
+        });
+        if let Some(old) = self.timers.first_emit.replace(limit) {
+            ctx.cancel_future(old);
+        }
+    }
+
+    /// The answers of the start are in: end this wait of the held first send. The source can come
+    /// with these answers, so the wait for HEOS is checked first. Returns true if it sent all
+    /// entities.
+    #[must_use]
+    pub(super) fn release_start_hold(&mut self, ctx: &mut Context<Self>) -> bool {
+        self.check_heos_hold(ctx);
+        self.release_emit(HOLD_START, ctx)
+    }
+
+    /// End the wait `wait` of the held first send. The send goes out when no wait is left.
+    /// Returns true if it sent all entities.
+    #[must_use]
+    pub(super) fn release_emit(&mut self, wait: u8, ctx: &mut Context<Self>) -> bool {
+        if self.emit_hold & wait == 0 {
+            return false;
+        }
+        self.emit_hold &= !wait;
+        if self.emit_hold != 0 {
+            return false;
+        }
+        if let Some(limit) = self.timers.first_emit.take() {
+            ctx.cancel_future(limit);
+        }
+        if let Some(at) = self.connected_at {
+            debug!(
+                "[{}] first values sent {} ms after the connect",
+                self.cfg.name,
+                at.elapsed().as_millis()
+            );
+        }
+        self.emit_now();
+        true
     }
 
     /// Send the attributes of all entities. The selects with many options give only their current
@@ -79,10 +157,19 @@ impl DenonActor {
             let built = self.heos.as_ref().filter(|_| !levels).and_then(|link| {
                 link.with_player(|heos| {
                     self.build(Some(heos), player, labels, levels, &mut changes);
+                    // No copy of the item if it is the same one.
+                    let same = match (&self.sent_item, &heos.now_playing) {
+                        (Some(sent), Some(now)) => Arc::ptr_eq(sent, now),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    (!same).then(|| heos.now_playing.clone())
                 })
             });
-            if built.is_none() {
-                self.build(None, player, labels, levels, &mut changes);
+            match built {
+                Some(Some(item)) => self.sent_item = item,
+                Some(None) => {}
+                None => self.build(None, player, labels, levels, &mut changes),
             }
         }
         let others = |kind| !player(kind) && keep(kind);
@@ -118,6 +205,13 @@ impl DenonActor {
                     sound_groups: self.sound_groups,
                     heos,
                     position: self.heos_position.map(|p| p.shown),
+                    keep_position: heos
+                        .and_then(|player| player.now_playing.as_ref())
+                        .is_some_and(|now| {
+                            self.sent_item
+                                .as_ref()
+                                .is_some_and(|sent| Arc::ptr_eq(sent, now) || sent == now)
+                        }),
                 };
                 build_changes(&view, keep, labels, levels, out);
             });
@@ -132,6 +226,7 @@ impl DenonActor {
                 sound_groups: self.sound_groups,
                 heos: None,
                 position: None,
+                keep_position: false,
             };
             build_changes(&view, keep, labels, levels, out);
         }
@@ -142,6 +237,10 @@ impl DenonActor {
     /// change alone builds only these two attributes of the media player. Nothing is sent if a
     /// send since the change has sent all entities.
     pub(super) fn flush_emit(&mut self) {
+        // The held first send has all entities.
+        if self.emit_hold != 0 {
+            return;
+        }
         if self.dirty_full {
             self.emit_changed();
             return;
@@ -533,10 +632,17 @@ impl Handler<Changed> for DenonActor {
                 _ => {}
             }
             self.schedule_emit_for(change, ctx);
+            // HEOS is waited for only while the main zone plays network audio. After the line
+            // above: a first send that goes out here also covers this change.
+            if matches!(change.setting, Setting::Source | Setting::Power) && is_main(change.zone) {
+                self.check_heos_hold(ctx);
+            }
         } else {
             // Changes were lost.
             self.save_reported_quick_selects();
             self.schedule_emit(ctx);
+            // A lost change can be the main-zone power or source.
+            self.check_heos_hold(ctx);
         }
     }
 }
@@ -612,6 +718,7 @@ mod tests {
                 sound_groups: true,
                 heos: None,
                 position: None,
+                keep_position: false,
             };
             let mut changes = Vec::new();
             build_changes(&view, |_| true, true, false, &mut changes);
@@ -678,6 +785,7 @@ mod tests {
                 sound_groups: true,
                 heos: None,
                 position: None,
+                keep_position: false,
             };
             let mut changes = Vec::new();
             let keep = |kind| kind == EntityKind::MediaPlayer;

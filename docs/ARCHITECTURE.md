@@ -243,6 +243,10 @@ sequenceDiagram
 - The library sends a `Change` for each changed receiver value. HEOS sends its own changes.
 - The actor collects changes for 50 ms (`EMIT_DELAY`). Then it builds the attributes of the
   entities that the changes can touch, from the library `State` (`View`, `build_changes`).
+- After a connect, the actor sends no entity attributes until the answers of the start are in
+  (`StartSynced`, or the end of the page reads without telnet). With HEOS, while the main zone
+  is on and plays network audio, it also waits until HEOS has the play mode, the last value
+  that HEOS gives. It waits 1 s at most (`FIRST_EMIT_LIMIT`). Then it sends all entities.
 - The controller merges the attributes into its cache and sends only the changed ones as
   `entity_change`.
 - A Remote in standby gets the missed entities at `exit_standby`, at `connect` or with its next

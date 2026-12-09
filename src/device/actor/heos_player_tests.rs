@@ -3,13 +3,16 @@
 
 //! Tests of the HEOS link against a fake receiver and a fake HEOS port.
 
-use super::tests::{QUICK, answers_all, cfg, entity_state, media_state, rig, rig_on, status_count};
+use super::tests::{
+    QUICK, answers_all, cfg, entity_state, first_states, media_state, rig, rig_of, rig_on,
+    status_count,
+};
 use crate::config_store::DeviceConfig;
 use crate::device::heos::TEST_HEOS;
 use crate::device::{Command, Connect, DeviceEvent, DeviceStatus, Disconnect, UpdateConfig};
 use crate::entities::EntityKind;
 use crate::errors::ServiceError;
-use crate::test_support::{Fake, FakeHeos, HeosItem, until, until_with};
+use crate::test_support::{Fake, FakeHeos, HeosItem, quick_http, until, until_with};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
@@ -96,6 +99,110 @@ async fn repeat_and_shuffle_go_to_heos_until_their_deadline() {
         "{answer:?}"
     );
     assert_eq!(2, heos.count("player/set_play_mode"));
+}
+
+#[actix::test]
+async fn the_first_states_of_a_connection_have_what_heos_plays() {
+    let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+    TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
+    // The first read over HTTP gives the network source.
+    let http = Fake::start(true).await;
+    http.set_main_source("NET");
+    // The limit does not end the hold in the time of the test.
+    let timeout = quick_http().request_timeout;
+    let rig = rig_of(
+        http,
+        |_| cfg(),
+        answers_all,
+        timeout,
+        |actor| {
+            actor
+                .with_retry_delay(QUICK)
+                .with_first_emit_limit(Duration::from_secs(60))
+        },
+    )
+    .await;
+    until("the first states", || {
+        media_state(&rig.events).is_some_and(|state| state != "UNAVAILABLE")
+    })
+    .await;
+    let first = first_states(&rig.events);
+    assert_eq!(Some(&Value::from("PLAYING")), first.get("state"));
+    assert_eq!(Some(&Value::from("A Song")), first.get("media_title"));
+    assert_eq!(Some(&Value::from("OFF")), first.get("repeat"));
+    assert_eq!(Some(&Value::from(false)), first.get("shuffle"));
+}
+
+#[actix::test]
+async fn an_item_that_still_plays_after_a_reconnect_keeps_its_position() {
+    let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+    TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
+    let http = Fake::start(true).await;
+    http.set_main_source("NET");
+    let rig = rig_on(http, |_| cfg(), answers_all, QUICK).await;
+    until("the song", || !sends_with_title(&rig, "A Song").is_empty()).await;
+    let first = sends_with_title(&rig, "A Song").remove(0);
+    assert_eq!(Some(&Value::from(0)), first.get("media_position"));
+    rig.actor.send(Disconnect).await.expect("disconnect");
+    until("the disconnect", || {
+        status_count(&rig.events, DeviceStatus::Disconnected) > 0
+    })
+    .await;
+    let before = sends_with_title(&rig, "A Song").len();
+    rig.actor.send(Connect).await.expect("connect");
+    until("the song of the new connection", || {
+        sends_with_title(&rig, "A Song").len() > before
+    })
+    .await;
+    let again = sends_with_title(&rig, "A Song").remove(before);
+    assert!(again.get("media_position").is_none(), "{again:?}");
+    assert!(again.get("media_duration").is_none(), "{again:?}");
+}
+
+/// The sends of the media player with all attributes that have this title.
+fn sends_with_title(rig: &super::tests::Rig, title: &str) -> Vec<serde_json::Map<String, Value>> {
+    let events = rig.events.lock().expect("lock");
+    events
+        .iter()
+        .filter_map(|event| match event {
+            DeviceEvent::Changes { changes, .. } => changes
+                .iter()
+                .find(|(kind, attrs)| {
+                    *kind == EntityKind::MediaPlayer
+                        && attrs.get("media_title") == Some(&Value::from(title))
+                })
+                .map(|(_, attrs)| attrs.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[actix::test]
+async fn a_new_heos_item_gets_the_position_0_and_keeps_it_until_heos_reports_one() {
+    let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+    TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
+    let rig = rig(answers_all, QUICK).await;
+    until("HEOS asked", || heos.count("player/get_players") > 0).await;
+    rig.telnet.send("PWON");
+    rig.telnet.send("SINET");
+    until("the song", || !sends_with_title(&rig, "A Song").is_empty()).await;
+    heos.play(HeosItem::station());
+    until("the station", || {
+        !sends_with_title(&rig, "A Stream").is_empty()
+    })
+    .await;
+    let first = sends_with_title(&rig, "A Stream").remove(0);
+    assert_eq!(Some(&Value::from(0)), first.get("media_position"));
+    assert_eq!(Some(&Value::from(0)), first.get("media_duration"));
+    // The next send of the same item has no position: the fake reports none.
+    rig.telnet.send("PSTONE CTRL ON");
+    until("the next send", || {
+        sends_with_title(&rig, "A Stream").len() > 1
+    })
+    .await;
+    let next = sends_with_title(&rig, "A Stream").remove(1);
+    assert!(next.get("media_position").is_none(), "{next:?}");
+    assert!(next.get("media_duration").is_none(), "{next:?}");
 }
 
 #[actix::test]

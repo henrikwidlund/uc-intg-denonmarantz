@@ -113,7 +113,9 @@ enum Settling {
     No,
     /// The device was asked to connect, and the connect did not end yet.
     Connect,
-    /// The connect ended, with or without a connection. The actor sends the states next.
+    /// The connect ended, with or without a connection. The next states of the actor are the
+    /// ones of the connect. With a connection they come when the first values are known: at most
+    /// `FIRST_EMIT_LIMIT` of the actor later.
     States,
 }
 
@@ -863,8 +865,9 @@ impl Handler<DeviceEvent> for Controller {
                     return;
                 };
                 device.status = status;
-                // The connect ended. The actor sends the states right after this status: with a
-                // connection, and without one while a Remote uses the device.
+                // The connect ended. The actor sends the states after this status: with a
+                // connection, when the first values are known, and without one at once, while a
+                // Remote uses the device.
                 if status != DeviceStatus::Connecting && device.settling == Settling::Connect {
                     device.settling = Settling::States;
                 }

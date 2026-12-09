@@ -171,9 +171,12 @@ pub fn attributes(v: &View<'_>, out: &mut Map<String, Value>) {
     };
     let heos = if off { None } else { heos_media(v) };
     if v.cfg.has_heos() {
-        let position = heos.and(v.position).unwrap_or_default();
-        set(out, Attr::MediaPosition, position.position.into());
-        set(out, Attr::MediaDuration, position.duration.into());
+        // See `View::keep_position`. A new item without a position gets 0.
+        if heos.is_none() || v.position.is_some() || !v.keep_position {
+            let position = heos.and(v.position).unwrap_or_default();
+            set(out, Attr::MediaPosition, position.position.into());
+            set(out, Attr::MediaDuration, position.duration.into());
+        }
         // The controller sets the time only if it sends a new position or state, see
         // [`position_timestamp`].
         set(out, Attr::MediaPositionUpdatedAt, Value::Null);

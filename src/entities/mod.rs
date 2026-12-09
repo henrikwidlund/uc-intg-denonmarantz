@@ -31,6 +31,10 @@ use uc_api::EntityType;
 use uc_api::intg::AvailableIntgEntity;
 
 /// What the entities show: the receiver state and the driver configuration.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag comes from another source"
+)]
 pub struct View<'a> {
     pub state: &'a State,
     pub cfg: &'a DeviceConfig,
@@ -51,6 +55,10 @@ pub struct View<'a> {
     /// Position in what plays on HEOS. It changes only when it jumps or the play state changes:
     /// the Remote counts on from `media_position_updated_at`.
     pub position: Option<media_player::Position>,
+    /// The item on HEOS is the one of the last send of the media player that read HEOS. A
+    /// position and a length that are not known are then left out: the controller keeps what it
+    /// has.
+    pub keep_position: bool,
 }
 
 /// Select entities of a receiver. The names are the ones of the Python integration.

@@ -22,6 +22,11 @@ so add the section before you push the tag. `tools/release.sh` does both, see [B
 - An address with a control character on a setup page answers `Invalid address: ...`.
 - Error answers and log lines cut and escape text from the Remote. Values that the driver does not know, and command
   names in log lines, are in quotes.
+- After a connect, the entities get their values when the receiver has answered the queries of the start, at most
+  1 second after the connect. Before, they got empty values first and the real values a moment later.
+- With HEOS on a network source, the first values of the media player after a connect have what HEOS plays.
+- After a wake-up from standby, the media player keeps `media_position` and `media_duration` of an item that still
+  plays until HEOS reports the position. Before, both were 0 for a moment.
 
 ## [0.0.8] - 2026-12-07
 

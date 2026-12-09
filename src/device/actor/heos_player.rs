@@ -5,7 +5,7 @@
 
 use super::command::{command_name, sent};
 use super::probe::ProbeEvent;
-use super::state::PART_PLAYER;
+use super::state::{HOLD_HEOS, PART_PLAYER};
 use super::{DenonActor, HeosPosition};
 use crate::device::commands;
 use crate::device::heos;
@@ -13,8 +13,9 @@ use crate::entities::media_player;
 use crate::entities::media_player::Action;
 use crate::errors::ServiceError;
 use actix::prelude::*;
-use denon_marantz::HeosPlayerStatus;
 use denon_marantz::heos::{Change as HeosChange, PlayState};
+use denon_marantz::proto::{PlayingKind, Power};
+use denon_marantz::{HeosPlayerStatus, Zone};
 use futures::StreamExt;
 use log::{debug, info};
 use std::sync::Arc;
@@ -94,6 +95,48 @@ impl DenonActor {
         self.heos_generation += 1;
         self.heos = None;
         self.heos_position = None;
+    }
+
+    /// HEOS can still change what the media player shows first: the main zone is on and plays
+    /// network audio, and HEOS connects or did not give all values of its player yet. The repeat
+    /// and shuffle modes are the last values that HEOS gives. The play state is not checked: it
+    /// can stay unknown, for example for some stations.
+    pub(super) fn heos_pending(&self) -> bool {
+        let Some(avr) = &self.avr else { return false };
+        if !avr.info().has_heos() {
+            return false;
+        }
+        let net_audio = avr.with_state(|state| {
+            state.zone(Zone::Main).power == Some(Power::On)
+                && state.main_playing_kind() == Some(PlayingKind::NetAudio)
+        });
+        if !net_audio {
+            return false;
+        }
+        let status = *avr.watch_heos_status().borrow();
+        match status {
+            HeosPlayerStatus::Connecting => true,
+            // The player of the actor: the library can be ready before the actor shows it.
+            HeosPlayerStatus::Ready(_) => self.heos.as_ref().is_none_or(|link| {
+                link.with_player(|state| state.play_mode().is_none())
+                    .unwrap_or(false)
+            }),
+            _ => false,
+        }
+    }
+
+    /// While the first send is held: make it wait for HEOS, or end that wait, as
+    /// [`Self::heos_pending`] says. Call it after each change of the HEOS status, the HEOS
+    /// player, the main-zone power or the main-zone source.
+    pub(super) fn check_heos_hold(&mut self, ctx: &mut Context<Self>) {
+        if self.emit_hold == 0 {
+            return;
+        }
+        if self.heos_pending() {
+            self.emit_hold |= HOLD_HEOS;
+        } else {
+            let _ = self.release_emit(HOLD_HEOS, ctx);
+        }
     }
 
     /// Show the HEOS player, or stop showing it.
@@ -193,11 +236,15 @@ impl Handler<HeosChanged> for DenonActor {
         }
         // A position that the Remote counts on by itself is not sent.
         let progress = matches!(msg.1, Some(HeosChange::Progress(_)));
-        if !self.update_position() && progress {
-            return;
+        let send = self.update_position() || !progress;
+        if send {
+            self.dirty_part |= PART_PLAYER;
         }
-        self.dirty_part |= PART_PLAYER;
-        self.arm_emit(ctx);
+        // After the flag: a first send that goes out here also covers this change.
+        self.check_heos_hold(ctx);
+        if send {
+            self.arm_emit(ctx);
+        }
     }
 }
 
@@ -235,6 +282,7 @@ impl Handler<HeosStatusChanged> for DenonActor {
         };
         let ready = link.is_some();
         self.set_heos(link, ctx);
+        self.check_heos_hold(ctx);
         // The HEOS version shows a firmware update.
         if ready {
             self.on_probe(ProbeEvent::HeosReady, ctx);

@@ -6,12 +6,12 @@
 use super::DenonActor;
 use super::tests::test_hooks::{CurrentAvr, HoldCommandLock, LoseConnection, Refreshing, Wants};
 use super::tests::{
-    Collector, FAKE_MAC, FAKE_SERIAL, PORT_PAGE, QUICK, Rig, VIDEO_PAGE, answers_all, avr_on, cfg,
-    changes_count, configs, connect_http_only, connect_http_only_to,
-    dynamic_eq_queries_after_the_start, failed_connect_rig, fake_info, forward,
+    ANSWER_QUIET, Collector, FAKE_MAC, FAKE_SERIAL, PORT_PAGE, QUICK, Rig, VIDEO_PAGE, answers_all,
+    avr_on, cfg, changes_count, configs, connect_http_only, connect_http_only_to,
+    dynamic_eq_queries_after_the_start, failed_connect_rig, fake_info, first_states, forward,
     http_actor_with_timeout, leaves_out_the_dynamic_eq, lock_free, media_state, on_port,
-    probe_status, rig, rig_on_timeout, rig_with, setup_change_during_the_disconnect_wait,
-    status_count, stored_info, until_probe_idle, wants,
+    probe_status, rig, rig_on_timeout, rig_with, rig_with_telnet,
+    setup_change_during_the_disconnect_wait, status_count, stored_info, until_probe_idle, wants,
 };
 use crate::config_store::{self, DeviceConfig};
 use crate::device::discovery::{
@@ -20,8 +20,8 @@ use crate::device::discovery::{
 use crate::device::{Command, Connect, DeviceEvent, DeviceStatus, Disconnect, UpdateConfig};
 use crate::entities::EntityKind;
 use crate::test_support::{
-    Fake, FakeTelnet, FakeWeb, plain_listener, quick_http_with_timeout, test_builder, until,
-    until_async, until_with,
+    Fake, FakeTelnet, FakeWeb, plain_listener, quick_http, quick_http_with_timeout, test_builder,
+    until, until_async, until_with,
 };
 use actix::{Actor, Addr};
 use denon_marantz::{Brand, DiscoveredReceiver, Info, ReceiverType, TypeProof};
@@ -753,9 +753,9 @@ async fn another_receiver_at_the_stored_address_is_not_used() {
     assert!(!statuses().contains(&DeviceStatus::Connected));
 }
 
-/// The entities of the event that the actor sent right after its first status `end`. `None`
-/// until that event came. `Err` with the event if it is not a change with the state of each of
-/// its entities.
+/// The entities of the first event that the actor sent after its first status `end`, a stored
+/// configuration not counted. `None` until that event came. `Err` with the event if it is not a
+/// change with the state of each of its entities.
 fn states_after(
     events: &Mutex<Vec<DeviceEvent>>,
     end: DeviceStatus,
@@ -764,7 +764,10 @@ fn states_after(
     let at = events
         .iter()
         .position(|event| matches!(event, DeviceEvent::Status { status, .. } if *status == end))?;
-    Some(match events.get(at + 1)? {
+    let next = events[at + 1..]
+        .iter()
+        .find(|event| !matches!(event, DeviceEvent::Config { .. }))?;
+    Some(match next {
         DeviceEvent::Changes { changes, .. }
             if changes.iter().all(|(_, attrs)| attrs.contains_key("state")) =>
         {
@@ -775,7 +778,8 @@ fn states_after(
 }
 
 /// The controller answers a held `get_entity_states` request with the first change after the
-/// end status of a connect. This change must have all entities.
+/// end status of a connect. This change must have all entities. With a connection, it comes
+/// when the first values are known, see `DenonActor::hold_first_emit`.
 fn assert_all_entities(kinds: &[EntityKind]) {
     assert_eq!(Some(&EntityKind::MediaPlayer), kinds.first());
     assert!(kinds.contains(&EntityKind::Remote), "{kinds:?}");
@@ -784,7 +788,7 @@ fn assert_all_entities(kinds: &[EntityKind]) {
 }
 
 #[actix::test]
-async fn all_states_come_right_after_the_status_of_a_connection() {
+async fn all_states_come_first_after_the_status_of_a_connection() {
     let rig = rig(answers_all, Duration::from_secs(60)).await;
     until("the states of the connection", || {
         states_after(&rig.events, DeviceStatus::Connected).is_some()
@@ -794,6 +798,141 @@ async fn all_states_come_right_after_the_status_of_a_connection() {
         .expect("event")
         .expect("states");
     assert_all_entities(&kinds);
+}
+
+/// A rig whose receiver holds the answer to the sound mode query of the start back. The start
+/// waits for the answer during the test. The first send of a connection waits `limit` at most.
+async fn rig_with_held_start(limit: Duration) -> (Rig, crate::test_support::Hold) {
+    // Below the signal check time of the library, as its settings need.
+    ANSWER_QUIET.set(Some(Duration::from_secs(4)));
+    let telnet = FakeTelnet::start(answers_all).await;
+    let hold = telnet.hold_after("PW?", "MS?");
+    let http = Fake::start(true).await;
+    let timeout = quick_http().request_timeout;
+    let rig = rig_with_telnet(
+        http,
+        telnet,
+        |_| cfg(),
+        timeout,
+        |actor| actor.with_first_emit_limit(limit),
+    )
+    .await;
+    (rig, hold)
+}
+
+#[actix::test]
+async fn the_first_states_of_a_connection_wait_for_the_answers_of_the_start() {
+    let (rig, hold) = rig_with_held_start(Duration::from_secs(60)).await;
+    until("the connection", || {
+        status_count(&rig.events, DeviceStatus::Connected) == 1
+    })
+    .await;
+    // Time for states that must not come.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(states_after(&rig.events, DeviceStatus::Connected).is_none());
+    hold.release();
+    until("the states of the connection", || {
+        states_after(&rig.events, DeviceStatus::Connected).is_some()
+    })
+    .await;
+    let kinds = states_after(&rig.events, DeviceStatus::Connected)
+        .expect("event")
+        .expect("states");
+    assert_all_entities(&kinds);
+    // The first states have the values of the start.
+    let first = first_states(&rig.events);
+    assert!(
+        first.get("sound_mode").is_some_and(|mode| mode != ""),
+        "{first:?}"
+    );
+}
+
+#[actix::test]
+async fn the_first_states_of_a_connection_come_after_the_limit_without_the_answers() {
+    let (rig, _hold) = rig_with_held_start(Duration::from_millis(200)).await;
+    until("the states of the connection", || {
+        states_after(&rig.events, DeviceStatus::Connected).is_some()
+    })
+    .await;
+    let kinds = states_after(&rig.events, DeviceStatus::Connected)
+        .expect("event")
+        .expect("states");
+    assert_all_entities(&kinds);
+    assert_eq!(
+        Some(&Value::from("")),
+        first_states(&rig.events).get("sound_mode")
+    );
+}
+
+#[actix::test]
+async fn the_first_states_without_telnet_come_when_the_pages_of_the_start_are_in() {
+    let http = Fake::start(true).await;
+    let http_port = http.port();
+    let setup: TestBuilder = Rc::new(move |_, builder| test_builder(http_port, 1, builder));
+    TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
+    TEST_DISCOVERY.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let collector = Collector(events.clone()).start();
+    let cfg = DeviceConfig {
+        use_telnet: false,
+        ..cfg()
+    };
+    // The limit does not end the hold in the time of the test.
+    let actor = DenonActor::new(cfg.id.as_str().into(), cfg, collector.recipient())
+        .with_first_emit_limit(Duration::from_secs(60))
+        .start();
+    actor.send(Connect).await.expect("connect");
+    until("the states of the connection", || {
+        states_after(&events, DeviceStatus::Connected).is_some()
+    })
+    .await;
+    let kinds = states_after(&events, DeviceStatus::Connected)
+        .expect("event")
+        .expect("states");
+    assert_all_entities(&kinds);
+}
+
+#[actix::test]
+async fn a_connection_that_is_lost_before_the_first_states_sends_unavailable_only() {
+    let (rig, hold) = rig_with_held_start(Duration::from_secs(60)).await;
+    until("the connection", || {
+        status_count(&rig.events, DeviceStatus::Connected) == 1
+    })
+    .await;
+    rig.actor.send(LoseConnection).await.expect("lose");
+    until("the states", || changes_count(&rig.events) > 1).await;
+    assert_eq!(
+        Some(Value::from("UNAVAILABLE")),
+        first_states(&rig.events).get("state").cloned()
+    );
+    let sent = changes_count(&rig.events);
+    hold.release();
+    // Time for states of the lost connection that must not come.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(sent, changes_count(&rig.events));
+}
+
+#[actix::test]
+async fn a_disconnect_before_the_first_states_sends_them_at_once() {
+    let (rig, _hold) = rig_with_held_start(Duration::from_secs(60)).await;
+    until("the connection", || {
+        status_count(&rig.events, DeviceStatus::Connected) == 1
+    })
+    .await;
+    rig.actor.send(Disconnect).await.expect("disconnect");
+    until("the disconnect", || {
+        status_count(&rig.events, DeviceStatus::Disconnected) > 0
+    })
+    .await;
+    // The entities keep the state of the connection.
+    let kinds = states_after(&rig.events, DeviceStatus::Connected)
+        .expect("event")
+        .expect("states");
+    assert_all_entities(&kinds);
+    assert_eq!(
+        Some(Value::from("ON")),
+        first_states(&rig.events).get("state").cloned()
+    );
 }
 
 #[actix::test]

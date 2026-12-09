@@ -11,12 +11,12 @@ use crate::device::{Connect, DeviceEvent, DeviceStatus, Disconnect, UpdateConfig
 use crate::entities::EntityKind;
 use crate::test_support::{
     Fake, FakeTelnet, FakeWeb, HEOS_VERSION, WAIT_LIMIT, quick_http, quick_http_with_timeout,
-    test_builder, test_cfg, until, until_async,
+    test_builder, test_builder_with, test_cfg, test_telnet_config, until, until_async,
 };
 use actix::{Actor, Addr, Context, Handler};
 use denon_marantz::Info;
 use denon_marantz::proto::telnet::answer_prefix;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -125,6 +125,13 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    /// The time after which a telnet query of the next rig on this thread counts as not
+    /// answered, if set. The start ends only after it.
+    pub(super) static ANSWER_QUIET: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// As [`rig_of`], with this fake telnet port. A test can set it up before the connect.
 pub(super) async fn rig_with_telnet(
     http: Fake,
@@ -135,8 +142,13 @@ pub(super) async fn rig_with_telnet(
 ) -> Rig {
     let (http_port, telnet_port) = (http.port(), telnet.port);
     let web_config = WEB_CONFIG.take();
+    let answer_quiet = ANSWER_QUIET.take();
     let setup: TestBuilder = Rc::new(move |_, builder| {
-        let builder = test_builder(http_port, telnet_port, builder)
+        let mut telnet_config = test_telnet_config(telnet_port);
+        if let Some(quiet) = answer_quiet {
+            telnet_config.answer_quiet = quiet;
+        }
+        let builder = test_builder_with(http_port, telnet_config, builder)
             .http_config(quick_http_with_timeout(timeout));
         match web_config {
             Some(config) => builder.web_interface_config(config),
@@ -281,6 +293,31 @@ pub(super) async fn until_quiet(events: &Mutex<Vec<DeviceEvent>>) {
         |(before, after)| before == after,
     )
     .await;
+}
+
+/// The attributes of the media player in the first states after the first `Connected` status.
+pub(super) fn first_states(events: &Mutex<Vec<DeviceEvent>>) -> Map<String, Value> {
+    let events = events.lock().expect("lock");
+    let connected = |event: &DeviceEvent| {
+        matches!(
+            event,
+            DeviceEvent::Status {
+                status: DeviceStatus::Connected,
+                ..
+            }
+        )
+    };
+    let at = events.iter().position(connected).expect("status");
+    events[at + 1..]
+        .iter()
+        .find_map(|event| match event {
+            DeviceEvent::Changes { changes, .. } => changes
+                .iter()
+                .find(|(kind, _)| *kind == EntityKind::MediaPlayer)
+                .map(|(_, attrs)| attrs.clone()),
+            _ => None,
+        })
+        .expect("states")
 }
 
 /// The last state of an entity that the actor sent.
@@ -692,6 +729,12 @@ pub(in crate::device) mod test_hooks {
         /// Set the time limit of a probe. For tests.
         pub const fn with_probe_limit(mut self, limit: Duration) -> Self {
             self.probe_limit = limit;
+            self
+        }
+
+        /// Set the longest hold of the first send of a connection. For tests.
+        pub const fn with_first_emit_limit(mut self, limit: Duration) -> Self {
+            self.first_emit_limit = limit;
             self
         }
 

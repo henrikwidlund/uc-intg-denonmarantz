@@ -103,6 +103,7 @@ fn build_some(state: &State, cfg: &DeviceConfig, keep: impl Fn(EntityKind) -> bo
         sound_groups: true,
         heos: None,
         position: None,
+        keep_position: false,
     };
     let mut keys = 0;
     for kind in EntityKind::all(cfg).filter(|k| keep(*k)) {

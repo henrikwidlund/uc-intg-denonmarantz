@@ -1189,6 +1189,11 @@ pub fn test_builder(
     telnet_port: u16,
     builder: denon_marantz::AvrBuilder,
 ) -> denon_marantz::AvrBuilder {
+    test_builder_with(http_port, test_telnet_config(telnet_port), builder)
+}
+
+/// The fast telnet settings of [`test_builder`].
+pub fn test_telnet_config(telnet_port: u16) -> TelnetConfig {
     let mut telnet_config = TelnetConfig::default();
     telnet_config.port = telnet_port;
     telnet_config.connect_timeout = Duration::from_millis(500);
@@ -1199,6 +1204,15 @@ pub fn test_builder(
     telnet_config.query_quiet = Duration::from_millis(5);
     // The fakes answer at once. A query that a fake leaves out does not slow the test.
     telnet_config.answer_quiet = Duration::from_millis(300);
+    telnet_config
+}
+
+/// As [`test_builder`], with these telnet settings.
+pub fn test_builder_with(
+    http_port: u16,
+    telnet_config: TelnetConfig,
+    builder: denon_marantz::AvrBuilder,
+) -> denon_marantz::AvrBuilder {
     builder
         .http_config(quick_http())
         .web_interface_config(quick_http())

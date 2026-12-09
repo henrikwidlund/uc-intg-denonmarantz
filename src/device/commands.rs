@@ -427,6 +427,7 @@ const fn command_view<'a>(state: &'a State, cfg: &'a DeviceConfig) -> View<'a> {
         sound_groups: true,
         heos: None,
         position: None,
+        keep_position: false,
     }
 }
 

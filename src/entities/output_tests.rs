@@ -71,6 +71,7 @@ fn view<'a>(state: &'a State, cfg: &'a DeviceConfig) -> View<'a> {
         sound_groups: true,
         heos: None,
         position: None,
+        keep_position: false,
     }
 }
 
@@ -397,6 +398,27 @@ async fn heos_shows_a_station_as_radio_with_the_station_as_album() {
     assert_eq!(Value::Null, player_attrs["media_position_updated_at"]);
     assert_eq!(json!("OFF"), player_attrs["repeat"]);
     assert_eq!(json!(false), player_attrs["shuffle"]);
+
+    // The item of the last send: the position is left out until HEOS reports it.
+    let no_position = View {
+        heos: Some(&player),
+        keep_position: true,
+        ..view(&state, &cfg)
+    };
+    let unknown = attrs(&no_position, EntityKind::MediaPlayer);
+    assert_eq!(json!("A Stream"), unknown["media_title"]);
+    for name in ["media_position", "media_duration"] {
+        assert!(unknown.get(name).is_none(), "{name}");
+    }
+    assert_eq!(Value::Null, unknown["media_position_updated_at"]);
+    // A new item: the position is 0 until HEOS reports it.
+    let new_item = View {
+        heos: Some(&player),
+        ..view(&state, &cfg)
+    };
+    let new_item = attrs(&new_item, EntityKind::MediaPlayer);
+    assert_eq!(json!(0), new_item["media_position"]);
+    assert_eq!(json!(0), new_item["media_duration"]);
 
     // A renamed network source still shows HEOS.
     let mut renamed = self::state(&["PWON"]);

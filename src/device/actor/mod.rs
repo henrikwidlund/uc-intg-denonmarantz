@@ -32,10 +32,11 @@ use crate::entities::media_player;
 use actix::WeakAddr;
 use actix::prelude::*;
 use connect::FailedPages;
+use denon_marantz::heos::NowPlaying;
 use denon_marantz::{Avr, Change, Info, Query, StartStopper, Started, State};
 use log::debug;
 use probe::{PROBE_LINK_WAIT, SetupAsk};
-use state::HTTP_POLL_INTERVAL;
+use state::{FIRST_EMIT_LIMIT, HTTP_POLL_INTERVAL};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, oneshot, watch};
@@ -151,6 +152,8 @@ struct Timers {
     heos: Option<SpawnHandle>,
     /// The save of the names of the tuner presets and network favorites, after their answers stop.
     names: Option<SpawnHandle>,
+    /// The time limit of the held first send, see `DenonActor::hold_first_emit`.
+    first_emit: Option<SpawnHandle>,
 }
 
 #[expect(
@@ -175,6 +178,9 @@ pub struct DenonActor {
     heos_generation: u64,
     /// The position that the media player shows. See `View::position`.
     heos_position: Option<HeosPosition>,
+    /// The HEOS item at the last send of the media player that read HEOS. A send without HEOS
+    /// keeps it. It stays after the connection is closed. See `View::keep_position`.
+    sent_item: Option<Arc<NowPlaying<'static>>>,
     /// Last state of the receiver. Shown while there is no connection.
     last: State,
     /// Last address of the picture of what plays.
@@ -251,6 +257,11 @@ pub struct DenonActor {
     /// Incremented on each connect and disconnect. Results of older connections are ignored.
     generation: u64,
     connected_at: Option<Instant>,
+    /// What the first send of a connection waits for, as bits of `HOLD_START` and `HOLD_HEOS`.
+    /// Zero: no send is held. See `hold_first_emit`.
+    emit_hold: u8,
+    /// The longest hold of the first send of a connection.
+    first_emit_limit: Duration,
     /// An emit is scheduled.
     emit_due: bool,
     /// All entities must be sent at the next emit.
@@ -308,6 +319,7 @@ impl DenonActor {
             heos: None,
             heos_generation: 0,
             heos_position: None,
+            sent_item: None,
             last: State::new(true),
             last_artwork: None,
             sound_mode: None,
@@ -335,6 +347,8 @@ impl DenonActor {
             connect_times: discovery::ConnectTimes::default(),
             generation: 0,
             connected_at: None,
+            emit_hold: 0,
+            first_emit_limit: FIRST_EMIT_LIMIT,
             emit_due: false,
             dirty_full: true,
             dirty_part: 0,
