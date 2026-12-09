@@ -28,6 +28,11 @@ so add the section before you push the tag. `tools/release.sh` does both, see [B
 - After a wake-up from standby, the media player keeps `media_position` and `media_duration` of an item that still
   plays until HEOS reports the position. Before, both were 0 for a moment.
 
+### Fixed
+
+- An answer of the receiver that belongs to another request does not clear or change the active speakers. This
+  happened when another client, for example Home Assistant, read the receiver at the same time.
+
 ## [0.0.8] - 2026-12-07
 
 ### Changed
