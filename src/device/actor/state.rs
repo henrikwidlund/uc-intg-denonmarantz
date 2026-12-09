@@ -13,17 +13,24 @@ use crate::entities::{self, EntityKind, SelectKind, SensorKind, View, media_play
 use actix::prelude::*;
 use denon_marantz::heos::PlayerState;
 use denon_marantz::proto::Power;
-use denon_marantz::{Ask, Change, Error as AvrError, Query, Setting, State};
+use denon_marantz::proto::telnet::query_for_text;
+use denon_marantz::{Ask, Change, Error as AvrError, Query, Setting, State, TelnetStatus};
 use log::{debug, info};
 use serde_json::Map;
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::watch;
 
 /// Changes come in bursts. Entity attributes are sent once, this long after the first change.
 const EMIT_DELAY: Duration = Duration::from_millis(50);
 /// Some changes make the receiver change values that it does not send, see
 /// [`Setting::quiet_changes`]. They are read after the burst of events is over.
 pub(super) const RELOAD_DELAY: Duration = Duration::from_millis(1500);
+/// The longest wait for the answers of a read after [`RELOAD_DELAY`]. A query usually counts as
+/// not answered after `TelnetConfig::answer_quiet`. A receiver that answers slowly can reach this
+/// limit first.
+const RELOAD_ANSWER_LIMIT: Duration = Duration::from_secs(10);
 /// Reads over HTTP that fail in a row, while telnet is down, before the receiver is searched
 /// again.
 const POLL_FAILURES_BEFORE_RECONNECT: u32 = 3;
@@ -334,6 +341,9 @@ impl DenonActor {
     /// Read the values `queries` again, after a change that makes the receiver change them
     /// without sending them, see [`Setting::quiet_changes`]. Nothing is read while telnet is down:
     /// after a reconnect the values are read again.
+    ///
+    /// A busy receiver does not answer every query. The queries without an answer are asked once
+    /// more after `page_retry_delay`, see [`Self::reload_again`].
     fn schedule_reload(&mut self, ctx: &mut Context<Self>, queries: &[Query]) {
         if !self.telnet_up {
             return;
@@ -347,7 +357,7 @@ impl DenonActor {
             return;
         }
         self.reload_due = true;
-        ctx.run_later(RELOAD_DELAY, |act, _| {
+        ctx.run_later(RELOAD_DELAY, |act, ctx| {
             act.reload_due = false;
             let Some(avr) = act.gated().filter(|_| act.telnet_up) else {
                 act.reload_queries.clear();
@@ -360,11 +370,71 @@ impl DenonActor {
                 .filter(|&query| info.offers(query))
                 .map(Ask::from)
                 .collect();
-            actix::spawn(async move {
-                if let Err(e) = avr.ask(asks).await {
-                    debug!("values not read: {e}");
+            let generation = act.generation;
+            // Changes when telnet goes down or comes up after this point.
+            let link = avr.avr().telnet_status();
+            let mut closed = act.attempt.subscribe();
+            let read = async move {
+                tokio::select! {
+                    wait = avr.ask_wait(asks, RELOAD_ANSWER_LIMIT) => Some(wait),
+                    // The connection is closed. The end of the read drops its copy of the `Avr`.
+                    _ = closed.changed() => None,
                 }
-            });
+            };
+            ctx.spawn(read.into_actor(act).map(move |wait, act, ctx| {
+                let unanswered = match wait {
+                    Some(Ok(wait)) => wait.unanswered,
+                    Some(Err(e)) => {
+                        debug!("[{}] values not read: {e}", act.cfg.name);
+                        return;
+                    }
+                    None => return,
+                };
+                if unanswered.is_empty() {
+                    return;
+                }
+                ctx.run_later(act.page_retry_delay, move |act, _| {
+                    act.reload_again(generation, &link, unanswered);
+                });
+            }));
+        });
+    }
+
+    /// Ask the queries `unanswered` of a read of [`Self::schedule_reload`] once more, so that
+    /// their values do not stay old until the next connect. They include the queries that were
+    /// still open at [`RELOAD_ANSWER_LIMIT`]: the receiver can have dropped them. It does not
+    /// wait for the answers, and it does not ask a third time.
+    ///
+    /// Nothing is asked if the connection is not the one of `generation`, if telnet is down, or
+    /// if `link` shows that telnet went down after the read started: a new connection reads all
+    /// values. A query that a planned read has in `reload_queries` is left to that read.
+    fn reload_again(
+        &self,
+        generation: u64,
+        link: &watch::Receiver<TelnetStatus>,
+        mut unanswered: Vec<Cow<'static, str>>,
+    ) {
+        if self.generation != generation || !self.telnet_up || link.has_changed().unwrap_or(true) {
+            return;
+        }
+        let Some(avr) = self.gated() else { return };
+        unanswered.retain(|text| {
+            query_for_text(text).is_none_or(|query| !self.reload_queries.contains(&query))
+        });
+        if unanswered.is_empty() {
+            return;
+        }
+        let cfg = Arc::clone(&self.cfg);
+        debug!(
+            "[{}] asking {} telnet queries again: {unanswered:?}",
+            cfg.name,
+            unanswered.len()
+        );
+        actix::spawn(async move {
+            let asks: Vec<Ask<'_>> = unanswered.iter().map(|query| Ask::Raw(query)).collect();
+            if let Err(e) = avr.ask(asks).await {
+                debug!("[{}] telnet queries not asked again: {e}", cfg.name);
+            }
         });
     }
 

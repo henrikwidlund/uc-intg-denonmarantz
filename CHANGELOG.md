@@ -32,6 +32,9 @@ so add the section before you push the tag. `tools/release.sh` does both, see [B
 
 - An answer of the receiver that belongs to another request does not clear or change the active speakers. This
   happened when another client, for example Home Assistant, read the receiver at the same time.
+- After a change of the speaker preset, the Dirac filter, MultEQ, Dynamic EQ or the source, the driver asks the
+  receiver for the values that depend on it. A busy receiver does not answer every query: the driver asks these
+  queries once more after 4 seconds. Before, the values stayed old until the next connect.
 
 ## [0.0.8] - 2026-12-07
 

@@ -7,7 +7,7 @@ use super::DenonActor;
 use super::state::RELOAD_DELAY;
 use super::tests::test_hooks::FailPollRead;
 use super::tests::{
-    Collector, QUICK, Rig, VIDEO_PAGE, after_the_extra_values, answers_all, cfg,
+    ANSWER_QUIET, Collector, QUICK, Rig, VIDEO_PAGE, after_the_extra_values, answers_all, cfg,
     dynamic_eq_queries_after_the_start, entity_state, fake_info, http_actor_with_poll,
     http_actor_with_signal, http_actor_with_timeout, http_actor_with_web,
     leaves_out_the_dynamic_eq, media_state, older_receiver, rig, rig_of, rig_on, status_count,
@@ -158,6 +158,171 @@ async fn stable_count(rig: &Rig, line: &str, quiet: Duration) -> usize {
     })
     .await;
     last
+}
+
+/// The queries that a [`quiet_receiver`] does not answer.
+type Unanswered = Arc<Mutex<Vec<&'static str>>>;
+
+/// A receiver that answers every query, except the ones in the returned list. The list starts
+/// empty.
+fn quiet_receiver() -> (
+    Unanswered,
+    impl Fn(&str) -> Vec<String> + Send + Sync + 'static,
+) {
+    let unanswered = Unanswered::default();
+    let list = Arc::clone(&unanswered);
+    let answers = move |line: &str| {
+        if list.lock().expect("lock").contains(&line) {
+            Vec::new()
+        } else {
+            answers_all(line)
+        }
+    };
+    (unanswered, answers)
+}
+
+/// A rig with the retry delay `retry`, after the reads of the start, and the list of the queries
+/// that its receiver does not answer. The list is empty.
+async fn quiet_rig(retry: Duration) -> (Rig, Unanswered) {
+    let (unanswered, answers) = quiet_receiver();
+    let rig = rig(answers, retry).await;
+    after_the_extra_values(&rig).await;
+    until_probe_idle(&rig).await;
+    // The first answers of the start also read values again, after a wait.
+    stable_count(
+        &rig,
+        "PSREFLEV ?",
+        RELOAD_DELAY + Duration::from_millis(300),
+    )
+    .await;
+    (rig, unanswered)
+}
+
+#[actix::test]
+async fn a_query_of_a_read_after_a_change_that_gets_no_answer_is_asked_once_more() {
+    let (rig, unanswered) = quiet_rig(Duration::from_millis(500)).await;
+    unanswered.lock().expect("lock").push("PSREFLEV ?");
+    let (level, bass) = (rig.telnet.count("PSREFLEV ?"), rig.telnet.count("PSBAS ?"));
+    rig.telnet.send("SPPR 2");
+    until("the second ask", || {
+        rig.telnet.count("PSREFLEV ?") >= level + 2
+    })
+    .await;
+    // Time for a third ask that must not come: it would come 800 ms later.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(level + 2, rig.telnet.count("PSREFLEV ?"));
+    // An answered query is asked once.
+    assert_eq!(bass + 1, rig.telnet.count("PSBAS ?"));
+}
+
+#[actix::test]
+async fn a_change_before_the_second_ask_leaves_its_queries_to_the_new_read() {
+    let (rig, unanswered) = quiet_rig(Duration::from_millis(500)).await;
+    unanswered
+        .lock()
+        .expect("lock")
+        .extend(["OPDLS ?", "PSREFLEV ?"]);
+    let (slots, level) = (rig.telnet.count("OPDLS ?"), rig.telnet.count("PSREFLEV ?"));
+    rig.telnet.send("SPPR 2");
+    until("the first read", || rig.telnet.count("PSREFLEV ?") > level).await;
+    // The second ask of the first read is due in about 800 ms, the read of this change in 1.5 s.
+    // It reads the level, but not the slots.
+    rig.telnet.send("PSDIRAC 2");
+    // The slots: the first read and its second ask. The level: the first read, the new read and
+    // the second ask of the new read.
+    until("the second ask of the new read", || {
+        rig.telnet.count("PSREFLEV ?") >= level + 3
+    })
+    .await;
+    // Time for more asks that must not come: they would come 800 ms later.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(level + 3, rig.telnet.count("PSREFLEV ?"));
+    assert_eq!(slots + 2, rig.telnet.count("OPDLS ?"));
+}
+
+/// Change the speaker preset and wait until the read after it has asked the level and the wait
+/// for the answers is over. The second ask is then due after the retry delay.
+async fn read_with_a_second_ask_due(rig: &Rig) {
+    let level = rig.telnet.count("PSREFLEV ?");
+    rig.telnet.send("SPPR 2");
+    until("the first read", || rig.telnet.count("PSREFLEV ?") > level).await;
+    // No state shows this end: the wait for the answers ends 300 ms after the ask. If it ends
+    // later, the test does not check the time before the second ask.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+}
+
+/// How often the level is asked from the start of `step` until the count has not changed for
+/// the time of a read after a change and its second ask, with the retry delay `retry`.
+async fn level_asks_in(rig: &Rig, retry: Duration, step: impl AsyncFnOnce()) -> usize {
+    let before = rig.telnet.count("PSREFLEV ?");
+    step().await;
+    let quiet = RELOAD_DELAY + retry + Duration::from_millis(800);
+    stable_count(rig, "PSREFLEV ?", quiet).await - before
+}
+
+#[actix::test]
+async fn a_query_is_not_asked_once_more_after_a_new_telnet_connection() {
+    let retry = Duration::from_secs(2);
+    let (rig, unanswered) = quiet_rig(retry).await;
+    unanswered.lock().expect("lock").push("PSREFLEV ?");
+    let reconnect = async || {
+        let connections = rig.telnet.connections();
+        rig.telnet.close();
+        until("the new connection", || {
+            rig.telnet.connections() > connections
+        })
+        .await;
+    };
+    // What a new connection asks, with no second ask that is due.
+    let plain = level_asks_in(&rig, retry, reconnect).await;
+    let with_change = level_asks_in(&rig, retry, async || {
+        read_with_a_second_ask_due(&rig).await;
+        reconnect().await;
+    })
+    .await;
+    assert_eq!(plain + 1, with_change);
+}
+
+#[actix::test]
+async fn a_query_is_not_asked_once_more_after_a_new_connect() {
+    let retry = Duration::from_secs(2);
+    let (rig, unanswered) = quiet_rig(retry).await;
+    unanswered.lock().expect("lock").push("PSREFLEV ?");
+    let reconnect = async || {
+        let connections = rig.telnet.connections();
+        rig.actor.send(Disconnect).await.expect("disconnect");
+        rig.actor.send(Connect).await.expect("connect");
+        until("the new connection", || {
+            rig.telnet.connections() > connections
+        })
+        .await;
+    };
+    // What a new connect asks, with no second ask that is due.
+    let plain = level_asks_in(&rig, retry, reconnect).await;
+    let with_change = level_asks_in(&rig, retry, async || {
+        read_with_a_second_ask_due(&rig).await;
+        reconnect().await;
+    })
+    .await;
+    assert_eq!(plain + 1, with_change);
+}
+
+#[actix::test]
+async fn a_disconnect_ends_the_wait_for_the_answers_of_a_read_after_a_change() {
+    // A query without an answer keeps the read waiting for this time. Below the signal check
+    // time of the library, as its settings need.
+    let quiet = Duration::from_secs(4);
+    ANSWER_QUIET.set(Some(quiet));
+    let (rig, unanswered) = quiet_rig(QUICK).await;
+    unanswered.lock().expect("lock").push("PSREFLEV ?");
+    let level = rig.telnet.count("PSREFLEV ?");
+    rig.telnet.send("SPPR 2");
+    until("the read", || rig.telnet.count("PSREFLEV ?") > level).await;
+    let start = Instant::now();
+    rig.actor.send(Disconnect).await.expect("disconnect");
+    // The wait holds the connection: telnet closes when the wait ends.
+    until("the close", || rig.telnet.open_connections() == 0).await;
+    assert!(start.elapsed() < quiet / 2, "{:?}", start.elapsed());
 }
 
 #[actix::test]

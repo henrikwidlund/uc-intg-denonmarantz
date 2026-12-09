@@ -7,10 +7,10 @@ use crate::config_store::{self, DeviceConfig, Feature, ProbeResult};
 use denon_marantz::proto::telnet::{PresetStore, preset_store, query_for_text};
 use denon_marantz::proto::{NetworkAudioCommand, PlayingKind, Power};
 use denon_marantz::{
-    Ask, Avr, AvrBuilder, Brand, Command, DiscoveredReceiver, Error, HeosPlayerStatus, HttpConfig,
-    Info, InfoCheck, MissingId, MissingSources, PageStatus, Probe, Query, QuerySet, ReceiverIds,
-    ReceiverType, SettingsAvailabilityDetails, SpecFeature, StableId, StartOptions, StartReport,
-    Started, State, TelnetConfig, TelnetSync, TunerInfo, UpdateMethod, Zone,
+    Ask, AskWait, Avr, AvrBuilder, Brand, Command, DiscoveredReceiver, Error, HeosPlayerStatus,
+    HttpConfig, Info, InfoCheck, MissingId, MissingSources, PageStatus, Probe, Query, QuerySet,
+    ReceiverIds, ReceiverType, SettingsAvailabilityDetails, SpecFeature, StableId, StartOptions,
+    StartReport, Started, State, TelnetConfig, TelnetSync, TunerInfo, UpdateMethod, Zone,
 };
 use log::{debug, info};
 use std::borrow::Cow;
@@ -311,8 +311,8 @@ impl GatedAvr {
     }
 
     /// See `Avr::telnet_ask`. The absent values of the gate are left out, see
-    /// [`ReadGate`]: the library does not filter [`Ask::Query`] and [`Ask::Raw`]. The one place
-    /// that filters the telnet reads of the driver.
+    /// [`ReadGate`]: the library does not filter [`Ask::Query`] and [`Ask::Raw`]. This and
+    /// [`Self::ask_wait`] are the only places that filter the telnet reads of the driver.
     ///
     /// [`Ask::Group`] is not allowed: the library chooses the queries of a group by the values of
     /// the connection only. A debug build panics on it, a release build leaves it out.
@@ -326,6 +326,26 @@ impl GatedAvr {
             // After the gate: a probe that ended before sets the absent values first.
             leave_out_absent(&mut asks, self.gate.absent());
             self.avr.telnet_ask(&asks).await
+        };
+        self.gate.read(ask).await
+    }
+
+    /// See `Avr::telnet_ask_wait`. As [`Self::ask`], and waits for the answers, at most `limit`.
+    /// The time of `limit` starts after the gate. A probe waits for the end of the wait.
+    #[expect(clippy::disallowed_methods, reason = "the read waits for the gate")]
+    pub async fn ask_wait(
+        &self,
+        mut asks: Vec<Ask<'_>>,
+        limit: Duration,
+    ) -> Result<AskWait, Error> {
+        debug_assert!(
+            !asks.iter().any(|ask| matches!(ask, Ask::Group(_))),
+            "a group in a read of the driver: {asks:?}"
+        );
+        let ask = async {
+            // After the gate: a probe that ended before sets the absent values first.
+            leave_out_absent(&mut asks, self.gate.absent());
+            self.avr.telnet_ask_wait(&asks, limit).await
         };
         self.gate.read(ask).await
     }
