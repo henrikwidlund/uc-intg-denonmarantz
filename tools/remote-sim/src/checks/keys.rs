@@ -623,7 +623,7 @@ async fn track_steps(
         .wait_text(&mp, "media_title", 8, next_title)
         .await
         .map_err(|e| Fail::new(format!("after next: {e}")));
-    // New media clears the position, so the position is the one of the next item.
+    // The now playing event clears the position, so a position is the one of the next item.
     if let Err(e) = wait_progress(ctx, heos, pid).await {
         let e = Fail::new(format!(
             "{e}, previous not sent, the start item is not set back"

@@ -568,6 +568,49 @@ async fn a_position_that_heos_reports_is_sent_once_with_its_time() {
 }
 
 #[actix::test]
+async fn a_position_that_heos_reports_right_after_a_track_change_is_kept() {
+    let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+    TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
+    let rig = rig(answers_all, QUICK).await;
+    until("HEOS asked", || heos.count("player/get_players") > 0).await;
+    rig.telnet.send("PWON");
+    rig.telnet.send("SINET");
+    until("the song", || !sends_with_title(&rig, "A Song").is_empty()).await;
+    let length = |attrs: &serde_json::Map<String, Value>, secs: u64| {
+        attrs.get("media_duration") == Some(&Value::from(secs))
+    };
+    heos.progress(100_000, 200_000);
+    until("the position of the song", || {
+        sends_with_title(&rig, "A Song")
+            .iter()
+            .any(|a| length(a, 200))
+    })
+    .await;
+    // The position comes before the answer with the new item.
+    heos.play(HeosItem {
+        song: "Another Song",
+        ..HeosItem::song()
+    });
+    heos.progress(1000, 240_000);
+    // The send with the position can still have the title of the item before.
+    until("the length of the new item", || {
+        ["A Song", "Another Song"]
+            .iter()
+            .any(|title| sends_with_title(&rig, title).iter().any(|a| length(a, 240)))
+    })
+    .await;
+    until("the new title", || {
+        !sends_with_title(&rig, "Another Song").is_empty()
+    })
+    .await;
+    let new = sends_with_title(&rig, "Another Song");
+    assert!(
+        new.iter().all(|a| !length(a, 0) && !length(a, 200)),
+        "{new:?}"
+    );
+}
+
+#[actix::test]
 async fn a_new_heos_item_gets_the_position_0_and_keeps_it_until_heos_reports_one() {
     let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
     TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
