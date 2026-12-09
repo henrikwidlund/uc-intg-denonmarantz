@@ -636,6 +636,22 @@ async fn track_steps(
     // Previous after the end of the next item would go back to the next item, not the start item.
     // Without a position, previous is sent: it is the only way to set the start item back.
     let (playing, duration_ms, position) = plays_item(heos, pid, &next);
+    // The driver shows the length of the next item. A wrong length fails the part like a wrong
+    // title.
+    let shown = match duration_ms.filter(|_| playing) {
+        Some(ms) => {
+            let length = ctx
+                .client
+                .wait_attr(&mp, "media_duration", 4, |v| v.as_u64() == Some(ms / 1000))
+                .await
+                .map_err(|e| Fail::new(format!("after next: {e}, HEOS has {} s", ms / 1000)));
+            match (shown, length) {
+                (Err(s), Err(l)) => Err(Fail::new(format!("{s}; {l}"))),
+                (shown, length) => shown.and(length.map(|_| ())),
+            }
+        }
+        None => shown,
+    };
     // The start item can play again without previous, for example after previous in the HEOS app.
     if !playing && plays_item(heos, pid, start).0 {
         shown?;
@@ -656,7 +672,7 @@ async fn track_steps(
         next_title,
     );
     if let Some(stop) = stop {
-        // A wrong driver title fails the part also when previous is not sent.
+        // A wrong driver title or length fails the part also when previous is not sent.
         return Err(match shown {
             Ok(()) => stop,
             Err(e) => Fail::new(format!("{e}; {stop}")),
