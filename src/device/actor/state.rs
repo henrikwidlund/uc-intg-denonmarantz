@@ -349,7 +349,8 @@ impl DenonActor {
     /// after a reconnect the values are read again.
     ///
     /// A busy receiver does not answer every query. The queries without an answer are asked once
-    /// more after `page_retry_delay`, see [`Self::reload_again`].
+    /// more after `page_retry_delay`, see [`Self::reload_again`]. The library does not report a
+    /// `DC?` without an answer, so it is not asked again.
     fn schedule_reload(&mut self, ctx: &mut Context<Self>, queries: &[Query]) {
         if !self.telnet_up {
             return;

@@ -36,7 +36,8 @@ so add the section before you push the tag. `tools/release.sh` does both, see [B
   happened when another client, for example Home Assistant, read the receiver at the same time.
 - After a change of the speaker preset, the Dirac filter, MultEQ, Dynamic EQ or the source, the driver asks the
   receiver for the values that depend on it. A busy receiver does not answer every query: the driver asks these
-  queries once more after 4 seconds. Before, the values stayed old until the next connect.
+  queries once more after 4 seconds. The digital codec is asked once. Before, the values stayed old until the
+  next connect.
 
 ## [0.0.8] - 2026-12-07
 

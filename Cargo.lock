@@ -533,7 +533,7 @@ dependencies = [
 [[package]]
 name = "denon-marantz"
 version = "0.1.0"
-source = "git+https://github.com/henrikwidlund/rusty-denon-marantz?rev=0b5339d03be1bb3a890daea2a3767923b112c47a#0b5339d03be1bb3a890daea2a3767923b112c47a"
+source = "git+https://github.com/henrikwidlund/rusty-denon-marantz?rev=7f56513e2cd459cbb971199d01d3036ac882f683#7f56513e2cd459cbb971199d01d3036ac882f683"
 dependencies = [
  "bytes",
  "denon-marantz-discovery",
@@ -557,7 +557,7 @@ dependencies = [
 [[package]]
 name = "denon-marantz-discovery"
 version = "0.1.0"
-source = "git+https://github.com/henrikwidlund/rusty-denon-marantz?rev=0b5339d03be1bb3a890daea2a3767923b112c47a#0b5339d03be1bb3a890daea2a3767923b112c47a"
+source = "git+https://github.com/henrikwidlund/rusty-denon-marantz?rev=7f56513e2cd459cbb971199d01d3036ac882f683#7f56513e2cd459cbb971199d01d3036ac882f683"
 dependencies = [
  "http 1.6.0",
 ]
@@ -565,7 +565,7 @@ dependencies = [
 [[package]]
 name = "denon-marantz-heos"
 version = "0.1.0"
-source = "git+https://github.com/henrikwidlund/rusty-denon-marantz?rev=0b5339d03be1bb3a890daea2a3767923b112c47a#0b5339d03be1bb3a890daea2a3767923b112c47a"
+source = "git+https://github.com/henrikwidlund/rusty-denon-marantz?rev=7f56513e2cd459cbb971199d01d3036ac882f683#7f56513e2cd459cbb971199d01d3036ac882f683"
 dependencies = [
  "denon-marantz-heos-proto",
  "denon-marantz-shared",
@@ -578,7 +578,7 @@ dependencies = [
 [[package]]
 name = "denon-marantz-heos-proto"
 version = "0.1.0"
-source = "git+https://github.com/henrikwidlund/rusty-denon-marantz?rev=0b5339d03be1bb3a890daea2a3767923b112c47a#0b5339d03be1bb3a890daea2a3767923b112c47a"
+source = "git+https://github.com/henrikwidlund/rusty-denon-marantz?rev=7f56513e2cd459cbb971199d01d3036ac882f683#7f56513e2cd459cbb971199d01d3036ac882f683"
 dependencies = [
  "serde",
  "serde_json",
@@ -588,7 +588,7 @@ dependencies = [
 [[package]]
 name = "denon-marantz-proto"
 version = "0.1.0"
-source = "git+https://github.com/henrikwidlund/rusty-denon-marantz?rev=0b5339d03be1bb3a890daea2a3767923b112c47a#0b5339d03be1bb3a890daea2a3767923b112c47a"
+source = "git+https://github.com/henrikwidlund/rusty-denon-marantz?rev=7f56513e2cd459cbb971199d01d3036ac882f683#7f56513e2cd459cbb971199d01d3036ac882f683"
 dependencies = [
  "quick-xml",
  "serde",
@@ -598,7 +598,7 @@ dependencies = [
 [[package]]
 name = "denon-marantz-shared"
 version = "0.1.0"
-source = "git+https://github.com/henrikwidlund/rusty-denon-marantz?rev=0b5339d03be1bb3a890daea2a3767923b112c47a#0b5339d03be1bb3a890daea2a3767923b112c47a"
+source = "git+https://github.com/henrikwidlund/rusty-denon-marantz?rev=7f56513e2cd459cbb971199d01d3036ac882f683#7f56513e2cd459cbb971199d01d3036ac882f683"
 dependencies = [
  "socket2",
  "thiserror",
