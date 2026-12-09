@@ -1186,6 +1186,39 @@ pub async fn entities(ctx: &mut Ctx) -> Check {
     ))
 }
 
+/// Longest wait for [`START_ANSWERS`]: the driver time limit for the start answers is 30 s.
+const START_ENDED_WAIT: Duration = Duration::from_secs(35);
+
+/// `Some(true)` if the last [`CONNECTED_LINE`] or [`START_ANSWERS`] driver line of `log` is
+/// [`START_ANSWERS`], `Some(false)` if it is [`CONNECTED_LINE`], `None` if `log` has neither.
+fn start_ended(log: &LogText) -> Option<bool> {
+    log.driver_lines()
+        .filter_map(|l| {
+            if l.message.contains(START_ANSWERS) {
+                Some(true)
+            } else if l.message.contains(CONNECTED_LINE) {
+                Some(false)
+            } else {
+                None
+            }
+        })
+        .last()
+}
+
+/// Wait until the start of the last driver connection has ended, at most [`START_ENDED_WAIT`].
+/// The connection can be older than the `states` step. A second connection that starts at the
+/// same time slows the start of the driver. Returns false if the start did not end.
+async fn wait_start_ended(ctx: &mut Ctx) -> Result<bool, Fail> {
+    let start = Instant::now();
+    while ctx.driver.find_last(start_ended).await.0 != Some(true) {
+        if start.elapsed() >= START_ENDED_WAIT {
+            return Ok(false);
+        }
+        ctx.client.listen(1).await?;
+    }
+    Ok(true)
+}
+
 pub async fn states(ctx: &mut Ctx) -> Check {
     ctx.client.send_event("connect").await?;
     let count = subscribe_all(ctx).await?;
@@ -1202,6 +1235,7 @@ pub async fn states(ctx: &mut Ctx) -> Check {
         volume: current_volume(ctx),
     });
     read_tuner(ctx).await?;
+    let ended = wait_start_ended(ctx).await?;
     let address = ctx.opt.address.clone();
     let connect = async {
         if ctx.opt.no_oracle {
@@ -1268,8 +1302,16 @@ pub async fn states(ctx: &mut Ctx) -> Check {
     .into_iter()
     .filter(|k| ctx.client.text(&format!("switch.{k}.{}", ctx.key), "state") == "UNKNOWN")
     .collect();
+    let start_note = if ended {
+        "driver start ended".to_owned()
+    } else {
+        format!(
+            "NO end of the driver start in {} s",
+            START_ENDED_WAIT.as_secs()
+        )
+    };
     Ok(format!(
-        "{count} entities, state {state}, volume {}, source {}, {oracle}, switches without a value: {unknown:?}",
+        "{count} entities, state {state}, volume {}, source {}, {start_note}, {oracle}, switches without a value: {unknown:?}",
         ctx.client.text(&mp, "volume"),
         ctx.client.text(&mp, "source")
     ))
@@ -9375,6 +9417,22 @@ mod tests {
     /// A log text of driver lines of the device actor at INFO.
     fn actor_log(messages: &[&str]) -> LogText {
         LogText::of(&actor(messages))
+    }
+
+    #[test]
+    fn the_start_ended_after_the_last_connect_only() {
+        let connected = format!("[AVR{CONNECTED_LINE}35 ms");
+        let ended = format!("[AVR{START_ANSWERS}6000 ms after the connect");
+        assert_eq!(None, start_ended(&actor_log(&["other"])));
+        assert_eq!(Some(false), start_ended(&actor_log(&[&connected])));
+        assert_eq!(
+            Some(true),
+            start_ended(&actor_log(&[&connected, "other", &ended]))
+        );
+        assert_eq!(
+            Some(false),
+            start_ended(&actor_log(&[&connected, &ended, &connected]))
+        );
     }
 
     #[test]

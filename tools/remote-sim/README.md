@@ -545,9 +545,11 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `values`
   the input source and dimmer selects, more than 6 selects and more than 7 sensors. Each entity needs a valid
   id and an English name.
 - `states` connects, subscribes all entities and waits until the receiver is available and its power is known.
-  It saves the mute state and the volume at the start and opens the second connection (see `--no-oracle` in
-  [Options](#options)). The driver must not lose the receiver when the second connection starts, and it must
-  show the power of the main zone within 5 s.
+  It saves the mute state and the volume at the start. Then it waits until the driver logs the end of its start
+  (at most 35 s): a second connection that starts at the same time makes the driver start much slower. Then it
+  opens the second connection (see `--no-oracle` in [Options](#options)). If the start does not end in time, the
+  step goes on and its note says so. The driver must not lose the receiver when the second connection starts,
+  and it must show the power of the main zone within 5 s.
 - `values` compares the selects, sensors, switches and numbers with the second connection, also the HDR input and
   output sensors. An HDR sensor without a value on the second connection is compared only on a receiver with
   HEOS, which gives the signal on telnet; the other values that come from a web page are not compared without a
