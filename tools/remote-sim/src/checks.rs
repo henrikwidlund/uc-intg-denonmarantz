@@ -1006,6 +1006,26 @@ pub async fn setup_first(ctx: &mut Ctx) -> Check {
     let log = ctx.driver.log_from(start).await;
     // A new setup has no probe before.
     let probe_note = probe_note(&probe, &Value::Null, skipped, &log)?;
+    if ctx.opt.http {
+        // The `entities` step sets the key too; the configure page needs it now.
+        let list = entity_list(ctx).await?;
+        set_key(ctx, &list)?;
+        let values = SetupValues {
+            telnet: Some(false),
+            ..SetupValues::default()
+        };
+        configure_with(ctx, &address, values)
+            .await
+            .map_err(|e| Fail::new(format!("switch to HTTP mode: {e}")))?;
+        let config = read_config(ctx).await?;
+        ensure!(
+            config_device(ctx, &config)?["use_telnet"] == false,
+            "switch to HTTP mode: config.json still has telnet"
+        );
+        return Ok(format!(
+            "Dirac in the setup: {dirac}; {probe_note}; HTTP mode"
+        ));
+    }
     Ok(format!("Dirac in the setup: {dirac}; {probe_note}"))
 }
 
@@ -1116,14 +1136,20 @@ fn unnamed(list: &[Value]) -> Vec<&str> {
         .collect()
 }
 
-pub async fn entities(ctx: &mut Ctx) -> Check {
-    let list = entity_list(ctx).await?;
+/// Set the device key from the media player in `list`.
+fn set_key(ctx: &mut Ctx, list: &[Value]) -> Result<(), Fail> {
     let mp = list
         .iter()
         .filter_map(|e| e["entity_id"].as_str())
         .find(|id| id.starts_with("media_player."))
         .ok_or_else(|| Fail::new("no media player entity"))?;
     ctx.key = mp.trim_start_matches("media_player.").to_owned();
+    Ok(())
+}
+
+pub async fn entities(ctx: &mut Ctx) -> Check {
+    let list = entity_list(ctx).await?;
+    set_key(ctx, &list)?;
     read_tuner(ctx).await?;
     let count = |ty: &str| list.iter().filter(|e| e["entity_type"] == ty).count();
     let (selects, sensors) = (count("select"), count("sensor"));
@@ -4090,6 +4116,9 @@ pub async fn abort_setup(ctx: &mut Ctx) -> Check {
 }
 
 pub async fn http_mode(ctx: &mut Ctx) -> Check {
+    if ctx.opt.http {
+        return Err(Fail::skip("--http: the driver is in HTTP mode"));
+    }
     ensure_on(ctx).await?;
     let mp = ctx.mp();
     // After a connect, the driver can show the sound mode a few seconds later: it waits for the
@@ -5828,6 +5857,9 @@ pub async fn python_config(ctx: &mut Ctx) -> Check {
     let good = tokio::fs::read_to_string(ctx.driver.config_file()).await?;
     let config = read_config(ctx).await?;
     let device = config_device(ctx, &config)?;
+    if device["use_telnet"] == false {
+        return Err(Fail::skip("HTTP mode: the driver does not probe"));
+    }
     let serial = device["serial"]
         .as_str()
         .ok_or_else(|| Fail::new("config.json has no serial number"))?

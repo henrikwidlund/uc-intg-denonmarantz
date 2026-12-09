@@ -46,7 +46,8 @@ const MEDIA_SECS: u64 = 10;
 /// checks what Bluetooth shows. The step fails if a part fails, and skips only if all parts skip.
 /// The start source is read once, before the parts. The Bluetooth part skips if the start source is
 /// not back after the tuner part, or if a rise of the receiver volume in the tuner part was not
-/// lowered or a volume read failed. A rise that was lowered does not skip it by itself.
+/// lowered or a volume read failed. A rise that was lowered does not skip it by itself. With
+/// `--http`, the tuner part skips.
 pub async fn media_info(ctx: &mut Ctx) -> Check {
     // The tuner part selects a source and both parts set the start source back, so both need the
     // source rule.
@@ -55,16 +56,20 @@ pub async fn media_info(ctx: &mut Ctx) -> Check {
             "no --avoid-sources or no second connection: no source is selected",
         ));
     }
-    if !ctx.tuner && !terminal() {
+    if (!ctx.tuner || ctx.opt.http) && !terminal() {
         return Err(Fail::skip(
-            "the driver shows no tuner entities and there is no terminal",
+            "no tuner part (no tuner entities or --http) and there is no terminal",
         ));
     }
     ensure_on(ctx).await?;
     let mp = ctx.mp();
     let old = ctx.client.text(&mp, "source");
     let list = strings(ctx.client.attr(&mp, "source_list").unwrap_or(&Value::Null));
-    let (tuner, tuner_back_ok) = tuner_part(ctx, &old, &list).await;
+    let (tuner, tuner_back_ok) = if ctx.opt.http {
+        (Err(Fail::skip("--http: the tuner text needs telnet")), true)
+    } else {
+        tuner_part(ctx, &old, &list).await
+    };
     let tuner = Part::from(tuner);
     let bluetooth = if tuner_back_ok {
         Part::from(bluetooth_part(ctx, &old, &list).await)

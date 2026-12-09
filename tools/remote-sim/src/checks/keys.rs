@@ -138,8 +138,14 @@ async fn wait_menu(ctx: &mut Ctx, open: bool, secs: u64) -> Result<(), Fail> {
 
 /// Open the setup menu with `menu`, send [`MENU_KEYS`] and close it with `menu`. The menu is
 /// closed at the end, also after a failure. Skips if the menu is open at the start: the owner
-/// can use it.
+/// can use it. Skips with `--http`.
 async fn menu_part(ctx: &mut Ctx) -> Check {
+    // Without telnet the driver does not know the menu state, so each `menu` opens the menu.
+    if ctx.opt.http {
+        return Err(Fail::skip(
+            "--http: the driver does not know the menu state",
+        ));
+    }
     if menu_open(menu_oracle(ctx)?).await? {
         return Err(Fail::skip("the setup menu is open at the start"));
     }

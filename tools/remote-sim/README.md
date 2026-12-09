@@ -539,6 +539,8 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `values`
   - On a receiver with HEOS and a probe of the setup without the HEOS version (HEOS was not ready in time), the
     check subscribes all entities, so that the driver connects, and waits up to 60 s until the driver has added
     the HEOS version in `config.json`.
+  - With `--http`, the check then sets the connection mode to HTTP on the configure page. It fails if
+    `config.json` still has telnet.
 - `entities` reads the entity list. It needs a media player, exactly one remote entity, the volume dB sensor,
   the input source and dimmer selects, more than 6 selects and more than 7 sensors. Each entity needs a valid
   id and an English name.
@@ -607,12 +609,13 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `values`
        [Source set back after a question](#source-set-back-after-a-question)). If a volume read or a lowering
        failed, the check asks you to set the source back.
 - `media_info` (after `heos`) is skipped without `--avoid-sources` or the second connection. It is also skipped
-  if the driver shows no tuner entities and there is no terminal. It fails if a part fails and is skipped only
-  if both parts are skipped. The start source is read once, before the parts. The parts:
-  - Tuner: it selects the `TUNER` source (not HD Radio) and checks the title (the title from the receiver, else
-    the frequency text) and the artist (the artist from the receiver, else the band). If the text is still
-    wrong after the wait and the receiver reports no frequency and no title (the tuner is not tuned), the part
-    is skipped. If the driver still shows a frequency then, the part fails: the value is old.
+  if the driver shows no tuner entities or `--http` is given, and there is no terminal. It fails if a part fails
+  and is skipped only if both parts are skipped. The start source is read once, before the parts. The parts:
+  - Tuner (skipped with `--http`: the tuner text needs telnet): it selects the `TUNER` source (not HD Radio) and
+    checks the title (the title from the receiver, else the frequency text) and the artist (the artist from the
+    receiver, else the band). If the text is still wrong after the wait and the receiver reports no frequency
+    and no title (the tuner is not tuned), the part is skipped. If the driver still shows a frequency then, the
+    part fails: the value is old.
     - The tuner and the set back of the start source are selected with the [mute guard](#mute-guard). If the
       tuner does not pass the guard, the guard selects the start source again and the part is skipped.
     - While the tuner plays and while the source is set back, the volume is watched (see the
@@ -652,7 +655,8 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `values`
   -40 dB or above the volume at the start is lowered and the start source is set back. The parts:
   - Menu: with the second connection and a receiver that has the menu query, it opens the setup menu, sends the
     cursor keys down, up and right, enter and back while the menu is open, and closes it. Left is not sent: it
-    closes the menu. The menu is always closed at the end. It is skipped if the menu is open at the start.
+    closes the menu. The menu is always closed at the end. It is skipped if the menu is open at the start, and
+    with `--http`: without telnet the driver does not know the menu state.
   - Info and option: with the same needs, it sends info, option and back while the setup menu is closed.
   - Channel: only on the analog tuner on a preset, at or below -40 dB: channel up, then down, and the preset and
     frequency must come back. It is skipped if the preset and the frequency do not change after channel up, also
@@ -692,7 +696,7 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `values`
   - If a volume read or a lowering fails, or the set back fails, the check asks you to set the source back. If a
     volume read or a lowering fails right after a set back that worked, it does not ask you.
   - If the receiver was off and the check skips after it switched it on, the receiver is put back to standby.
-- `http_mode` switches the driver to HTTP mode and back to telnet.
+- `http_mode` switches the driver to HTTP mode and back to telnet. It is skipped with `--http`.
   - Signal check: in HTTP mode it sets the signal check time to 0 and checks that the HDR, pixel depth, FRL and
     color space sensors are removed, then sets it to 5 and checks that they are back.
   - Bass: it lowers the bass by one step and sets it back, only if tone control is on and the Dirac filter is
@@ -832,7 +836,7 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `values`
   entities right after the start, show the power of the main zone, and then show the values of the receiver.
 - `python_config` starts the driver with a `config.json` of the Python integration, with the serial number as
   the id. The driver must keep the serial number as the key and add the MAC address and the serial number.
-  It writes the saved `config.json` back at the end.
+  It writes the saved `config.json` back at the end. It is skipped in HTTP mode: the driver does not probe.
 - `broken_config` starts the driver with a `config.json` that is not valid JSON. The driver must run and move
   the file away. It writes the saved `config.json` back at the end.
 - `select_sweep` selects every option of the selects (see `--kinds` in [Options](#options)), checks the
@@ -903,6 +907,7 @@ source back.
 | `--driver <path>`       | Starts this driver binary as it is, without a build     | the binary that the build gives  |
 | `--no-power`            | Skips the `power` check                                 | the check runs                   |
 | `--no-oracle`           | Does not open the second connection                     | the connection is opened         |
+| `--http`                | Switches the driver to HTTP mode after `setup`          | telnet                           |
 | `--port <port>`         | The port of the driver                                  | 19090                            |
 | `--commands <path>`     | The command table                                       | `resources/commands.tsv`         |
 
@@ -974,6 +979,10 @@ part of that check is skipped.
 - If the binary is in a repository and may be older than its source, the tool prints a warning and goes on.
 
 `--no-power` skips the `power` check. The other checks still switch the receiver on if it is off.
+
+`--http`: at the end of `setup`, the tool sets the connection mode to HTTP on the configure page. All later
+steps run in HTTP mode. `setup` fails if `config.json` still has telnet. Skipped: `http_mode`, `probe_again`,
+`python_config`, the tuner part of `media_info` and the menu part of `media_keys`.
 
 `--no-oracle` does not open the second connection. The values are then not compared with the receiver.
 

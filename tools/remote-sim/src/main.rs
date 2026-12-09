@@ -11,7 +11,7 @@
 //!
 //! Usage: `remote-sim <receiver address> [--driver <path>] [--only a,b] [--skip a,b]
 //! [--kinds a,b] [--avoid-sources a,b] [--host-name <name>] [--no-power] [--no-oracle]
-//! [--no-build] [--port <port>] [--commands <path>]`
+//! [--http] [--no-build] [--port <port>] [--commands <path>]`
 
 // All texts go through `say` or `out`: a print to a closed terminal panics.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
@@ -302,6 +302,9 @@ pub struct Options {
     pub avoid_sources: Vec<String>,
     /// Host name of the receiver for the `address_lookup` check. `None`: that part is skipped.
     pub host_name: Option<String>,
+    /// `--http`: after the first setup, switch the driver to HTTP mode (no telnet) for the other
+    /// steps.
+    pub http: bool,
 }
 
 impl Options {
@@ -941,6 +944,7 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
         kinds: Vec::new(),
         avoid_sources: Vec::new(),
         host_name: None,
+        http: false,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -978,6 +982,7 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
                 }
             }
             "--no-power" => opt.no_power = true,
+            "--http" => opt.http = true,
             "--port" => {
                 opt.port = args
                     .next()
@@ -1080,7 +1085,7 @@ async fn main() {
         Ok(o) => o,
         Err(e) => {
             say(format_args!(
-                "{e}\nUsage: remote-sim <receiver address> [--driver <path>] [--only a,b] [--skip a,b] [--kinds a,b] [--avoid-sources a,b] [--host-name <name>] [--no-power] [--no-oracle] [--no-build] [--port <port>] [--commands <path>]"
+                "{e}\nUsage: remote-sim <receiver address> [--driver <path>] [--only a,b] [--skip a,b] [--kinds a,b] [--avoid-sources a,b] [--host-name <name>] [--no-power] [--no-oracle] [--http] [--no-build] [--port <port>] [--commands <path>]"
             ));
             std::process::exit(2);
         }
@@ -1420,6 +1425,7 @@ pub mod tests {
             kinds: Vec::new(),
             avoid_sources: avoid.iter().map(|a| (*a).to_owned()).collect(),
             host_name: None,
+            http: false,
         }
     }
 
