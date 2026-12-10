@@ -10,6 +10,8 @@ A section without text stops the release.
 
 ## [Unreleased]
 
+## [0.0.9-pre01] - 2026-12-10
+
 ### Changed
 
 - The first item of the _Restore_ setup page has the label _Backup_, not _Integration upgrade_.
@@ -162,7 +164,8 @@ First public release. The notes of the previews `0.0.1-pre01` to `0.0.1-pre14` a
   closed.
 - Debug log on the Remote, and release files for the Remote and for Linux, macOS and Windows.
 
-[Unreleased]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.8...HEAD
+[Unreleased]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.9-pre01...HEAD
+[0.0.9-pre01]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre01
 [0.0.8]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.8
 [0.0.7]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.7
 [0.0.6]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.6
