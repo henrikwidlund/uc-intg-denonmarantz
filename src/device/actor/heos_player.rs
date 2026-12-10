@@ -15,10 +15,11 @@ use crate::errors::ServiceError;
 use actix::prelude::*;
 use denon_marantz::heos::{Change as HeosChange, PlayState};
 use denon_marantz::proto::{PlayingKind, Power};
-use denon_marantz::{HeosPlayerStatus, Zone};
+use denon_marantz::{HeosFailure, HeosPlayerStatus, State, Zone};
 use futures::StreamExt;
 use log::{debug, info};
 use std::sync::Arc;
+use std::time::Instant;
 use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 
 /// A change of the HEOS players. The generation tells which connection sent it. `None` if changes
@@ -78,6 +79,12 @@ fn position_moved(old: Option<&HeosPosition>, new: Option<&HeosPosition>) -> boo
 /// every few seconds: a smaller difference is the Remote's own count.
 const POSITION_JUMP_MS: u64 = 2000;
 
+/// The main zone is on and plays network audio: HEOS can give what the media player shows.
+pub(super) fn heos_source(state: &State) -> bool {
+    state.zone(Zone::Main).power == Some(Power::On)
+        && state.main_playing_kind() == Some(PlayingKind::NetAudio)
+}
+
 impl DenonActor {
     /// Follow the HEOS player of the receiver, if it has one (`CommApiVers` 0301 or higher). The
     /// start of the library opens HEOS and finds the player. Here a failed first connect is tried
@@ -95,7 +102,9 @@ impl DenonActor {
         let changes = BroadcastStream::new(avr.heos_changes())
             .map(move |change| HeosChanged(generation, change.ok()));
         ctx.add_message_stream(changes);
-        let keep = heos::keep_heos(Arc::clone(avr), self.cfg.name.clone());
+        let retries = heos::Retries::new(self.heos_waits);
+        self.heos_retries = Some(retries);
+        let keep = heos::keep_heos(Arc::clone(avr), self.cfg.name.clone(), retries);
         self.timers.heos = Some(ctx.spawn(keep.into_actor(self)));
     }
 
@@ -108,22 +117,21 @@ impl DenonActor {
         self.heos_generation += 1;
         self.heos = None;
         self.heos_position = None;
+        self.heos_retries = None;
     }
 
     /// HEOS can still change what the media player shows first: the main zone is on and plays
-    /// network audio, and HEOS connects or did not give all values of its player yet. The repeat
-    /// and shuffle modes are the last values that HEOS gives. The play state is not checked: it
-    /// can stay unknown, for example for some stations.
+    /// network audio, and HEOS connects, did not give all values of its player yet, or failed to
+    /// connect and the shortest wait of `keep_heos` comes before the end of the wait (see
+    /// [`Self::heos_retry_in_time`]).
+    /// The repeat and shuffle modes are the last values that HEOS gives. The play state is not
+    /// checked: it can stay unknown, for example for some stations.
     pub(super) fn heos_pending(&self) -> bool {
         let Some(avr) = &self.avr else { return false };
         if !avr.info().has_heos() {
             return false;
         }
-        let net_audio = avr.with_state(|state| {
-            state.zone(Zone::Main).power == Some(Power::On)
-                && state.main_playing_kind() == Some(PlayingKind::NetAudio)
-        });
-        if !net_audio {
+        if !avr.with_state(heos_source) {
             return false;
         }
         let status = *avr.watch_heos_status().borrow();
@@ -134,8 +142,18 @@ impl DenonActor {
                 link.with_player(|state| state.play_mode().is_none())
                     .unwrap_or(false)
             }),
+            HeosPlayerStatus::Failed(failure) => self.heos_retry_in_time(failure),
             _ => false,
         }
+    }
+
+    /// After `failure`, the shortest wait of `keep_heos` comes before the end of the wait of the
+    /// first send. Right after wake-up, the network can be not ready: a fast try then comes soon.
+    fn heos_retry_in_time(&self, failure: HeosFailure) -> bool {
+        let (Some(retries), Some(until)) = (self.heos_retries, self.heos_wait_until) else {
+            return false;
+        };
+        Instant::now() + retries.shortest_wait(failure) < until
     }
 
     /// Until the time limit of the first send: make the sends wait for HEOS, or end that wait, as

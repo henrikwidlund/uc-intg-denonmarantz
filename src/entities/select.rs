@@ -761,6 +761,7 @@ mod tests {
                 sound_groups: true,
                 heos: None,
                 position: None,
+                play_state_pending: false,
                 keep_position: false,
             };
             network_favorite_labels(&v).collect::<Vec<_>>()
@@ -805,6 +806,7 @@ mod tests {
                 sound_groups: true,
                 heos: None,
                 position: None,
+                play_state_pending: false,
                 keep_position: false,
             };
             tuner_preset_labels(&v).collect()
@@ -860,6 +862,7 @@ mod tests {
             sound_groups: true,
             heos: None,
             position: None,
+            play_state_pending: false,
             keep_position: false,
         };
         let choices = choices(&view, SelectKind::TunerPreset);
@@ -904,6 +907,7 @@ mod tests {
             sound_groups: true,
             heos: None,
             position: None,
+            play_state_pending: false,
             keep_position: false,
         };
         let labels = quick_select_labels(&view);
@@ -1040,6 +1044,7 @@ mod tests {
             sound_groups: true,
             heos: None,
             position: None,
+            play_state_pending: false,
             keep_position: false,
         };
         let kind = SelectKind::SpeakerPreset;

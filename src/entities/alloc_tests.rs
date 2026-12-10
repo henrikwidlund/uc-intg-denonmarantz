@@ -103,6 +103,7 @@ fn build_some(state: &State, cfg: &DeviceConfig, keep: impl Fn(EntityKind) -> bo
         sound_groups: true,
         heos: None,
         position: None,
+        play_state_pending: false,
         keep_position: false,
     };
     let mut keys = 0;

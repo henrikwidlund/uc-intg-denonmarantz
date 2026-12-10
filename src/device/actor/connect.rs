@@ -242,8 +242,9 @@ impl DenonActor {
         // A probe can have been stored during the connect.
         self.absent_changed();
         self.set_status(DeviceStatus::Connected);
-        self.start_first_emit(ctx);
+        // Before the first send: the wait for HEOS uses the retry times of `watch_heos`.
         self.watch_heos(ctx);
+        self.start_first_emit(ctx);
         self.on_probe(ProbeEvent::Connected, ctx);
     }
 

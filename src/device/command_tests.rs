@@ -202,6 +202,7 @@ async fn a_source_with_a_shared_name_is_selected_by_its_label() {
         sound_groups: true,
         heos: None,
         position: None,
+        play_state_pending: false,
         keep_position: false,
     };
     let fake = Fake::start(true).await;
@@ -398,6 +399,7 @@ async fn the_media_player_sends_power_on_before_the_source() {
         sound_groups: true,
         heos: None,
         position: None,
+        play_state_pending: false,
         keep_position: false,
     };
     let choices = select::choices(&view, SelectKind::InputSource);
@@ -578,6 +580,7 @@ async fn a_tuner_preset_uses_the_saved_form() {
         sound_groups: true,
         heos: None,
         position: None,
+        play_state_pending: false,
         keep_position: false,
     };
     let fake = Fake::start(true).await;

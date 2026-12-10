@@ -56,6 +56,14 @@ pub struct View<'a> {
     /// from the last position that HEOS reported. The controller sends it with the time of the
     /// send in `media_position_updated_at`.
     pub position: Option<media_player::Position>,
+    /// The connection is in its start and has sent no media player state yet, no media command
+    /// has worked, HEOS can give the play state (the main zone is on and plays network audio),
+    /// and the controller has the state of a main zone that is on: the last media player state
+    /// that the actor sent is `ON`, `PLAYING`, `PAUSED` or `BUFFERING`. While [`Self::heos`] has
+    /// no play state, the media player leaves out its state: the controller keeps the one that
+    /// it has. A wake-up then does not show `ON` for a short time. The first state of a new
+    /// actor goes out: the controller has no state of a main zone that is on.
+    pub play_state_pending: bool,
     /// The item on HEOS is the one of the last send of the media player that read HEOS. A
     /// position and a length that are not known are then left out: the controller keeps what it
     /// has.
@@ -1322,6 +1330,7 @@ pub(crate) mod tests {
             sound_groups: false,
             heos: None,
             position: None,
+            play_state_pending: false,
             keep_position: false,
         };
         // These entities have a value by rule when the receiver gave only its power.

@@ -5,17 +5,21 @@
 
 use super::tests::test_hooks::{FailPollRead, LoseConnection};
 use super::tests::{
-    QUICK, Rig, answers_all, assert_all_entities, cfg, changes_of_connection, configs,
-    entity_state, first_states, kinds_of, marked_changes_of_connection, media_state, rig, rig_of,
-    rig_on, states_after, status_count, until_probe_idle, until_quiet, wants,
+    QUICK, Rig, answers_all, assert_all_entities, attrs_of, cfg, changes_of_connection, configs,
+    entity_state, first_states, held_start_rig, kinds_of, marked_changes_of_connection,
+    media_state, rig, rig_of, rig_on, states_after, status_count, until_probe_idle, until_quiet,
+    wants,
 };
 use crate::config_store::DeviceConfig;
-use crate::device::heos::TEST_HEOS;
+use crate::device::heos::{HEOS_WAITS, TEST_HEOS};
 use crate::device::{Command, Connect, DeviceEvent, DeviceStatus, Disconnect, UpdateConfig};
 use crate::entities::EntityKind;
 use crate::errors::ServiceError;
-use crate::test_support::{Fake, FakeHeos, HeosItem, quick_http, until, until_async, until_with};
+use crate::test_support::{
+    Fake, FakeHeos, HeosItem, Hold, quick_http, until, until_async, until_with,
+};
 use serde_json::Value;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 #[actix::test]
@@ -197,14 +201,18 @@ async fn the_first_states_of_a_connection_come_at_the_time_limit_without_heos() 
     })
     .await;
     assert!(start.elapsed() >= limit);
-    let kinds = states_after(&rig.events, DeviceStatus::Connected)
-        .expect("event")
-        .expect("states");
-    assert_all_entities(&kinds);
-    // HEOS has given no title.
-    let first = first_states(&rig.events);
-    assert_eq!(Some(&Value::from("ON")), first.get("state"));
-    assert_ne!(Some(&Value::from("A Song")), first.get("media_title"));
+    assert_first_states_without_heos(&rig.events);
+}
+
+/// The first send of the connection has all entities, and HEOS has given no title. The media
+/// player has the state `ON`: the actor is new, so the controller has no state of a main zone
+/// that is on (see `View::play_state_pending`).
+fn assert_first_states_without_heos(events: &Mutex<Vec<DeviceEvent>>) {
+    let (_, first) = marked_changes_of_connection(events, 1).remove(0);
+    assert_all_entities(&kinds_of(&first));
+    let player = attrs_of(&first, EntityKind::MediaPlayer).expect("media player");
+    assert_eq!(Some(&Value::from("ON")), player.get("state"), "{player:?}");
+    assert_ne!(Some(&Value::from("A Song")), player.get("media_title"));
 }
 
 #[actix::test]
@@ -424,8 +432,11 @@ async fn the_time_limit_of_the_wait_for_heos_sends_all_states_after_the_end_of_t
     assert_all_entities(&kinds_of(&first));
 }
 
+// Own limit: HEOS is opened again only after the limit of the wait for HEOS.
+const LATE_HEOS_TRY: [Duration; 1] = [Duration::from_secs(3600)];
+
 #[actix::test]
-async fn a_failed_heos_connect_ends_the_wait_and_sends_the_first_states() {
+async fn a_failed_heos_connect_without_a_try_in_the_time_limit_ends_the_wait() {
     let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
     heos.players().hold();
     let mut config = heos.config();
@@ -449,6 +460,7 @@ async fn a_failed_heos_connect_ends_the_wait_and_sends_the_first_states() {
                 .with_retry_delay(QUICK)
                 // Own limit: the wait for HEOS does not end at its limit in the test.
                 .with_first_emit_limit(Duration::from_secs(60))
+                .with_heos_waits(&LATE_HEOS_TRY)
                 // Own limit: the timer starts no read over HTTP in the test.
                 .with_poll_interval(Duration::from_secs(3600))
         },
@@ -471,6 +483,95 @@ async fn a_failed_heos_connect_ends_the_wait_and_sends_the_first_states() {
     let first = first_states(&rig.events);
     assert_eq!(Some(&Value::from("ON")), first.get("state"));
     assert_ne!(Some(&Value::from("A Song")), first.get("media_title"));
+}
+
+/// A rig on a network source whose HEOS port is closed: each HEOS connect is refused. The first
+/// send of a connection waits `limit` at most for HEOS. Returns the rig, the HEOS port and the
+/// time right before the connect.
+async fn rig_with_closed_heos(limit: Duration) -> (Rig, u16, Instant) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    // A test that runs at the same time can take the free port. That is not likely.
+    drop(listener);
+    let mut config = FakeHeos::start("127.0.0.1", HeosItem::song())
+        .await
+        .config();
+    config.port = port;
+    TEST_HEOS.with(|slot| slot.set(Some(config)));
+    // The first read over HTTP gives the network source.
+    let http = Fake::start(true).await;
+    http.set_main_source("NET");
+    let timeout = quick_http().request_timeout;
+    let mut connect_start = None;
+    let rig = rig_of(
+        http,
+        |_| cfg(),
+        answers_all,
+        timeout,
+        |actor| {
+            // The rig connects right after it makes the actor.
+            connect_start = Some(Instant::now());
+            actor
+                .with_retry_delay(QUICK)
+                .with_first_emit_limit(limit)
+                // Own limit: the timer starts no read over HTTP in the test.
+                .with_poll_interval(Duration::from_secs(3600))
+        },
+    )
+    .await;
+    (rig, port, connect_start.expect("actor made"))
+}
+
+#[actix::test]
+async fn a_failed_heos_connect_with_a_try_in_the_time_limit_keeps_the_wait() {
+    // Own limit: the wait for HEOS does not end at its limit in the test.
+    let (rig, port, _) = rig_with_closed_heos(Duration::from_secs(60)).await;
+    until("the connection", || {
+        status_count(&rig.events, DeviceStatus::Connected) == 1
+    })
+    .await;
+    let connect_timeout = TEST_HEOS
+        .with(|slot| slot.get())
+        .expect("config")
+        .connect_timeout;
+    // No state shows this end: the connect of the start has failed by then, also where a refused
+    // connect ends only at the connect timeout (Windows). A fixed wait: if the end comes late, the
+    // test checks less.
+    tokio::time::sleep(connect_timeout + Duration::from_millis(200)).await;
+    assert!(
+        states_after(&rig.events, DeviceStatus::Connected).is_none(),
+        "states after the failed HEOS connect"
+    );
+    let heos = FakeHeos::start_at(port, "127.0.0.1", HeosItem::song()).await;
+    until("the states of the connection", || {
+        states_after(&rig.events, DeviceStatus::Connected).is_some()
+    })
+    .await;
+    assert!(heos.count("player/get_players") >= 1);
+    let kinds = states_after(&rig.events, DeviceStatus::Connected)
+        .expect("event")
+        .expect("states");
+    assert_all_entities(&kinds);
+    let first = first_states(&rig.events);
+    assert_eq!(Some(&Value::from("PLAYING")), first.get("state"));
+    assert_eq!(Some(&Value::from("A Song")), first.get("media_title"));
+}
+
+#[actix::test]
+async fn a_heos_connect_that_keeps_failing_sends_the_first_states_at_the_time_limit() {
+    // Own limit: the wait for HEOS that the test lets end. HEOS is tried again in it. It is much
+    // longer than the connect, so states that do not wait come before `earliest`.
+    let limit = Duration::from_secs(2);
+    let (rig, _port, start) = rig_with_closed_heos(limit).await;
+    until("the states of the connection", || {
+        states_after(&rig.events, DeviceStatus::Connected).is_some()
+    })
+    .await;
+    // The wait starts after `start`. It ends at the limit, or at a failed connect whose next try
+    // comes after the limit.
+    let earliest = limit.saturating_sub(HEOS_WAITS[0]);
+    assert!(start.elapsed() >= earliest, "{:?}", start.elapsed());
+    assert_first_states_without_heos(&rig.events);
 }
 
 #[actix::test]
@@ -878,4 +979,372 @@ async fn a_disconnect_closes_heos_gracefully() {
     )
     .await;
     assert_eq!(0, heos.other_closes());
+}
+
+/// A rig whose receiver holds the answer to the sound mode query of the start back: the start
+/// waits for it until the hold is released, at most about 4 s after the connect. The main zone is on if `power_on`. The first read over HTTP
+/// gives the network source if `net`. HEOS plays `item`. With `held_heos`, HEOS holds the answer
+/// to the player query back and does not get ready. The first send of the connection waits
+/// `limit` at most for HEOS.
+async fn heos_rig_with_held_start(
+    power_on: bool,
+    net: bool,
+    item: HeosItem,
+    held_heos: bool,
+    limit: Duration,
+) -> (Rig, FakeHeos, Hold) {
+    let heos = FakeHeos::start("127.0.0.1", item).await;
+    let mut config = heos.config();
+    if held_heos {
+        heos.players().hold();
+        config.command_timeout = HELD_HEOS_ANSWER_WAIT;
+    }
+    TEST_HEOS.with(|slot| slot.set(Some(config)));
+    let http = Fake::start(power_on).await;
+    if net {
+        http.set_main_source("NET");
+    }
+    let answers = move |line: &str| {
+        if !power_on && line == "PW?" {
+            vec!["PWSTANDBY".into()]
+        } else {
+            answers_all(line)
+        }
+    };
+    let (rig, hold) = held_start_rig(http, answers, |actor| {
+        actor
+            .with_retry_delay(QUICK)
+            .with_first_emit_limit(limit)
+            // Own limit: the timer starts no read over HTTP in the test.
+            .with_poll_interval(Duration::from_secs(3600))
+    })
+    .await;
+    (rig, heos, hold)
+}
+
+/// The media player of the first send of the connection `nth`, once it came, with its mark.
+async fn first_player(rig: &Rig, nth: usize) -> (bool, serde_json::Map<String, Value>) {
+    until("the first states", || {
+        !marked_changes_of_connection(&rig.events, nth).is_empty()
+    })
+    .await;
+    let (pending, first) = marked_changes_of_connection(&rig.events, nth).remove(0);
+    let player = attrs_of(&first, EntityKind::MediaPlayer).expect("media player");
+    (pending, player.clone())
+}
+
+/// Close the connection with a [`Disconnect`], so the entities keep their state, and connect
+/// again: a wake-up from standby.
+async fn wake_up(rig: &Rig) {
+    let closed = status_count(&rig.events, DeviceStatus::Disconnected);
+    rig.actor.send(Disconnect).await.expect("disconnect");
+    until("the disconnect", || {
+        status_count(&rig.events, DeviceStatus::Disconnected) > closed
+    })
+    .await;
+    rig.actor.send(Connect).await.expect("connect");
+}
+
+#[actix::test]
+async fn the_state_during_the_start_goes_out_unless_the_controller_has_an_on_state() {
+    // Own limit: the wait for HEOS that the test lets end. The start waits much longer.
+    let (rig, _heos, _hold) = heos_rig_with_held_start(
+        true,
+        true,
+        HeosItem::song(),
+        true,
+        Duration::from_millis(200),
+    )
+    .await;
+    // The controller has no state of a main zone that is on: the first state goes out.
+    let (pending, player) = first_player(&rig, 1).await;
+    assert!(pending);
+    assert_eq!(Some(&Value::from("ON")), player.get("state"), "{player:?}");
+    wake_up(&rig).await;
+    let (pending, player) = first_player(&rig, 2).await;
+    assert!(pending);
+    assert_eq!(None, player.get("state"), "{player:?}");
+    // The controller gets `UNAVAILABLE`: the state of the next connection goes out.
+    rig.actor.send(LoseConnection).await.expect("lose");
+    rig.actor.send(Connect).await.expect("connect");
+    let (pending, player) = first_player(&rig, 3).await;
+    assert!(pending);
+    assert_eq!(Some(&Value::from("ON")), player.get("state"), "{player:?}");
+}
+
+#[actix::test]
+async fn a_wake_up_on_a_network_source_sends_no_state_until_heos_or_the_end_of_the_start() {
+    // Own limit: the wait for HEOS that the test lets end. The start waits much longer.
+    let (rig, heos, hold) = heos_rig_with_held_start(
+        true,
+        true,
+        HeosItem::song(),
+        true,
+        Duration::from_millis(200),
+    )
+    .await;
+    first_player(&rig, 1).await;
+    wake_up(&rig).await;
+    let (pending, player) = first_player(&rig, 2).await;
+    assert!(pending);
+    assert_eq!(None, player.get("state"), "{player:?}");
+    assert!(player.contains_key("source"), "{player:?}");
+    hold.release();
+    until("the end of the start", || {
+        marked_changes_of_connection(&rig.events, 2)
+            .iter()
+            .any(|(pending, _)| !pending)
+    })
+    .await;
+    let sends = marked_changes_of_connection(&rig.events, 2);
+    for (pending, changes) in &sends {
+        let state = attrs_of(changes, EntityKind::MediaPlayer).and_then(|a| a.get("state"));
+        if *pending {
+            assert_eq!(None, state, "{changes:?}");
+        }
+    }
+    // The send at the end of the start has the state of the receiver.
+    let (_, end) = sends.iter().find(|(pending, _)| !pending).expect("end");
+    let state = attrs_of(end, EntityKind::MediaPlayer).and_then(|a| a.get("state"));
+    assert_eq!(Some(&Value::from("ON")), state);
+
+    // The next wake-up: the play state of HEOS goes out before the end of the start.
+    hold.hold();
+    wake_up(&rig).await;
+    let (pending, player) = first_player(&rig, 3).await;
+    assert!(pending);
+    assert_eq!(None, player.get("state"), "{player:?}");
+    heos.players().release();
+    until("the play state of HEOS", || {
+        player_states(&rig, 3).contains(&(true, Some(Value::from("PLAYING"))))
+    })
+    .await;
+}
+
+/// The media player states of the sends of the connection `nth`, with their marks.
+fn player_states(rig: &Rig, nth: usize) -> Vec<(bool, Option<Value>)> {
+    marked_changes_of_connection(&rig.events, nth)
+        .iter()
+        .map(|(pending, changes)| {
+            let attrs = attrs_of(changes, EntityKind::MediaPlayer);
+            (*pending, attrs.and_then(|a| a.get("state")).cloned())
+        })
+        .collect()
+}
+
+#[actix::test]
+async fn a_heos_stop_during_the_start_sends_the_state_on() {
+    let stopped = HeosItem {
+        state: "stop",
+        ..HeosItem::song()
+    };
+    // Own limit: the wait for HEOS does not end at its limit in the test.
+    let (rig, _heos, _hold) =
+        heos_rig_with_held_start(true, true, stopped, false, Duration::from_secs(60)).await;
+    first_player(&rig, 1).await;
+    // After a wake-up, the controller has a state that it could keep.
+    wake_up(&rig).await;
+    let (pending, player) = first_player(&rig, 2).await;
+    assert!(pending);
+    assert_eq!(Some(&Value::from("ON")), player.get("state"), "{player:?}");
+}
+
+#[actix::test]
+async fn a_source_that_is_not_network_audio_sends_its_state_during_the_start() {
+    // Own limit: the wait for HEOS does not end at its limit in the test.
+    let (rig, _heos, _hold) =
+        heos_rig_with_held_start(true, false, HeosItem::song(), true, Duration::from_secs(60))
+            .await;
+    first_player(&rig, 1).await;
+    // After a wake-up, the controller has a state that it could keep.
+    wake_up(&rig).await;
+    let (pending, player) = first_player(&rig, 2).await;
+    assert!(pending);
+    assert_eq!(Some(&Value::from("ON")), player.get("state"), "{player:?}");
+}
+
+#[actix::test]
+async fn a_power_off_during_the_start_after_a_wake_up_sends_the_state_off() {
+    // Own limit: the wait for HEOS that the test lets end. The start waits much longer.
+    let (rig, _heos, _hold) = heos_rig_with_held_start(
+        true,
+        true,
+        HeosItem::song(),
+        true,
+        Duration::from_millis(200),
+    )
+    .await;
+    first_player(&rig, 1).await;
+    wake_up(&rig).await;
+    let (_, player) = first_player(&rig, 2).await;
+    assert_eq!(None, player.get("state"), "{player:?}");
+    rig.telnet.send("ZMOFF");
+    until("the send of the power off", || {
+        player_states(&rig, 2).len() > 1
+    })
+    .await;
+    // The send is not marked while the main zone is off.
+    assert_eq!(
+        (false, Some(Value::from("OFF"))),
+        player_states(&rig, 2).swap_remove(1)
+    );
+}
+
+#[actix::test]
+async fn a_power_on_during_the_start_after_a_wake_up_with_the_receiver_off_sends_the_state() {
+    // Own limit: the wait for HEOS that the test lets end. The start waits much longer.
+    let (rig, _heos, _hold) = heos_rig_with_held_start(
+        false,
+        true,
+        HeosItem::song(),
+        true,
+        Duration::from_millis(200),
+    )
+    .await;
+    let (_, player) = first_player(&rig, 1).await;
+    assert_eq!(Some(&Value::from("OFF")), player.get("state"), "{player:?}");
+    // The controller has the state off: a power on must not be kept back.
+    wake_up(&rig).await;
+    let (_, player) = first_player(&rig, 2).await;
+    assert_eq!(Some(&Value::from("OFF")), player.get("state"), "{player:?}");
+    rig.telnet.send("PWON");
+    rig.telnet.send("ZMON");
+    until("the state on", || {
+        player_states(&rig, 2).contains(&(true, Some(Value::from("ON"))))
+    })
+    .await;
+}
+
+#[actix::test]
+async fn a_pause_during_the_start_after_a_wake_up_sends_the_state_paused() {
+    // Own limit: the wait for HEOS that the test lets end. The start waits much longer.
+    let (rig, _heos, _hold) = heos_rig_with_held_start(
+        true,
+        true,
+        HeosItem::song(),
+        true,
+        Duration::from_millis(200),
+    )
+    .await;
+    first_player(&rig, 1).await;
+    wake_up(&rig).await;
+    let (_, player) = first_player(&rig, 2).await;
+    assert_eq!(None, player.get("state"), "{player:?}");
+    // Network audio plays: a pause command pauses it.
+    for line in ["NSE0Now Playing", "NSE1A Title"] {
+        rig.telnet.send(line);
+    }
+    until("the title", || {
+        entity_state(&rig.events, EntityKind::MediaPlayer, "media_title") == Some("A Title".into())
+    })
+    .await;
+    let command = Command::new(EntityKind::MediaPlayer, "play_pause".into(), None);
+    rig.actor.send(command).await.expect("send").expect("pause");
+    until("the state paused", || {
+        player_states(&rig, 2).contains(&(true, Some(Value::from("PAUSED"))))
+    })
+    .await;
+}
+
+#[actix::test]
+async fn a_resume_during_the_start_after_a_wake_up_sends_the_state_playing() {
+    // Own limit: the wait for HEOS that the test lets end. The start waits much longer.
+    let (rig, _heos, _hold) = heos_rig_with_held_start(
+        true,
+        true,
+        HeosItem::song(),
+        true,
+        Duration::from_millis(200),
+    )
+    .await;
+    first_player(&rig, 1).await;
+    wake_up(&rig).await;
+    let (_, player) = first_player(&rig, 2).await;
+    assert_eq!(None, player.get("state"), "{player:?}");
+    // Network audio plays: the first command pauses it, the second one plays it again.
+    for line in ["NSE0Now Playing", "NSE1A Title"] {
+        rig.telnet.send(line);
+    }
+    until("the title", || {
+        entity_state(&rig.events, EntityKind::MediaPlayer, "media_title") == Some("A Title".into())
+    })
+    .await;
+    let command = || Command::new(EntityKind::MediaPlayer, "play_pause".into(), None);
+    rig.actor
+        .send(command())
+        .await
+        .expect("send")
+        .expect("pause");
+    until("the state paused", || {
+        player_states(&rig, 2).contains(&(true, Some(Value::from("PAUSED"))))
+    })
+    .await;
+    rig.actor
+        .send(command())
+        .await
+        .expect("send")
+        .expect("play");
+    until("the state playing", || {
+        player_states(&rig, 2).contains(&(true, Some(Value::from("PLAYING"))))
+    })
+    .await;
+}
+
+#[actix::test]
+async fn a_stop_during_the_start_after_a_wake_up_sends_the_state() {
+    // Own limit: the wait for HEOS that the test lets end. The start waits much longer.
+    let (rig, _heos, _hold) = heos_rig_with_held_start(
+        true,
+        true,
+        HeosItem::song(),
+        true,
+        Duration::from_millis(200),
+    )
+    .await;
+    first_player(&rig, 1).await;
+    wake_up(&rig).await;
+    let (_, player) = first_player(&rig, 2).await;
+    assert_eq!(None, player.get("state"), "{player:?}");
+    // HEOS is not ready: the command goes to the receiver.
+    let command = Command::new(EntityKind::MediaPlayer, "stop".into(), None);
+    rig.actor.send(command).await.expect("send").expect("stop");
+    until("the state on", || {
+        player_states(&rig, 2).contains(&(true, Some(Value::from("ON"))))
+    })
+    .await;
+}
+
+#[actix::test]
+async fn after_the_first_state_of_a_connection_each_send_during_the_start_has_the_state() {
+    // Own limit: the wait for HEOS that the test lets end. The start waits much longer.
+    let (rig, _heos, _hold) = heos_rig_with_held_start(
+        true,
+        true,
+        HeosItem::song(),
+        true,
+        Duration::from_millis(200),
+    )
+    .await;
+    first_player(&rig, 1).await;
+    wake_up(&rig).await;
+    let (_, player) = first_player(&rig, 2).await;
+    assert_eq!(None, player.get("state"), "{player:?}");
+    // A power cycle: the states off and on go out.
+    rig.telnet.send("ZMOFF");
+    until("the state off", || {
+        player_states(&rig, 2).contains(&(false, Some(Value::from("OFF"))))
+    })
+    .await;
+    rig.telnet.send("ZMON");
+    until("the state on", || {
+        player_states(&rig, 2).contains(&(true, Some(Value::from("ON"))))
+    })
+    .await;
+    // The controller has the state on again, and HEOS still has no play state.
+    let sends = player_states(&rig, 2).len();
+    rig.telnet.send("NSE1A Title");
+    until("the title", || player_states(&rig, 2).len() > sends).await;
+    let (pending, state) = player_states(&rig, 2).pop().expect("send");
+    assert!(pending);
+    assert!(state.is_some(), "{state:?}");
 }

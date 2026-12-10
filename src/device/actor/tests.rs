@@ -10,7 +10,7 @@ use crate::device::discovery::{TEST_BUILDER, TEST_DISCOVERY, TestBuilder};
 use crate::device::{Connect, DeviceEvent, DeviceStatus, Disconnect, UpdateConfig};
 use crate::entities::EntityKind;
 use crate::test_support::{
-    Fake, FakeTelnet, FakeWeb, HEOS_VERSION, WAIT_LIMIT, quick_http, quick_http_with_timeout,
+    Fake, FakeTelnet, FakeWeb, HEOS_VERSION, Hold, WAIT_LIMIT, quick_http, quick_http_with_timeout,
     test_builder, test_builder_with, test_cfg, test_telnet_config, until, until_async,
 };
 use actix::{Actor, Addr, Context, Handler};
@@ -174,6 +174,25 @@ pub(super) async fn rig_with_telnet(
         http,
         telnet,
     }
+}
+
+/// A rig with this fake receiver whose telnet answers `answers` and holds the answer to the sound
+/// mode query of the start back. The start waits for the answer until the hold is released, at
+/// most `ANSWER_QUIET` (4 s) after the query.
+/// `actor` makes the actor of the rig from the new one.
+pub(super) async fn held_start_rig(
+    http: Fake,
+    answers: impl Fn(&str) -> Vec<String> + Send + Sync + 'static,
+    actor: impl FnOnce(DenonActor) -> DenonActor,
+) -> (Rig, Hold) {
+    // Own limit: the answer wait of the library. It is below the signal check time of the
+    // library, as its settings need.
+    ANSWER_QUIET.set(Some(Duration::from_secs(4)));
+    let telnet = FakeTelnet::start(answers).await;
+    let hold = telnet.hold_after("PW?", "MS?");
+    let timeout = quick_http().request_timeout;
+    let rig = rig_with_telnet(http, telnet, |_| cfg(), timeout, actor).await;
+    (rig, hold)
 }
 
 /// The state of the media player that the actor sent last.
@@ -825,6 +844,13 @@ pub(in crate::device) mod test_hooks {
         /// Set the longest wait of the first send of a connection for HEOS. For tests.
         pub const fn with_first_emit_limit(mut self, limit: Duration) -> Self {
             self.first_emit_limit = limit;
+            self
+        }
+
+        /// Set the waits before HEOS is opened again after a failed connect, see
+        /// `heos::Retries::new`. For tests.
+        pub const fn with_heos_waits(mut self, waits: &'static [Duration]) -> Self {
+            self.heos_waits = waits;
             self
         }
 

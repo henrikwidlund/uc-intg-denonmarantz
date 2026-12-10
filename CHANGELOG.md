@@ -10,6 +10,18 @@ A section without text stops the release.
 
 ## [Unreleased]
 
+### Changed
+
+- With HEOS, an update of the media player sends the position only when it is 1 s or more off the position
+  that the Remote counts, or with a new state, length or title.
+
+### Fixed
+
+- With HEOS, after a wake-up of the Remote, the media player keeps its play state until HEOS reports it or
+  the receiver has given its first values. It does not show "on" for a short time.
+- With HEOS, after a wake-up of the Remote, the first values wait for HEOS also when its first connect fails
+  because the network is not ready yet.
+
 ## [0.0.9-pre03] - 2026-12-10
 
 ### Changed

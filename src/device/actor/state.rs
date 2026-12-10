@@ -3,6 +3,7 @@
 
 //! State changes of the receiver, entity updates, HTTP poll and signal reads.
 
+use super::heos_player::heos_source;
 use super::probe::ProbeEvent;
 use super::{Changed, DenonActor, HeosPosition};
 use crate::config_store::DeviceConfig;
@@ -19,7 +20,7 @@ use log::{debug, info};
 use serde_json::Map;
 use std::borrow::Cow;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 /// Changes come in bursts. Entity attributes are sent once, this long after the first change.
@@ -78,9 +79,13 @@ impl DenonActor {
     /// [`START_ANSWER_LIMIT`], the sends are not marked.
     ///
     /// With HEOS on a network source, the first send waits until HEOS is ready, at most
-    /// [`FIRST_EMIT_LIMIT`].
+    /// [`FIRST_EMIT_LIMIT`]. After a failed HEOS connect, the wait goes on only if the shortest
+    /// wait of `keep_heos` comes before the limit. Call [`Self::watch_heos`] first: it sets the
+    /// times of these tries.
     pub(super) fn start_first_emit(&mut self, ctx: &mut Context<Self>) {
         self.first_emit = START_PENDING;
+        self.hold_play_state = self.player_state_sent;
+        self.heos_wait_until = Some(Instant::now() + self.first_emit_limit);
         if self.heos_pending() {
             self.first_emit |= HEOS_PENDING;
         }
@@ -137,6 +142,8 @@ impl DenonActor {
             return false;
         }
         self.first_emit &= !START_PENDING;
+        // The sends below have the state.
+        self.hold_play_state = false;
         if let Some(limit) = self.timers.start_limit.take() {
             ctx.cancel_future(limit);
         }
@@ -232,6 +239,15 @@ impl DenonActor {
         }
         let others = |kind| !player(kind) && keep(kind);
         self.build(None, others, labels, levels, &mut changes);
+        if let Some((EntityKind::MediaPlayer, attrs)) = changes.first()
+            && let Some(state) = attrs.get("state")
+        {
+            self.hold_play_state = false;
+            self.player_state_sent = matches!(
+                state.as_str(),
+                Some("ON" | "PLAYING" | "PAUSED" | "BUFFERING")
+            );
+        }
         self.controller.do_send(DeviceEvent::Changes {
             key: self.key.clone(),
             changes,
@@ -273,6 +289,11 @@ impl DenonActor {
         let artwork = self.last_artwork.as_deref();
         let sound_mode = self.sound_mode.as_deref();
         if let Some(avr) = &self.avr {
+            // See `View::play_state_pending`.
+            let keep_play_state = self.hold_play_state
+                && connected
+                && keep(EntityKind::MediaPlayer)
+                && avr.info().has_heos();
             // A borrow of the state: no copy. It is not held longer than this call.
             avr.with_state(|state| {
                 let view = View {
@@ -285,6 +306,7 @@ impl DenonActor {
                     sound_groups: self.sound_groups,
                     heos,
                     position: self.heos_position.as_ref().map(HeosPosition::now),
+                    play_state_pending: keep_play_state && heos_source(state),
                     keep_position: heos
                         .and_then(|player| player.now_playing.as_ref())
                         .is_some_and(|now| {
@@ -306,6 +328,7 @@ impl DenonActor {
                 sound_groups: self.sound_groups,
                 heos: None,
                 position: None,
+                play_state_pending: false,
                 keep_position: false,
             };
             build_changes(&view, keep, labels, levels, out);
@@ -603,8 +626,9 @@ impl DenonActor {
         })
     }
 
-    /// Remember the pause after a media command. The receiver sends its own changes: only the
-    /// media player is sent, and only if the pause changed.
+    /// Remember the pause after a media command that worked, and end the hold of the play state.
+    /// The receiver sends its own changes: only the media player is sent, and only if the pause
+    /// changed or the state was held.
     pub(super) fn track_pause(
         &mut self,
         change: PauseChange,
@@ -615,7 +639,8 @@ impl DenonActor {
             PauseChange::Flip => !self.paused && was_playing,
             PauseChange::End => false,
         };
-        if paused != self.paused {
+        let held = std::mem::take(&mut self.hold_play_state);
+        if paused != self.paused || held {
             self.paused = paused;
             self.dirty_part |= PART_PLAYER;
             self.arm_emit(ctx);
@@ -863,6 +888,7 @@ mod tests {
                 sound_groups: true,
                 heos: None,
                 position: None,
+                play_state_pending: false,
                 keep_position: false,
             };
             let mut changes = Vec::new();
@@ -930,6 +956,7 @@ mod tests {
                 sound_groups: true,
                 heos: None,
                 position: None,
+                play_state_pending: false,
                 keep_position: false,
             };
             let mut changes = Vec::new();

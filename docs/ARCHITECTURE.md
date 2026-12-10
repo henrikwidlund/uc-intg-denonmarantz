@@ -253,6 +253,15 @@ sequenceDiagram
     or sound mode list, and an empty title, artist, album or image of the media player while
     the source is the same. So after a standby of the Remote, an entity keeps its value until
     the receiver gives the new one.
+  - While the main zone is on and plays network audio, and HEOS has given no play state yet,
+    the media player send has no `state` (`View::play_state_pending` in `src/entities/mod.rs`):
+    the controller keeps its state. This needs the state of a main zone that is on in the
+    controller: the last media player state that the actor sent is `ON`, `PLAYING`, `PAUSED`
+    or `BUFFERING` (`DenonActor::player_state_sent`). So the first send of a new actor has the
+    state, and so does a power on after a wake-up with the main zone off. The state is held
+    only until the first media player send of the connection with a state, a media command
+    that worked (`track_pause`), or the end of the start (`DenonActor::hold_play_state`).
+    After that, each media player send of the connection has its state.
   - An entity that gets the state `UNAVAILABLE` takes all values of the send.
   - While the main zone is not on, no send is marked: most values are empty by rule then, and
     a switch or number without a value loses its value too.
@@ -260,16 +269,24 @@ sequenceDiagram
     without the mark.
 - With HEOS, while the main zone is on and plays network audio, the first send waits until HEOS
   has the play mode, the last value that HEOS gives. It waits 1 s at most (`FIRST_EMIT_LIMIT`).
+  After a failed HEOS connect, the wait goes on only if the shortest wait of `keep_heos` comes
+  before this limit. Right after wake-up, the network can be not ready: a receiver that is
+  unreachable or whose host name is not resolved is tried again every 50 ms, so the wait goes on
+  (`heos_retry_in_time` in `src/device/actor/heos_player.rs`).
   A change to network audio in this time makes the next sends wait too, unless a wait has
   ended before. The end of the wait sends all entities.
 - The controller merges the attributes into its cache and sends only the changed ones as
-  `entity_change`. A `media_position` of the media player is always sent, with the time of the
-  send in `media_position_updated_at`: the Remote counts on from this pair while playing, so it
-  can show another position than the cache has. Without a position, no time is sent, and the
-  Remote keeps its pair. The actor gives no time. Each send of the media player has the position
-  at the time of the send: while HEOS plays, it counts on from the last position that HEOS
-  reported (`HeosPosition::now` in `src/device/actor/heos_player.rs`). The actor sends on its own
-  only for a position that moved (see `position_moved` there); between them, the Remote counts.
+  `entity_change`. A `media_position` of the media player is sent with the time of the send in
+  `media_position_updated_at`: the Remote counts on from this pair while playing, so it can
+  show another position than the cache has. The controller counts the same way from the cached
+  pair (only while the cached state is `PLAYING`). A position less than 1 s away from that count
+  is not sent, and neither is its time, unless the send has a new state, length or title
+  (`remote_counts_to` in `src/controller/devices.rs`). Without a position, no time is sent, and
+  the Remote keeps its pair. The actor gives no time. Each send of the media player has the
+  position at the time of the send: while HEOS plays, it counts on from the last position that
+  HEOS reported (`HeosPosition::now` in `src/device/actor/heos_player.rs`). The actor sends on
+  its own only for a position that moved (see `position_moved` there); between them, the Remote
+  counts.
   At the start, `entities::keep_known` can take the position out with an unknown title: then
   the Remote keeps its pair.
 - A Remote in standby gets the missed entities at `exit_standby`, at `connect` or with its next

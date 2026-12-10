@@ -8,14 +8,14 @@ use super::tests::test_hooks::{
     CurrentAvr, FailPollRead, HoldCommandLock, LoseConnection, Refreshing, Wants,
 };
 use super::tests::{
-    ANSWER_QUIET, Changes, Collector, FAKE_MAC, FAKE_SERIAL, PORT_PAGE, QUICK, Rig, VIDEO_PAGE,
-    answers_all, assert_all_entities, attrs_of, avr_on, cfg, changes_count, changes_of_connection,
-    configs, connect_http_only, connect_http_only_to, dynamic_eq_queries_after_the_start,
-    entity_state, failed_connect_rig, fake_info, first_states, forward, http_actor_with_timeout,
+    Changes, Collector, FAKE_MAC, FAKE_SERIAL, PORT_PAGE, QUICK, Rig, VIDEO_PAGE, answers_all,
+    assert_all_entities, attrs_of, avr_on, cfg, changes_count, changes_of_connection, configs,
+    connect_http_only, connect_http_only_to, dynamic_eq_queries_after_the_start, entity_state,
+    failed_connect_rig, fake_info, first_states, forward, held_start_rig, http_actor_with_timeout,
     kinds_of, leaves_out_the_dynamic_eq, lock_free, marked_changes_after,
     marked_changes_of_connection, media_state, on_port, probe_status, rig, rig_on_timeout,
-    rig_with, rig_with_telnet, setup_change_during_the_disconnect_wait, states_after, status_count,
-    stored_info, until_probe_idle, until_quiet, wants,
+    rig_with, setup_change_during_the_disconnect_wait, states_after, status_count, stored_info,
+    until_probe_idle, until_quiet, wants,
 };
 use crate::config_store::{self, DeviceConfig};
 use crate::device::discovery::{
@@ -25,8 +25,8 @@ use crate::device::{Command, Connect, DeviceEvent, DeviceStatus, Disconnect, Upd
 use crate::entities::sensor::EMPTY;
 use crate::entities::{EntityKind, SelectKind, SensorKind};
 use crate::test_support::{
-    Fake, FakeTelnet, FakeWeb, plain_listener, quick_http, quick_http_with_timeout, test_builder,
-    until, until_async, until_with,
+    Fake, FakeTelnet, FakeWeb, plain_listener, quick_http_with_timeout, test_builder, until,
+    until_async, until_with,
 };
 use actix::{Actor, Addr};
 use denon_marantz::{Brand, DiscoveredReceiver, Info, ReceiverType, TypeProof};
@@ -772,26 +772,9 @@ async fn all_states_come_first_after_the_status_of_a_connection() {
 }
 
 /// A rig whose receiver holds the answer to the sound mode query of the start back. The start
-/// waits for the answer during the test.
+/// waits for the answer until the hold is released, at most `ANSWER_QUIET` (4 s) after the query.
 async fn rig_with_held_start() -> (Rig, crate::test_support::Hold) {
     held_start_rig(Fake::start(true).await, answers_all, |actor| actor).await
-}
-
-/// As [`rig_with_held_start`], with this fake receiver, the telnet answers `answers` and the
-/// actor that `actor` makes of the new one.
-async fn held_start_rig(
-    http: Fake,
-    answers: impl Fn(&str) -> Vec<String> + Send + Sync + 'static,
-    actor: impl FnOnce(DenonActor) -> DenonActor,
-) -> (Rig, crate::test_support::Hold) {
-    // Own limit: the answer wait of the library. It is below the signal check time of the
-    // library, as its settings need.
-    ANSWER_QUIET.set(Some(Duration::from_secs(4)));
-    let telnet = FakeTelnet::start(answers).await;
-    let hold = telnet.hold_after("PW?", "MS?");
-    let timeout = quick_http().request_timeout;
-    let rig = rig_with_telnet(http, telnet, |_| cfg(), timeout, actor).await;
-    (rig, hold)
 }
 
 /// Wait until the sound mode of the first connection of a rig with a held start is sent and

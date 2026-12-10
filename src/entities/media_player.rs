@@ -139,7 +139,10 @@ pub fn level_attributes(v: &View<'_>, out: &mut Map<String, Value>) {
 pub fn attributes(v: &View<'_>, out: &mut Map<String, Value>) {
     let device = v.state.device();
     let off = is_off(v);
-    set(out, Attr::State, state(v).into());
+    // See `View::play_state_pending`. A HEOS player that is not in use still gives its play state.
+    if !v.play_state_pending || v.heos.is_some_and(|player| player.play_state.is_some()) {
+        set(out, Attr::State, state(v).into());
+    }
     level_attributes(v, out);
 
     let choices = select::choices(v, crate::entities::SelectKind::InputSource);

@@ -752,9 +752,10 @@ fn command_ok_text(req_id: u32) -> ByteString {
 /// Keep only the attributes in `attrs` that differ from the cache. The caller sends them and
 /// then moves them into the cache.
 ///
-/// A `media_position` of the media player is always kept: it is the position at the time of the
-/// send, and `media_position_updated_at` gets that time. Without a position, the time is taken
-/// out: the Remote counts on from the position and time that it has.
+/// A `media_position` of the media player is the position at the time of the send. It is kept,
+/// and `media_position_updated_at` gets that time, unless the Remote already shows it (see
+/// [`remote_counts_to`]): then both are taken out. Without a position, the time is taken out:
+/// the Remote counts on from the position and time that it has.
 ///
 /// An entity that is not the media player or the remote keeps its `state` when another attribute
 /// differs. The state of a select, sensor or number shows only if the receiver answers. It
@@ -762,7 +763,8 @@ fn command_ok_text(req_id: u32) -> ByteString {
 /// switch has only its state.
 fn keep_changes(kind: EntityKind, cache: &Map<String, Value>, attrs: &mut Map<String, Value>) {
     let with_state = !matches!(kind, EntityKind::MediaPlayer | EntityKind::Remote);
-    let position = kind == EntityKind::MediaPlayer && attrs.contains_key(MEDIA_POSITION);
+    let has_position = kind == EntityKind::MediaPlayer && attrs.contains_key(MEDIA_POSITION);
+    let position = has_position && !remote_counts_to(cache, attrs);
     let mut same_state = false;
     let mut other_changed = false;
     attrs.retain(|name, value| {
@@ -772,8 +774,8 @@ fn keep_changes(kind: EntityKind, cache: &Map<String, Value>, attrs: &mut Map<St
             }
             return position;
         }
-        if position && name == MEDIA_POSITION {
-            return true;
+        if has_position && name == MEDIA_POSITION {
+            return position;
         }
         let changed = cache.get(name.as_str()) != Some(&*value);
         if with_state && name == "state" {
@@ -787,6 +789,46 @@ fn keep_changes(kind: EntityKind, cache: &Map<String, Value>, attrs: &mut Map<St
     if same_state && !other_changed {
         attrs.remove("state");
     }
+}
+
+/// A new `media_position` less than this many seconds away from the position that the Remote
+/// shows is not sent.
+const COUNT_TOLERANCE_SECS: f64 = 1.0;
+
+/// The Remote already shows the `media_position` of `attrs`, a media player send: the position
+/// that it counts from the cached position and `media_position_updated_at` is less than
+/// [`COUNT_TOLERANCE_SECS`] away. It counts on only while the cached state is `PLAYING`. False
+/// if `attrs` has a new `state`, `media_duration` or `media_title`, or if the cache has no
+/// position or no valid time.
+fn remote_counts_to(cache: &Map<String, Value>, attrs: &Map<String, Value>) -> bool {
+    let same = |name: &str| {
+        attrs
+            .get(name)
+            .is_none_or(|value| cache.get(name) == Some(value))
+    };
+    if !["state", "media_duration", "media_title"]
+        .into_iter()
+        .all(same)
+    {
+        return false;
+    }
+    let seconds = |map: &Map<String, Value>| map.get(MEDIA_POSITION).and_then(Value::as_f64);
+    let (Some(new), Some(old)) = (seconds(attrs), seconds(cache)) else {
+        return false;
+    };
+    let Some(at) = cache
+        .get(POSITION_UPDATED_AT)
+        .and_then(Value::as_str)
+        .and_then(|time| time.parse::<jiff::Timestamp>().ok())
+    else {
+        return false;
+    };
+    let shown = if cache.get("state").and_then(Value::as_str) == Some("PLAYING") {
+        old + jiff::Timestamp::now().duration_since(at).as_secs_f64()
+    } else {
+        old
+    };
+    (shown - new).abs() < COUNT_TOLERANCE_SECS
 }
 
 /// The first attributes of an entity: a position gets its time, so that the Remote counts on
@@ -2045,23 +2087,20 @@ mod tests {
         assert_eq!(vec!["state"], keys(&start("PLAYING")));
     }
 
-    /// A wake-up from standby: the cache has the position 38 from 119 s ago while playing. The
-    /// first send of the new connection comes before HEOS is ready.
+    /// A wake-up from standby: the cache has the position 2 from 21 s ago while playing. The
+    /// first send of the new connection comes before HEOS is ready: HEOS has given no title, and
+    /// no play state, so the send has no state (see `View::play_state_pending`).
     #[test]
     fn the_first_send_of_a_wake_up_sends_no_position_and_no_time() {
-        let sent_at = (jiff::Timestamp::now() - jiff::SignedDuration::from_secs(119))
-            .strftime("%Y-%m-%dT%H:%M:%S%.6f+00:00")
-            .to_string();
         let cache = map(json!({
             "state": "PLAYING",
             "source": "Online Music",
             "media_title": "Song",
-            "media_position": 38,
+            "media_position": 2,
             "media_duration": 300,
-            POSITION_UPDATED_AT: sent_at,
+            POSITION_UPDATED_AT: ago(21.0),
         }));
         let mut attrs = map(json!({
-            "state": "ON",
             "source": "Online Music",
             "media_title": "",
             "media_position": 0,
@@ -2070,7 +2109,99 @@ mod tests {
         }));
         entities::keep_known(EntityKind::MediaPlayer, &cache, &mut attrs);
         keep_changes(EntityKind::MediaPlayer, &cache, &mut attrs);
-        assert_eq!(vec!["state"], keys(&attrs));
+        assert!(attrs.is_empty(), "{attrs:?}");
+    }
+
+    /// A time for `media_position_updated_at`, `secs` seconds before now.
+    fn ago(secs: f64) -> String {
+        (jiff::Timestamp::now() - jiff::SignedDuration::from_secs_f64(secs))
+            .strftime("%Y-%m-%dT%H:%M:%S%.6f+00:00")
+            .to_string()
+    }
+
+    /// A media player with the state `state` at the position 38, `secs` seconds ago.
+    fn played(state: &str, secs: f64) -> Map<String, Value> {
+        map(json!({
+            "state": state,
+            "media_title": "Song",
+            "media_position": 38,
+            "media_duration": 300,
+            POSITION_UPDATED_AT: ago(secs),
+        }))
+    }
+
+    /// The attributes of `attrs` that [`keep_changes`] keeps with the cache `cache`.
+    fn kept_player(cache: &Map<String, Value>, attrs: Value) -> Map<String, Value> {
+        let mut attrs = map(attrs);
+        keep_changes(EntityKind::MediaPlayer, cache, &mut attrs);
+        attrs
+    }
+
+    #[test]
+    fn a_position_that_the_remote_counts_to_is_not_sent() {
+        // The Remote counts 47.5 s.
+        let cache = played("PLAYING", 9.5);
+        let at_48 = json!({ "media_position": 48, POSITION_UPDATED_AT: null });
+        assert!(kept_player(&cache, at_48.clone()).is_empty());
+        // The same state, length and title are not new.
+        let same = json!({
+            "state": "PLAYING",
+            "media_title": "Song",
+            "media_position": 48,
+            "media_duration": 300,
+            POSITION_UPDATED_AT: null,
+        });
+        assert!(kept_player(&cache, same).is_empty());
+        // The Remote counts 45 s: 48 is 3 s off.
+        let late = played("PLAYING", 7.0);
+        let sent = kept_player(&late, at_48);
+        assert_eq!(vec!["media_position", POSITION_UPDATED_AT], keys(&sent));
+        assert_ne!(late[POSITION_UPDATED_AT], sent[POSITION_UPDATED_AT]);
+        assert!(sent[POSITION_UPDATED_AT].is_string());
+    }
+
+    #[test]
+    fn a_position_with_a_new_state_length_or_title_is_sent() {
+        let cache = played("PLAYING", 10.2);
+        for (name, value) in [
+            ("state", json!("PAUSED")),
+            ("media_duration", json!(200)),
+            ("media_title", json!("Other song")),
+        ] {
+            let mut attrs = json!({ "media_position": 48, POSITION_UPDATED_AT: null });
+            attrs[name] = value;
+            let sent = kept_player(&cache, attrs);
+            let mut wanted = vec!["media_position", POSITION_UPDATED_AT, name];
+            wanted.sort_unstable();
+            assert_eq!(wanted, keys(&sent), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_position_is_counted_on_only_while_playing() {
+        // Paused 100 s ago: the Remote shows 38.
+        let cache = played("PAUSED", 100.0);
+        let at = |position: u64| json!({ "media_position": position, POSITION_UPDATED_AT: null });
+        assert!(kept_player(&cache, at(38)).is_empty());
+        let sent = kept_player(&cache, at(40));
+        assert_eq!(vec!["media_position", POSITION_UPDATED_AT], keys(&sent));
+    }
+
+    #[test]
+    fn a_position_is_sent_when_the_cached_time_is_not_valid() {
+        for time in [json!("T"), Value::Null] {
+            let mut cache = played("PAUSED", 0.0);
+            cache.insert(POSITION_UPDATED_AT.into(), time.clone());
+            let sent = kept_player(
+                &cache,
+                json!({ "media_position": 38, POSITION_UPDATED_AT: null }),
+            );
+            assert_eq!(
+                vec!["media_position", POSITION_UPDATED_AT],
+                keys(&sent),
+                "{time}"
+            );
+        }
     }
 
     fn keys(m: &Map<String, Value>) -> Vec<&str> {
@@ -2080,11 +2211,11 @@ mod tests {
     }
 
     #[test]
-    fn a_position_always_goes_out_with_the_time_of_now() {
+    fn a_position_goes_out_with_the_time_of_now() {
         let at =
             || map(json!({ "state": "PLAYING", "media_position": 10, POSITION_UPDATED_AT: null }));
         let mut cache = at();
-        // The same position and state: the position goes out with a time.
+        // The cache has no time: the same position goes out with a time.
         let changed = changes(&mut cache, at());
         assert_eq!(vec!["media_position", POSITION_UPDATED_AT], keys(&changed));
         assert!(changed[POSITION_UPDATED_AT].is_string());
@@ -2104,7 +2235,7 @@ mod tests {
         let no_position = map(json!({ "state": "PLAYING", POSITION_UPDATED_AT: null }));
         assert!(changes(&mut cache, no_position).is_empty());
         // A position without the time attribute gets no time.
-        let no_time = changes(&mut cache, map(json!({ "media_position": 30 })));
+        let no_time = changes(&mut cache, map(json!({ "media_position": 60 })));
         assert_eq!(vec!["media_position"], keys(&no_time));
     }
 
@@ -2150,10 +2281,9 @@ mod tests {
         assert_eq!(None, other.get(POSITION_UPDATED_AT));
     }
 
-    /// The Remote counts the position on, so it also needs a position that is equal to the
-    /// cached one, with a new time.
+    /// The Remote shows the cached position: the same position is not sent again.
     #[actix::test]
-    async fn a_position_equal_to_the_cache_is_sent() {
+    async fn a_position_that_the_remote_shows_is_sent_once() {
         let (mut controller, _dir) = new_controller();
         let mut ctx = Context::new();
         add_idle_device(&mut controller, "A");
@@ -2164,9 +2294,11 @@ mod tests {
             let event = states(&controller, &ids, &attrs);
             controller.handle(event, &mut ctx);
         }
-        until_sent(&texts, 2).await;
+        until_sent(&texts, 1).await;
+        // Time for a text that must not come.
+        pause().await;
         let got = json_texts(&texts);
-        assert_eq!(2, got.len(), "{got:?}");
+        assert_eq!(1, got.len(), "{got:?}");
         for event in &got {
             assert_eq!("entity_change", event["msg"]);
             let attrs = &event["msg_data"]["attributes"];

@@ -71,6 +71,7 @@ fn view<'a>(state: &'a State, cfg: &'a DeviceConfig) -> View<'a> {
         sound_groups: true,
         heos: None,
         position: None,
+        play_state_pending: false,
         keep_position: false,
     }
 }
@@ -402,6 +403,7 @@ async fn heos_shows_a_station_as_radio_with_the_station_as_album() {
     // The item of the last send: the position is left out until HEOS reports it.
     let no_position = View {
         heos: Some(&player),
+        play_state_pending: false,
         keep_position: true,
         ..view(&state, &cfg)
     };

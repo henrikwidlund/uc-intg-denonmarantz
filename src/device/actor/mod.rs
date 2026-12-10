@@ -184,9 +184,22 @@ pub struct DenonActor {
     /// The last position that HEOS reported and that moved, see `position_moved` in
     /// `heos_player.rs`. Each send has the position of `HeosPosition::now`, see `View::position`.
     heos_position: Option<HeosPosition>,
+    /// When `keep_heos` opens HEOS again after a failed connect, while it runs.
+    heos_retries: Option<heos::Retries>,
+    /// The waits of `keep_heos` after a failed connect, see `heos::Retries::waits`.
+    heos_waits: &'static [Duration],
     /// The HEOS item at the last send of the media player that read HEOS. A send without HEOS
     /// keeps it. It stays after the connection is closed. See `View::keep_position`.
     sent_item: Option<Arc<NowPlaying<'static>>>,
+    /// The last media player send with a state had the state of a main zone that is on (`ON`,
+    /// `PLAYING`, `PAUSED` or `BUFFERING`): the controller has such a state. It stays after the
+    /// connection is closed. See `hold_play_state`.
+    player_state_sent: bool,
+    /// The media player sends of this connection may leave out the state, see
+    /// `View::play_state_pending`. It is set at the start of a connection to `player_state_sent`.
+    /// It is cleared by the first media player send with a state, by a media command that worked,
+    /// and at the end of the start.
+    hold_play_state: bool,
     /// Last state of the receiver. Shown while there is no connection.
     last: State,
     /// Last address of the picture of what plays.
@@ -268,6 +281,9 @@ pub struct DenonActor {
     first_emit: u8,
     /// The longest wait of the first send of a connection for HEOS.
     first_emit_limit: Duration,
+    /// The end of the wait of the first send of the last connection for HEOS, see
+    /// `start_first_emit`.
+    heos_wait_until: Option<Instant>,
     /// The longest time that the sends of a connection are marked as not complete.
     start_answer_limit: Duration,
     /// An emit is scheduled.
@@ -327,7 +343,11 @@ impl DenonActor {
             heos: None,
             heos_generation: 0,
             heos_position: None,
+            heos_retries: None,
+            heos_waits: &heos::HEOS_WAITS,
             sent_item: None,
+            player_state_sent: false,
+            hold_play_state: false,
             last: State::new(true),
             last_artwork: None,
             sound_mode: None,
@@ -357,6 +377,7 @@ impl DenonActor {
             connected_at: None,
             first_emit: 0,
             first_emit_limit: FIRST_EMIT_LIMIT,
+            heos_wait_until: None,
             start_answer_limit: START_ANSWER_LIMIT,
             emit_due: false,
             dirty_full: true,

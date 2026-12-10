@@ -19,7 +19,7 @@ use tokio::time::sleep;
 /// Waits before HEOS is asked again after a failed first connect. The last wait repeats. After a
 /// connect, the HEOS client connects again by itself.
 #[cfg(not(test))]
-const HEOS_WAITS: [Duration; 5] = [
+pub const HEOS_WAITS: [Duration; 5] = [
     Duration::from_secs(1),
     Duration::from_secs(2),
     Duration::from_secs(5),
@@ -27,7 +27,7 @@ const HEOS_WAITS: [Duration; 5] = [
     Duration::from_secs(30),
 ];
 #[cfg(test)]
-const HEOS_WAITS: [Duration; 5] = [Duration::from_millis(100); 5];
+pub const HEOS_WAITS: [Duration; 5] = [Duration::from_millis(100); 5];
 
 /// The HEOS player of a receiver. It does not keep the connection open: the `Avr` owns it.
 #[derive(Debug, Clone)]
@@ -141,24 +141,59 @@ pub fn concerns(pid: PlayerId, change: &Change) -> bool {
     }
 }
 
-/// The wait before the next connect. Right after wake-up the network can be not ready: until
-/// `fast_until`, an unreachable receiver is asked again every [`NETWORK_RETRY_INTERVAL`]. Else
-/// `attempt` selects the wait in [`HEOS_WAITS`] and counts up.
-fn retry_wait(failure: HeosFailure, fast_until: Instant, attempt: &mut usize) -> Duration {
-    if failure == HeosFailure::Unreachable && Instant::now() + NETWORK_RETRY_INTERVAL < fast_until {
-        return NETWORK_RETRY_INTERVAL;
-    }
-    let wait = HEOS_WAITS[(*attempt).min(HEOS_WAITS.len() - 1)];
-    *attempt = attempt.saturating_add(1);
-    wait
+/// When [`keep_heos`] opens HEOS again after a failed connect.
+#[derive(Debug, Clone, Copy)]
+pub struct Retries {
+    /// Right after wake-up the network can be not ready: until this time, a receiver that is
+    /// unreachable or whose host name is not resolved is asked again every
+    /// [`NETWORK_RETRY_INTERVAL`].
+    fast_until: Instant,
+    /// The waits for the other failures, see [`HEOS_WAITS`]. The last wait repeats. Not empty.
+    waits: &'static [Duration],
 }
 
-/// Open HEOS again each time its first connect failed. The library does not try again then.
-/// Ends when the `Avr` is dropped. The first failure after the fast tries is a warning, as cover
-/// art and the play buttons then do not use HEOS. After wake-up, the network is often not ready
-/// for a short time: those failures are not warned about.
-pub async fn keep_heos(avr: Arc<Avr>, name: String) {
-    let fast_until = Instant::now() + NETWORK_RETRY_TIMEOUT;
+impl Retries {
+    /// The fast tries end [`NETWORK_RETRY_TIMEOUT`] after now. Empty `waits` give
+    /// [`HEOS_WAITS`].
+    pub fn new(waits: &'static [Duration]) -> Self {
+        Self {
+            fast_until: Instant::now() + NETWORK_RETRY_TIMEOUT,
+            waits: if waits.is_empty() { &HEOS_WAITS } else { waits },
+        }
+    }
+
+    /// `failure` can come from a network that is not ready, and the fast tries are not over.
+    fn fast(&self, failure: HeosFailure) -> bool {
+        matches!(failure, HeosFailure::Unreachable | HeosFailure::NotResolved)
+            && Instant::now() + NETWORK_RETRY_INTERVAL < self.fast_until
+    }
+
+    /// The wait before the next connect after `failure`. `attempt` selects the wait in
+    /// [`Self::waits`] and counts up, except for a fast try.
+    fn wait(&self, failure: HeosFailure, attempt: &mut usize) -> Duration {
+        if self.fast(failure) {
+            return NETWORK_RETRY_INTERVAL;
+        }
+        let wait = self.waits[(*attempt).min(self.waits.len() - 1)];
+        *attempt = attempt.saturating_add(1);
+        wait
+    }
+
+    /// The shortest wait of [`keep_heos`] before a connect after `failure`. The wait before the
+    /// next connect can be longer.
+    pub fn shortest_wait(&self, failure: HeosFailure) -> Duration {
+        if self.fast(failure) {
+            return NETWORK_RETRY_INTERVAL;
+        }
+        self.waits.iter().min().copied().unwrap_or_default()
+    }
+}
+
+/// Open HEOS again each time its first connect failed, with the waits of `retries`. The library
+/// does not try again then. Ends when the `Avr` is dropped. The first failure after the fast tries
+/// is a warning, as cover art and the play buttons then do not use HEOS. After wake-up, the
+/// network is often not ready for a short time: those failures are not warned about.
+pub async fn keep_heos(avr: Arc<Avr>, name: String, retries: Retries) {
     let mut status = avr.watch_heos_status();
     let mut attempt = 0;
     let mut warned = false;
@@ -173,7 +208,7 @@ pub async fn keep_heos(avr: Arc<Avr>, name: String) {
                 return;
             }
         };
-        let wait = retry_wait(failure, fast_until, &mut attempt);
+        let wait = retries.wait(failure, &mut attempt);
         // `attempt` counts the long waits only.
         if !warned && attempt > 0 {
             warned = true;
@@ -219,32 +254,66 @@ mod tests {
     }
 
     #[test]
-    fn only_an_unreachable_receiver_is_asked_again_soon() {
-        // Own limit: a time of the retry rule, not a wait.
-        let soon = Instant::now() + Duration::from_secs(10);
+    fn only_a_network_that_is_not_ready_is_asked_again_soon() {
+        // Own limits: waits of the rule, not test waits. Each one is different.
+        const WAITS: [Duration; 4] = [
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(3),
+            Duration::from_secs(4),
+        ];
+        let soon = Retries {
+            // Own limit: a time of the retry rule, not a wait.
+            fast_until: Instant::now() + Duration::from_secs(10),
+            waits: &WAITS,
+        };
+        let mut attempt = 0;
+        for failure in [HeosFailure::Unreachable, HeosFailure::NotResolved] {
+            assert_eq!(NETWORK_RETRY_INTERVAL, soon.wait(failure, &mut attempt));
+            assert_eq!(NETWORK_RETRY_INTERVAL, soon.shortest_wait(failure));
+        }
+        assert_eq!(0, attempt);
+        assert_eq!(WAITS[0], soon.wait(HeosFailure::Refused, &mut attempt));
+        assert_eq!(1, attempt);
+        assert_eq!(WAITS[0], soon.shortest_wait(HeosFailure::Timeout));
+        // After the fast tries, these failures wait too.
+        let past = Retries {
+            fast_until: Instant::now(),
+            waits: &WAITS,
+        };
+        assert_eq!(WAITS[1], past.wait(HeosFailure::Unreachable, &mut attempt));
+        assert_eq!(WAITS[2], past.wait(HeosFailure::NotResolved, &mut attempt));
+        for failure in [HeosFailure::Unreachable, HeosFailure::NotResolved] {
+            assert_eq!(WAITS[0], past.shortest_wait(failure));
+        }
+        assert_eq!(3, attempt);
+        assert_eq!(WAITS[3], past.wait(HeosFailure::Timeout, &mut attempt));
+        for _ in 0..10 {
+            past.wait(HeosFailure::Timeout, &mut attempt);
+        }
+        assert_eq!(WAITS[3], past.wait(HeosFailure::Timeout, &mut attempt));
+    }
+
+    #[test]
+    fn the_shortest_wait_is_the_smallest_one_and_empty_waits_are_the_default() {
+        // Own limits: waits of the rule, not test waits.
+        const WAITS: [Duration; 3] = [
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+            Duration::from_secs(9),
+        ];
+        let retries = Retries {
+            fast_until: Instant::now(),
+            waits: &WAITS,
+        };
+        assert_eq!(WAITS[1], retries.shortest_wait(HeosFailure::Refused));
+        // Empty waits give the default waits.
+        let empty = Retries::new(&[]);
+        assert_eq!(&HEOS_WAITS, empty.waits);
         let mut attempt = 0;
         assert_eq!(
-            NETWORK_RETRY_INTERVAL,
-            retry_wait(HeosFailure::Unreachable, soon, &mut attempt)
-        );
-        assert_eq!(0, attempt);
-        assert_eq!(
             HEOS_WAITS[0],
-            retry_wait(HeosFailure::Refused, soon, &mut attempt)
-        );
-        assert_eq!(1, attempt);
-        // After the fast tries, an unreachable receiver waits too.
-        let past = Instant::now();
-        assert_eq!(
-            HEOS_WAITS[1],
-            retry_wait(HeosFailure::Unreachable, past, &mut attempt)
-        );
-        for _ in 0..10 {
-            retry_wait(HeosFailure::Timeout, past, &mut attempt);
-        }
-        assert_eq!(
-            HEOS_WAITS[HEOS_WAITS.len() - 1],
-            retry_wait(HeosFailure::Timeout, past, &mut attempt)
+            empty.wait(HeosFailure::Refused, &mut attempt)
         );
     }
 
