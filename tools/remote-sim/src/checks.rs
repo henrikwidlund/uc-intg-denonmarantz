@@ -1590,6 +1590,7 @@ async fn heos_wake(ctx: &mut Ctx, mp: &str, title: &str) -> Check {
     let number = |ctx: &Ctx, name| ctx.client.attr(mp, name).and_then(Value::as_f64);
     let position = number(ctx, "media_position");
     let duration = number(ctx, "media_duration");
+    let counted_from = position.zip(time_of(&ctx.client.text(mp, "media_position_updated_at")));
     let from = ctx.driver.line_end().await;
     ctx.client.send_event("enter_standby").await?;
     let asleep = wait_status(ctx, from, "Disconnected", Duration::from_secs(5)).await;
@@ -1600,6 +1601,12 @@ async fn heos_wake(ctx: &mut Ctx, mp: &str, title: &str) -> Check {
     let count = ctx.client.change_count();
     ctx.client.send_event("exit_standby").await?;
     wait_status(ctx, mark, "Connected", Duration::from_secs(8)).await?;
+    // The Remote asks for the states at a wake-up.
+    ctx.client.refresh_states().await?;
+    let answer = (
+        number(ctx, "media_position"),
+        ctx.client.text(mp, "media_position_updated_at"),
+    );
     let woke = Instant::now();
     while !ctx.driver.log_from(mark).await.driver_has(START_ANSWERS)
         && woke.elapsed() < START_ENDED_WAIT
@@ -1628,15 +1635,107 @@ async fn heos_wake(ctx: &mut Ctx, mp: &str, title: &str) -> Check {
         "after a wake-up while HEOS played {title:?}: {}; {first}",
         changes.join(", ")
     );
+    let answer_position = answer.0.map(|p| p.to_string());
+    let mut counts = Vec::with_capacity(of_player.len() + 2);
+    if let Some(p) = &answer_position {
+        counts.push(("media_position", p.as_str()));
+        counts.push(("media_position_updated_at", answer.1.as_str()));
+    }
+    counts.extend_from_slice(&of_player);
+    let positions = position_steps(counted_from, &counts, title);
+    if let Some(back) = positions.iter().find(|p| p.back > WAKE_BACK_LIMIT) {
+        return Err(Fail::new(format!(
+            "after a wake-up while HEOS played {title:?}: position {} s at {}, {:.1} s behind the count of the Remote; positions: [{}]; {first}",
+            back.position,
+            back.time,
+            back.back,
+            steps_text(&positions)
+        )));
+    }
     if let Some(zero) = zero_after_wake(&of_player, title, position, duration) {
         return Err(Fail::new(format!(
             "after a wake-up while HEOS played {title:?}: {zero}; {first}"
         )));
     }
     Ok(format!(
-        "wake-up while HEOS played: {position_note}, {first}, item and state values sent: [{}]",
+        "wake-up while HEOS played: {position_note}, {first}, positions: [{}], item and state values sent: [{}]",
+        steps_text(&positions),
         changes.join(", ")
     ))
+}
+
+/// Most seconds that a position after the wake-up may be behind the count of the Remote.
+const WAKE_BACK_LIMIT: f64 = 1.5;
+
+/// A position with a new time after the wake-up: `back` is how many seconds it is behind the
+/// position that the Remote counted to at `time`.
+struct PositionStep {
+    position: f64,
+    time: String,
+    back: f64,
+}
+
+/// The time of a `media_position_updated_at` value.
+fn time_of(text: &str) -> Option<jiff::Timestamp> {
+    text.parse().ok()
+}
+
+/// Each new time in `changes` (attribute name and value, in the order they came), with the
+/// position that the Remote counts from after it. `start` is the position and its time before
+/// the standby. The Remote counts on from the last position while the state is `PLAYING`. A title
+/// that is not empty and not `title` ends the list: a new item starts again.
+fn position_steps(
+    start: Option<(f64, jiff::Timestamp)>,
+    changes: &[(&str, &str)],
+    title: &str,
+) -> Vec<PositionStep> {
+    let mut steps = Vec::new();
+    let Some((mut position, mut at)) = start else {
+        return steps;
+    };
+    let mut playing = true;
+    let mut pending = None;
+    for (name, value) in changes {
+        match *name {
+            "media_title" if !value.is_empty() && *value != title => break,
+            "state" => playing = *value == "PLAYING",
+            "media_position" => pending = value.parse::<f64>().ok(),
+            "media_position_updated_at" => {
+                let Some(time) = time_of(value) else { continue };
+                let counted = if playing {
+                    position + time.duration_since(at).as_secs_f64()
+                } else {
+                    position
+                };
+                let new = pending.take().unwrap_or(counted);
+                steps.push(PositionStep {
+                    position: new,
+                    time: (*value).to_owned(),
+                    back: counted - new,
+                });
+                position = new;
+                at = time;
+            }
+            _ => {}
+        }
+    }
+    steps
+}
+
+/// The positions of `steps` for a note: position, time of day and seconds behind the count.
+fn steps_text(steps: &[PositionStep]) -> String {
+    steps
+        .iter()
+        .map(|s| {
+            format!(
+                "{} s at {} ({:+.1} s)",
+                s.position,
+                s.time.get(11..23).unwrap_or(&s.time),
+                -s.back
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// A position above this many seconds before the standby must not become 0 after the wake-up.
@@ -9475,6 +9574,45 @@ mod tests {
     /// A log text of driver lines of the device actor at INFO.
     fn actor_log(messages: &[&str]) -> LogText {
         LogText::of(&actor(messages))
+    }
+
+    #[test]
+    fn position_steps_follow_the_count_of_the_remote() {
+        let t = |s: &str| format!("2026-12-10T16:00:{s}+00:00");
+        let start = time_of(&t("00.000000")).map(|at| (100.0, at));
+        let (t1, t2, t3) = (t("10.000000"), t("11.000000"), t("12.000000"));
+        let steps = position_steps(
+            start,
+            &[
+                ("media_position", "110"),
+                ("media_position_updated_at", &t1),
+                ("media_position", "107"),
+                ("media_position_updated_at", &t2),
+                ("media_position_updated_at", &t3),
+            ],
+            "Song",
+        );
+        let backs: Vec<f64> = steps.iter().map(|s| s.back).collect();
+        assert_eq!(vec![0.0, 4.0, 0.0], backs);
+        // A time without a position while paused keeps the position.
+        let paused = position_steps(
+            start,
+            &[("state", "PAUSED"), ("media_position_updated_at", &t1)],
+            "Song",
+        );
+        assert_eq!(100.0, paused[0].position);
+        // A new item ends the list.
+        let new = position_steps(
+            start,
+            &[
+                ("media_title", "Next"),
+                ("media_position", "0"),
+                ("media_position_updated_at", &t1),
+            ],
+            "Song",
+        );
+        assert!(new.is_empty());
+        assert!(position_steps(None, &[("media_position_updated_at", &t1)], "Song").is_empty());
     }
 
     #[test]
