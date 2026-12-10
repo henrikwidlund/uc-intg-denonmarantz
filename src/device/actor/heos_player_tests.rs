@@ -12,7 +12,9 @@ use super::tests::{
 };
 use crate::config_store::DeviceConfig;
 use crate::device::heos::{HEOS_WAITS, TEST_HEOS};
-use crate::device::{Command, Connect, DeviceEvent, DeviceStatus, Disconnect, UpdateConfig};
+use crate::device::{
+    Command, Connect, DeviceEvent, DeviceStatus, Disconnect, RefreshPosition, UpdateConfig,
+};
 use crate::entities::EntityKind;
 use crate::errors::ServiceError;
 use crate::test_support::{
@@ -615,6 +617,395 @@ async fn an_item_that_still_plays_after_a_reconnect_keeps_its_position() {
     let again = sends_with_title(&rig, "A Song").remove(before);
     assert!(again.get("media_position").is_none(), "{again:?}");
     assert!(again.get("media_duration").is_none(), "{again:?}");
+}
+
+/// `RefreshPosition` sends the media player only when HEOS gave a position, and then with the
+/// position of now.
+#[actix::test]
+async fn a_refresh_sends_only_a_known_position() {
+    let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+    TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
+    let http = Fake::start(true).await;
+    http.set_main_source("NET");
+    let rig = rig_on(http, |_| cfg(), answers_all, QUICK).await;
+    let with_position = |from: usize| {
+        player_sends(&rig)[from..]
+            .iter()
+            .filter(|attrs| attrs.contains_key("media_position"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    // The sound mode comes late in the start.
+    until("the song and the sound mode", || {
+        let sends = player_sends(&rig);
+        sends
+            .iter()
+            .any(|a| a.get("media_title") == Some(&Value::from("A Song")))
+            && sends
+                .iter()
+                .any(|a| a.get("sound_mode") == Some(&Value::from("DOLBY DIGITAL")))
+    })
+    .await;
+    until_quiet(&rig.events).await;
+    let before = player_sends(&rig).len();
+    rig.actor.send(RefreshPosition).await.expect("send");
+    // Time for a send that must not come.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(before, player_sends(&rig).len());
+    heos.progress(100_000, 200_000);
+    until("the position", || !with_position(before).is_empty()).await;
+    until_quiet(&rig.events).await;
+    let known = player_sends(&rig).len();
+    rig.actor.send(RefreshPosition).await.expect("send");
+    until("the refresh", || !with_position(known).is_empty()).await;
+    let sent = &with_position(known)[0];
+    let position = sent.get("media_position").and_then(Value::as_u64);
+    assert!(position.is_some_and(|p| p >= 100), "{sent:?}");
+    assert_eq!(Some(&Value::from(200)), sent.get("media_duration"));
+}
+
+/// While the main zone plays another source, `RefreshPosition` sends nothing, also with a known
+/// HEOS position.
+#[actix::test]
+async fn a_refresh_on_another_source_sends_nothing() {
+    let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+    let rig = rig_at_100(&heos).await;
+    let before = player_sends(&rig).len();
+    rig.telnet.send("SITV");
+    until("the other source", || {
+        player_sends(&rig)[before..]
+            .iter()
+            .any(|attrs| attrs.get("media_position") == Some(&Value::from(0)))
+    })
+    .await;
+    until_quiet(&rig.events).await;
+    let quiet = player_sends(&rig).len();
+    rig.actor.send(RefreshPosition).await.expect("send");
+    // Time for a send that must not come.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(quiet, player_sends(&rig).len());
+}
+
+/// All sends of the media player.
+fn player_sends(rig: &Rig) -> Vec<serde_json::Map<String, Value>> {
+    let events = rig.events.lock().expect("lock");
+    events
+        .iter()
+        .filter_map(|event| match event {
+            DeviceEvent::Changes { changes, .. } => changes
+                .iter()
+                .find(|(kind, _)| *kind == EntityKind::MediaPlayer)
+                .map(|(_, attrs)| attrs.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A rig with HEOS on network audio, at the position 100 s of the song.
+async fn rig_at_100(heos: &FakeHeos) -> Rig {
+    TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
+    let http = Fake::start(true).await;
+    http.set_main_source("NET");
+    let rig = rig_on(http, |_| cfg(), answers_all, QUICK).await;
+    rig.telnet.send("PWON");
+    rig.telnet.send("SINET");
+    until("the song", || !sends_with_title(&rig, "A Song").is_empty()).await;
+    heos.progress(100_000, 200_000);
+    until("the position", || {
+        player_sends(&rig)
+            .iter()
+            .any(|attrs| attrs.get("media_position").and_then(Value::as_u64) >= Some(100))
+    })
+    .await;
+    rig
+}
+
+/// HEOS reports the song that plays again: with another picture, and after an item without
+/// text. No send has a position, so it does not drop to 0.
+#[actix::test]
+async fn the_same_heos_item_reported_again_sends_no_position() {
+    let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+    let rig = rig_at_100(&heos).await;
+    let start = player_sends(&rig).len();
+    let other = "http://127.0.0.1/other.jpg";
+    heos.play(HeosItem {
+        image_url: other,
+        ..HeosItem::song()
+    });
+    until("the other picture", || {
+        player_sends(&rig)[start..]
+            .iter()
+            .any(|attrs| attrs.get("media_image_url") == Some(&Value::from(other)))
+    })
+    .await;
+    let empty = player_sends(&rig).len();
+    heos.play(HeosItem {
+        song: "",
+        artist: "",
+        album: "",
+        image_url: "",
+        ..HeosItem::song()
+    });
+    until("the item without text", || {
+        player_sends(&rig)[empty..]
+            .iter()
+            .any(|attrs| attrs.get("media_title").is_some_and(|t| t != "A Song"))
+    })
+    .await;
+    let again = player_sends(&rig).len();
+    heos.play(HeosItem::song());
+    until("the song again", || {
+        player_sends(&rig)[again..]
+            .iter()
+            .any(|attrs| attrs.get("media_title") == Some(&Value::from("A Song")))
+    })
+    .await;
+    // HEOS clears the position at a new item.
+    for attrs in &player_sends(&rig)[start..] {
+        assert!(attrs.get("media_position").is_none(), "{attrs:?}");
+        assert!(attrs.get("media_duration").is_none(), "{attrs:?}");
+    }
+}
+
+/// HEOS reports an item with only a picture between two reports of the song that plays. No send
+/// has a position, so it does not drop to 0, and the song stays the item to compare with.
+#[actix::test]
+async fn an_item_with_only_a_picture_sends_no_position() {
+    let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+    let rig = rig_at_100(&heos).await;
+    let start = player_sends(&rig).len();
+    let picture = "http://127.0.0.1/other.jpg";
+    heos.play(HeosItem {
+        song: "",
+        artist: "",
+        album: "",
+        image_url: picture,
+        ..HeosItem::song()
+    });
+    until("the item with only a picture", || {
+        player_sends(&rig)[start..]
+            .iter()
+            .any(|attrs| attrs.get("media_image_url") == Some(&Value::from(picture)))
+    })
+    .await;
+    let again = player_sends(&rig).len();
+    heos.play(HeosItem::song());
+    until("the song again", || {
+        player_sends(&rig)[again..]
+            .iter()
+            .any(|attrs| attrs.get("media_title") == Some(&Value::from("A Song")))
+    })
+    .await;
+    // HEOS clears the position at a new item.
+    for attrs in &player_sends(&rig)[start..] {
+        assert!(attrs.get("media_position").is_none(), "{attrs:?}");
+        assert!(attrs.get("media_duration").is_none(), "{attrs:?}");
+    }
+}
+
+/// A controller with one receiver that plays a song on HEOS, and the Remotes A and B. Both
+/// subscribed the media player and read the states. A is in standby, and B keeps the receiver
+/// connected. The position 150 s went out to B, and the media player does not change any more.
+struct TwoRemotes {
+    _heos: FakeHeos,
+    _http: Fake,
+    _telnet: crate::test_support::FakeTelnet,
+    controller: crate::controller::test_util::TestController,
+    a: crate::controller::test_util::TestRemote,
+    b: crate::controller::test_util::TestRemote,
+    /// The id of the media player.
+    id: String,
+}
+
+impl TwoRemotes {
+    /// `name` is the name of the test directory.
+    async fn start(name: &str) -> Self {
+        use crate::controller::R2EventMsg;
+        use crate::controller::test_util::{connect, controller, entity_states};
+        use crate::device::discovery::{TEST_BUILDER, TestBuilder};
+        use crate::test_support::{
+            FakeTelnet, quick_http_with_timeout, test_builder_with, test_telnet_config,
+        };
+        use uc_api::intg::ws::R2Event;
+        let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+        TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
+        let http = Fake::start(true).await;
+        http.set_main_source("NET");
+        let telnet = FakeTelnet::start(answers_all).await;
+        let (http_port, telnet_port) = (http.port(), telnet.port);
+        let setup: TestBuilder = std::rc::Rc::new(move |_, builder| {
+            test_builder_with(http_port, test_telnet_config(telnet_port), builder)
+                .http_config(quick_http_with_timeout(quick_http().request_timeout))
+        });
+        TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
+        let config = serde_json::to_string(&[cfg()]).expect("json");
+        let controller = controller(name, Some(&config));
+        let id = format!("media_player.{}", cfg().id);
+        let (a, b) = (
+            connect(&controller, "a").await,
+            connect(&controller, "b").await,
+        );
+        for ws_id in ["a", "b"] {
+            subscribe(&controller, ws_id, &id).await;
+        }
+        // The sound mode comes late in the start. Its send has the position too.
+        let sent = |name: &str, value: &str| {
+            a.filter("entity_change")
+                .iter()
+                .any(|data| data["attributes"][name] == value)
+        };
+        until("the song and the sound mode at A", || {
+            sent("media_title", "A Song") && sent("sound_mode", "DOLBY DIGITAL")
+        })
+        .await;
+        for remote in [&a, &b] {
+            entity_states(&controller, remote).await;
+        }
+        heos.progress(100_000, 200_000);
+        until("the position at A", || {
+            positions(&a, &id).iter().any(|(p, _)| *p >= 100)
+        })
+        .await;
+        let standby = R2EventMsg {
+            ws_id: "a".into(),
+            event: R2Event::EnterStandby,
+        };
+        controller.send(standby).await.expect("send");
+        heos.progress(150_000, 200_000);
+        until("the position at B", || {
+            positions(&b, &id).iter().any(|(p, _)| *p >= 150)
+        })
+        .await;
+        // HEOS can send more changes after the position. They must not come after the step of
+        // the test.
+        until_async(
+            "the media player at B to stop changing",
+            || async {
+                let before = b.filter("entity_change").len();
+                // Part of the time check: no change in this time.
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                (before, b.filter("entity_change").len())
+            },
+            |(before, after)| before == after,
+        )
+        .await;
+        crate::controller::test_util::settle(&controller, &[&a, &b]).await;
+        Self {
+            _heos: heos,
+            _http: http,
+            _telnet: telnet,
+            controller,
+            a,
+            b,
+            id,
+        }
+    }
+
+    /// Wait until `remote` gets the media player with a position of at least 150 s and a time
+    /// of `since` or later. Only the `entity_change` events from index `from` on are read.
+    async fn until_new_time(
+        &self,
+        remote: &crate::controller::test_util::TestRemote,
+        from: usize,
+        since: jiff::Timestamp,
+    ) {
+        until("a position with a new time", || {
+            positions(remote, &self.id)[from..]
+                .iter()
+                .any(|(p, at)| *p >= 150 && *at >= since)
+        })
+        .await;
+    }
+}
+
+/// Subscribe the Remote `ws_id` to the entity `id`.
+async fn subscribe(controller: &actix::Addr<crate::controller::Controller>, ws_id: &str, id: &str) {
+    use crate::controller::test_util::request;
+    use uc_api::intg::ws::R2Request;
+    let ids = serde_json::json!({ "entity_ids": [id] });
+    request(controller, ws_id, R2Request::SubscribeEvents, Some(ids))
+        .await
+        .expect("subscribe");
+}
+
+/// The positions of the `entity_change` events of the media player `id` at `remote`, with
+/// their times.
+fn positions(
+    remote: &crate::controller::test_util::TestRemote,
+    id: &str,
+) -> Vec<(u64, jiff::Timestamp)> {
+    remote
+        .filter("entity_change")
+        .iter()
+        .filter(|data| data["entity_id"] == id)
+        .filter_map(|data| {
+            let attrs = &data["attributes"];
+            let position = attrs["media_position"].as_u64()?;
+            let at = attrs["media_position_updated_at"].as_str()?.parse().ok()?;
+            Some((position, at))
+        })
+        .collect()
+}
+
+/// When A wakes up with `exit_standby`, the cached position has the time of an older send, and
+/// A does not count on from it. A gets the position again with the time of the wake-up.
+#[actix::test]
+async fn a_remote_that_wakes_up_gets_the_position_with_a_new_time() {
+    use crate::controller::R2EventMsg;
+    use uc_api::intg::ws::R2Event;
+    let rig = TwoRemotes::start("wake-position").await;
+    let from = positions(&rig.a, &rig.id).len();
+    let wake = jiff::Timestamp::now();
+    let exit = R2EventMsg {
+        ws_id: "a".into(),
+        event: R2Event::ExitStandby,
+    };
+    rig.controller.send(exit).await.expect("send");
+    rig.until_new_time(&rig.a, from, wake).await;
+}
+
+/// A wakes up with a `get_entity_states` request: its answer has the cached position, and A
+/// then gets the position with the time of the wake-up.
+#[actix::test]
+async fn a_remote_that_wakes_up_with_a_request_gets_the_position_with_a_new_time() {
+    use crate::controller::test_util::entity_states;
+    let rig = TwoRemotes::start("wake-request-position").await;
+    let from = positions(&rig.a, &rig.id).len();
+    let wake = jiff::Timestamp::now();
+    entity_states(&rig.controller, &rig.a).await;
+    rig.until_new_time(&rig.a, from, wake).await;
+}
+
+/// A new session sends no `connect` event. After its first `get_entity_states`, it gets the
+/// position with the time of the request.
+#[actix::test]
+async fn a_new_session_gets_the_position_with_a_new_time() {
+    use crate::controller::test_util::{connect, entity_states};
+    let rig = TwoRemotes::start("session-position").await;
+    let c = connect(&rig.controller, "c").await;
+    subscribe(&rig.controller, "c", &rig.id).await;
+    let read = jiff::Timestamp::now();
+    entity_states(&rig.controller, &c).await;
+    rig.until_new_time(&c, 0, read).await;
+}
+
+/// A Remote that read the states and subscribes the media player later gets the cached state
+/// and then the position with the time of the subscribe.
+#[actix::test]
+async fn a_subscribe_of_the_media_player_gets_the_position_with_a_new_time() {
+    use crate::controller::test_util::{connect, entity_states, settle};
+    let rig = TwoRemotes::start("subscribe-position").await;
+    let c = connect(&rig.controller, "c").await;
+    subscribe(&rig.controller, "c", &format!("remote.{}", cfg().id)).await;
+    let from = positions(&rig.b, &rig.id).len();
+    let read = jiff::Timestamp::now();
+    entity_states(&rig.controller, &c).await;
+    // The first read sends the position to the Remotes that subscribed the media player.
+    rig.until_new_time(&rig.b, from, read).await;
+    settle(&rig.controller, &[&rig.b, &c]).await;
+    let subscribed = jiff::Timestamp::now();
+    subscribe(&rig.controller, "c", &rig.id).await;
+    rig.until_new_time(&c, 0, subscribed).await;
 }
 
 /// The sends of the media player with all attributes that have this title.

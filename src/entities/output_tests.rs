@@ -436,6 +436,121 @@ async fn heos_shows_a_station_as_radio_with_the_station_as_album() {
     assert_eq!(json!("ON"), other["state"]);
 }
 
+#[tokio::test]
+async fn heos_items_with_the_same_text_are_the_same_item_on_the_remote() {
+    use super::media_player::same_shown_item;
+    use denon_marantz::heos::{MediaType, QueueId};
+    let player = heos_player(crate::test_support::HeosItem::song()).await;
+    let song = player.now_playing.as_deref().expect("item").clone();
+    // Another picture and other ids: the Remote shows the same text.
+    let mut other_ids = song.clone();
+    other_ids.image_url = "http://127.0.0.1/other.jpg".into();
+    other_ids.mid = Some("other".into());
+    other_ids.qid = Some(QueueId(99));
+    other_ids.album_id = Some("other".into());
+    assert!(same_shown_item(&song, &other_ids));
+    // A type that the Remote also shows as music.
+    let mut other_kind = song.clone();
+    other_kind.media_type = MediaType::Other;
+    assert!(same_shown_item(&song, &other_kind));
+    // A blank text is the same as no text, and white space at the ends is ignored.
+    let mut no_station = song.clone();
+    no_station.station = None;
+    let same: [fn(&mut denon_marantz::heos::NowPlaying<'static>); 4] = [
+        |item| item.station = Some("".into()),
+        |item| item.station = Some("  ".into()),
+        |item| item.song = format!("{} ", item.song).into(),
+        |item| item.artist = format!(" {}", item.artist).into(),
+    ];
+    for (index, change) in same.into_iter().enumerate() {
+        let mut other = no_station.clone();
+        change(&mut other);
+        assert!(same_shown_item(&no_station, &other), "{index}");
+        assert!(same_shown_item(&other, &no_station), "{index}");
+    }
+    let changed: [fn(&mut denon_marantz::heos::NowPlaying<'static>); 5] = [
+        |item| item.song = "Other".into(),
+        |item| item.station = Some("Other".into()),
+        |item| item.album = "Other".into(),
+        |item| item.artist = "Other".into(),
+        |item| item.media_type = MediaType::Station,
+    ];
+    for (index, change) in changed.into_iter().enumerate() {
+        let mut other = song.clone();
+        change(&mut other);
+        assert!(!same_shown_item(&song, &other), "{index}");
+    }
+}
+
+#[tokio::test]
+async fn heos_that_plays_an_item_without_text_gives_only_a_known_position() {
+    let cfg = DeviceConfig {
+        comm_api_version: CommApiVersion::parse("0301"),
+        ..cfg()
+    };
+    let state = state(&["PWON", "SINET"]);
+    let mut player = heos_player(crate::test_support::HeosItem::song()).await;
+    let position = super::media_player::Position {
+        position: 65,
+        duration: 200,
+    };
+    let mut picture_only = player.now_playing.as_deref().expect("item").clone();
+    picture_only.song = "".into();
+    picture_only.album = " ".into();
+    picture_only.artist = "".into();
+    picture_only.station = Some("".into());
+    // HEOS reports an item without text and without a picture as no item.
+    let items = [None, Some(std::sync::Arc::new(picture_only))];
+    for (item, play_state, keep) in [
+        (0, denon_marantz::heos::PlayState::Play, false),
+        (0, denon_marantz::heos::PlayState::Pause, true),
+        (1, denon_marantz::heos::PlayState::Play, false),
+        (1, denon_marantz::heos::PlayState::Pause, true),
+    ] {
+        player.now_playing.clone_from(&items[item]);
+        player.play_state = Some(play_state);
+        let shown = |position| {
+            let v = View {
+                heos: Some(&player),
+                position,
+                keep_position: keep,
+                ..view(&state, &cfg)
+            };
+            attrs(&v, EntityKind::MediaPlayer)
+        };
+        let unknown = shown(None);
+        for name in ["media_position", "media_duration"] {
+            assert!(unknown.get(name).is_none(), "{item} {play_state:?} {name}");
+        }
+        assert_eq!(Value::Null, unknown["media_position_updated_at"]);
+        let known = shown(Some(position));
+        assert_eq!(json!(65), known["media_position"], "{item} {play_state:?}");
+        assert_eq!(json!(200), known["media_duration"], "{item} {play_state:?}");
+    }
+    // A stopped player hides its item: the position is 0.
+    let mut stopped = heos_player(crate::test_support::HeosItem {
+        state: "stop",
+        ..crate::test_support::HeosItem::song()
+    })
+    .await;
+    let v = View {
+        heos: Some(&stopped),
+        ..view(&state, &cfg)
+    };
+    let shown = attrs(&v, EntityKind::MediaPlayer);
+    assert_eq!(json!(0), shown["media_position"]);
+    assert_eq!(json!(0), shown["media_duration"]);
+    stopped.now_playing = None;
+    let v = View {
+        heos: Some(&stopped),
+        ..view(&state, &cfg)
+    };
+    assert_eq!(
+        json!(0),
+        attrs(&v, EntityKind::MediaPlayer)["media_position"]
+    );
+}
+
 #[test]
 fn the_media_player_has_the_python_features() {
     let mut c = DeviceConfig {

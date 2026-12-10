@@ -174,10 +174,17 @@ pub fn attributes(v: &View<'_>, out: &mut Map<String, Value>) {
     };
     let heos = if off { None } else { heos_media(v) };
     if v.cfg.has_heos() {
-        // See `View::keep_position`. A new item without a position gets 0.
-        let with_position = heos.is_none() || v.position.is_some() || !v.keep_position;
-        if with_position {
-            let position = heos.and(v.position).unwrap_or_default();
+        // See `View::keep_position`. A new item without a position gets 0. While HEOS is in use
+        // with an item without text, only a known position goes out. Without HEOS, the
+        // position is 0.
+        let position = match heos {
+            Some(media) if has_text(media) => v
+                .position
+                .or_else(|| (!v.keep_position).then(Position::default)),
+            _ if !off && heos_player(v).is_some() => v.position,
+            _ => Some(Position::default()),
+        };
+        if let Some(position) = position {
             set(out, Attr::MediaPosition, position.position.into());
             set(out, Attr::MediaDuration, position.duration.into());
         }
@@ -204,11 +211,11 @@ pub fn attributes(v: &View<'_>, out: &mut Map<String, Value>) {
         set(out, Attr::MediaArtist, media.artist.as_ref().into());
         set(out, Attr::MediaAlbum, album.unwrap_or_default().into());
         set(out, Attr::MediaImageUrl, media.image_url.as_ref().into());
-        let kind = match media.media_type {
-            MediaType::Station => MediaContentType::Radio,
-            _ => MediaContentType::Music,
-        };
-        set(out, Attr::MediaType, kind.as_str().into());
+        set(
+            out,
+            Attr::MediaType,
+            content_type(media.media_type).as_str().into(),
+        );
         return;
     }
 
@@ -243,6 +250,44 @@ pub fn attributes(v: &View<'_>, out: &mut Map<String, Value>) {
     );
 }
 
+/// The media type of a HEOS item as the Remote shows it.
+const fn content_type(media_type: MediaType) -> MediaContentType {
+    if is_radio(media_type) {
+        MediaContentType::Radio
+    } else {
+        MediaContentType::Music
+    }
+}
+
+/// The Remote shows a HEOS item of this type as radio, see [`content_type`].
+const fn is_radio(media_type: MediaType) -> bool {
+    matches!(media_type, MediaType::Station)
+}
+
+/// The two HEOS items look the same on the Remote: the song, the station, the album and the
+/// artist are the same, and both are radio or both are music (see [`content_type`]). White space
+/// at the start and the end of a text is ignored, and a blank station is the same as no station,
+/// as in [`has_text`]. The picture and the ids are not compared.
+pub fn same_shown_item(a: &NowPlaying<'_>, b: &NowPlaying<'_>) -> bool {
+    fn station<'a>(item: &'a NowPlaying<'_>) -> &'a str {
+        item.station.as_deref().map_or("", str::trim)
+    }
+    is_radio(a.media_type) == is_radio(b.media_type)
+        && a.song.trim() == b.song.trim()
+        && station(a) == station(b)
+        && a.album.trim() == b.album.trim()
+        && a.artist.trim() == b.artist.trim()
+}
+
+/// The HEOS item has a song, a station, an album or an artist. An item with only a picture has
+/// no text.
+pub fn has_text(item: &NowPlaying<'_>) -> bool {
+    !is_blank(&item.song)
+        || item.station.as_deref().is_some_and(|t| !is_blank(t))
+        || !is_blank(&item.album)
+        || !is_blank(&item.artist)
+}
+
 /// The repeat mode of HEOS as the Remote names it.
 const fn remote_repeat(mode: RepeatMode) -> MediaPlayerRepeatMode {
     match mode {
@@ -275,7 +320,8 @@ fn heos_player<'a>(v: &View<'a>) -> Option<&'a PlayerState> {
         .filter(|player| denon_marantz::heos_in_use(v.state, player))
 }
 
-/// What plays on HEOS. `None` while the item has no text: `AirPlay` sends such an item first.
+/// What plays on HEOS. `None` while the item is empty, with no text and no picture: `AirPlay`
+/// sends such an item first.
 fn heos_media<'a>(v: &View<'a>) -> Option<&'a NowPlaying<'static>> {
     heos_player(v)?.current_media().filter(|m| !m.is_empty())
 }

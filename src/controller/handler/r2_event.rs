@@ -27,6 +27,7 @@ impl Handler<R2EventMsg> for Controller {
                 // The Remote might be out of sync.
                 self.send_device_state(&msg.ws_id);
                 self.send_missed_states(&msg.ws_id);
+                self.refresh_positions(&msg.ws_id);
             }
             // The receivers stay connected while another awake Remote uses them.
             R2Event::Disconnect => {

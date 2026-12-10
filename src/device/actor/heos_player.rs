@@ -7,6 +7,7 @@ use super::command::{command_name, sent};
 use super::probe::ProbeEvent;
 use super::state::{HEOS_PENDING, PART_PLAYER};
 use super::{DenonActor, HeosPosition};
+use crate::device::RefreshPosition;
 use crate::device::commands;
 use crate::device::heos;
 use crate::entities::media_player;
@@ -273,6 +274,25 @@ impl Handler<HeosChanged> for DenonActor {
         // After the flag: a first send that goes out here also covers this change.
         self.check_heos_wait(ctx);
         if send {
+            self.arm_emit(ctx);
+        }
+    }
+}
+
+impl Handler<RefreshPosition> for DenonActor {
+    type Result = ();
+
+    fn handle(&mut self, _: RefreshPosition, ctx: &mut Self::Context) {
+        if self.heos_position.is_none() {
+            return;
+        }
+        let in_use = self
+            .heos
+            .as_ref()
+            .zip(self.avr.as_ref())
+            .is_some_and(|(link, avr)| link.in_use(avr));
+        if in_use {
+            self.dirty_part |= PART_PLAYER;
             self.arm_emit(ctx);
         }
     }

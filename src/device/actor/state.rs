@@ -222,17 +222,22 @@ impl DenonActor {
             let built = self.heos.as_ref().filter(|_| !levels).and_then(|link| {
                 link.with_player(|heos| {
                     self.build(Some(heos), player, labels, levels, &mut changes);
-                    // No copy of the item if it is the same one.
-                    let same = match (&self.sent_item, &heos.now_playing) {
-                        (Some(sent), Some(now)) => Arc::ptr_eq(sent, now),
-                        (None, None) => true,
-                        _ => false,
-                    };
-                    (!same).then(|| heos.now_playing.clone())
+                    // No copy of the item if it is the same one. An item without text (no item,
+                    // or an item with only a picture) is not taken: the item before it stays.
+                    heos.now_playing
+                        .as_ref()
+                        .filter(|now| {
+                            media_player::has_text(now)
+                                && self
+                                    .sent_item
+                                    .as_ref()
+                                    .is_none_or(|sent| !Arc::ptr_eq(sent, now))
+                        })
+                        .cloned()
                 })
             });
             match built {
-                Some(Some(item)) => self.sent_item = item,
+                Some(Some(item)) => self.sent_item = Some(item),
                 Some(None) => {}
                 None => self.build(None, player, labels, levels, &mut changes),
             }
@@ -310,9 +315,9 @@ impl DenonActor {
                     keep_position: heos
                         .and_then(|player| player.now_playing.as_ref())
                         .is_some_and(|now| {
-                            self.sent_item
-                                .as_ref()
-                                .is_some_and(|sent| Arc::ptr_eq(sent, now) || sent == now)
+                            self.sent_item.as_ref().is_some_and(|sent| {
+                                Arc::ptr_eq(sent, now) || media_player::same_shown_item(sent, now)
+                            })
                         }),
                 };
                 build_changes(&view, keep, labels, levels, out);

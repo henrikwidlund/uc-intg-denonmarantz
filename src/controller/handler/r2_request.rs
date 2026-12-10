@@ -80,6 +80,8 @@ impl Handler<R2RequestMsg> for Controller {
         };
         if woke {
             self.update_connections(ConnectTrigger::Wake);
+            // The actor sends the position later, after the missed states.
+            self.refresh_positions(&msg.ws_id);
         }
 
         let req_id = msg.req_id;

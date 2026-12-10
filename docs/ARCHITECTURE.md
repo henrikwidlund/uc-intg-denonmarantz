@@ -276,24 +276,44 @@ sequenceDiagram
   A change to network audio in this time makes the next sends wait too, unless a wait has
   ended before. The end of the wait sends all entities.
 - The controller merges the attributes into its cache and sends only the changed ones as
-  `entity_change`. A `media_position` of the media player is sent with the time of the send in
-  `media_position_updated_at`: the Remote counts on from this pair while playing, so it can
-  show another position than the cache has. The controller counts the same way from the cached
-  pair (only while the cached state is `PLAYING`). A position less than 1 s away from that count
-  is not sent, and neither is its time, unless the send has a new state, length or title
-  (`remote_counts_to` in `src/controller/devices.rs`). Without a position, no time is sent, and
-  the Remote keeps its pair. The actor gives no time. Each send of the media player has the
-  position at the time of the send: while HEOS plays, it counts on from the last position that
-  HEOS reported (`HeosPosition::now` in `src/device/actor/heos_player.rs`). The actor sends on
-  its own only for a position that moved (see `position_moved` there); between them, the Remote
-  counts.
-  At the start, `entities::keep_known` can take the position out with an unknown title: then
-  the Remote keeps its pair.
+  `entity_change`. A `media_position` in a send of the media player always goes out, with the
+  time of the send in `media_position_updated_at`: the Remote counts on from this pair while
+  playing, so it can show another position than the cache has. Without a position, no time is
+  sent, and the Remote keeps its pair. The actor gives no time. Each send of the media player has
+  the position at the time of the send: while HEOS plays, it counts on from the last position
+  that HEOS reported (`HeosPosition::now` in `src/device/actor/heos_player.rs`). The actor sends
+  on its own only for a position that moved (see `position_moved` there); between them, the
+  Remote counts. At the start, `entities::keep_known` can take the position out with an unknown
+  title: then the Remote keeps its pair.
+- When HEOS gives no position, the media player send has this position (`attributes` in
+  `src/entities/media_player.rs`):
+  - A new HEOS item gets the position 0. An item with the same text as the last item with
+    text that a media player send read from HEOS (song, station, album and artist, and both
+    radio or both music) is not new: the picture and the ids can differ (`View::keep_position`,
+    `same_shown_item`). Its position is left out, and the Remote keeps its pair.
+  - While HEOS is in use (`heos_in_use`) with an item without text, the position is left out.
+    An item without text has no song, station, album or artist (`has_text`); the library gives
+    it as no item when it has no picture either. The last item with text stays the item to
+    compare with. When HEOS reports a position for an item without text, it goes out with its
+    length.
+  - Without HEOS, for example when HEOS is stopped or another source plays, the position is 0.
+  - After a send with the position 0 (another source, power off, HEOS stopped), the same item
+    counts on from that 0 pair until HEOS gives the position (about 1 s).
 - A Remote in standby gets the missed entities at `exit_standby`, at `connect` or with its next
   request:
   - At `exit_standby`, `connect` and `get_device_state` they come after `device_state`.
   - A `get_entity_states` request sends no missed entities: its answer holds the states.
   - Each other request sends them before its answer.
+  - Then the controller asks each connected receiver that the Remote uses for the media player
+    with the position of now (`RefreshPosition`, `Controller::refresh_positions`). For a Remote
+    without subscriptions, it asks all connected receivers. The cached position can have an old
+    time when another Remote kept the receiver connected, and the Remote does not count on from
+    an old time. The actor sends only while the main zone plays HEOS and HEOS gave a position
+    (`heos_position`). A receiver that connects sends its states anyway.
+  - The controller asks at each `connect` and `exit_standby`, after a request that wakes a
+    Remote, at the first state read of a session (`get_entity_states`), and at a subscribe that
+    sends the cached media player (`subscribe`, only that receiver). A new session sends no
+    `connect` event.
 - A select, sensor or number sends its `state` with each changed value. The state shows only if
   the receiver answers. It changes seldom, so a Remote that lost that event gets the state with
   the next value. A switch has only its state.

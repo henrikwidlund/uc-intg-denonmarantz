@@ -64,7 +64,8 @@ pub struct View<'a> {
     /// it has. A wake-up then does not show `ON` for a short time. The first state of a new
     /// actor goes out: the controller has no state of a main zone that is on.
     pub play_state_pending: bool,
-    /// The item on HEOS is the one of the last send of the media player that read HEOS. A
+    /// The item on HEOS has the text of the last item with text that a send of the media player
+    /// read from HEOS (see `media_player::same_shown_item`): the picture and the ids can differ. A
     /// position and a length that are not known are then left out: the controller keeps what it
     /// has.
     pub keep_position: bool,

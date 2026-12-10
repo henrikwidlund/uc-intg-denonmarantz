@@ -10,6 +10,16 @@ A section without text stops the release.
 
 ## [Unreleased]
 
+### Fixed
+
+- With HEOS, each update of the media player with a known position sends the position again, also when it is
+  less than 1 s off the position that the Remote counts. After a long standby of the Remote, the position did
+  not move until the next new state, length or title.
+- With HEOS and two or more Remotes, a Remote that wakes up or connects again gets the position of now.
+  Before, its progress bar stood still while the other Remote kept the receiver connected.
+- With HEOS and AirPlay, the position does not drop to 0 for a moment when HEOS reports the playing item
+  again, with another picture or after a short time without a title.
+
 ## [0.0.9-pre04] - 2026-12-10
 
 ### Changed

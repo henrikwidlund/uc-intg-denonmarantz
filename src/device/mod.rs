@@ -72,6 +72,13 @@ pub struct Connect;
 #[rtype(result = "()")]
 pub struct Disconnect;
 
+/// Send the media player with the HEOS position of now, if the main zone plays HEOS and HEOS gave
+/// a position. Else nothing is sent. A Remote that wakes up needs a position with a new time: it
+/// does not count on from an old time.
+#[derive(Debug, Message)]
+#[rtype(result = "()")]
+pub struct RefreshPosition;
+
 /// Disconnect and stop the actor.
 #[derive(Debug, Message)]
 #[rtype(result = "()")]
