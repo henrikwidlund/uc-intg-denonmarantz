@@ -1993,6 +1993,58 @@ mod tests {
         assert_eq!(vec!["media_position", "media_title", "state"], keys(&cache));
     }
 
+    #[test]
+    fn position_attribute_names_are_the_ones_of_the_api() {
+        use uc_api::MediaPlayerAttribute as Attr;
+        assert_eq!(Attr::MediaPosition.as_ref(), MEDIA_POSITION);
+        assert_eq!(Attr::MediaPositionUpdatedAt.as_ref(), POSITION_UPDATED_AT);
+        assert_eq!(Attr::MediaDuration.as_ref(), "media_duration");
+    }
+
+    #[test]
+    fn a_kept_position_gets_a_time_with_a_new_state() {
+        let cache = || {
+            map(json!({
+                "state": "PAUSED",
+                "source": "Online Music",
+                "media_title": "Song",
+                "media_position": 75,
+                "media_duration": 200,
+                POSITION_UPDATED_AT: "T",
+            }))
+        };
+        // A send of the start without the title: the position is kept.
+        let start = |state: &str, time: Value| {
+            let cache = cache();
+            let mut attrs = map(json!({
+                "state": state,
+                "source": "Online Music",
+                "media_title": "",
+                "media_position": 0,
+                "media_duration": 0,
+                POSITION_UPDATED_AT: time,
+            }));
+            entities::keep_known(EntityKind::MediaPlayer, &cache, &mut attrs);
+            keep_changes(EntityKind::MediaPlayer, &cache, &mut attrs);
+            attrs
+        };
+        // The same state: nothing goes out, also with a time of the actor.
+        assert!(start("PAUSED", Value::Null).is_empty());
+        assert!(start("PAUSED", json!("U")).is_empty());
+        // A resume: the state goes out with a new time, without a position.
+        let resume = start("PLAYING", Value::Null);
+        assert_eq!(vec![POSITION_UPDATED_AT, "state"], keys(&resume));
+        assert!(
+            resume[POSITION_UPDATED_AT]
+                .as_str()
+                .is_some_and(|t| t != "T")
+        );
+        // A time of the actor goes out as it is.
+        let resume = start("PLAYING", json!("U"));
+        assert_eq!(vec![POSITION_UPDATED_AT, "state"], keys(&resume));
+        assert_eq!(json!("U"), resume[POSITION_UPDATED_AT]);
+    }
+
     fn keys(m: &Map<String, Value>) -> Vec<&str> {
         let mut k: Vec<&str> = m.keys().map(String::as_str).collect();
         k.sort_unstable();

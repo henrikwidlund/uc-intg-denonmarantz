@@ -340,11 +340,17 @@ const MEDIA_TEXTS: [&str; 4] = [
     "media_image_url",
 ];
 
+/// The media player attributes of the position. They belong to the title: they are kept when
+/// the title is kept. `media_position_updated_at` stays: with a new `state`, it goes out with a
+/// time, so that the Remote counts on from the kept position.
+const MEDIA_POSITION_ATTRS: [&str; 2] = ["media_position", "media_duration"];
+
 /// Take the values that are not known out of the new attributes `attrs` of an entity, where
 /// `cache` has a known value: an empty select option or option list, an empty sensor value
 /// with its unit, the switch state `UNKNOWN`, a number without a value, and an empty sound
 /// mode or sound mode list of the media player. An empty text of [`MEDIA_TEXTS`] of the media
-/// player is taken out only if `attrs` and `cache` have the same `source`. For attributes that
+/// player is taken out only if `attrs` and `cache` have the same `source`; when the title is
+/// taken out, the attributes of [`MEDIA_POSITION_ATTRS`] are taken out too. For attributes that
 /// come while the receiver has not answered all queries of its start. The other attributes
 /// stay, also the `state` of an entity that is not a switch. Attributes with the state
 /// `UNAVAILABLE` stay as they are.
@@ -378,6 +384,12 @@ pub fn keep_known(kind: EntityKind, cache: &Map<String, Value>, attrs: &mut Map<
             }
             // The texts of another source are not kept.
             if attrs.get("source") == cache.get("source") {
+                // The position of a title that is not known yet would show 0 for a short time.
+                if lost(attrs, "media_title", "") {
+                    for name in MEDIA_POSITION_ATTRS {
+                        attrs.remove(name);
+                    }
+                }
                 for name in MEDIA_TEXTS {
                     if lost(attrs, name, "") {
                         attrs.remove(name);
@@ -1093,6 +1105,66 @@ pub(crate) mod tests {
         );
         let known = json!({ "sound_mode": "Movie", "sound_mode_list": ["Movie"] });
         assert_eq!(known, kept(player, cache, known.clone()));
+    }
+
+    #[test]
+    fn media_attribute_names_are_the_ones_of_the_api() {
+        use uc_api::MediaPlayerAttribute as Attr;
+        let names = |attrs: &[Attr]| {
+            attrs
+                .iter()
+                .map(|a| a.as_ref().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(&[
+                Attr::MediaTitle,
+                Attr::MediaArtist,
+                Attr::MediaAlbum,
+                Attr::MediaImageUrl
+            ]),
+            MEDIA_TEXTS
+        );
+        assert_eq!(
+            names(&[Attr::MediaPosition, Attr::MediaDuration]),
+            MEDIA_POSITION_ATTRS
+        );
+    }
+
+    #[test]
+    fn keep_known_keeps_the_position_with_the_title() {
+        let player = EntityKind::MediaPlayer;
+        let cache = json!({
+            "source": "Online Music",
+            "media_title": "Song",
+            "media_position": 75,
+            "media_duration": 200,
+            "media_position_updated_at": "2026-12-10T13:46:50.000000+00:00",
+        });
+        // A wake: the title is not known yet, and the position is 0 without a time.
+        let wake = json!({
+            "source": "Online Music",
+            "media_title": "",
+            "media_position": 0,
+            "media_duration": 0,
+            "media_position_updated_at": null,
+        });
+        assert_eq!(
+            json!({ "source": "Online Music", "media_position_updated_at": null }),
+            kept(player, cache.clone(), wake.clone())
+        );
+        // A known title: its position goes out, also 0 of a new item.
+        let mut new_item = wake.clone();
+        new_item["media_title"] = json!("Other song");
+        assert_eq!(new_item, kept(player, cache.clone(), new_item.clone()));
+        // Another source: the position goes out with the empty title.
+        let mut other = wake.clone();
+        other["source"] = json!("CD");
+        assert_eq!(other, kept(player, cache.clone(), other.clone()));
+        // The cache has no title: nothing is kept.
+        let mut no_title = cache;
+        no_title["media_title"] = json!("");
+        assert_eq!(wake, kept(player, no_title, wake.clone()));
     }
 
     #[test]
