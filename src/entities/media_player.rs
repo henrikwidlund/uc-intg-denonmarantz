@@ -178,17 +178,9 @@ pub fn attributes(v: &View<'_>, out: &mut Map<String, Value>) {
             set(out, Attr::MediaPosition, position.position.into());
             set(out, Attr::MediaDuration, position.duration.into());
         }
-        // A time makes the controller send the position, also when the value is the one of
-        // the last send: for a position that is new, and for the 0 of a new item. Without a
-        // time, the controller sets it only if it sends a new position or state, see
+        // The controller sets the time only if it sends the position, see
         // [`position_timestamp`].
-        let new_item = heos.is_some() && v.position.is_none();
-        let updated_at = if with_position && (v.position_moved || new_item) {
-            position_timestamp().into()
-        } else {
-            Value::Null
-        };
-        set(out, Attr::MediaPositionUpdatedAt, updated_at);
+        set(out, Attr::MediaPositionUpdatedAt, Value::Null);
         let mode = if off {
             None
         } else {

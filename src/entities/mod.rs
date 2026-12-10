@@ -52,17 +52,14 @@ pub struct View<'a> {
     pub sound_groups: bool,
     /// The HEOS player, while HEOS is connected.
     pub heos: Option<&'a PlayerState>,
-    /// Position in what plays on HEOS. It changes only when `position_moved` in
-    /// `device/actor/heos_player.rs` is true: the Remote counts on from
-    /// `media_position_updated_at`.
+    /// Position in what plays on HEOS, at the time of the send: while HEOS plays, it counts on
+    /// from the last position that HEOS reported. The controller sends it with the time of the
+    /// send in `media_position_updated_at`.
     pub position: Option<media_player::Position>,
     /// The item on HEOS is the one of the last send of the media player that read HEOS. A
     /// position and a length that are not known are then left out: the controller keeps what it
     /// has.
     pub keep_position: bool,
-    /// `position` is new since the last send of the media player with all attributes: it goes
-    /// out with its time, also when the value is the one of the last send.
-    pub position_moved: bool,
 }
 
 /// Select entities of a receiver. The names are the ones of the Python integration.
@@ -341,8 +338,9 @@ const MEDIA_TEXTS: [&str; 4] = [
 ];
 
 /// The media player attributes of the position. They belong to the title: they are kept when
-/// the title is kept. `media_position_updated_at` stays: with a new `state`, it goes out with a
-/// time, so that the Remote counts on from the kept position.
+/// the title is kept. `media_position_updated_at` stays in the send, but the controller sends a
+/// time only with a position (see `keep_changes` in `src/controller/devices.rs`): the Remote then
+/// counts on from the position and time that it has.
 const MEDIA_POSITION_ATTRS: [&str; 2] = ["media_position", "media_duration"];
 
 /// Take the values that are not known out of the new attributes `attrs` of an entity, where
@@ -1325,7 +1323,6 @@ pub(crate) mod tests {
             heos: None,
             position: None,
             keep_position: false,
-            position_moved: false,
         };
         // These entities have a value by rule when the receiver gave only its power.
         let known = [

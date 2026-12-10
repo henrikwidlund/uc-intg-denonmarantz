@@ -10,6 +10,16 @@ A section without text stops the release.
 
 ## [Unreleased]
 
+### Changed
+
+- With HEOS, each update of the media player, except volume and mute, sends the position at that time, with a
+  new time stamp.
+
+### Fixed
+
+- With HEOS, after a wake-up from standby, the position does not jump back to the position that was sent before
+  the standby.
+
 ## [0.0.9-pre01] - 2026-12-10
 
 ### Changed

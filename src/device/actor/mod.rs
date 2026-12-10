@@ -28,7 +28,6 @@ use crate::config_store::DeviceConfig;
 use crate::device::commands::Expected;
 use crate::device::discovery;
 use crate::device::{DeviceEvent, DeviceStatus, ProbeAnswer, heos};
-use crate::entities::media_player;
 use actix::WeakAddr;
 use actix::prelude::*;
 use connect::FailedPages;
@@ -109,10 +108,14 @@ struct InfoChanged(u64, u64, Info);
 #[rtype(result = "()")]
 struct AbsentChanged(u64);
 
-/// A position that the media player shows, and when it was taken.
+/// The last position that HEOS reported and that moved, with the time it was taken. A send uses
+/// `HeosPosition::now`.
 #[derive(Debug, Clone, Copy)]
 struct HeosPosition {
-    shown: media_player::Position,
+    /// The position in milliseconds at `at`.
+    position_ms: u64,
+    /// The length in seconds. 0 if it is not known.
+    duration: u64,
     playing: bool,
     at: tokio::time::Instant,
 }
@@ -178,12 +181,9 @@ pub struct DenonActor {
     heos: Option<heos::Link>,
     /// Incremented when HEOS is dropped. Changes of an older connection are ignored.
     heos_generation: u64,
-    /// The position that the media player shows. See `View::position`.
+    /// The last position that HEOS reported and that moved, see `position_moved` in
+    /// `heos_player.rs`. Each send has the position of `HeosPosition::now`, see `View::position`.
     heos_position: Option<HeosPosition>,
-    /// `update_position` took a new `heos_position` after the last send of the media player
-    /// with all attributes.
-    /// See `View::position_moved`.
-    position_moved: bool,
     /// The HEOS item at the last send of the media player that read HEOS. A send without HEOS
     /// keeps it. It stays after the connection is closed. See `View::keep_position`.
     sent_item: Option<Arc<NowPlaying<'static>>>,
@@ -327,7 +327,6 @@ impl DenonActor {
             heos: None,
             heos_generation: 0,
             heos_position: None,
-            position_moved: false,
             sent_item: None,
             last: State::new(true),
             last_artwork: None,

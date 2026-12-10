@@ -535,7 +535,7 @@ fn sends_with_title(rig: &Rig, title: &str) -> Vec<serde_json::Map<String, Value
 }
 
 #[actix::test]
-async fn a_position_that_heos_reports_is_sent_once_with_its_time() {
+async fn a_position_that_heos_reports_is_sent_without_a_time() {
     let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
     TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
     let rig = rig(answers_all, QUICK).await;
@@ -548,7 +548,9 @@ async fn a_position_that_heos_reports_is_sent_once_with_its_time() {
         sends_with_title(&rig, "A Song")
             .into_iter()
             .filter(|attrs| {
-                attrs.get("media_position") == Some(&Value::from(position))
+                // The song plays: a late send counts on by a second.
+                let sent = attrs.get("media_position").and_then(Value::as_u64);
+                sent.is_some_and(|p| p == position || p == position + 1)
                     && attrs.get("media_duration") == Some(&Value::from(200))
             })
             .collect::<Vec<_>>()
@@ -557,13 +559,40 @@ async fn a_position_that_heos_reports_is_sent_once_with_its_time() {
         heos.progress(position * 1000, 200_000);
         until("the position", || !with_position(position).is_empty()).await;
         let moved = with_position(position).remove(0);
-        assert!(moved["media_position_updated_at"].is_string(), "{moved:?}");
+        assert!(moved["media_position_updated_at"].is_null(), "{moved:?}");
     }
-    // The next send has the same position and no time.
-    let before = with_position(0).len();
+}
+
+#[actix::test]
+async fn a_send_while_heos_plays_has_the_counted_position() {
+    let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+    TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
+    let rig = rig(answers_all, QUICK).await;
+    until("HEOS asked", || heos.count("player/get_players") > 0).await;
+    rig.telnet.send("PWON");
+    rig.telnet.send("SINET");
+    until("the song", || !sends_with_title(&rig, "A Song").is_empty()).await;
+    let length = |attrs: &serde_json::Map<String, Value>| {
+        attrs.get("media_duration") == Some(&Value::from(200))
+    };
+    heos.progress(100_000, 200_000);
+    until("the position", || {
+        sends_with_title(&rig, "A Song").iter().any(length)
+    })
+    .await;
+    // Part of the time check: HEOS reports no new position, so the next send counts on from 100.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let before = sends_with_title(&rig, "A Song").len();
     rig.telnet.send("PSTONE CTRL ON");
-    until("the next send", || with_position(0).len() > before).await;
-    let next = with_position(0).remove(before);
+    until("the next send", || {
+        sends_with_title(&rig, "A Song").len() > before
+    })
+    .await;
+    let next = sends_with_title(&rig, "A Song").remove(before);
+    let position = next["media_position"].as_u64().unwrap_or_default();
+    // A slow test run can send later.
+    assert!((101..=110).contains(&position), "{next:?}");
+    assert!(length(&next), "{next:?}");
     assert!(next["media_position_updated_at"].is_null(), "{next:?}");
 }
 
@@ -627,7 +656,7 @@ async fn a_new_heos_item_gets_the_position_0_and_keeps_it_until_heos_reports_one
     let first = sends_with_title(&rig, "A Stream").remove(0);
     assert_eq!(Some(&Value::from(0)), first.get("media_position"));
     assert_eq!(Some(&Value::from(0)), first.get("media_duration"));
-    assert!(first["media_position_updated_at"].is_string(), "{first:?}");
+    assert!(first["media_position_updated_at"].is_null(), "{first:?}");
     // The next send of the same item has no position: the fake reports none.
     rig.telnet.send("PSTONE CTRL ON");
     until("the next send", || {

@@ -4,7 +4,7 @@
 //! State changes of the receiver, entity updates, HTTP poll and signal reads.
 
 use super::probe::ProbeEvent;
-use super::{Changed, DenonActor};
+use super::{Changed, DenonActor, HeosPosition};
 use crate::config_store::DeviceConfig;
 use crate::device::DeviceEvent;
 use crate::device::discovery;
@@ -229,10 +229,6 @@ impl DenonActor {
                 Some(None) => {}
                 None => self.build(None, player, labels, levels, &mut changes),
             }
-            // A send of the volume and the mute has no position.
-            if !levels {
-                self.position_moved = false;
-            }
         }
         let others = |kind| !player(kind) && keep(kind);
         self.build(None, others, labels, levels, &mut changes);
@@ -288,7 +284,7 @@ impl DenonActor {
                     sound_mode,
                     sound_groups: self.sound_groups,
                     heos,
-                    position: self.heos_position.map(|p| p.shown),
+                    position: self.heos_position.as_ref().map(HeosPosition::now),
                     keep_position: heos
                         .and_then(|player| player.now_playing.as_ref())
                         .is_some_and(|now| {
@@ -296,7 +292,6 @@ impl DenonActor {
                                 .as_ref()
                                 .is_some_and(|sent| Arc::ptr_eq(sent, now) || sent == now)
                         }),
-                    position_moved: self.position_moved,
                 };
                 build_changes(&view, keep, labels, levels, out);
             });
@@ -312,7 +307,6 @@ impl DenonActor {
                 heos: None,
                 position: None,
                 keep_position: false,
-                position_moved: false,
             };
             build_changes(&view, keep, labels, levels, out);
         }
@@ -870,7 +864,6 @@ mod tests {
                 heos: None,
                 position: None,
                 keep_position: false,
-                position_moved: false,
             };
             let mut changes = Vec::new();
             build_changes(&view, |_| true, true, false, &mut changes);
@@ -938,7 +931,6 @@ mod tests {
                 heos: None,
                 position: None,
                 keep_position: false,
-                position_moved: false,
             };
             let mut changes = Vec::new();
             let keep = |kind| kind == EntityKind::MediaPlayer;
