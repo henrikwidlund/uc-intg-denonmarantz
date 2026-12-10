@@ -10,6 +10,8 @@ A section without text stops the release.
 
 ## [Unreleased]
 
+## [0.0.9-pre04] - 2026-12-10
+
 ### Changed
 
 - With HEOS, an update of the media player sends the position only when it is 1 s or more off the position
@@ -188,7 +190,8 @@ First public release. The notes of the previews `0.0.1-pre01` to `0.0.1-pre14` a
   closed.
 - Debug log on the Remote, and release files for the Remote and for Linux, macOS and Windows.
 
-[Unreleased]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.9-pre03...HEAD
+[Unreleased]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.9-pre04...HEAD
+[0.0.9-pre04]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre04
 [0.0.9-pre03]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre03
 [0.0.9-pre01]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre01
 [0.0.8]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.8
