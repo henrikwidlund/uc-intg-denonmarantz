@@ -1576,9 +1576,20 @@ fn first_values_note(log: &LogText) -> String {
 
 /// The Remote goes to standby and wakes up while HEOS plays `title` on a network source. The
 /// media player must get no empty title, artist, album or image and no other state than
-/// `PLAYING` after the wake-up. A title that is not `title` is only a note: the item can end.
-/// Returns the note of [`first_values_note`] and the values that came.
+/// `PLAYING` after the wake-up, and no position or length 0 of the same item (see
+/// [`zero_after_wake`]). Before the standby it waits up to 30 s for a position above
+/// [`WAKE_ZERO_MIN_POSITION`]; after the wake-up it listens until the start has ended. A title
+/// that is not `title` is only a note: the item can end. Returns the note of
+/// [`first_values_note`] and the values that came.
 async fn heos_wake(ctx: &mut Ctx, mp: &str, title: &str) -> Check {
+    let above = |v: &Value| v.as_f64().is_some_and(|p| p > WAKE_ZERO_MIN_POSITION);
+    let position_note = match ctx.client.wait_attr(mp, "media_position", 30, above).await {
+        Ok(_) => "position known before the standby",
+        Err(_) => "no position before the standby, position 0 not checked",
+    };
+    let number = |ctx: &Ctx, name| ctx.client.attr(mp, name).and_then(Value::as_f64);
+    let position = number(ctx, "media_position");
+    let duration = number(ctx, "media_duration");
     let from = ctx.driver.line_end().await;
     ctx.client.send_event("enter_standby").await?;
     let asleep = wait_status(ctx, from, "Disconnected", Duration::from_secs(5)).await;
@@ -1589,6 +1600,12 @@ async fn heos_wake(ctx: &mut Ctx, mp: &str, title: &str) -> Check {
     let count = ctx.client.change_count();
     ctx.client.send_event("exit_standby").await?;
     wait_status(ctx, mark, "Connected", Duration::from_secs(8)).await?;
+    let woke = Instant::now();
+    while !ctx.driver.log_from(mark).await.driver_has(START_ANSWERS)
+        && woke.elapsed() < START_ENDED_WAIT
+    {
+        ctx.client.listen(1).await?;
+    }
     ctx.client.listen(3).await?;
     let of_player: Vec<(&str, &str)> = ctx
         .client
@@ -1602,6 +1619,7 @@ async fn heos_wake(ctx: &mut Ctx, mp: &str, title: &str) -> Check {
         .collect();
     let bad = of_player.iter().any(|(name, value)| match *name {
         "state" => *value != "PLAYING",
+        "media_position" | "media_duration" => false,
         _ => value.is_empty(),
     });
     let first = first_values_note(&ctx.driver.log_from(mark).await);
@@ -1610,10 +1628,50 @@ async fn heos_wake(ctx: &mut Ctx, mp: &str, title: &str) -> Check {
         "after a wake-up while HEOS played {title:?}: {}; {first}",
         changes.join(", ")
     );
+    if let Some(zero) = zero_after_wake(&of_player, title, position, duration) {
+        return Err(Fail::new(format!(
+            "after a wake-up while HEOS played {title:?}: {zero}; {first}"
+        )));
+    }
     Ok(format!(
-        "wake-up while HEOS played: {first}, item and state values sent: [{}]",
+        "wake-up while HEOS played: {position_note}, {first}, item and state values sent: [{}]",
         changes.join(", ")
     ))
+}
+
+/// A position above this many seconds before the standby must not become 0 after the wake-up.
+const WAKE_ZERO_MIN_POSITION: f64 = 5.0;
+
+/// The first `media_position` or `media_duration` 0 in `changes` of the media player after a
+/// wake-up while the item `title` plays. A position 0 counts only if `position` before the
+/// standby was above [`WAKE_ZERO_MIN_POSITION`], a length 0 only if `duration` was not 0. After
+/// a new title that is not empty, the item has changed and nothing counts.
+fn zero_after_wake(
+    changes: &[(&str, &str)],
+    title: &str,
+    position: Option<f64>,
+    duration: Option<f64>,
+) -> Option<String> {
+    for (name, value) in changes {
+        let zero = value.parse::<f64>() == Ok(0.0);
+        match *name {
+            "media_title" if !value.is_empty() && *value != title => return None,
+            "media_position" if zero && position.is_some_and(|p| p > WAKE_ZERO_MIN_POSITION) => {
+                return Some(format!(
+                    "position 0, {} s before the standby",
+                    position.unwrap_or_default()
+                ));
+            }
+            "media_duration" if zero && duration.is_some_and(|d| d != 0.0) => {
+                return Some(format!(
+                    "length 0, {} s before the standby",
+                    duration.unwrap_or_default()
+                ));
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 pub async fn remote_wake(ctx: &mut Ctx) -> Check {
@@ -9417,6 +9475,35 @@ mod tests {
     /// A log text of driver lines of the device actor at INFO.
     fn actor_log(messages: &[&str]) -> LogText {
         LogText::of(&actor(messages))
+    }
+
+    #[test]
+    fn a_zero_after_a_wake_of_the_same_item_fails() {
+        let song = "Song";
+        let wake =
+            |changes: &[(&str, &str)]| zero_after_wake(changes, song, Some(75.0), Some(200.0));
+        assert_eq!(
+            None,
+            wake(&[("media_position", "76"), ("state", "PLAYING")])
+        );
+        assert!(wake(&[("media_position", "0")]).is_some());
+        assert!(wake(&[("media_position", "0.0")]).is_some());
+        assert!(wake(&[("media_title", ""), ("media_duration", "0")]).is_some());
+        assert!(wake(&[("media_title", song), ("media_position", "0")]).is_some());
+        // A new item starts at 0.
+        assert_eq!(
+            None,
+            wake(&[("media_title", "Next"), ("media_position", "0")])
+        );
+        // A position near the start, or a length that was 0, does not count.
+        assert_eq!(
+            None,
+            zero_after_wake(&[("media_position", "0")], song, Some(3.0), None)
+        );
+        assert_eq!(
+            None,
+            zero_after_wake(&[("media_duration", "0")], song, None, Some(0.0))
+        );
     }
 
     #[test]

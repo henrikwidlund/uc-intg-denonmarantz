@@ -595,7 +595,9 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `values`
   - Repeat and shuffle are compared with the HEOS state read just before.
   - At the end of the compare, it sends the standby event and the wake-up event while HEOS plays. After the
     wake-up, the media player must get no empty title, artist, album or image and no state other than
-    `PLAYING`.
+    `PLAYING`. Until a new title comes, it must also get no position 0 (if the position was above 5 s
+    before the standby) and no length 0 (if the length was known). Before the standby it waits up to 30 s for
+    a position above 5 s; after the wake-up it listens until the start of the driver has ended.
   - The question, the wait for HEOS and the compare while HEOS plays are watched (see the
     [volume watch](#volume-watch)).
   - When HEOS already plays at the start, the compare is also watched, and right after it a receiver volume

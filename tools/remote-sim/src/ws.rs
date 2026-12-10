@@ -52,8 +52,10 @@ pub struct Client {
 }
 
 /// The attributes whose values [`Client::changes_from`] gives.
-const WATCHED: [&str; 11] = [
+const WATCHED: [&str; 13] = [
     "media_title",
+    "media_position",
+    "media_duration",
     "media_artist",
     "media_album",
     "media_image_url",
