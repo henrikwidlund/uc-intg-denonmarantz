@@ -3,23 +3,28 @@
 #
 # Usage: update-locks.sh [OPTIONS] [CRATE]...
 #
-# A crate is a name, optionally with `@version`, given bare or with `-p`
-# or `--package`. Each lock file gets only the crates it has. A lock file
-# that has none of the given crates is not updated. Without crates, all
-# crates in both lock files are updated. The script fails when a crate is
-# in no lock file. Only the name is checked: if a lock file has the crate
-# at another version, cargo fails and the script stops. Cargo.lock may
-# then already be updated.
+# A crate is a name, optionally with `@version`, given bare or with
+# `-p`, `-pNAME`, `-p=NAME`, `--package` or `--package=NAME`. Each lock
+# file gets only the crates it has. A lock file that has none of the
+# given crates is not updated. Without crates, all crates in both lock
+# files are updated. The script fails when a lock file is missing or a
+# crate is in no lock file. Only the name is checked: if a lock file has
+# the crate at another version, cargo fails and the script stops.
+# Cargo.lock may then already be updated.
 #
 # Options, passed to each `cargo update` call that runs:
 #   -n, --dry-run       do not write the lock files
-#   --precise VER       update the crate to VER (needs exactly one crate)
+#   --precise VER       update the crate to VER (needs exactly one
+#                       crate); `--precise=VER` also works
 #   --recursive         also update the dependencies of the crates
 #   -v, -vv, --verbose  more output
 #   -q, --quiet         less output
 # `--` is ignored. Other options are rejected.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+for lock in Cargo.lock tools/remote-sim/Cargo.lock; do
+    [[ -f $lock ]] || { echo "$lock is missing" >&2; exit 1; }
+done
 
 # Succeeds when lock file $1 has a package named $2.
 has_crate() { grep -qxF "name = \"$2\"" "$1"; }
@@ -37,6 +42,7 @@ while (($#)); do
             shift 2
             ;;
         --package=*) spec=${1#--package=}; shift ;;
+        -p=*) spec=${1#-p=}; shift ;;
         -p*) spec=${1#-p}; shift ;;
         --precise)
             (($# >= 2)) || { echo "$1 needs a version" >&2; exit 1; }
