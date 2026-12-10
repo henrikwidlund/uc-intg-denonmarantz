@@ -255,7 +255,10 @@ step() {
             echo "--------------------------"
         fi
         echo
-        read -r -p "Result: y + Enter = as expected, n + Enter = not as expected, r + Enter = run the step again: " answer
+        answer=""
+        while [[ ! "$answer" =~ ^[yYnNrR]$ ]]; do
+            read -r -p "Result: y + Enter = as expected, n + Enter = not as expected, r + Enter = run the step again: " answer
+        done
         case "$answer" in
             r | R) continue ;;
             y | Y)
