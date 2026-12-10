@@ -10,6 +10,8 @@ A section without text stops the release.
 
 ## [Unreleased]
 
+## [0.0.9-pre03] - 2026-12-10
+
 ### Changed
 
 - With HEOS, each update of the media player, except volume and mute, sends the position at that time, with a
@@ -174,7 +176,8 @@ First public release. The notes of the previews `0.0.1-pre01` to `0.0.1-pre14` a
   closed.
 - Debug log on the Remote, and release files for the Remote and for Linux, macOS and Windows.
 
-[Unreleased]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.9-pre01...HEAD
+[Unreleased]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.9-pre03...HEAD
+[0.0.9-pre03]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre03
 [0.0.9-pre01]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre01
 [0.0.8]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.8
 [0.0.7]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.7
