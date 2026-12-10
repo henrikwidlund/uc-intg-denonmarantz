@@ -781,8 +781,11 @@ real receiver. See [tools/remote-sim/README.md](tools/remote-sim/README.md).
 
 `tools/manual_test.sh` runs the tests that need a real Remote, one step at a time: the Remote finds the driver
 with mDNS, the setup pages, the entities on the Remote, the pages and buttons of the remote entity (also a held
-button), adding and removing a second receiver, and the sleep and wake of the Remote. It saves the results to
-`test-results/manual-test-results-<time>.md`. Run `tools/remote-sim` first: it tests everything else.
+button), adding and removing a second receiver, AirPlay track restart and track change, the sleep and wake of the
+Remote, and, with the driver installed on the Remote, a log export from the Remote with the debug log on. The
+driver runs on the computer, in an IDE, or installed on the Remote (the script downloads the Remote package of
+HEAD with `gh`). It saves the results to `test-results/manual-test-results-<time>.md`. Run `tools/remote-sim`
+first: it tests everything else.
 
 ## Links
 
