@@ -280,7 +280,11 @@ impl Controller {
     ) -> Result<(), ServiceError> {
         let text = {
             let states = self.entity_states(ws_id);
-            super::response_text(req_id, msg, &states)?
+            let text = super::response_text(req_id, msg, &states)?;
+            for state in &states {
+                log_position(ws_id, state.entity_id, state.attributes, "answer");
+            }
+            text
         };
         self.send_r2_response(SendWsMessage::Text(text), ws_id);
         Ok(())
@@ -432,7 +436,7 @@ impl Controller {
         send.sort_unstable_by(|a, b| send_order(devices, a, b));
         for id in &send {
             if let Some(change) = self.entities.get(id).and_then(|a| entity_change(id, a)) {
-                self.send_entity_change(ws_id, &change);
+                self.send_entity_change(ws_id, &change, "subscribe");
             }
         }
         if new {
@@ -462,7 +466,7 @@ impl Controller {
         missed.sort_unstable_by(|a, b| send_order(devices, a, b));
         for id in &missed {
             if let Some(change) = self.entities.get(id).and_then(|a| entity_change(id, a)) {
-                self.send_entity_change(ws_id, &change);
+                self.send_entity_change(ws_id, &change, "missed");
             }
         }
     }
@@ -592,8 +596,9 @@ impl Controller {
         Ok((device.addr.clone(), kind))
     }
 
-    fn send_entity_change(&self, ws_id: &str, change: &EntityChangeRef<'_>) {
+    fn send_entity_change(&self, ws_id: &str, change: &EntityChangeRef<'_>, via: &str) {
         if let Some(text) = entity_change_text(change) {
+            log_position(ws_id, change.entity_id, change.attributes, via);
             self.send_r2_msg(SendWsMessage::Text(text), ws_id);
         }
     }
@@ -687,9 +692,30 @@ impl Controller {
             return;
         };
         for target in targets {
+            log_position(target, entity_id, attrs, "change");
             self.send_r2_msg(SendWsMessage::Text(text.clone()), target);
         }
     }
+}
+
+/// Log the media player position and its time that go to the Remote `ws_id`, with the state. Only
+/// a message with `media_position_updated_at` is logged. A position or state that is not sent
+/// shows as `-`. `via` says how it goes: `change` (event), `subscribe` or `missed` (event with the
+/// cached state) or `answer` (`get_entity_states`).
+fn log_position(ws_id: &str, entity_id: &str, attrs: &Map<String, Value>, via: &str) {
+    if !log::log_enabled!(Level::Debug) {
+        return;
+    }
+    let Some(time) = attrs.get(POSITION_UPDATED_AT) else {
+        return;
+    };
+    let shown = |name| {
+        attrs
+            .get(name)
+            .map_or_else(|| "-".to_owned(), Value::to_string)
+    };
+    let (position, state) = (shown(MEDIA_POSITION), shown("state"));
+    debug!("[{ws_id}] {entity_id} position {position} at {time}, state {state} ({via})");
 }
 
 /// The answer to an entity command. A command that was not done and that the user can send again
