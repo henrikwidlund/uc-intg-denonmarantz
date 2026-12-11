@@ -3,7 +3,7 @@
 
 //! Tests of the HEOS link against a fake receiver and a fake HEOS port.
 
-use super::tests::test_hooks::{FailPollRead, LoseConnection};
+use super::tests::test_hooks::{FailPollRead, LoseConnection, ShiftHeosWallTime};
 use super::tests::{
     QUICK, Rig, answers_all, assert_all_entities, attrs_of, cfg, changes_of_connection, configs,
     entity_state, first_states, held_start_rig, kinds_of, marked_changes_of_connection,
@@ -619,8 +619,54 @@ async fn an_item_that_still_plays_after_a_reconnect_keeps_its_position() {
     assert!(again.get("media_duration").is_none(), "{again:?}");
 }
 
-/// `RefreshPosition` sends the media player only when HEOS gave a position, and then with the
-/// position of now.
+/// After a reconnect, another item plays than at the last send. Until HEOS reports its
+/// position, the media player has the position 0 and the length 0: the Remote shows no progress
+/// bar. Then it has the position and the length that HEOS reports.
+#[actix::test]
+async fn a_new_item_after_a_reconnect_has_no_length_until_heos_reports_the_position() {
+    let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+    let rig = rig_at_100(&heos).await;
+    let closed = status_count(&rig.events, DeviceStatus::Disconnected);
+    rig.actor.send(Disconnect).await.expect("disconnect");
+    until("the disconnect", || {
+        status_count(&rig.events, DeviceStatus::Disconnected) > closed
+    })
+    .await;
+    heos.play(HeosItem {
+        song: "Another Song",
+        ..HeosItem::song()
+    });
+    rig.actor.send(Connect).await.expect("connect");
+    until("the new song", || {
+        !sends_with_title(&rig, "Another Song").is_empty()
+    })
+    .await;
+    let first = sends_with_title(&rig, "Another Song").remove(0);
+    assert_eq!(
+        Some(&Value::from(0)),
+        first.get("media_position"),
+        "{first:?}"
+    );
+    assert_eq!(
+        Some(&Value::from(0)),
+        first.get("media_duration"),
+        "{first:?}"
+    );
+    heos.progress(39_000, 240_000);
+    until("the position of the new song", || {
+        sends_with_title(&rig, "Another Song").iter().any(|attrs| {
+            attrs.get("media_duration") == Some(&Value::from(240))
+                && attrs
+                    .get("media_position")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|position| position >= 39)
+        })
+    })
+    .await;
+}
+
+/// Without a change of the HEOS position, `RefreshPosition` sends the media player only when HEOS
+/// gave a position, and then with the position of now.
 #[actix::test]
 async fn a_refresh_sends_only_a_known_position() {
     let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
@@ -666,7 +712,7 @@ async fn a_refresh_sends_only_a_known_position() {
 }
 
 /// While the main zone plays another source, `RefreshPosition` sends nothing, also with a known
-/// HEOS position.
+/// HEOS position, when the HEOS position did not change.
 #[actix::test]
 async fn a_refresh_on_another_source_sends_nothing() {
     let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
@@ -685,6 +731,43 @@ async fn a_refresh_on_another_source_sends_nothing() {
     // Time for a send that must not come.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(quiet, player_sends(&rig).len());
+}
+
+/// After a step of the wall clock, `RefreshPosition` takes the HEOS position again: the sent time
+/// is in the last second before now.
+#[actix::test]
+async fn a_refresh_after_a_step_of_the_wall_clock_sends_a_new_time() {
+    let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+    let rig = rig_at_100(&heos).await;
+    until_quiet(&rig.events).await;
+    // The kept time is 2 s early: the wall clock moved 2 s forward.
+    rig.actor
+        .send(ShiftHeosWallTime(jiff::SignedDuration::from_secs(-2)))
+        .await
+        .expect("send");
+    let before = player_sends(&rig).len();
+    let refreshed = jiff::Timestamp::now();
+    rig.actor.send(RefreshPosition).await.expect("send");
+    until("the refresh", || {
+        player_sends(&rig)[before..]
+            .iter()
+            .any(|attrs| attrs.contains_key("media_position_updated_at"))
+    })
+    .await;
+    let sent = player_sends(&rig)
+        .into_iter()
+        .skip(before)
+        .find(|attrs| attrs.contains_key("media_position_updated_at"))
+        .expect("a send with a time");
+    assert_time_before_now(&sent);
+    let time = sent["media_position_updated_at"]
+        .as_str()
+        .and_then(|time| time.parse::<jiff::Timestamp>().ok())
+        .expect("a time");
+    assert!(
+        time + jiff::SignedDuration::from_secs(1) > refreshed,
+        "{sent:?}"
+    );
 }
 
 /// All sends of the media player.
@@ -819,6 +902,7 @@ async fn an_item_with_only_a_picture_sends_no_position() {
 /// A controller with one receiver that plays a song on HEOS, and the Remotes A and B. Both
 /// subscribed the media player and read the states. A is in standby, and B keeps the receiver
 /// connected. The position 150 s went out to B, and the media player does not change any more.
+/// The cached time is more than 1 s old.
 struct TwoRemotes {
     _heos: FakeHeos,
     _http: Fake,
@@ -903,7 +987,7 @@ impl TwoRemotes {
         )
         .await;
         crate::controller::test_util::settle(&controller, &[&a, &b]).await;
-        Self {
+        let rig = Self {
             _heos: heos,
             _http: http,
             _telnet: telnet,
@@ -911,11 +995,22 @@ impl TwoRemotes {
             a,
             b,
             id,
-        }
+        };
+        rig.age_cache().await;
+        rig
+    }
+
+    /// Make the cached time of the position more than 1 s old: a cached time then fails the
+    /// check of [`Self::until_new_time`].
+    async fn age_cache(&self) {
+        // Part of the time check: the cached time is more than 1 s before the next step.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
     }
 
     /// Wait until `remote` gets the media player with a position of at least 150 s and a time
-    /// of `since` or later. Only the `entity_change` events from index `from` on are read.
+    /// less than 1 s before `since`, or later. A sent time is the moment at which HEOS was at the
+    /// whole second of the position, so it can be up to 1 s before the send. Only the
+    /// `entity_change` events from index `from` on are read.
     async fn until_new_time(
         &self,
         remote: &crate::controller::test_util::TestRemote,
@@ -925,7 +1020,7 @@ impl TwoRemotes {
         until("a position with a new time", || {
             positions(remote, &self.id)[from..]
                 .iter()
-                .any(|(p, at)| *p >= 150 && *at >= since)
+                .any(|(p, at)| *p >= 150 && *at + jiff::SignedDuration::from_secs(1) > since)
         })
         .await;
     }
@@ -961,7 +1056,8 @@ fn positions(
 }
 
 /// When A wakes up with `exit_standby`, the cached position has the time of an older send, and
-/// A does not count on from it. A gets the position again with the time of the wake-up.
+/// A does not count on from it. A gets the position again with a time less than 1 s before the
+/// wake-up.
 #[actix::test]
 async fn a_remote_that_wakes_up_gets_the_position_with_a_new_time() {
     use crate::controller::R2EventMsg;
@@ -978,7 +1074,7 @@ async fn a_remote_that_wakes_up_gets_the_position_with_a_new_time() {
 }
 
 /// A wakes up with a `get_entity_states` request: its answer has the cached position, and A
-/// then gets the position with the time of the wake-up.
+/// then gets the position with a time less than 1 s before the wake-up.
 #[actix::test]
 async fn a_remote_that_wakes_up_with_a_request_gets_the_position_with_a_new_time() {
     use crate::controller::test_util::entity_states;
@@ -990,7 +1086,7 @@ async fn a_remote_that_wakes_up_with_a_request_gets_the_position_with_a_new_time
 }
 
 /// A new session sends no `connect` event. After its first `get_entity_states`, it gets the
-/// position with the time of the request.
+/// position with a time less than 1 s before the request.
 #[actix::test]
 async fn a_new_session_gets_the_position_with_a_new_time() {
     use crate::controller::test_util::{connect, entity_states};
@@ -1003,7 +1099,7 @@ async fn a_new_session_gets_the_position_with_a_new_time() {
 }
 
 /// A Remote that read the states and subscribes the media player later gets the cached state
-/// and then the position with the time of the subscribe.
+/// and then the position with a time less than 1 s before the subscribe.
 #[actix::test]
 async fn a_subscribe_of_the_media_player_gets_the_position_with_a_new_time() {
     use crate::controller::test_util::{connect, entity_states, settle};
@@ -1016,6 +1112,7 @@ async fn a_subscribe_of_the_media_player_gets_the_position_with_a_new_time() {
     // The first read sends the position to the Remotes that subscribed the media player.
     rig.until_new_time(&rig.b, from, read).await;
     settle(&rig.controller, &[&rig.b, &c]).await;
+    rig.age_cache().await;
     let subscribed = jiff::Timestamp::now();
     subscribe(&rig.controller, "c", &rig.id).await;
     rig.until_new_time(&c, 0, subscribed).await;
@@ -1039,8 +1136,9 @@ fn sends_with_title(rig: &Rig, title: &str) -> Vec<serde_json::Map<String, Value
         .collect()
 }
 
+/// The actor gives each position the time at which HEOS was at it: a time that is not after now.
 #[actix::test]
-async fn a_position_that_heos_reports_is_sent_without_a_time() {
+async fn a_position_that_heos_reports_is_sent_with_its_time() {
     let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
     TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
     let rig = rig(answers_all, QUICK).await;
@@ -1064,7 +1162,7 @@ async fn a_position_that_heos_reports_is_sent_without_a_time() {
         heos.progress(position * 1000, 200_000);
         until("the position", || !with_position(position).is_empty()).await;
         let moved = with_position(position).remove(0);
-        assert!(moved["media_position_updated_at"].is_null(), "{moved:?}");
+        assert_time_before_now(&moved);
     }
 }
 
@@ -1098,7 +1196,18 @@ async fn a_send_while_heos_plays_has_the_counted_position() {
     // A slow test run can send later.
     assert!((101..=110).contains(&position), "{next:?}");
     assert!(length(&next), "{next:?}");
-    assert!(next["media_position_updated_at"].is_null(), "{next:?}");
+    assert_time_before_now(&next);
+}
+
+/// `attrs` has a `media_position_updated_at` that is not after now.
+fn assert_time_before_now(attrs: &serde_json::Map<String, Value>) {
+    let time = attrs["media_position_updated_at"]
+        .as_str()
+        .and_then(|time| time.parse::<jiff::Timestamp>().ok());
+    assert!(
+        time.is_some_and(|time| time <= jiff::Timestamp::now()),
+        "{attrs:?}"
+    );
 }
 
 #[actix::test]

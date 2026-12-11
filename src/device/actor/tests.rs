@@ -809,6 +809,22 @@ pub(in crate::device) mod test_hooks {
         }
     }
 
+    /// Move the wall-clock time of the kept HEOS position by this much, like a step of the wall
+    /// clock in the other direction. For tests.
+    #[derive(Message)]
+    #[rtype(result = "()")]
+    pub struct ShiftHeosWallTime(pub jiff::SignedDuration);
+
+    impl Handler<ShiftHeosWallTime> for DenonActor {
+        type Result = ();
+
+        fn handle(&mut self, msg: ShiftHeosWallTime, _: &mut Self::Context) {
+            if let Some(heos) = self.heos_position.as_mut() {
+                heos.wall_at += msg.0;
+            }
+        }
+    }
+
     /// Handle the connection as lost, like a check that finds another receiver. For tests.
     #[derive(Message)]
     #[rtype(result = "()")]

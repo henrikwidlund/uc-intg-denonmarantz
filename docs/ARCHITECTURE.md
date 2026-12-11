@@ -277,21 +277,31 @@ sequenceDiagram
   A change to network audio in this time makes the next sends wait too, unless a wait has
   ended before. The end of the wait sends all entities.
 - The controller merges the attributes into its cache and sends only the changed ones as
-  `entity_change`. A `media_position` in a send of the media player always goes out, with the
-  time of the send in `media_position_updated_at`: the Remote counts on from this pair while
-  playing, so it can show another position than the cache has. Without a position, no time is
-  sent, and the Remote keeps its pair. The actor gives no time. Each send of the media player has
-  the position at the time of the send: while HEOS plays, it counts on from the last position
-  that HEOS reported (`position_now` in `src/device/actor/heos_player.rs`). The actor sends
-  on its own only for a position that moved (see `position_moved` there); between them, the
-  Remote counts. At the start, `entities::keep_known` can take the position out with an unknown
-  title: then the Remote keeps its pair.
+  `entity_change`. A `media_position` of the media player goes out with its
+  `media_position_updated_at`: the Remote counts on from this pair while playing, so it can show
+  another position than the cache has. Without a position, no time is sent, and the Remote keeps its
+  pair. Each send of the media player has the position at the time of the send, in whole seconds
+  rounded down: while HEOS plays, it counts on from the last position that HEOS reported
+  (`position_now` in `src/device/actor/heos_player.rs`). The actor gives the time of this pair:
+  while HEOS plays, the moment at which HEOS was at that whole second (always in the last second, or
+  the moment at which HEOS reached the length in whole seconds); while HEOS is paused, the time of
+  the HEOS position. The actor keeps the wall-clock time of each HEOS position for this. So all
+  sends in the same second have the same pair, and the controller does not send a pair that is equal
+  to the cache. When the wall clock moves by more than 0.5 s against the monotonic clock
+  (`wall_clock_moved`), the actor takes the position again and sends it. A refresh
+  (`RefreshPosition`) checks it too. A position without a time from the actor (for example the
+  position 0 without HEOS) gets the time of the send. The actor sends on its own only for a position
+  that moved (see `position_moved` there); between them, the Remote counts. At the start,
+  `entities::keep_known` can take the position out with an unknown title: then the Remote keeps its
+  pair.
 - When HEOS gives no position, the media player send has this position (`attributes` in
   `src/entities/media_player.rs`):
-  - A new HEOS item gets the position 0. An item with the same text as the last item with
-    text that a media player send read from HEOS (song, station, album and artist, and both
-    radio or both music) is not new: the picture and the ids can differ (`View::keep_position`,
-    `same_shown_item`). Its position is left out, and the Remote keeps its pair.
+  - A new HEOS item gets the position 0 and the length 0: the Remote shows no progress bar
+    until HEOS reports the position. This is also the case for a new item at a connect. An item
+    with the same text as the last item with text that a media player send read from HEOS
+    (song, station, album and artist, and both radio or both music) is not new: the picture and
+    the ids can differ (`View::keep_position`, `same_shown_item`). Its position is left out,
+    and the Remote keeps its pair.
   - While HEOS is in use (`heos_in_use`) with an item without text, the position is left out.
     An item without text has no song, station, album or artist (`has_text`); the library gives
     it as no item when it has no picture either. The last item with text stays the item to

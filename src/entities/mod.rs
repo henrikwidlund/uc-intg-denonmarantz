@@ -53,8 +53,8 @@ pub struct View<'a> {
     /// The HEOS player, while HEOS is connected.
     pub heos: Option<&'a PlayerState>,
     /// Position in what plays on HEOS, at the time of the send: while HEOS plays, it counts on
-    /// from the last position that HEOS reported. The controller sends it with the time of the
-    /// send in `media_position_updated_at`.
+    /// from the last position that HEOS reported. Its time goes out in
+    /// `media_position_updated_at`.
     pub position: Option<media_player::Position>,
     /// The connection is in its start and has sent no media player state yet, no media command
     /// has worked, HEOS can give the play state (the main zone is on and plays network audio),

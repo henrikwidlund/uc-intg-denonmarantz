@@ -167,10 +167,10 @@ pub struct DenonActor {
     heos: Option<heos::Link>,
     /// Incremented when HEOS is dropped. Changes of an older connection are ignored.
     heos_generation: u64,
-    /// The last position that HEOS reported and that moved, see `position_moved` in
+    /// The last HEOS position that was taken, with its wall-clock time, see `take_position` in
     /// `heos_player.rs`. Each send has the position of `position_now` there, see
     /// `View::position`.
-    heos_position: Option<denon_marantz::heos::Position>,
+    heos_position: Option<heos_player::HeosPosition>,
     /// The HEOS item at the last send of the media player that read HEOS and found an item with
     /// text (see `media_player::has_text`). A send without HEOS or without such an item keeps
     /// it. It stays after the connection is closed. See `View::keep_position`.

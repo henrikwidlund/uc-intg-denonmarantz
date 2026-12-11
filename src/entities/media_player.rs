@@ -188,9 +188,7 @@ pub fn attributes(v: &View<'_>, out: &mut Map<String, Value>) {
             set(out, Attr::MediaPosition, position.position.into());
             set(out, Attr::MediaDuration, position.duration.into());
         }
-        // The controller sets the time only if it sends the position, see
-        // [`position_timestamp`].
-        set(out, Attr::MediaPositionUpdatedAt, Value::Null);
+        set(out, Attr::MediaPositionUpdatedAt, position_time(position));
         let mode = if off {
             None
         } else {
@@ -299,17 +297,35 @@ const fn remote_repeat(mode: RepeatMode) -> MediaPlayerRepeatMode {
 
 /// Position in what plays on HEOS, in seconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "`position` is the value of `media_position`"
+)]
 pub struct Position {
     pub position: u64,
     /// 0 for a live station.
     pub duration: u64,
+    /// The time of `position`, for `media_position_updated_at`. `None`: the controller uses the
+    /// time of the send.
+    pub updated_at: Option<jiff::Timestamp>,
+}
+
+/// The `media_position_updated_at` of `position`. Without a time, the controller gives the
+/// position the time of the send, see [`position_timestamp`].
+fn position_time(position: Option<Position>) -> Value {
+    position
+        .and_then(|position| position.updated_at)
+        .map_or(Value::Null, |time| position_text(time).into())
+}
+
+/// Time of now for `media_position_updated_at`, see [`position_text`].
+pub fn position_timestamp() -> String {
+    position_text(jiff::Timestamp::now())
 }
 
 /// Time for `media_position_updated_at`, like `2026-11-04T15:37:27.106292+00:00`.
-pub fn position_timestamp() -> String {
-    jiff::Timestamp::now()
-        .strftime("%Y-%m-%dT%H:%M:%S%.6f+00:00")
-        .to_string()
+pub fn position_text(time: jiff::Timestamp) -> String {
+    time.strftime("%Y-%m-%dT%H:%M:%S%.6f+00:00").to_string()
 }
 
 /// The HEOS player, while HEOS plays in the main zone ([`denon_marantz::heos_in_use`]). A stopped

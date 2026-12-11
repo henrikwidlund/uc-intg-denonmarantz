@@ -10,6 +10,11 @@ A section without text stops the release.
 
 ## [Unreleased]
 
+### Fixed
+
+- With HEOS, the progress bar does not stand still or jump back by a second while many updates go out, for
+  example right after a wake-up of the Remote. The position and its time always match.
+
 ## [0.0.9-pre05] - 2026-12-11
 
 ### Changed

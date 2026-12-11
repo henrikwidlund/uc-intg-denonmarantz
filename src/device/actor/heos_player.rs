@@ -18,6 +18,7 @@ use denon_marantz::heos::{Change as HeosChange, Position};
 use denon_marantz::proto::{PlayingKind, Power};
 use denon_marantz::{Avr, HeosPlayerStatus, State, Zone};
 use futures::StreamExt;
+use jiff::SignedDuration;
 use log::{debug, info};
 use std::sync::Arc;
 use tokio::time::Instant;
@@ -35,11 +36,43 @@ struct HeosChanged(u64, Option<HeosChange>);
 #[rtype(result = "()")]
 struct HeosStatusChanged(u64, HeosPlayerStatus);
 
-/// The position for a send now, in whole seconds, with the length. See [`Position::secs_at`].
-pub(super) fn position_now(position: &Position) -> media_player::Position {
+/// A HEOS position with the wall-clock time of its `at`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HeosPosition {
+    pub position: Position,
+    /// The wall-clock time of `position.at`.
+    pub wall_at: jiff::Timestamp,
+}
+
+/// The position for a send now, see [`shown_position_at`].
+pub(super) fn position_now(position: &HeosPosition) -> media_player::Position {
+    shown_position_at(position, Instant::now())
+}
+
+/// The position at `now` in whole seconds, rounded down, with the length and the time of the
+/// position. It is not more than the length: [`Position::ms_at`] stops at the length. While HEOS
+/// plays, the time is the moment at which HEOS was at that whole second. While HEOS is paused,
+/// it is the time of the HEOS position. So two sends in the same second give the same values,
+/// and the Remote counts on from the right time.
+fn shown_position_at(heos: &HeosPosition, now: Instant) -> media_player::Position {
+    let position = &heos.position;
+    let secs = position.ms_at(now) / 1000;
+    let updated_at = if position.playing {
+        (secs * 1000)
+            .checked_signed_diff(position.position_ms)
+            .and_then(|ms| {
+                heos.wall_at
+                    .checked_add(SignedDuration::from_millis(ms))
+                    .ok()
+            })
+            .unwrap_or(heos.wall_at)
+    } else {
+        heos.wall_at
+    };
     media_player::Position {
-        position: position.secs_at(Instant::now()),
+        position: secs,
         duration: position.duration_secs(),
+        updated_at: Some(updated_at),
     }
 }
 
@@ -60,6 +93,32 @@ fn position_moved(old: Option<&Position>, new: Option<&Position>) -> bool {
 /// A position that differs this much from the expected one is sent. HEOS reports the position
 /// every few seconds: a smaller difference is the Remote's own count.
 const POSITION_JUMP_MS: u64 = 2000;
+
+/// The wall clock moved by more than this against the monotonic clock: the wall-clock time of
+/// the kept position is wrong, and the position is taken again.
+const WALL_CLOCK_STEP: SignedDuration = SignedDuration::from_millis(500);
+
+/// The wall clock moved since `heos` was taken, for example by NTP or by hand: `wall_at` counted
+/// on to `now` differs from `wall_now` by more than [`WALL_CLOCK_STEP`].
+fn wall_clock_moved(heos: &HeosPosition, now: Instant, wall_now: jiff::Timestamp) -> bool {
+    let since = now.saturating_duration_since(heos.position.at);
+    heos.wall_at
+        .checked_add(since)
+        .ok()
+        .is_none_or(|expected| wall_now.duration_since(expected).abs() > WALL_CLOCK_STEP)
+}
+
+/// A new HEOS position must be taken and sent: [`position_moved`], or [`wall_clock_moved`]
+/// for the kept position.
+fn take_position(
+    old: Option<&HeosPosition>,
+    new: Option<&Position>,
+    now: Instant,
+    wall_now: jiff::Timestamp,
+) -> bool {
+    position_moved(old.map(|old| &old.position), new)
+        || old.is_some_and(|old| wall_clock_moved(old, now, wall_now))
+}
 
 /// The main zone is on and plays network audio: HEOS can give what the media player shows.
 pub(super) fn heos_source(state: &State) -> bool {
@@ -156,17 +215,29 @@ impl DenonActor {
         self.arm_emit(ctx);
     }
 
-    /// Take the HEOS position if [`position_moved`] is true. Returns true if the position changed:
+    /// Take the HEOS position if [`take_position`] is true. Returns true if the position changed:
     /// it then needs a send. Each send of the media player has the position of
     /// [`position_now`].
     fn update_position(&mut self) -> bool {
-        let now = self.heos.as_ref().and_then(|link| {
-            link.with_player(|player| player.position_at(Instant::now()))
-                .flatten()
-        });
-        let changed = position_moved(self.heos_position.as_ref(), now.as_ref());
+        // The wall clock first: `wall_at` is then never after the moment of `now`.
+        let wall_now = jiff::Timestamp::now();
+        let now = Instant::now();
+        let position = self
+            .heos
+            .as_ref()
+            .and_then(|link| link.with_player(|player| player.position_at(now)).flatten());
+        let changed = take_position(
+            self.heos_position.as_ref(),
+            position.as_ref(),
+            now,
+            wall_now,
+        );
         if changed {
-            self.heos_position = now;
+            // `position_at` gives a position at `now`.
+            self.heos_position = position.map(|position| HeosPosition {
+                position,
+                wall_at: wall_now,
+            });
         }
         changed
     }
@@ -246,7 +317,10 @@ impl Handler<RefreshPosition> for DenonActor {
     type Result = ();
 
     fn handle(&mut self, _: RefreshPosition, ctx: &mut Self::Context) {
-        if self.heos_position.is_none() {
+        // Takes the position again after a step of the wall clock, see `take_position`. A change
+        // goes out like a HEOS change, also a position that HEOS cleared.
+        let changed = self.update_position();
+        if self.heos_position.is_none() && !changed {
             return;
         }
         let in_use = self
@@ -254,7 +328,7 @@ impl Handler<RefreshPosition> for DenonActor {
             .as_ref()
             .zip(self.avr.as_ref())
             .is_some_and(|(link, avr)| link.in_use(avr));
-        if in_use {
+        if changed || in_use {
             self.dirty_part |= PART_PLAYER;
             self.arm_emit(ctx);
         }
@@ -370,25 +444,132 @@ mod tests {
         assert!(position_moved(Some(&live(190, 30)), Some(&live(200, 0))));
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_send_has_the_position_of_now() {
-        // Played 5 s since 10.
-        let now = position_now(&at(10_000, true, 5000, 200));
-        assert_eq!((15, 200), (now.position, now.duration));
-        // Paused: the position stays.
-        assert_eq!(10, position_now(&at(10_000, false, 5000, 200)).position);
-        // Not past the length, also while paused, and without a length it counts on.
-        assert_eq!(200, position_now(&at(190_000, true, 30_000, 200)).position);
-        assert_eq!(200, position_now(&at(200_999, false, 0, 200)).position);
-        assert_eq!(220, position_now(&at(190_000, true, 30_000, 0)).position);
+    /// The wall-clock time of `at` in the positions of [`timed`].
+    const WALL: jiff::Timestamp = jiff::Timestamp::constant(1_800_000_000, 0);
+
+    /// `position` with the wall-clock time [`WALL`] for its `at`.
+    fn timed(position: Position) -> HeosPosition {
+        HeosPosition {
+            position,
+            wall_at: WALL,
+        }
+    }
+
+    /// The wall-clock time of now for a position of [`timed`].
+    fn wall_now(heos: &HeosPosition) -> jiff::Timestamp {
+        let since = Instant::now().duration_since(heos.position.at);
+        heos.wall_at + since
+    }
+
+    /// [`WALL`] plus `ms` milliseconds.
+    fn wall_plus(ms: i64) -> jiff::Timestamp {
+        WALL + SignedDuration::from_millis(ms)
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_send_rounds_to_the_nearest_second() {
-        // 10.999 s reported 1.9 s ago is 12.899 s.
-        assert_eq!(13, position_now(&at(10_999, true, 1900, 200)).position);
-        assert_eq!(12, position_now(&at(12_499, false, 0, 200)).position);
-        assert_eq!(13, position_now(&at(12_500, false, 0, 200)).position);
+    async fn a_step_of_the_wall_clock_takes_the_position_again() {
+        // Kept 5 s ago at the wall-clock time `WALL` moved by `step_ms`; HEOS did not jump.
+        let take = |step_ms| {
+            let kept = HeosPosition {
+                position: at(10_000, true, 5000, 200),
+                wall_at: wall_plus(step_ms),
+            };
+            let new = at(15_000, true, 0, 200);
+            take_position(Some(&kept), Some(&new), Instant::now(), wall_plus(5000))
+        };
+        assert!(!take(0));
+        assert!(!take(100));
+        assert!(!take(-100));
+        assert!(!take(500));
+        assert!(take(501));
+        assert!(take(-501));
+        assert!(take(2000));
+        assert!(take(-2000));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_send_has_the_position_of_now() {
+        // Played 5 s since 10.
+        let now = position_now(&timed(at(10_000, true, 5000, 200)));
+        assert_eq!((15, 200), (now.position, now.duration));
+        // Paused: the position stays.
+        let paused = position_now(&timed(at(10_000, false, 5000, 200)));
+        assert_eq!(10, paused.position);
+        // Not past the length, also while paused, and without a length it counts on.
+        let end = |position| position_now(&timed(position)).position;
+        assert_eq!(200, end(at(190_000, true, 30_000, 200)));
+        assert_eq!(200, end(at(200_999, false, 0, 200)));
+        assert_eq!(220, end(at(190_000, true, 30_000, 0)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_send_rounds_down_with_the_time_of_that_second() {
+        // 10.999 s reported 1.9 s ago is 12.899 s: HEOS was at 12 s 1.001 s after the report.
+        let now = position_now(&timed(at(10_999, true, 1900, 200)));
+        assert_eq!(12, now.position);
+        assert_eq!(Some(wall_plus(1001)), now.updated_at);
+        // 10.6 s now: HEOS was at 10 s 0.6 s before the report.
+        let now = position_now(&timed(at(10_600, true, 0, 200)));
+        assert_eq!(10, now.position);
+        assert_eq!(Some(wall_plus(-600)), now.updated_at);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sends_in_the_same_second_have_the_same_position_and_time() {
+        let heos = timed(at(74_300, true, 0, 200));
+        tokio::time::advance(Duration::from_millis(100)).await;
+        let first = position_now(&heos);
+        tokio::time::advance(Duration::from_millis(500)).await;
+        assert_eq!(first, position_now(&heos));
+        assert_eq!(74, first.position);
+        // 1.3 s after the first send: one second on, and the time is one second later.
+        tokio::time::advance(Duration::from_millis(700)).await;
+        let next = position_now(&heos);
+        assert_eq!(75, next.position);
+        let first_at = first.updated_at.expect("time");
+        assert_eq!(
+            Some(first_at + SignedDuration::from_secs(1)),
+            next.updated_at
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_time_of_a_playing_position_is_in_the_last_second() {
+        for (position_ms, duration) in [(74_300, 200), (0, 200), (12_999, 0), (5_000, 0)] {
+            let heos = timed(at(position_ms, true, 0, duration));
+            for _ in 0..100 {
+                tokio::time::advance(Duration::from_millis(37)).await;
+                let now = wall_now(&heos);
+                let time = position_now(&heos).updated_at.expect("time");
+                assert!(time <= now, "{time} after {now}");
+                assert!(
+                    now.duration_since(time) < SignedDuration::from_secs(1),
+                    "{time} before {now}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_paused_position_keeps_its_time() {
+        let heos = timed(at(74_600, false, 0, 200));
+        let first = position_now(&heos);
+        assert_eq!(74, first.position);
+        assert_eq!(Some(WALL), first.updated_at);
+        tokio::time::advance(Duration::from_secs(90)).await;
+        assert_eq!(first, position_now(&heos));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_position_at_the_length_keeps_its_time() {
+        // HEOS reaches the length of 200 s 0.5 s after the report.
+        let heos = timed(at(199_500, true, 0, 200));
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let end = position_now(&heos);
+        assert_eq!((200, 200), (end.position, end.duration));
+        assert_eq!(Some(wall_plus(500)), end.updated_at);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(end, position_now(&heos));
     }
 
     #[tokio::test(start_paused = true)]
@@ -407,12 +588,7 @@ mod tests {
             position_ms: 200_600,
             ..with_length(200_700)
         };
-        assert_eq!(
-            media_player::Position {
-                position: 200,
-                duration: 200
-            },
-            position_now(&end)
-        );
+        let now = position_now(&timed(end));
+        assert_eq!((200, 200), (now.position, now.duration));
     }
 }

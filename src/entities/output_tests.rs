@@ -377,9 +377,11 @@ async fn heos_shows_a_station_as_radio_with_the_station_as_album() {
     };
     let player = heos_player(crate::test_support::HeosItem::station()).await;
     let state = state(&["PWON", "SINET"]);
+    let time: jiff::Timestamp = "2026-12-10T13:46:50.25Z".parse().expect("time");
     let position = super::media_player::Position {
         position: 65,
         duration: 0,
+        updated_at: Some(time),
     };
     let shown = |state: &State| {
         let v = View {
@@ -396,7 +398,10 @@ async fn heos_shows_a_station_as_radio_with_the_station_as_album() {
     assert_eq!(json!("PLAYING"), player_attrs["state"]);
     assert_eq!(json!(65), player_attrs["media_position"]);
     assert_eq!(json!(0), player_attrs["media_duration"]);
-    assert_eq!(Value::Null, player_attrs["media_position_updated_at"]);
+    assert_eq!(
+        json!("2026-12-10T13:46:50.250000+00:00"),
+        player_attrs["media_position_updated_at"]
+    );
     assert_eq!(json!("OFF"), player_attrs["repeat"]);
     assert_eq!(json!(false), player_attrs["shuffle"]);
 
@@ -493,6 +498,7 @@ async fn heos_that_plays_an_item_without_text_gives_only_a_known_position() {
     let position = super::media_player::Position {
         position: 65,
         duration: 200,
+        updated_at: None,
     };
     let mut picture_only = player.now_playing.as_deref().expect("item").clone();
     picture_only.song = "".into();
