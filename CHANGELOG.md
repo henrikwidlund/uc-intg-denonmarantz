@@ -10,6 +10,12 @@ A section without text stops the release.
 
 ## [Unreleased]
 
+### Fixed
+
+- The media player sends the position to the Remote only when the Remote would show something new. When nothing
+  played, each change sent position 0 again, and while HEOS played, a send went out every second with the same
+  values.
+
 ## [0.0.9-pre08] - 2026-12-11
 
 ### Fixed
