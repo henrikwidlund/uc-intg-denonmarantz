@@ -10,6 +10,8 @@ A section without text stops the release.
 
 ## [Unreleased]
 
+## [0.0.9-pre10] - 2026-12-11
+
 ### Changed
 
 - The log shows a warning when the receiver stops answering on telnet twice in a row: the receiver may need a
@@ -241,7 +243,8 @@ First public release. The notes of the previews `0.0.1-pre01` to `0.0.1-pre14` a
   closed.
 - Debug log on the Remote, and release files for the Remote and for Linux, macOS and Windows.
 
-[Unreleased]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.9-pre09...HEAD
+[Unreleased]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.9-pre10...HEAD
+[0.0.9-pre10]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre10
 [0.0.9-pre09]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre09
 [0.0.9-pre08]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre08
 [0.0.9-pre07]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre07
