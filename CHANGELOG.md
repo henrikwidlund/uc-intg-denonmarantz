@@ -10,6 +10,8 @@ A section without text stops the release.
 
 ## [Unreleased]
 
+## [0.0.9-pre07] - 2026-12-11
+
 ### Fixed
 
 - With HEOS, after a wake-up of the Remote the progress bar does not jump back to the position before the
@@ -219,7 +221,8 @@ First public release. The notes of the previews `0.0.1-pre01` to `0.0.1-pre14` a
   closed.
 - Debug log on the Remote, and release files for the Remote and for Linux, macOS and Windows.
 
-[Unreleased]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.9-pre06...HEAD
+[Unreleased]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.9-pre07...HEAD
+[0.0.9-pre07]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre07
 [0.0.9-pre06]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre06
 [0.0.9-pre05]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre05
 [0.0.9-pre04]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre04
