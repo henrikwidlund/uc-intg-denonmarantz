@@ -516,9 +516,9 @@ Volume during the set back:
 
 ## Checks
 
-The steps run in this order: `metadata`, `setup`, `entities`, `states`, `values`, `signal`, `heos`, `media_info`,
-`remote_ui`, `standby`, `remote_wake`, `quick_wake`, `unused_receiver`, `selects`, `remote_commands`,
-`media_keys`, `mute`, `source`, `sound_mode`, `volume`, `power`, `abort_setup`, `http_mode`,
+The steps run in this order: `metadata`, `setup`, `entities`, `states`, `position_sends`, `values`, `signal`, `heos`,
+`media_info`, `remote_ui`, `standby`, `remote_wake`, `quick_wake`, `unused_receiver`, `selects`,
+`remote_commands`, `media_keys`, `mute`, `source`, `sound_mode`, `volume`, `power`, `abort_setup`, `http_mode`,
 `configure_options`, `volume_step`, `probe_again`, `backup_restore`, `ws_keepalive`, `ws_idle`, `ws_close`,
 `ws_driver_restart`, `unreachable`, `config_file`, `address_lookup`, `driver_restart`, `debug_log`,
 `python_config`, `broken_config`, `select_sweep`, `extra_entities`, `settings_restore`, `simple_commands`,
@@ -550,6 +550,15 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `values`
   opens the second connection (see `--no-oracle` in [Options](#options)). If the start does not end in time, the
   step goes on and its note says so. The driver must not lose the receiver when the second connection starts,
   and it must show the power of the main zone within 5 s.
+- `position_sends` counts the media player events with `media_position_updated_at` (position sends). It sends
+  nothing to the receiver and is skipped if the receiver is not on.
+  - Start: from the driver start until 3 s after the driver logged the end of its start: at most 3 sends, and
+    at most 1 with nothing new. Skipped while the media player plays.
+  - Then it listens 10 s with no action: at most 1 send, or at most 2 while the media player plays (a new HEOS
+    sample can come), and none with nothing new.
+  - Nothing new: the send has the state and the length of the send before it, and, while `PLAYING` with a
+    length, the same start (time minus position); else the same position, or while `PLAYING` the same start.
+  - A failure lists each send with its time after the window start, position, time, state and length.
 - `values` compares the selects, sensors, switches and numbers with the second connection, also the HDR input and
   output sensors. An HDR sensor without a value on the second connection is compared only on a receiver with
   HEOS, which gives the signal on telnet; the other values that come from a web page are not compared without a
@@ -593,6 +602,8 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `values`
   - Once HEOS plays, a volume above -40 dB is lowered to -40 dB and the check fails; if that lowering or the
     volume read fails, it asks you to set the source back if it changed.
   - Repeat and shuffle are compared with the HEOS state read just before.
+  - Then it listens 10 s with no action: at most 2 position sends and none with nothing new, as in
+    `position_sends`.
   - At the end of the compare, it sends the standby event and the wake-up event while HEOS plays. After the
     wake-up, the media player must get no empty title, artist, album or image and no state other than
     `PLAYING`. Until a new title comes, it must also get no position 0 (if the position was above 5 s

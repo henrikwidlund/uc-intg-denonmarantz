@@ -24,6 +24,7 @@ mod lookup;
 mod media;
 mod parts;
 mod prompt;
+mod sends;
 mod signal;
 
 use parts::EMPTY;
@@ -37,6 +38,7 @@ use prompt::{
     sound_allowed, stop_fail, stops, watched, watched_any, without_stop,
 };
 pub use prompt::{Rises, stdin_lines, stop_text_once, terminal};
+pub use sends::position_sends;
 pub use signal::signal;
 
 /// The UI pages and the simple commands of the driver.
@@ -8471,9 +8473,6 @@ async fn tone_back(
     join_errors(tone_result, bass_result)
 }
 
-/// Time that the HEOS check watches the events of the media player while HEOS plays.
-const HEOS_QUIET_SECS: u64 = 12;
-
 /// The position may differ this much from the one of the second HEOS connection, in seconds.
 const HEOS_POSITION_SLACK: i64 = 4;
 
@@ -8850,15 +8849,18 @@ async fn heos_playing_checks(
         "HEOS sent no position yet".to_owned()
     };
 
-    // HEOS sends the position every few seconds. The driver sends it only when it jumps. Other
-    // events, for example a volume change, are not counted.
-    let before = ctx.client.position_count(&mp);
-    ctx.client.listen(HEOS_QUIET_SECS).await?;
-    let events = ctx.client.position_count(&mp) - before;
-    ensure!(
-        events <= 1,
-        "{events} position events in {HEOS_QUIET_SECS} s while HEOS plays"
-    );
+    // HEOS sends the position every few seconds. The driver sends it only when the Remote would
+    // show something new, see `sends::nothing_new`. A new HEOS sample can come.
+    let from = Instant::now();
+    ctx.client.listen(sends::QUIET_SECS).await?;
+    let note_sends =
+        sends::sends_in(ctx, &mp, Some(from), sends::PLAYING_LIMIT, 0).map_err(|e| {
+            Fail::new(format!(
+                "in {} s while HEOS played: {}",
+                sends::QUIET_SECS,
+                e.msg
+            ))
+        })?;
 
     // Play and pause go to HEOS. An item that cannot pause is not paused here: it would stop.
     let note_pause = if player.controls().pause {
@@ -8905,7 +8907,8 @@ async fn heos_playing_checks(
     };
     let note_wake = heos_wake(ctx, &mp, title).await?;
     Ok(format!(
-        "{title:?}, {note_position}, {events} position events in {HEOS_QUIET_SECS} s, {note_pause}, {note_wake}"
+        "{title:?}, {note_position}, in {} s: {note_sends}, {note_pause}, {note_wake}",
+        sends::QUIET_SECS
     ))
 }
 

@@ -44,11 +44,23 @@ pub struct Client {
     attrs: HashMap<String, Map<String, Value>>,
     /// Setup events that were not read yet.
     setup: VecDeque<Value>,
-    /// Number of `entity_change` events with `media_position`, per entity.
-    position_changes: HashMap<String, usize>,
     /// The values of the attributes [`WATCHED`] in the `entity_change` events, in the order they
     /// came: entity, attribute name, value.
     media_changes: Vec<(String, &'static str, String)>,
+    /// The `entity_change` events with `media_position_updated_at`, in the order they came.
+    position_sends: Vec<PositionSend>,
+}
+
+/// An `entity_change` event with `media_position_updated_at`. The values are those of the entity
+/// after the event.
+pub struct PositionSend {
+    pub entity: String,
+    /// When the event came.
+    pub at: Instant,
+    pub position: Option<f64>,
+    pub updated_at: String,
+    pub state: String,
+    pub duration: Option<f64>,
 }
 
 /// The attributes whose values [`Client::changes_from`] gives.
@@ -125,8 +137,8 @@ impl Client {
             next_id: 0,
             attrs: HashMap::new(),
             setup: VecDeque::new(),
-            position_changes: HashMap::new(),
             media_changes: Vec::new(),
+            position_sends: Vec::new(),
         };
         // The driver sends the authentication answer at once.
         client
@@ -287,12 +299,22 @@ impl Client {
                 if let (Some(id), Some(attrs)) =
                     (data["entity_id"].as_str(), data["attributes"].as_object())
                 {
-                    self.attrs
-                        .entry(id.to_owned())
-                        .or_default()
-                        .extend(attrs.clone());
-                    if attrs.contains_key("media_position") {
-                        *self.position_changes.entry(id.to_owned()).or_default() += 1;
+                    let merged = self.attrs.entry(id.to_owned()).or_default();
+                    merged.extend(attrs.clone());
+                    if let Some(updated_at) = attrs.get("media_position_updated_at") {
+                        let number = |name| merged.get(name).and_then(Value::as_f64);
+                        self.position_sends.push(PositionSend {
+                            entity: id.to_owned(),
+                            at: Instant::now(),
+                            position: number("media_position"),
+                            updated_at: updated_at.as_str().unwrap_or_default().to_owned(),
+                            state: merged
+                                .get("state")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned(),
+                            duration: number("media_duration"),
+                        });
                     }
                     for name in WATCHED {
                         if let Some(value) = attrs.get(name) {
@@ -424,9 +446,11 @@ impl Client {
         self.attrs.clear();
     }
 
-    /// Number of `entity_change` events with `media_position` of an entity so far.
-    pub fn position_count(&self, entity: &str) -> usize {
-        self.position_changes.get(entity).copied().unwrap_or(0)
+    /// The events with `media_position_updated_at` of `entity` so far, see [`PositionSend`].
+    pub fn position_sends(&self, entity: &str) -> impl Iterator<Item = &PositionSend> {
+        self.position_sends
+            .iter()
+            .filter(move |s| s.entity == entity)
     }
 
     /// Number of values of the watched attributes in `entity_change` events so far.
