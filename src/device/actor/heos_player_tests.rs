@@ -1002,7 +1002,7 @@ impl TwoRemotes {
 
     /// Make the cached time of the position more than 1 s old: a cached time then fails the
     /// check of [`Self::until_new_time`]. A send of the cache with the position counted on passes
-    /// it, see [`Self::until_actor_send`].
+    /// it.
     async fn age_cache(&self) {
         // Part of the time check: the cached time is more than 1 s before the next step.
         tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -1026,24 +1026,40 @@ impl TwoRemotes {
         .await;
     }
 
-    /// Wait until `remote` gets the media player from the actor after a wake-up or a subscribe.
-    /// The first position from index `from` on is the send of the cache, with the position counted
-    /// on by the controller. A later position with a time as in [`Self::until_new_time`] comes
-    /// from the actor after `RefreshPosition`: its pair differs from the cached pair, so it goes
-    /// out. The count itself is checked in the controller tests.
-    async fn until_actor_send(
+    /// Wait for a send of the actor that must not come, then check that `remote` has `count`
+    /// `entity_change` events of the media player with a position.
+    async fn assert_position_sends(
         &self,
         remote: &crate::controller::test_util::TestRemote,
-        from: usize,
-        since: jiff::Timestamp,
+        count: usize,
     ) {
-        until("a position of the actor with a new time", || {
-            positions(remote, &self.id)[from..]
-                .iter()
-                .skip(1)
-                .any(|(p, at)| *p >= 150 && *at + jiff::SignedDuration::from_secs(1) > since)
-        })
-        .await;
+        // Part of the time check: time for a send of the actor that must not come.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        crate::controller::test_util::settle(&self.controller, &[remote]).await;
+        assert_eq!(count, positions(remote, &self.id).len());
+    }
+
+    /// True if the last `get_entity_states` answer at `remote` has the media player with a
+    /// position and time as in [`Self::until_new_time`].
+    fn answer_has_new_time(
+        &self,
+        remote: &crate::controller::test_util::TestRemote,
+        since: jiff::Timestamp,
+    ) -> bool {
+        remote
+            .last("entity_states")
+            .as_array()
+            .expect("list")
+            .iter()
+            .filter(|state| state["entity_id"] == self.id.as_str())
+            .any(|state| {
+                let attrs = &state["attributes"];
+                let at = attrs["media_position_updated_at"]
+                    .as_str()
+                    .and_then(|text| text.parse::<jiff::Timestamp>().ok());
+                attrs["media_position"].as_u64().is_some_and(|p| p >= 150)
+                    && at.is_some_and(|at| at + jiff::SignedDuration::from_secs(1) > since)
+            })
     }
 }
 
@@ -1077,8 +1093,9 @@ fn positions(
 }
 
 /// When A wakes up with `exit_standby`, the cached position has the time of an older send, and
-/// A does not count on from it. A gets the cached state with the position counted on, and then
-/// the position of the actor with a time less than 1 s before the wake-up.
+/// A does not count on from it. A gets the cached state with the position counted on, with a time
+/// less than 1 s before the wake-up. The position of the actor after `RefreshPosition` has the
+/// same start, so it is not sent again.
 #[actix::test]
 async fn a_remote_that_wakes_up_gets_the_position_with_a_new_time() {
     use crate::controller::R2EventMsg;
@@ -1091,11 +1108,13 @@ async fn a_remote_that_wakes_up_gets_the_position_with_a_new_time() {
         event: R2Event::ExitStandby,
     };
     rig.controller.send(exit).await.expect("send");
-    rig.until_actor_send(&rig.a, from, wake).await;
+    rig.until_new_time(&rig.a, from, wake).await;
+    rig.assert_position_sends(&rig.a, from + 1).await;
 }
 
-/// A wakes up with a `get_entity_states` request: A then gets the position with a time less than
-/// 1 s before the wake-up.
+/// A wakes up with a `get_entity_states` request: the answer has the position counted on, with a
+/// time less than 1 s before the wake-up. The position of the actor after `RefreshPosition` has
+/// the same start, so it is not sent as an event.
 #[actix::test]
 async fn a_remote_that_wakes_up_with_a_request_gets_the_position_with_a_new_time() {
     use crate::controller::test_util::entity_states;
@@ -1103,11 +1122,13 @@ async fn a_remote_that_wakes_up_with_a_request_gets_the_position_with_a_new_time
     let from = positions(&rig.a, &rig.id).len();
     let wake = jiff::Timestamp::now();
     entity_states(&rig.controller, &rig.a).await;
-    rig.until_new_time(&rig.a, from, wake).await;
+    assert!(rig.answer_has_new_time(&rig.a, wake));
+    rig.assert_position_sends(&rig.a, from).await;
 }
 
-/// A new session sends no `connect` event. After its first `get_entity_states`, it gets the
-/// position with a time less than 1 s before the request.
+/// A new session sends no `connect` event. The answer to its first `get_entity_states` has the
+/// position counted on, with a time less than 1 s before the request. The position of the actor
+/// after `RefreshPosition` has the same start, so it is not sent as an event.
 #[actix::test]
 async fn a_new_session_gets_the_position_with_a_new_time() {
     use crate::controller::test_util::{connect, entity_states};
@@ -1116,29 +1137,29 @@ async fn a_new_session_gets_the_position_with_a_new_time() {
     subscribe(&rig.controller, "c", &rig.id).await;
     let read = jiff::Timestamp::now();
     entity_states(&rig.controller, &c).await;
-    rig.until_new_time(&c, 0, read).await;
+    assert!(rig.answer_has_new_time(&c, read));
+    rig.assert_position_sends(&c, 0).await;
 }
 
 /// A Remote that read the states and subscribes the media player later gets the cached state
-/// with the position counted on, and then the position of the actor with a time less than 1 s
-/// before the subscribe.
+/// with the position counted on, with a time less than 1 s before the subscribe. The position of
+/// the actor after `RefreshPosition` at the first read and at the subscribe has the same start,
+/// so no Remote gets it again.
 #[actix::test]
 async fn a_subscribe_of_the_media_player_gets_the_position_with_a_new_time() {
-    use crate::controller::test_util::{connect, entity_states, settle};
+    use crate::controller::test_util::{connect, entity_states};
     let rig = TwoRemotes::start("subscribe-position").await;
     let c = connect(&rig.controller, "c").await;
     subscribe(&rig.controller, "c", &format!("remote.{}", cfg().id)).await;
-    let from = positions(&rig.b, &rig.id).len();
-    let read = jiff::Timestamp::now();
+    let from_b = positions(&rig.b, &rig.id).len();
     entity_states(&rig.controller, &c).await;
-    // The first read sends the position to the Remotes that subscribed the media player.
-    rig.until_new_time(&rig.b, from, read).await;
-    settle(&rig.controller, &[&rig.b, &c]).await;
     rig.age_cache().await;
-    let from = positions(&c, &rig.id).len();
+    let from_c = positions(&c, &rig.id).len();
     let subscribed = jiff::Timestamp::now();
     subscribe(&rig.controller, "c", &rig.id).await;
-    rig.until_actor_send(&c, from, subscribed).await;
+    rig.until_new_time(&c, from_c, subscribed).await;
+    rig.assert_position_sends(&c, from_c + 1).await;
+    rig.assert_position_sends(&rig.b, from_b).await;
 }
 
 /// The sends of the media player with all attributes that have this title.

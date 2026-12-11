@@ -349,7 +349,8 @@ const MEDIA_TEXTS: [&str; 4] = [
 /// The media player attributes of the position. They belong to the title: they are kept when
 /// the title is kept. `media_position_updated_at` stays in the send, but the controller sends a
 /// time only with a position (see `keep_changes` in `src/controller/devices.rs`): the Remote then
-/// counts on from the position and time that it has.
+/// counts on from the position and time that it has, unless the state becomes `PLAYING` (see
+/// `restamp_position` there).
 const MEDIA_POSITION_ATTRS: [&str; 2] = ["media_position", "media_duration"];
 
 /// Take the values that are not known out of the new attributes `attrs` of an entity, where

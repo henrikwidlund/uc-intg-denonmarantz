@@ -280,32 +280,41 @@ sequenceDiagram
   `entity_change`. A `media_position` of the media player goes out with its
   `media_position_updated_at`: the Remote counts on from this pair while playing, so it can show
   another position than the cache has. Without a position, no time is sent, and the Remote keeps its
-  pair. Each send of the media player has the position at the time of the send, in whole seconds
-  rounded down: while HEOS plays, it counts on from the last position that HEOS reported
-  (`position_now` in `src/device/actor/heos_player.rs`). The actor gives the time of this pair:
-  while HEOS plays, the moment at which HEOS was at that whole second (always in the last second, or
-  the moment at which HEOS reached the length in whole seconds); while HEOS is paused, the time of
-  the HEOS position. The actor keeps the wall-clock time of each HEOS position for this. So all
-  sends in the same second have the same pair, and the controller does not send a pair that is equal
-  to the cache. When the wall clock moves by more than 0.5 s against the monotonic clock
-  (`wall_clock_moved`), the actor takes the position again and sends it. A refresh
+  pair, unless the state becomes `PLAYING` (see `restamp_position` below). Each send of the media
+  player has the position at the time of the send, in whole seconds rounded down: while HEOS plays,
+  it counts on from the last position that HEOS reported (`position_now` in
+  `src/device/actor/heos_player.rs`). The actor gives the time of this pair: while HEOS plays, the
+  moment at which HEOS was at that whole second (always in the last second, or the moment at which
+  HEOS reached the length in whole seconds); while HEOS is paused, the time of the HEOS position.
+  The actor keeps the wall-clock time of each HEOS position for this. So all sends in the same
+  second have the same pair. The controller does not send a pair that gives the Remote nothing new
+  (`same_position` in `src/controller/devices.rs`): a pair equal to the cache, or, with a cached
+  state and the same state and length as the cache: while `PLAYING` with a length, a pair that
+  starts at the same time as the cached pair (time minus position is the same); while not counted on
+  (a state that is not `PLAYING`, or a length of 0 or no length), the cached position with or
+  without a time; while `PLAYING` with a length of 0 or no length, also a pair with the same start,
+  as the actor sends for a live station. So while HEOS plays, only a new start goes out, for example
+  after a jump, a new song or a new sample. When the state becomes `PLAYING` and the send has no
+  position, the cached position goes out with the time of now (`restamp_position`): the Remote did
+  not count the cached pair on. When the wall clock moves by more than 0.5 s against the monotonic
+  clock (`wall_clock_moved`), the actor takes the position again and sends it. A refresh
   (`RefreshPosition`) checks it too. A position without a time from the actor (for example the
-  position 0 without HEOS) gets the time of the send. The actor sends on its own only for a position
-  that moved (see `position_moved` there); between them, the Remote counts. At the start,
-  `entities::keep_known` can take the position out with an unknown title: then the Remote keeps its
-  pair.
+  position 0 without HEOS) gets the time of the send, unless it is not sent (see above). The actor
+  sends on its own only for a position that moved (see `position_moved` there); between them, the
+  Remote counts. At the start, `entities::keep_known` can take the position out with an unknown
+  title: then the Remote keeps its pair, unless the state becomes `PLAYING`.
 - A send of the cache (the answer to `get_entity_states`, the missed states and the states at a
   subscribe) counts the cached pair of a playing media player on to the time of the send
   (`count_on_position` in `src/controller/devices.rs`). After a wake-up, the Remote does not count
   on from an old time: it would show the position before the standby until HEOS reports the
-  position. The count uses whole seconds, as the actor does: the position grows by the whole
-  seconds since `media_position_updated_at`, and the time by the same seconds, so sends in the same
-  second have the same pair. With a length, the count stops at the length, with the time at which
-  the position reached it. Only the sent copy has the counted pair: the cache keeps the pair of the
-  actor. A count does not mark a Remote in standby as missed. If the cache had the counted pair, a
-  pair of the actor equal to it would not go to that Remote after its wake-up. Nothing is counted
-  when the state is not `PLAYING`, without a position, without a valid time, with a time less
-  than 1 s before the send or in the future, or when the position is at or after the length.
+  position. The count uses whole seconds, as the actor does: the position grows by the whole seconds
+  since `media_position_updated_at`, and the time by the same seconds, so sends in the same second
+  have the same pair. The count stops at the length, with the time at which the position reached it.
+  Only the sent copy has the counted pair: the cache keeps the pair of the actor. Both pairs have
+  the same start. A count does not mark a Remote in standby as missed. Nothing is counted when the
+  state is not `PLAYING`, without a position, with a length of 0 or no length, without a valid time,
+  with a time less than 1 s before the send or in the future, or when the position is at or after
+  the length.
 - When HEOS gives no position, the media player send has this position (`attributes` in
   `src/entities/media_player.rs`):
   - A new HEOS item gets the position 0 and the length 0: the Remote shows no progress bar
@@ -313,7 +322,7 @@ sequenceDiagram
     with the same text as the last item with text that a media player send read from HEOS
     (song, station, album and artist, and both radio or both music) is not new: the picture and
     the ids can differ (`View::keep_position`, `same_shown_item`). Its position is left out,
-    and the Remote keeps its pair.
+    and the Remote keeps its pair, unless the state becomes `PLAYING` (`restamp_position`).
   - While HEOS is in use (`heos_in_use`) with an item without text, the position is left out.
     An item without text has no song, station, album or artist (`has_text`); the library gives
     it as no item when it has no picture either. The last item with text stays the item to
@@ -321,7 +330,8 @@ sequenceDiagram
     length.
   - Without HEOS, for example when HEOS is stopped or another source plays, the position is 0.
   - After a send with the position 0 (another source, power off, HEOS stopped), the same item
-    counts on from that 0 pair until HEOS gives the position (about 1 s).
+    shows 0, with the time of the change to `PLAYING` (`restamp_position`), until HEOS gives the
+    position (about 1 s).
 - A Remote in standby gets the missed entities at `exit_standby`, at `connect` or with its next
   request:
   - At `exit_standby`, `connect` and `get_device_state` they come after `device_state`.
@@ -332,7 +342,11 @@ sequenceDiagram
     without subscriptions, it asks all connected receivers. The cached position can have an old
     time when another Remote kept the receiver connected, and the Remote does not count on from
     an old time. The actor sends only while the main zone plays HEOS and HEOS gave a position
-    (`heos_position`). A receiver that connects sends its states anyway.
+    (`heos_position`). The controller sends this position only if it gives the Remote something
+    new (`same_position`): a send of the cache counts a playing position on to now, so a pair
+    with the same start is not sent again. A Remote with nothing missed gets the counted pair in
+    the answer to its `get_entity_states` request, which the Remote sends after each `connect`
+    and `exit_standby`. A receiver that connects sends its states anyway.
   - The controller asks at each `connect` and `exit_standby`, after a request that wakes a
     Remote, at the first state read of a session (`get_entity_states`), and at a subscribe that
     sends the cached media player (`subscribe`, only that receiver). A new session sends no

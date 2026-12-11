@@ -75,7 +75,8 @@ pub struct Disconnect;
 /// Send the media player with the HEOS position of now, if the main zone plays HEOS and HEOS gave
 /// a position, or if the HEOS position changed, also when HEOS cleared it. Else nothing is sent. A
 /// Remote that wakes up needs a position with a new time: it does not count on from an old time.
-/// After a step of the wall clock, the actor takes the HEOS position again.
+/// After a step of the wall clock, the actor takes the HEOS position again. The controller sends
+/// the position only if it gives the Remote something new.
 #[derive(Debug, Message)]
 #[rtype(result = "()")]
 pub struct RefreshPosition;
