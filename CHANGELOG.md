@@ -10,6 +10,8 @@ A section without text stops the release.
 
 ## [Unreleased]
 
+## [0.0.9-pre09] - 2026-12-11
+
 ### Fixed
 
 - The media player sends the position to the Remote only when the Remote would show something new. When nothing
@@ -234,7 +236,8 @@ First public release. The notes of the previews `0.0.1-pre01` to `0.0.1-pre14` a
   closed.
 - Debug log on the Remote, and release files for the Remote and for Linux, macOS and Windows.
 
-[Unreleased]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.9-pre08...HEAD
+[Unreleased]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.9-pre09...HEAD
+[0.0.9-pre09]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre09
 [0.0.9-pre08]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre08
 [0.0.9-pre07]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre07
 [0.0.9-pre06]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre06
