@@ -702,8 +702,8 @@ Version and release date:
 - The Remote accepts a version of at most 20 characters. On runs that are not tag runs, the build of the Remote
   package sets `UC_VERSION` to `<tag>g<hash>` after a pre-release tag (for example `0.0.9-pre01g84959f4`), or to
   `<tag>-g<hash>` after a stable tag (for example `0.0.9-g84959f4`). The hash is cut to fit. The build fails
-  when fewer than 4 hash characters fit. A tagged commit gets the tag. Without a tag, it is the commit hash. The
-  native binaries keep the `git describe` version.
+  when fewer than 4 hash characters fit. A tagged commit gets the tag. When `git describe` finds no version tag,
+  the version is the commit hash. The native binaries keep the `git describe` version.
 - The release date comes from `UC_RELEASE_DATE` (`YYYY-MM-DD`). The release and Docker workflows set it to the
   build date. Without it, the date in `resources/driver.json` is used.
 

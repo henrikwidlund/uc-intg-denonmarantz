@@ -114,8 +114,8 @@ jobs:
         # Tag runs use the pushed tag. Other runs fetch all tags and use git describe.
         # The Remote accepts a version of at most 20 characters. A commit after a tag gets
         # <tag>g<hash> for a pre-release tag and <tag>-g<hash> for a stable tag, with the
-        # hash cut to fit. A tagged commit gets the tag. A commit without a tag gets the
-        # commit hash.
+        # hash cut to fit. A tagged commit gets the tag. When git describe finds no version
+        # tag, the version is the commit hash.
         run: |
           if [ -n "$UC_VERSION" ]; then
             VERSION="$UC_VERSION"
