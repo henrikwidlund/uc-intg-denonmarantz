@@ -8,7 +8,7 @@ use crate::driver::log::{LogLine, LogText};
 use crate::guard::{self, NotDone, Switched};
 use crate::oracle::{self, Oracle, driver_name, label_suffix};
 use crate::restore;
-use crate::ws::{Client, close_echo, field_ids, field_value};
+use crate::ws::{Client, Raw, close_echo, field_ids, field_value, settings};
 use crate::{Check, Ctx, Fail};
 use denon_marantz::proto::{DiracFilter, Power, SourceInfo};
 use denon_marantz::{Brand, Command, Query, Source, Volume, Zone};
@@ -5163,7 +5163,7 @@ const IDLE_SECS: u64 = 45;
 /// 5 s, and each pong must come within 1 s.
 pub async fn ws_keepalive(ctx: &mut Ctx) -> Check {
     const SECOND: Duration = Duration::from_secs(1);
-    let mut client = Client::connect(ctx.driver.port).await?;
+    let mut client = Raw::connect(ctx.driver.port).await?;
     let mut slowest = Duration::ZERO;
     for i in 0..KEEPALIVE_PINGS {
         let start = Instant::now();
@@ -5172,7 +5172,7 @@ pub async fn ws_keepalive(ctx: &mut Ctx) -> Check {
             .await
             .map_err(|e| Fail::new(format!("ping {}: {e}", i + 1)))?;
         slowest = slowest.max(took);
-        client.listen_until(start + SECOND).await?;
+        client.read_until(start + SECOND).await?;
     }
     Ok(format!(
         "{KEEPALIVE_PINGS} pings, slowest pong {} ms",
@@ -5181,11 +5181,11 @@ pub async fn ws_keepalive(ctx: &mut Ctx) -> Check {
 }
 
 /// A Remote that sends nothing stays connected: the driver pings every 20 s and closes after 40 s
-/// without a message. Another WebSocket connection sends nothing for 45 s, so only its pongs keep
-/// the connection open (each client answers the pings of the driver in its reader task, see
-/// [`crate::ws::Client`]). Then it must still get an answer to a request.
+/// without a message. Another WebSocket connection sends nothing for 45 s, not even pings, so only
+/// its pongs keep the connection open (each client answers the pings of the driver in its own
+/// task, see [`crate::ws::Client`]). Then it must still get an answer to a request.
 pub async fn ws_idle(ctx: &mut Ctx) -> Check {
-    let mut client = Client::connect(ctx.driver.port).await?;
+    let mut client = Client::connect_with(ctx.driver.port, settings(false)).await?;
     // Both connections are read, so their events are handled and their states stay current. A
     // closed connection fails the check.
     let (idle, main) = tokio::join!(client.listen(IDLE_SECS), ctx.client.listen(IDLE_SECS));
@@ -5201,7 +5201,7 @@ pub async fn ws_idle(ctx: &mut Ctx) -> Check {
 /// A Remote that closes the connection. Another WebSocket connection sends a close frame. The
 /// driver must answer with the same code and reason, log the close and end the session.
 pub async fn ws_close(ctx: &mut Ctx) -> Check {
-    let client = Client::connect(ctx.driver.port).await?;
+    let client = Raw::connect(ctx.driver.port).await?;
     // The driver logs lines of a session with `[<peer address>#<number>]` at the start.
     let peer = client.local_addr().to_string();
     let mark = ctx.driver.log_size().await;
@@ -5258,9 +5258,7 @@ pub async fn ws_driver_restart(ctx: &mut Ctx) -> Check {
                 "the driver did not end by itself with exit code 0 after SIGTERM: {exit:?}"
             );
         }
-        let connected = client
-            .reconnect(ctx.driver.port, Duration::from_secs(10))
-            .await?;
+        let connected = client.reconnect(Duration::from_secs(10)).await?;
         client.send_event("connect").await?;
         let states = client.request_ok("get_entity_states", Value::Null).await?;
         let count = states.as_array().map_or(0, Vec::len);

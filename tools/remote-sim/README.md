@@ -65,8 +65,9 @@ After a signal, the exit code is the code of the signal, also if a check failed.
   queries, they are asked again; the note "no answer within 15 s" names the queries that still have no answer
   at 15 s. While the main zone is not on, the first read does not wait.
 - After a speaker preset change the receiver can be busy: the tool waits up to 45 s until it answers again.
-- The tool reads the WebSocket of the driver all the time, also during long telnet or HTTP work, so it answers
-  the pings of the driver and the driver does not close the connection.
+- The tool connects to the driver with the WebSocket client of the Remote (`ucr-ws-client`). The client reads
+  the WebSocket all the time, also during long telnet or HTTP work, so it answers the pings of the driver and
+  the driver does not close the connection. Like the Remote, the client also sends a ping every 30 s.
 - Some checks ask you to do something. See [Questions on the terminal](#questions-on-the-terminal).
 - The checks switch the receiver on and off and change source, sound mode and some settings, and restore them,
   also when a check fails, unless you choose at a question to leave the source as it is.
@@ -811,7 +812,8 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
     (`Got event: exit_standby`).
   - From this line on, the driver must connect once, not drop the connection, log no driver line at level WARN
     or ERROR, and keep the telnet link open (with telnet, it must open).
-- `ws_keepalive` and `ws_close` use another WebSocket connection to the driver.
+- `ws_keepalive` and `ws_close` use another, plain WebSocket connection to the driver, because they send ping
+  and close frames themselves.
   - `ws_keepalive` sends a ping every second for 5 s and needs each pong within 1 s.
   - `ws_close` closes with code 4001 and reason `bye`, needs the same code and reason back, and the driver log
     must show within 3 s that the session ended.
@@ -870,9 +872,9 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
   expected: n + Enter fails the check.
 - `receiver_restart` runs only with `--only receiver_restart`. It sends `NETWORK_RESTART` to the receiver and
   checks that the driver connects again (at most 3 minutes) and shows the values of the receiver.
-- `ws_idle` runs only with `--only ws_idle`. Another WebSocket connection to the driver sends nothing for 45 s
-  and must then still get an answer to a request. The driver closes a connection after 40 s without a message,
-  so only the answers to the pings of the driver keep it open.
+- `ws_idle` runs only with `--only ws_idle`. Another WebSocket connection to the driver sends nothing for 45 s,
+  not even pings, and must then still get an answer to a request. The driver closes a connection after 40 s
+  without a message, so only the answers to the pings of the driver keep it open.
 
 ## Source set back after a question
 

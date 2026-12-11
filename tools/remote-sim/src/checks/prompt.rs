@@ -278,8 +278,9 @@ pub(crate) enum Watched<T = Answer> {
 /// rise there gives [`Watched::After`]. `when` says in the text when the volume was read. Every
 /// rise is noted for the step, see [`note_rise`]. Error if `wait` fails and the volume is not above
 /// `start`. Skips without a second connection. Error after a rise that was not lowered in the step,
-/// see [`sound_allowed`]. In both cases `wait` does not run. When the watch ends the wait, a frame
-/// that the wait left in the write buffer of the WebSocket is sent at once, before the lowering.
+/// see [`sound_allowed`]. In both cases `wait` does not run. When the watch ends the wait, a
+/// message that the wait sent before is still written: the WebSocket client writes it in its own
+/// task.
 pub(crate) async fn watched<T>(
     ctx: &mut Ctx,
     start: f64,
@@ -307,10 +308,6 @@ pub(crate) async fn watched_any<T>(
         rise = watch_volume(&oracle, start) => Err(rise),
         done = wait(ctx) => Ok(done),
     };
-    if result.is_err() {
-        // A failed flush is not checked here: the next read of the WebSocket fails then.
-        let _ = tokio::time::timeout(FLUSH_LIMIT, ctx.client.flush()).await;
-    }
     let rise = match result {
         Ok(done) => {
             return match (
@@ -394,9 +391,6 @@ impl Rises {
         (out != msg).then_some(out)
     }
 }
-
-/// The longest wait of [`watched`] for the flush of the WebSocket.
-const FLUSH_LIMIT: Duration = Duration::from_secs(2);
 
 /// Ask a prompt with [`ask_hint`] and watch the receiver volume with [`watched`] while it waits. A
 /// volume above `start` or a failed read ends the prompt. Error if the prompt fails. Not asked

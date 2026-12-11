@@ -1,10 +1,11 @@
 // Copyright (c) 2026 Henrik Widlund
 // SPDX-License-Identifier: MPL-2.0
 
-//! WebSocket client that acts as the Remote.
+//! WebSocket client that acts as the Remote. It uses the WebSocket client of the Remote's core
+//! service (`ucr-ws-client`). [`Raw`] is a plain connection for checks that send ping and close
+//! frames themselves.
 
 use crate::Fail;
-use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -12,13 +13,13 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::{Bytes, Message, Utf8Bytes};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
-
-type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+use ucr_ws_client::{
+    DisconnectReason, HandlerAction, WebSocketConfig, WebSocketMessageHandler, WsClient,
+};
 
 /// Longest time to wait for the answer to a request. The driver must answer in less than 10 s.
 const ANSWER_LIMIT: Duration = Duration::from_secs(15);
@@ -26,19 +27,36 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(15);
 /// Time between two connect tries of [`Client::reconnect`].
 const RECONNECT_PAUSE: Duration = Duration::from_millis(500);
 
-/// A frame from [`read_frames`], or the error that ended the connection.
-type Frame = Result<Message, Fail>;
+/// What the WebSocket client reports to [`Client`].
+enum Inbound {
+    Text(String),
+    Closed(DisconnectReason),
+}
 
-/// The WebSocket connection to the driver. A reader task reads it all the time and answers the
-/// pings of the driver, see [`read_frames`].
+/// Sends the callbacks of the WebSocket client to [`Client`]. The channel has no limit, so the
+/// client reads the socket also during event bursts.
+struct Bridge(mpsc::UnboundedSender<Inbound>);
+
+impl WebSocketMessageHandler for Bridge {
+    fn on_text(&mut self, text: String) -> Vec<HandlerAction> {
+        let _ = self.0.send(Inbound::Text(text));
+        Vec::new()
+    }
+
+    fn on_closed(&mut self, reason: &DisconnectReason) -> Vec<HandlerAction> {
+        let _ = self.0.send(Inbound::Closed(reason.clone()));
+        Vec::new()
+    }
+}
+
+/// The WebSocket connection to the driver. The WebSocket client reads it all the time in its own
+/// task and answers the pings of the driver.
 pub struct Client {
-    sink: SplitSink<Ws, Message>,
-    /// The frames that [`read_frames`] read and the client did not handle yet.
-    frames: mpsc::UnboundedReceiver<Frame>,
-    /// The task of [`read_frames`]. It ends with the client.
-    reader: JoinHandle<()>,
-    /// Local address of the socket. The driver logs it as the id of the session.
-    local: SocketAddr,
+    /// The only handle of the client: dropping it closes the connection and stops the client.
+    ws: WsClient,
+    inbound: mpsc::UnboundedReceiver<Inbound>,
+    /// Why the connection closed. `None` while connected.
+    closed: Option<DisconnectReason>,
     next_id: u32,
     /// Latest attributes of each entity, from `entity_change` events and entity states.
     attrs: HashMap<String, Map<String, Value>>,
@@ -81,59 +99,51 @@ const WATCHED: [&str; 14] = [
     "source",
 ];
 
-/// The parts of a [`Client`] that belong to one connection.
-struct Link {
-    sink: SplitSink<Ws, Message>,
-    frames: mpsc::UnboundedReceiver<Frame>,
-    reader: JoinHandle<()>,
-    local: SocketAddr,
-}
-
-impl Link {
-    /// Split `ws` and start its reader task.
-    fn open(ws: Ws) -> Result<Self, Fail> {
-        let local = match ws.get_ref() {
-            MaybeTlsStream::Plain(tcp) => tcp.local_addr()?,
-            _ => return Err(Fail::new("not a plain TCP connection")),
-        };
-        let (sink, stream) = ws.split();
-        let (tx, frames) = mpsc::unbounded_channel();
-        Ok(Self {
-            sink,
-            frames,
-            reader: tokio::spawn(read_frames(stream, tx)),
-            local,
-        })
-    }
-}
-
 /// The address of the driver on `port`.
 fn driver_url(port: u16) -> String {
     format!("ws://127.0.0.1:{port}/")
 }
 
-/// How a connection ended, from the close frame `frame` of the driver.
-fn close_text(frame: Option<&CloseFrame>) -> String {
-    match frame {
-        Some(f) => format!("close frame {} {:?}", u16::from(f.code), f.reason.as_str()),
-        None => "close frame without a code".to_owned(),
+/// Settings of the WebSocket client: pings as the Remote sends them if `ping`, no reconnect of its
+/// own. A closed connection fails the check, and [`Client::reconnect`] connects again.
+pub fn settings(ping: bool) -> WebSocketConfig {
+    WebSocketConfig::builder()
+        .ping_enabled(ping)
+        .max_reconnect_attempts(0u32)
+        .build()
+        .expect("valid WebSocket settings")
+}
+
+/// How a connection ended.
+fn close_text(reason: &DisconnectReason) -> String {
+    match reason {
+        DisconnectReason::ClosedByServer {
+            code: Some(code),
+            reason,
+        } => format!("close frame {code} {reason:?}"),
+        DisconnectReason::ClosedByServer { code: None, .. } => {
+            "close frame without a code".to_owned()
+        }
+        DisconnectReason::Error(e) => e.to_string(),
+        other => format!("{other:?}"),
     }
 }
 
 impl Client {
     pub async fn connect(port: u16) -> Result<Self, Fail> {
-        let (ws, _) = connect_async(driver_url(port)).await?;
-        let Link {
-            sink,
-            frames,
-            reader,
-            local,
-        } = Link::open(ws)?;
+        Self::connect_with(port, settings(true)).await
+    }
+
+    /// Connect with the WebSocket client settings in `config`.
+    pub async fn connect_with(port: u16, config: WebSocketConfig) -> Result<Self, Fail> {
+        let (tx, inbound) = mpsc::unbounded_channel();
+        let ws = WsClient::builder("remote-sim", driver_url(port), config)?.spawn(Bridge(tx));
+        // Dropping the last handle on an error stops the client.
+        ws.connect().await?;
         let mut client = Self {
-            sink,
-            frames,
-            reader,
-            local,
+            ws,
+            inbound,
+            closed: None,
             next_id: 0,
             attrs: HashMap::new(),
             setup: VecDeque::new(),
@@ -152,31 +162,37 @@ impl Client {
     /// after `wait`. Text messages are recorded.
     pub async fn wait_closed(&mut self, wait: Duration) -> Option<String> {
         let deadline = Instant::now() + wait;
-        loop {
-            match self.next_frame(deadline).await {
-                Ok(None) => return None,
-                Ok(Some(Message::Close(frame))) => return Some(close_text(frame.as_ref())),
-                Ok(Some(Message::Text(text))) => {
-                    // A message that is not JSON does not end the wait.
-                    let _ = self.text_message(text.as_str());
-                }
-                Ok(Some(_)) => {}
-                Err(e) => return Some(e.msg),
-            }
+        while self.closed.is_none() && Instant::now() < deadline {
+            // A message that is not JSON does not end the wait.
+            let _ = self.pump(deadline).await;
         }
+        self.closed.as_ref().map(close_text)
     }
 
-    /// Connect this client again to the driver on `port`, like a Remote whose connection ended.
-    /// A connect that fails is tried again after [`RECONNECT_PAUSE`], until `wait` is over. The
-    /// request ids go on, and the entity states and setup events stay. Returns the time of the
-    /// connect.
-    pub async fn reconnect(&mut self, port: u16, wait: Duration) -> Result<Instant, Fail> {
+    /// Connect this client again to the driver, like a Remote whose connection ended. A connect
+    /// that fails is tried again after [`RECONNECT_PAUSE`], until `wait` is over. The request ids
+    /// go on, and the entity states and setup events stay. If the client still has a connection,
+    /// it is closed first. Returns the time of the connect.
+    pub async fn reconnect(&mut self, wait: Duration) -> Result<Instant, Fail> {
         let deadline = Instant::now() + wait;
-        let url = driver_url(port);
-        let ws = loop {
+        // The client may not know yet that the connection ended. Then a connect would answer at
+        // once without a new connection.
+        if self.closed.is_none() {
+            let _ = timeout(wait, self.ws.disconnect()).await;
+        }
+        // Messages of the old connection that were not read yet.
+        while let Ok(inbound) = self.inbound.try_recv() {
+            match inbound {
+                Inbound::Text(text) => {
+                    let _ = self.text_message(&text);
+                }
+                Inbound::Closed(reason) => self.closed = Some(reason),
+            }
+        }
+        loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            let error = match timeout(left, connect_async(url.as_str())).await {
-                Ok(Ok((ws, _))) => break ws,
+            let error = match timeout(left, self.ws.connect()).await {
+                Ok(Ok(())) => break,
                 Ok(Err(e)) => e.to_string(),
                 Err(_) => "the connect did not end".to_owned(),
             };
@@ -187,33 +203,13 @@ impl Client {
                 )));
             }
             sleep(RECONNECT_PAUSE).await;
-        };
+        }
         let connected = Instant::now();
-        let link = Link::open(ws)?;
-        self.reader.abort();
-        self.sink = link.sink;
-        self.frames = link.frames;
-        self.reader = link.reader;
-        self.local = link.local;
+        self.closed = None;
         // The driver sends the authentication answer at once.
         self.pump(Instant::now() + Duration::from_millis(300))
             .await?;
         Ok(connected)
-    }
-
-    /// Local address of the socket, as the driver logs it.
-    pub fn local_addr(&self) -> SocketAddr {
-        self.local
-    }
-
-    /// The next frame. `None` at `deadline`. Fails if the connection ends.
-    async fn next_frame(&mut self, deadline: Instant) -> Result<Option<Message>, Fail> {
-        let wait = deadline.saturating_duration_since(Instant::now());
-        match timeout(wait, self.frames.recv()).await {
-            Err(_) => Ok(None),
-            Ok(None) => Err(Fail::new("connection closed")),
-            Ok(Some(frame)) => frame.map(Some),
-        }
     }
 
     /// Parse a text message and record its event.
@@ -224,67 +220,25 @@ impl Client {
         Ok(value)
     }
 
-    /// Read messages until `deadline`. Returns the first text message.
+    /// Read messages until `deadline`. Returns the first text message. Fails if the connection is
+    /// closed.
     async fn pump(&mut self, deadline: Instant) -> Result<Option<Value>, Fail> {
         loop {
-            match self.next_frame(deadline).await? {
-                None => return Ok(None),
-                Some(Message::Close(_)) => return Err(Fail::new("connection closed")),
-                Some(Message::Text(text)) => return self.text_message(text.as_str()).map(Some),
-                // Pings are answered while read_frames reads.
-                Some(_) => {}
+            if let Some(reason) = &self.closed {
+                return Err(Fail::new(format!(
+                    "connection closed: {}",
+                    close_text(reason)
+                )));
             }
-        }
-    }
-
-    /// Send a ping with `data` and wait up to `wait` for the pong with the same data. Returns the
-    /// time until the pong.
-    pub async fn ping(&mut self, data: &[u8], wait: Duration) -> Result<Duration, Fail> {
-        let start = Instant::now();
-        self.sink
-            .send(Message::Ping(Bytes::copy_from_slice(data)))
-            .await?;
-        let deadline = start + wait;
-        loop {
-            match self.next_frame(deadline).await? {
-                None => return Err(Fail::new(format!("no pong in {} ms", wait.as_millis()))),
-                Some(frame) if is_pong(&frame, data) => return Ok(start.elapsed()),
-                Some(Message::Close(_)) => return Err(Fail::new("connection closed")),
-                Some(Message::Text(text)) => {
-                    self.text_message(text.as_str())?;
-                }
-                Some(_) => {}
-            }
-        }
-    }
-
-    /// Send a close frame with `code` and `reason` and wait up to `wait` for the close frame of
-    /// the driver. Returns that frame. `None`: a close frame without a code.
-    pub async fn close(
-        mut self,
-        code: u16,
-        reason: &'static str,
-        wait: Duration,
-    ) -> Result<Option<CloseFrame>, Fail> {
-        let frame = CloseFrame {
-            code: code.into(),
-            reason: Utf8Bytes::from_static(reason),
-        };
-        self.sink.send(Message::Close(Some(frame))).await?;
-        let deadline = Instant::now() + wait;
-        loop {
-            match self.next_frame(deadline).await? {
-                None => {
-                    return Err(Fail::new(format!(
-                        "no close frame in {} ms",
-                        wait.as_millis()
-                    )));
-                }
-                Some(Message::Close(frame)) => return Ok(frame),
-                Some(Message::Text(text)) => {
-                    self.text_message(text.as_str())?;
-                }
-                Some(_) => {}
+            let wait = deadline.saturating_duration_since(Instant::now());
+            let Ok(inbound) = timeout(wait, self.inbound.recv()).await else {
+                return Ok(None);
+            };
+            match inbound {
+                // The client stopped.
+                None => self.closed = Some(DisconnectReason::ClosedLocally),
+                Some(Inbound::Closed(reason)) => self.closed = Some(reason),
+                Some(Inbound::Text(text)) => return self.text_message(&text).map(Some),
             }
         }
     }
@@ -332,13 +286,7 @@ impl Client {
     }
 
     pub async fn send(&mut self, value: Value) -> Result<(), Fail> {
-        self.sink.send(Message::text(value.to_string())).await?;
-        Ok(())
-    }
-
-    /// Send the frames that wait in the write buffer, for example after a dropped send.
-    pub async fn flush(&mut self) -> Result<(), Fail> {
-        self.sink.flush().await?;
+        self.ws.send_text(value.to_string()).await?;
         Ok(())
     }
 
@@ -608,22 +556,112 @@ impl Client {
     }
 }
 
-impl Drop for Client {
-    fn drop(&mut self) {
-        self.reader.abort();
+/// A plain WebSocket connection to the driver, for checks that send ping and close frames
+/// themselves and read the answers. It answers the pings of the driver only while it is read.
+pub struct Raw {
+    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    /// Local address of the socket. The driver logs it as the id of the session.
+    local: SocketAddr,
+}
+
+impl Raw {
+    pub async fn connect(port: u16) -> Result<Self, Fail> {
+        let (ws, _) = connect_async(driver_url(port)).await?;
+        let local = match ws.get_ref() {
+            MaybeTlsStream::Plain(tcp) => tcp.local_addr()?,
+            _ => return Err(Fail::new("not a plain TCP connection")),
+        };
+        Ok(Self { ws, local })
+    }
+
+    /// Local address of the socket, as the driver logs it.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local
+    }
+
+    /// The next frame. `None` at `deadline`. Fails if the connection ends.
+    async fn next_frame(&mut self, deadline: Instant) -> Result<Option<Message>, Fail> {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        match timeout(wait, self.ws.next()).await {
+            Err(_) => Ok(None),
+            Ok(None) => Err(Fail::new("connection closed")),
+            Ok(Some(frame)) => Ok(Some(frame?)),
+        }
+    }
+
+    /// Read frames until `deadline`. Fails if the connection ends.
+    pub async fn read_until(&mut self, deadline: Instant) -> Result<(), Fail> {
+        loop {
+            match self.next_frame(deadline).await? {
+                None => return Ok(()),
+                Some(Message::Close(frame)) => {
+                    return Err(Fail::new(format!(
+                        "connection closed: {}",
+                        frame_text(frame.as_ref())
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    /// Send a ping with `data` and wait up to `wait` for the pong with the same data. Returns the
+    /// time until the pong.
+    pub async fn ping(&mut self, data: &[u8], wait: Duration) -> Result<Duration, Fail> {
+        let start = Instant::now();
+        self.ws
+            .send(Message::Ping(Bytes::copy_from_slice(data)))
+            .await?;
+        let deadline = start + wait;
+        loop {
+            match self.next_frame(deadline).await? {
+                None => return Err(Fail::new(format!("no pong in {} ms", wait.as_millis()))),
+                Some(frame) if is_pong(&frame, data) => return Ok(start.elapsed()),
+                Some(Message::Close(frame)) => {
+                    return Err(Fail::new(format!(
+                        "connection closed: {}",
+                        frame_text(frame.as_ref())
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    /// Send a close frame with `code` and `reason` and wait up to `wait` for the close frame of
+    /// the driver. Returns that frame. `None`: a close frame without a code.
+    pub async fn close(
+        mut self,
+        code: u16,
+        reason: &'static str,
+        wait: Duration,
+    ) -> Result<Option<CloseFrame>, Fail> {
+        let frame = CloseFrame {
+            code: code.into(),
+            reason: Utf8Bytes::from_static(reason),
+        };
+        self.ws.send(Message::Close(Some(frame))).await?;
+        let deadline = Instant::now() + wait;
+        loop {
+            match self.next_frame(deadline).await? {
+                None => {
+                    return Err(Fail::new(format!(
+                        "no close frame in {} ms",
+                        wait.as_millis()
+                    )));
+                }
+                Some(Message::Close(frame)) => return Ok(frame),
+                Some(_) => {}
+            }
+        }
     }
 }
 
-/// Read every frame of `stream` and pass it to `frames`, until the connection or the client ends.
-/// The task reads also while the tool waits for other work, for example a long telnet or HTTP
-/// read, so the library answers each ping of the driver at once: the pong goes out with the next
-/// read, which follows at once. Else the driver closes the connection after its heartbeat fails.
-async fn read_frames(mut stream: SplitStream<Ws>, frames: mpsc::UnboundedSender<Frame>) {
-    while let Some(frame) = stream.next().await {
-        let end = frame.is_err();
-        if frames.send(frame.map_err(Fail::from)).is_err() || end {
-            return;
-        }
+/// The text of the close frame `frame`.
+fn frame_text(frame: Option<&CloseFrame>) -> String {
+    match frame {
+        Some(f) => format!("close frame {} {:?}", u16::from(f.code), f.reason.as_str()),
+        None => "close frame without a code".to_owned(),
     }
 }
 
@@ -707,7 +745,7 @@ mod tests {
             .await
             .map_err(|e| e.msg)
             .expect("connect");
-        // The client is not read here: only its reader task can answer the ping.
+        // The client is not read here: only the task of the WebSocket client can answer the ping.
         let (pong, ws) = timeout(Duration::from_secs(2), server)
             .await
             .expect("a pong in 2 s")
@@ -728,19 +766,19 @@ mod tests {
         let (end, ended) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(async move {
             // The first connection ends without a close frame, like a driver that is stopped.
-            let (tcp, _) = listener.accept().await.map_err(|e| e.to_string())?;
+            let (tcp, first_peer) = listener.accept().await.map_err(|e| e.to_string())?;
             let first = tokio_tungstenite::accept_async(tcp)
                 .await
                 .map_err(|e| e.to_string())?;
             let _ = ended.await;
             drop(first);
-            let (tcp, _) = listener.accept().await.map_err(|e| e.to_string())?;
+            let (tcp, peer) = listener.accept().await.map_err(|e| e.to_string())?;
             let mut ws = tokio_tungstenite::accept_async(tcp)
                 .await
                 .map_err(|e| e.to_string())?;
             while let Some(frame) = ws.next().await {
                 if let Message::Text(text) = frame.map_err(|e| e.to_string())? {
-                    return Ok(text.as_str().to_owned());
+                    return Ok((first_peer != peer, text.as_str().to_owned()));
                 }
             }
             Err("closed without a message".to_owned())
@@ -750,7 +788,6 @@ mod tests {
             .map_err(|e| e.msg)
             .expect("connect");
         end.send(()).expect("server task");
-        let first = client.local_addr();
         client.next_id = 7;
         client.record(&json!({
             "kind": "event",
@@ -760,22 +797,22 @@ mod tests {
         let ended = client.wait_closed(Duration::from_secs(2)).await;
         assert!(ended.is_some(), "the end of the first connection is seen");
         client
-            .reconnect(port, Duration::from_secs(5))
+            .reconnect(Duration::from_secs(5))
             .await
             .map_err(|e| e.msg)
             .expect("reconnect");
-        assert_ne!(first, client.local_addr(), "a new socket");
         assert_eq!("ON", client.text("e", "state"), "the states stay");
         client
             .send(json!({ "id": 1 }))
             .await
             .map_err(|e| e.msg)
             .expect("send");
-        let got = timeout(Duration::from_secs(2), server)
+        let (new_socket, got) = timeout(Duration::from_secs(2), server)
             .await
             .expect("a message in 2 s")
             .expect("server task")
             .expect("message");
+        assert!(new_socket, "a new socket");
         assert_eq!(r#"{"id":1}"#, got);
         assert_eq!(7, client.next_id, "the request ids go on");
     }
@@ -803,7 +840,7 @@ mod tests {
             .expect("connect");
         end.send(()).expect("server task");
         server.await.expect("server task");
-        let Err(e) = client.reconnect(port, Duration::from_millis(100)).await else {
+        let Err(e) = client.reconnect(Duration::from_millis(100)).await else {
             panic!("a connect to a closed port worked");
         };
         assert!(
@@ -814,13 +851,20 @@ mod tests {
     }
 
     #[test]
-    fn close_text_names_the_code_and_reason() {
+    fn close_texts_name_the_code_and_reason() {
+        let closed = |code| DisconnectReason::ClosedByServer {
+            code,
+            reason: "away".to_owned(),
+        };
+        assert_eq!("close frame 1001 \"away\"", close_text(&closed(Some(1001))));
+        assert_eq!("close frame without a code", close_text(&closed(None)));
+        assert_eq!("StreamEnded", close_text(&DisconnectReason::StreamEnded));
         let frame = CloseFrame {
             code: 1001.into(),
             reason: Utf8Bytes::from_static("away"),
         };
-        assert_eq!("close frame 1001 \"away\"", close_text(Some(&frame)));
-        assert_eq!("close frame without a code", close_text(None));
+        assert_eq!("close frame 1001 \"away\"", frame_text(Some(&frame)));
+        assert_eq!("close frame without a code", frame_text(None));
     }
 
     #[test]
