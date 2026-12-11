@@ -441,6 +441,32 @@ async fn an_unknown_source_sends_no_power_on_and_no_source() {
     }
 }
 
+/// A source with a tab in its select text is in the list with all inputs shown, but the library
+/// refuses to select it: nothing is sent, also no power on.
+#[tokio::test]
+async fn a_source_that_the_library_refuses_sends_no_power_on() {
+    for power_on in [true, false] {
+        let fake = Fake::start(power_on).await;
+        let avr = crate::device::discovery::GatedAvr::from(fake.avr().await);
+        let mut cfg = cfg();
+        cfg.show_all_inputs = true;
+        let source = params(&json!({ "source": "Game Box" }));
+        let known = fake.commands().len();
+        let msg = Command::new(
+            EntityKind::MediaPlayer,
+            "select_source".into(),
+            Some(source),
+        );
+        let result = run(&avr, None, &cfg, &Expected::default(), &Job::single(msg)).await;
+        assert!(
+            matches!(result, Err(ServiceError::BadRequest(_))),
+            "{power_on}: {result:?}"
+        );
+        let commands = fake.commands().split_off(known);
+        assert!(commands.is_empty(), "{power_on}: {commands:?}");
+    }
+}
+
 /// The receiver lists `SOURCE` in its `AppCommand` answers. It is not an input: the media player
 /// does not show it, also with all inputs shown.
 #[tokio::test]

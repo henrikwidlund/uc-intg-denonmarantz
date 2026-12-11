@@ -12,6 +12,7 @@ A section without text stops the release.
 
 ### Fixed
 
+- Selecting an input that the receiver cannot switch to in the main zone does not turn the receiver on.
 - The input list does not show `Source`. It is not an input and gave an error when selected.
 
 ## [0.0.9-pre07] - 2026-12-11

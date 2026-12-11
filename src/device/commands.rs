@@ -612,6 +612,12 @@ async fn action_run(
             let view = command_view(&state, cfg);
             // A name that is not in the list sends nothing, also no power on.
             let source = select::find_source(&view, name)?;
+            // The library refuses some sources, for example one with a control character in its
+            // select text. The line is built here only as a check: a refused source sends
+            // nothing, also no power on.
+            Command::SelectSource(source)
+                .write_line(avr.info().brand, Zone::Main, &mut String::with_capacity(32))
+                .map_err(denon_marantz::Error::InvalidCommand)?;
             // The input switch works only if the receiver is on.
             zone.power_on().await?;
             zone.select_source(source).await?;

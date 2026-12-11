@@ -245,7 +245,8 @@ fn answer_for(request: &[u8], power_on: bool, main_source: &str, surround: &str)
 
 /// The answer to the update request: the main zone is on if `power_on`. The source lists have
 /// `SOURCE`, which makes zone 2 and 3 play the source of the main zone, as on an AVC-A10H. The
-/// library leaves it out.
+/// library leaves it out. They also have a source not in use with a tab in its name: the library
+/// refuses to select it.
 fn update_answer(power_on: bool, main_source: &str, surround: &str) -> Vec<u8> {
     let power = if power_on { "ON" } else { "OFF" };
     format!(
@@ -263,11 +264,14 @@ fn update_answer(power_on: bool, main_source: &str, surround: &str) -> Vec<u8> {
         <cmd><functionrename>\
             <list><name>SOURCE</name><rename>Source</rename></list>\
             <list><name>Media Player</name><rename>Apple TV </rename></list>\
-            <list><name>CD</name><rename></rename></list></functionrename></cmd>\
+            <list><name>CD</name><rename></rename></list>\
+            <list><name>Game&#9;Box</name><rename>Game Box</rename></list></functionrename></cmd>\
         <cmd><functiondelete>\
             <list><name>SOURCE</name><FuncName>SOURCE</FuncName><use>0</use></list>\
             <list><name>Media Player</name><FuncName>Media Player</FuncName><use>1</use></list>\
-            <list><name>CD</name><FuncName>CD</FuncName><use>0</use></list></functiondelete></cmd>\
+            <list><name>CD</name><FuncName>CD</FuncName><use>0</use></list>\
+            <list><name>Game&#9;Box</name><FuncName>Game&#9;Box</FuncName><use>0</use></list>\
+            </functiondelete></cmd>\
         <cmd><zone1>MAIN ZONE </zone1><zone2>Kitchen</zone2></cmd>\
         <cmd><friendlyname>Denon AVR</friendlyname></cmd>\
         <cmd><status>0</status><adjust>0</adjust><basslevel>0dB</basslevel>\
