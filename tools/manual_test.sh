@@ -304,7 +304,7 @@ printf '%s\n' "$avr" "$remote" >"$SETUP_FILE"
 # Empty when Cargo.lock has no git rev of the library.
 library_rev=$(awk '/^name = "denon-marantz"$/ { f = 1 } /^$/ { f = 0 } f && /^source/ { if (sub(/.*rev=/, "")) { sub(/#.*/, ""); print } exit }' Cargo.lock 2>/dev/null)
 
-# The Remote package has the version of HEAD without local changes, as in build.yml.
+# The Remote package is built from HEAD without local changes.
 if [[ "$MODE" = remote ]]; then
     driver_version=$(git describe --match "v[0-9]*" --tags --always HEAD 2>/dev/null)
 else
@@ -338,7 +338,7 @@ configurator of each Remote: Integrations > Add new > Install custom, choose tha
 older version is replaced (see 'Update' in README.md)." \
 "The download prints the path of a file that ends with -aarch64.tar.gz.
 The install ends without an error. The integration shows the version from the file name, for example
-0.0.8-41-gfc028ae." \
+0.0.9-pre01g84959f4." \
 "download_package"
 elif [[ "$MODE" = ide ]]; then
     step "Start the driver" \

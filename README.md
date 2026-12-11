@@ -685,7 +685,8 @@ See `.github/workflows/build.yml`.
 - The tag commit must be on `main`: push `main` before the tag.
 - `tools/release.sh [--dry-run] <version>` does these steps: it moves `[Unreleased]` in `CHANGELOG.md` to a
   section for the version, opens the editor, commits, adds the tag, and after a yes pushes `main` and the tag.
-  `--dry-run` shows the change to `CHANGELOG.md` and changes no file.
+  `--dry-run` shows the change to `CHANGELOG.md` and changes no file. It stops when the version is longer than
+  15 characters (pre-release) or 14 characters (stable), so that dev builds after the tag fit in 20 characters.
 - Push the tag with git and let the workflow create the release. Do not publish the release in the GitHub
   release page: with immutable releases a published release takes no new files, so the workflow cannot add them.
 - The release is a draft until all files are uploaded, then it is published. This works with immutable
@@ -693,11 +694,16 @@ See `.github/workflows/build.yml`.
 
 Version and release date:
 
-- The version is `UC_VERSION` when it is set, without a leading `v`. The release and Docker workflows set it
-  for a tag.
+- The version is `UC_VERSION` when it is set, without a leading `v`. The release workflow sets it for the Remote
+  build, and for the native builds on tag runs. The Docker workflow sets it to the image version.
 - Without `UC_VERSION`, the version comes from `git describe` (the last version tag), or it is the commit id
   if there is no tag. A build without git data, for example in Docker, has the version
   `<Cargo.toml version>-non-git`.
+- The Remote accepts a version of at most 20 characters. On runs that are not tag runs, the build of the Remote
+  package sets `UC_VERSION` to `<tag>g<hash>` after a pre-release tag (for example `0.0.9-pre01g84959f4`), or to
+  `<tag>-g<hash>` after a stable tag (for example `0.0.9-g84959f4`). The hash is cut to fit. The build fails
+  when fewer than 4 hash characters fit. A tagged commit gets the tag. Without a tag, it is the commit hash. The
+  native binaries keep the `git describe` version.
 - The release date comes from `UC_RELEASE_DATE` (`YYYY-MM-DD`). The release and Docker workflows set it to the
   build date. Without it, the date in `resources/driver.json` is used.
 
