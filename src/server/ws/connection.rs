@@ -1194,6 +1194,36 @@ mod tests {
         assert_eq!(raw::close_payload(4000, b"bye"), answer);
     }
 
+    #[actix::test]
+    async fn ping_is_answered_with_a_pong_with_the_same_payload() {
+        let (addr, handle, _controller) = server("ws-ping");
+
+        // Empty, short and the longest payload of a control frame (125 bytes).
+        let payloads: [&[u8]; 3] = [b"", b"first", &[0x5a; 125]];
+        let pongs = tokio::task::spawn_blocking(move || {
+            let mut s = raw::connect(addr);
+            let mut pongs = Vec::new();
+            for payload in payloads {
+                raw::send(&mut s, 0x9, payload);
+                // Skip other frames: the authentication message and the pings of the driver.
+                loop {
+                    let (opcode, answer) = raw::read(&mut s);
+                    assert_ne!(0x8, opcode, "closed");
+                    if opcode == 0xA {
+                        pongs.push(answer);
+                        break;
+                    }
+                }
+            }
+            pongs
+        })
+        .await
+        .expect("client");
+        handle.stop(false).await;
+
+        assert_eq!(payloads.map(<[u8]>::to_vec).to_vec(), pongs);
+    }
+
     /// A Remote that ends its side of the connection right after its close frame: the driver
     /// reads the close frame and answers with the same code and reason. If it misses the close
     /// frame, the answer is an empty close frame. The close frame and the end of the connection
