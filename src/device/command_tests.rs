@@ -6,7 +6,9 @@
 use super::Command;
 use super::commands::{Expected, Job, Parsed, run, run_steps};
 use crate::config_store::DeviceConfig;
-use crate::entities::{EntityKind, NumberKind, SelectKind, SwitchKind, View, remote, select};
+use crate::entities::{
+    EntityKind, NumberKind, SelectKind, SwitchKind, View, media_player, remote, select,
+};
 use crate::errors::ServiceError;
 use crate::test_support::{Fake, test_cfg as cfg};
 use denon_marantz::State;
@@ -437,6 +439,36 @@ async fn an_unknown_source_sends_no_power_on_and_no_source() {
         );
         assert!(commands.is_empty(), "{power_on}: {commands:?}");
     }
+}
+
+/// The receiver lists `SOURCE` in its `AppCommand` answers. It is not an input: the media player
+/// does not show it, also with all inputs shown.
+#[tokio::test]
+async fn the_media_player_source_list_has_no_main_source() {
+    let fake = Fake::start(true).await;
+    let avr = crate::device::discovery::GatedAvr::from(fake.avr().await);
+    let mut cfg = cfg();
+    cfg.show_all_inputs = true;
+    let state = avr.avr().snapshot();
+    let view = View {
+        state: &state,
+        cfg: &cfg,
+        connected: true,
+        artwork_url: None,
+        paused: false,
+        sound_mode: None,
+        sound_groups: true,
+        heos: None,
+        position: None,
+        play_state_pending: false,
+        keep_position: false,
+    };
+    let mut attrs = Map::new();
+    media_player::attributes(&view, &mut attrs);
+    let list = attrs["source_list"].as_array().expect("source list");
+    assert!(list.contains(&json!("CD")), "{list:?}");
+    assert!(!list.contains(&json!("Source")), "{list:?}");
+    assert!(!list.contains(&json!("SOURCE")), "{list:?}");
 }
 
 /// The fake receiver does not report the new mute: the second toggle uses the value that the

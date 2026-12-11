@@ -10,6 +10,10 @@ A section without text stops the release.
 
 ## [Unreleased]
 
+### Fixed
+
+- The input list does not show `Source`. It is not an input and gave an error when selected.
+
 ## [0.0.9-pre07] - 2026-12-11
 
 ### Fixed

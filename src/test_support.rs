@@ -243,7 +243,9 @@ fn answer_for(request: &[u8], power_on: bool, main_source: &str, surround: &str)
     out.into_bytes()
 }
 
-/// The answer to the update request: the main zone is on if `power_on`.
+/// The answer to the update request: the main zone is on if `power_on`. The source lists have
+/// `SOURCE`, which makes zone 2 and 3 play the source of the main zone, as on an AVC-A10H. The
+/// library leaves it out.
 fn update_answer(power_on: bool, main_source: &str, surround: &str) -> Vec<u8> {
     let power = if power_on { "ON" } else { "OFF" };
     format!(
@@ -259,9 +261,11 @@ fn update_answer(power_on: bool, main_source: &str, surround: &str) -> Vec<u8> {
         <cmd><zone1>off</zone1><zone2>ON</zone2></cmd>\
         <cmd><surround>{surround}</surround></cmd>\
         <cmd><functionrename>\
+            <list><name>SOURCE</name><rename>Source</rename></list>\
             <list><name>Media Player</name><rename>Apple TV </rename></list>\
             <list><name>CD</name><rename></rename></list></functionrename></cmd>\
         <cmd><functiondelete>\
+            <list><name>SOURCE</name><FuncName>SOURCE</FuncName><use>0</use></list>\
             <list><name>Media Player</name><FuncName>Media Player</FuncName><use>1</use></list>\
             <list><name>CD</name><FuncName>CD</FuncName><use>0</use></list></functiondelete></cmd>\
         <cmd><zone1>MAIN ZONE </zone1><zone2>Kitchen</zone2></cmd>\
