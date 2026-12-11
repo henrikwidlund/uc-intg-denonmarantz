@@ -10,6 +10,11 @@ A section without text stops the release.
 
 ## [Unreleased]
 
+### Changed
+
+- The log shows a warning when the receiver stops answering on telnet twice in a row: the receiver may need a
+  restart.
+
 ## [0.0.9-pre09] - 2026-12-11
 
 ### Fixed
