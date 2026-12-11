@@ -242,7 +242,6 @@ impl DenonActor {
         // A probe can have been stored during the connect.
         self.absent_changed();
         self.set_status(DeviceStatus::Connected);
-        // Before the first send: the wait for HEOS uses the retry times of `watch_heos`.
         self.watch_heos(ctx);
         self.start_first_emit(ctx);
         self.on_probe(ProbeEvent::Connected, ctx);
@@ -295,7 +294,7 @@ impl DenonActor {
             self.attempts = 0;
         }
         // The `Avr` owns the HEOS connection.
-        self.drop_heos(ctx);
+        self.drop_heos();
         self.telnet_up = false;
         self.http_ok = false;
         self.http_checked = false;
@@ -322,8 +321,6 @@ impl DenonActor {
             refresh,
             pages,
             telnet,
-            // Cancelled by `drop_heos` above.
-            heos: _,
             // Cancelled at the start of `close`.
             names: _,
             heos_limit,
@@ -368,7 +365,6 @@ impl DenonActor {
             refresh,
             pages,
             telnet,
-            heos,
             names,
             heos_limit,
             start_limit,
@@ -386,7 +382,6 @@ impl DenonActor {
             refresh,
             pages,
             telnet,
-            heos,
             names,
             heos_limit,
             start_limit,

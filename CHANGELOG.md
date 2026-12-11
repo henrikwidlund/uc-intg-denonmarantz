@@ -10,6 +10,11 @@ A section without text stops the release.
 
 ## [Unreleased]
 
+### Changed
+
+- The log warning for a failed HEOS connect comes from the library: "HEOS connect failed, trying again", with the
+  error, the wait before the next try and the address of the receiver.
+
 ### Fixed
 
 - With HEOS, each update of the media player with a known position sends the position again, also when it is

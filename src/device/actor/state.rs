@@ -3,9 +3,9 @@
 
 //! State changes of the receiver, entity updates, HTTP poll and signal reads.
 
-use super::heos_player::heos_source;
+use super::heos_player::{heos_source, position_now};
 use super::probe::ProbeEvent;
-use super::{Changed, DenonActor, HeosPosition};
+use super::{Changed, DenonActor};
 use crate::config_store::DeviceConfig;
 use crate::device::DeviceEvent;
 use crate::device::discovery;
@@ -20,7 +20,7 @@ use log::{debug, info};
 use serde_json::Map;
 use std::borrow::Cow;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::watch;
 
 /// Changes come in bursts. Entity attributes are sent once, this long after the first change.
@@ -79,13 +79,12 @@ impl DenonActor {
     /// [`START_ANSWER_LIMIT`], the sends are not marked.
     ///
     /// With HEOS on a network source, the first send waits until HEOS is ready, at most
-    /// [`FIRST_EMIT_LIMIT`]. After a failed HEOS connect, the wait goes on only if the shortest
-    /// wait of `keep_heos` comes before the limit. Call [`Self::watch_heos`] first: it sets the
-    /// times of these tries.
+    /// [`FIRST_EMIT_LIMIT`]. After a failed HEOS connect, the wait goes on only if the next try
+    /// of the library comes before the limit.
     pub(super) fn start_first_emit(&mut self, ctx: &mut Context<Self>) {
         self.first_emit = START_PENDING;
         self.hold_play_state = self.player_state_sent;
-        self.heos_wait_until = Some(Instant::now() + self.first_emit_limit);
+        self.heos_wait_until = Some(tokio::time::Instant::now() + self.first_emit_limit);
         if self.heos_pending() {
             self.first_emit |= HEOS_PENDING;
         }
@@ -310,7 +309,7 @@ impl DenonActor {
                     sound_mode,
                     sound_groups: self.sound_groups,
                     heos,
-                    position: self.heos_position.as_ref().map(HeosPosition::now),
+                    position: self.heos_position.as_ref().map(position_now),
                     play_state_pending: keep_play_state && heos_source(state),
                     keep_position: heos
                         .and_then(|player| player.now_playing.as_ref())

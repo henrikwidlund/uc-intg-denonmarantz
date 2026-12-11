@@ -3,31 +3,17 @@
 
 //! HEOS player of a receiver: what plays on network audio, and play, pause, stop, next and
 //! previous for it. Volume and mute are not in HEOS: the zones share its volume. The library opens
-//! the connection and finds the player. The driver tries the first connect again.
+//! the connection, finds the player and tries a failed first connect again.
 
-use crate::device::discovery::{NETWORK_RETRY_INTERVAL, NETWORK_RETRY_TIMEOUT};
 use crate::errors::ServiceError;
 #[cfg(test)]
 use denon_marantz::heos::Heos;
 use denon_marantz::heos::{Change, Error, PlayState, PlayerId, PlayerState, RepeatMode};
-use denon_marantz::{Avr, HeosFailure, HeosPlayer, HeosPlayerStatus};
-use log::{debug, warn};
+use denon_marantz::{Avr, HeosPlayer};
+use log::warn;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::time::sleep;
-
-/// Waits before HEOS is asked again after a failed first connect. The last wait repeats. After a
-/// connect, the HEOS client connects again by itself.
-#[cfg(not(test))]
-pub const HEOS_WAITS: [Duration; 5] = [
-    Duration::from_secs(1),
-    Duration::from_secs(2),
-    Duration::from_secs(5),
-    Duration::from_secs(10),
-    Duration::from_secs(30),
-];
 #[cfg(test)]
-pub const HEOS_WAITS: [Duration; 5] = [Duration::from_millis(100); 5];
+use std::time::Duration;
 
 /// The HEOS player of a receiver. It does not keep the connection open: the `Avr` owns it.
 #[derive(Debug, Clone)]
@@ -141,106 +127,37 @@ pub fn concerns(pid: PlayerId, change: &Change) -> bool {
     }
 }
 
-/// When [`keep_heos`] opens HEOS again after a failed connect.
-#[derive(Debug, Clone, Copy)]
-pub struct Retries {
-    /// Right after wake-up the network can be not ready: until this time, a receiver that is
-    /// unreachable or whose host name is not resolved is asked again every
-    /// [`NETWORK_RETRY_INTERVAL`].
-    fast_until: Instant,
-    /// The waits for the other failures, see [`HEOS_WAITS`]. The last wait repeats. Not empty.
-    waits: &'static [Duration],
-}
-
-impl Retries {
-    /// The fast tries end [`NETWORK_RETRY_TIMEOUT`] after now. Empty `waits` give
-    /// [`HEOS_WAITS`].
-    pub fn new(waits: &'static [Duration]) -> Self {
-        Self {
-            fast_until: Instant::now() + NETWORK_RETRY_TIMEOUT,
-            waits: if waits.is_empty() { &HEOS_WAITS } else { waits },
-        }
-    }
-
-    /// `failure` can come from a network that is not ready, and the fast tries are not over.
-    fn fast(&self, failure: HeosFailure) -> bool {
-        matches!(failure, HeosFailure::Unreachable | HeosFailure::NotResolved)
-            && Instant::now() + NETWORK_RETRY_INTERVAL < self.fast_until
-    }
-
-    /// The wait before the next connect after `failure`. `attempt` selects the wait in
-    /// [`Self::waits`] and counts up, except for a fast try.
-    fn wait(&self, failure: HeosFailure, attempt: &mut usize) -> Duration {
-        if self.fast(failure) {
-            return NETWORK_RETRY_INTERVAL;
-        }
-        let wait = self.waits[(*attempt).min(self.waits.len() - 1)];
-        *attempt = attempt.saturating_add(1);
-        wait
-    }
-
-    /// The shortest wait of [`keep_heos`] before a connect after `failure`. The wait before the
-    /// next connect can be longer.
-    pub fn shortest_wait(&self, failure: HeosFailure) -> Duration {
-        if self.fast(failure) {
-            return NETWORK_RETRY_INTERVAL;
-        }
-        self.waits.iter().min().copied().unwrap_or_default()
-    }
-}
-
-/// Open HEOS again each time its first connect failed, with the waits of `retries`. The library
-/// does not try again then. Ends when the `Avr` is dropped. The first failure after the fast tries
-/// is a warning, as cover art and the play buttons then do not use HEOS. After wake-up, the
-/// network is often not ready for a short time: those failures are not warned about.
-pub async fn keep_heos(avr: Arc<Avr>, name: String, retries: Retries) {
-    let mut status = avr.watch_heos_status();
-    let mut attempt = 0;
-    let mut warned = false;
-    let mut last_error = None;
-    loop {
-        let failure = loop {
-            let now = *status.borrow_and_update();
-            if let HeosPlayerStatus::Failed(failure) = now {
-                break failure;
-            }
-            if status.changed().await.is_err() {
-                return;
-            }
-        };
-        let wait = retries.wait(failure, &mut attempt);
-        // `attempt` counts the long waits only.
-        if !warned && attempt > 0 {
-            warned = true;
-            let error = last_error
-                .take()
-                .map(|e: denon_marantz::Error| e.to_string())
-                .or_else(|| avr.heos_start_error().map(|e| e.to_string()))
-                .unwrap_or_else(|| format!("{failure:?}"));
-            warn!("[{name}] HEOS not reachable, cover art and HEOS controls may not work: {error}");
-        }
-        sleep(wait).await;
-        if let Err(e) = avr.heos_connect().await {
-            debug!("[{name}] HEOS connect failed: {e}");
-            if !warned {
-                last_error = Some(e);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 thread_local! {
     /// The HEOS settings of the tests on this thread: the port of the fake. Without them, the
     /// start does not open HEOS.
     pub static TEST_HEOS: std::cell::Cell<Option<denon_marantz::heos::HeosConfig>> =
         const { std::cell::Cell::new(None) };
+    /// The waits of the HEOS tries of the start in the tests on this thread, see
+    /// [`test_heos_retry`].
+    pub static TEST_HEOS_WAITS: std::cell::Cell<&'static [Duration]> =
+        const { std::cell::Cell::new(&[TEST_HEOS_WAIT]) };
+}
+
+/// The default wait of [`TEST_HEOS_WAITS`].
+#[cfg(test)]
+pub const TEST_HEOS_WAIT: Duration = Duration::from_millis(100);
+
+/// The HEOS tries of the start in the tests on this thread: the library default with the waits
+/// of [`TEST_HEOS_WAITS`].
+#[cfg(test)]
+pub fn test_heos_retry() -> denon_marantz::HeosRetry {
+    let mut retry = denon_marantz::HeosRetry::default();
+    retry.waits = TEST_HEOS_WAITS.with(std::cell::Cell::get);
+    retry
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::{FakeHeos, HeosItem};
+    use std::time::Instant;
+    use tokio::time::sleep;
 
     async fn link(fake: &FakeHeos) -> (Arc<Heos>, Link) {
         let heos = Arc::new(
@@ -254,66 +171,15 @@ mod tests {
     }
 
     #[test]
-    fn only_a_network_that_is_not_ready_is_asked_again_soon() {
-        // Own limits: waits of the rule, not test waits. Each one is different.
-        const WAITS: [Duration; 4] = [
-            Duration::from_secs(1),
-            Duration::from_secs(2),
-            Duration::from_secs(3),
-            Duration::from_secs(4),
-        ];
-        let soon = Retries {
-            // Own limit: a time of the retry rule, not a wait.
-            fast_until: Instant::now() + Duration::from_secs(10),
-            waits: &WAITS,
-        };
-        let mut attempt = 0;
-        for failure in [HeosFailure::Unreachable, HeosFailure::NotResolved] {
-            assert_eq!(NETWORK_RETRY_INTERVAL, soon.wait(failure, &mut attempt));
-            assert_eq!(NETWORK_RETRY_INTERVAL, soon.shortest_wait(failure));
-        }
-        assert_eq!(0, attempt);
-        assert_eq!(WAITS[0], soon.wait(HeosFailure::Refused, &mut attempt));
-        assert_eq!(1, attempt);
-        assert_eq!(WAITS[0], soon.shortest_wait(HeosFailure::Timeout));
-        // After the fast tries, these failures wait too.
-        let past = Retries {
-            fast_until: Instant::now(),
-            waits: &WAITS,
-        };
-        assert_eq!(WAITS[1], past.wait(HeosFailure::Unreachable, &mut attempt));
-        assert_eq!(WAITS[2], past.wait(HeosFailure::NotResolved, &mut attempt));
-        for failure in [HeosFailure::Unreachable, HeosFailure::NotResolved] {
-            assert_eq!(WAITS[0], past.shortest_wait(failure));
-        }
-        assert_eq!(3, attempt);
-        assert_eq!(WAITS[3], past.wait(HeosFailure::Timeout, &mut attempt));
-        for _ in 0..10 {
-            past.wait(HeosFailure::Timeout, &mut attempt);
-        }
-        assert_eq!(WAITS[3], past.wait(HeosFailure::Timeout, &mut attempt));
-    }
-
-    #[test]
-    fn the_shortest_wait_is_the_smallest_one_and_empty_waits_are_the_default() {
-        // Own limits: waits of the rule, not test waits.
-        const WAITS: [Duration; 3] = [
-            Duration::from_secs(5),
-            Duration::from_secs(1),
-            Duration::from_secs(9),
-        ];
-        let retries = Retries {
-            fast_until: Instant::now(),
-            waits: &WAITS,
-        };
-        assert_eq!(WAITS[1], retries.shortest_wait(HeosFailure::Refused));
-        // Empty waits give the default waits.
-        let empty = Retries::new(&[]);
-        assert_eq!(&HEOS_WAITS, empty.waits);
-        let mut attempt = 0;
+    fn heos_tries_a_network_that_is_not_ready_like_the_receiver() {
+        let retry = denon_marantz::HeosRetry::default();
         assert_eq!(
-            HEOS_WAITS[0],
-            empty.wait(HeosFailure::Refused, &mut attempt)
+            crate::device::discovery::NETWORK_RETRY_INTERVAL,
+            retry.fast_interval
+        );
+        assert_eq!(
+            crate::device::discovery::NETWORK_RETRY_TIMEOUT,
+            retry.fast_window
         );
     }
 

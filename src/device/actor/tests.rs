@@ -847,13 +847,6 @@ pub(in crate::device) mod test_hooks {
             self
         }
 
-        /// Set the waits before HEOS is opened again after a failed connect, see
-        /// `heos::Retries::new`. For tests.
-        pub const fn with_heos_waits(mut self, waits: &'static [Duration]) -> Self {
-            self.heos_waits = waits;
-            self
-        }
-
         /// Set the longest time that the sends of a connection are marked as not complete. For
         /// tests.
         pub const fn with_start_answer_limit(mut self, limit: Duration) -> Self {

@@ -3,10 +3,10 @@
 
 //! HEOS link of the receiver: player state, position and commands.
 
+use super::DenonActor;
 use super::command::{command_name, sent};
 use super::probe::ProbeEvent;
 use super::state::{HEOS_PENDING, PART_PLAYER};
-use super::{DenonActor, HeosPosition};
 use crate::device::RefreshPosition;
 use crate::device::commands;
 use crate::device::heos;
@@ -14,13 +14,13 @@ use crate::entities::media_player;
 use crate::entities::media_player::Action;
 use crate::errors::ServiceError;
 use actix::prelude::*;
-use denon_marantz::heos::{Change as HeosChange, PlayState};
+use denon_marantz::heos::{Change as HeosChange, Position};
 use denon_marantz::proto::{PlayingKind, Power};
-use denon_marantz::{HeosFailure, HeosPlayerStatus, State, Zone};
+use denon_marantz::{Avr, HeosPlayerStatus, State, Zone};
 use futures::StreamExt;
 use log::{debug, info};
 use std::sync::Arc;
-use std::time::Instant;
+use tokio::time::Instant;
 use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 
 /// A change of the HEOS players. The generation tells which connection sent it. `None` if changes
@@ -35,42 +35,23 @@ struct HeosChanged(u64, Option<HeosChange>);
 #[rtype(result = "()")]
 struct HeosStatusChanged(u64, HeosPlayerStatus);
 
-impl HeosPosition {
-    /// The position in milliseconds now: while playing, it counts on from `at`. Not past the
-    /// length, if the length is known.
-    fn expected_ms(&self) -> u64 {
-        let now = if self.playing {
-            let elapsed = u64::try_from(self.at.elapsed().as_millis()).unwrap_or(u64::MAX);
-            self.position_ms.saturating_add(elapsed)
-        } else {
-            self.position_ms
-        };
-        if self.duration > 0 {
-            now.min(self.duration.saturating_mul(1000))
-        } else {
-            now
-        }
-    }
-
-    /// The position for a send now in whole seconds, rounded to the nearest second, see
-    /// [`Self::expected_ms`], with the length.
-    pub(super) fn now(&self) -> media_player::Position {
-        media_player::Position {
-            position: self.expected_ms().saturating_add(500) / 1000,
-            duration: self.duration,
-        }
+/// The position for a send now, in whole seconds, with the length. See [`Position::secs_at`].
+pub(super) fn position_now(position: &Position) -> media_player::Position {
+    media_player::Position {
+        position: position.secs_at(Instant::now()),
+        duration: position.duration_secs(),
     }
 }
 
 /// The reported position must change: it is the first one or it is gone, it jumped, or the play
-/// state or the length changed.
-fn position_moved(old: Option<&HeosPosition>, new: Option<&HeosPosition>) -> bool {
+/// state or the length changed. `new` is compared with `old` counted on to the time of `new`.
+fn position_moved(old: Option<&Position>, new: Option<&Position>) -> bool {
     match (old, new) {
         (None, None) => false,
         (Some(old), Some(new)) => {
             old.playing != new.playing
-                || old.duration != new.duration
-                || old.expected_ms().abs_diff(new.position_ms) >= POSITION_JUMP_MS
+                || old.duration_secs() != new.duration_secs()
+                || old.ms_at(new.at).abs_diff(new.position_ms) >= POSITION_JUMP_MS
         }
         _ => true,
     }
@@ -88,9 +69,8 @@ pub(super) fn heos_source(state: &State) -> bool {
 
 impl DenonActor {
     /// Follow the HEOS player of the receiver, if it has one (`CommApiVers` 0301 or higher). The
-    /// start of the library opens HEOS and finds the player. Here a failed first connect is tried
-    /// again.
-    pub(super) fn watch_heos(&mut self, ctx: &mut Context<Self>) {
+    /// start of the library opens HEOS, finds the player and tries a failed first connect again.
+    pub(super) fn watch_heos(&self, ctx: &mut Context<Self>) {
         let Some(avr) = &self.avr else { return };
         if !avr.info().has_heos() {
             return;
@@ -103,27 +83,20 @@ impl DenonActor {
         let changes = BroadcastStream::new(avr.heos_changes())
             .map(move |change| HeosChanged(generation, change.ok()));
         ctx.add_message_stream(changes);
-        let retries = heos::Retries::new(self.heos_waits);
-        self.heos_retries = Some(retries);
-        let keep = heos::keep_heos(Arc::clone(avr), self.cfg.name.clone(), retries);
-        self.timers.heos = Some(ctx.spawn(keep.into_actor(self)));
     }
 
-    /// Stop following HEOS. Dropping the `Avr` in `close` closes the connection. A command that
-    /// runs keeps its copy of the player until it ends.
-    pub(super) fn drop_heos(&mut self, ctx: &mut Context<Self>) {
-        if let Some(handle) = self.timers.heos.take() {
-            ctx.cancel_future(handle);
-        }
+    /// Stop following HEOS. Dropping the `Avr` in `close` closes the connection and ends the
+    /// connect tries of the library. A command that runs keeps its copy of the player until it
+    /// ends.
+    pub(super) fn drop_heos(&mut self) {
         self.heos_generation += 1;
         self.heos = None;
         self.heos_position = None;
-        self.heos_retries = None;
     }
 
     /// HEOS can still change what the media player shows first: the main zone is on and plays
     /// network audio, and HEOS connects, did not give all values of its player yet, or failed to
-    /// connect and the shortest wait of `keep_heos` comes before the end of the wait (see
+    /// connect and the next try of the library comes before the end of the wait (see
     /// [`Self::heos_retry_in_time`]).
     /// The repeat and shuffle modes are the last values that HEOS gives. The play state is not
     /// checked: it can stay unknown, for example for some stations.
@@ -143,18 +116,18 @@ impl DenonActor {
                 link.with_player(|state| state.play_mode().is_none())
                     .unwrap_or(false)
             }),
-            HeosPlayerStatus::Failed(failure) => self.heos_retry_in_time(failure),
+            HeosPlayerStatus::Failed(_) => self.heos_retry_in_time(avr),
             _ => false,
         }
     }
 
-    /// After `failure`, the shortest wait of `keep_heos` comes before the end of the wait of the
-    /// first send. Right after wake-up, the network can be not ready: a fast try then comes soon.
-    fn heos_retry_in_time(&self, failure: HeosFailure) -> bool {
-        let (Some(retries), Some(until)) = (self.heos_retries, self.heos_wait_until) else {
-            return false;
-        };
-        Instant::now() + retries.shortest_wait(failure) < until
+    /// After a failed connect, the next try of the library comes before the end of the wait of
+    /// the first send. False if the library does not try again. Read it after each change of the
+    /// HEOS status: the library sets the time before the status says that the connect failed.
+    fn heos_retry_in_time(&self, avr: &Avr) -> bool {
+        avr.heos_next_try()
+            .zip(self.heos_wait_until)
+            .is_some_and(|(next, until)| next < until)
     }
 
     /// Until the time limit of the first send: make the sends wait for HEOS, or end that wait, as
@@ -185,21 +158,11 @@ impl DenonActor {
 
     /// Take the HEOS position if [`position_moved`] is true. Returns true if the position changed:
     /// it then needs a send. Each send of the media player has the position of
-    /// [`HeosPosition::now`].
+    /// [`position_now`].
     fn update_position(&mut self) -> bool {
         let now = self.heos.as_ref().and_then(|link| {
-            link.with_player(|player| {
-                let duration_ms = player.progress?.duration_ms;
-                let at = tokio::time::Instant::now();
-                let position_ms = player.position_ms_at(at)?;
-                Some(HeosPosition {
-                    position_ms,
-                    duration: duration_ms / 1000,
-                    playing: player.play_state == Some(PlayState::Play),
-                    at,
-                })
-            })
-            .flatten()
+            link.with_player(|player| player.position_at(Instant::now()))
+                .flatten()
         });
         let changed = position_moved(self.heos_position.as_ref(), now.as_ref());
         if changed {
@@ -345,13 +308,14 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    /// A position of `position_ms`, taken `ago_ms` before now. Use it with a paused clock.
-    fn at(position_ms: u64, playing: bool, ago_ms: u64, duration: u64) -> HeosPosition {
-        HeosPosition {
+    /// A position of `position_ms`, taken `ago_ms` before now, with a length of `duration`
+    /// seconds. Use it with a paused clock.
+    fn at(position_ms: u64, playing: bool, ago_ms: u64, duration: u64) -> Position {
+        Position {
             position_ms,
-            duration,
+            duration_ms: duration * 1000,
             playing,
-            at: tokio::time::Instant::now()
+            at: Instant::now()
                 .checked_sub(Duration::from_millis(ago_ms))
                 .expect("time"),
         }
@@ -409,21 +373,46 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_send_has_the_position_of_now() {
         // Played 5 s since 10.
-        let now = at(10_000, true, 5000, 200).now();
+        let now = position_now(&at(10_000, true, 5000, 200));
         assert_eq!((15, 200), (now.position, now.duration));
         // Paused: the position stays.
-        assert_eq!(10, at(10_000, false, 5000, 200).now().position);
+        assert_eq!(10, position_now(&at(10_000, false, 5000, 200)).position);
         // Not past the length, also while paused, and without a length it counts on.
-        assert_eq!(200, at(190_000, true, 30_000, 200).now().position);
-        assert_eq!(200, at(200_999, false, 0, 200).now().position);
-        assert_eq!(220, at(190_000, true, 30_000, 0).now().position);
+        assert_eq!(200, position_now(&at(190_000, true, 30_000, 200)).position);
+        assert_eq!(200, position_now(&at(200_999, false, 0, 200)).position);
+        assert_eq!(220, position_now(&at(190_000, true, 30_000, 0)).position);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_send_rounds_to_the_nearest_second() {
         // 10.999 s reported 1.9 s ago is 12.899 s.
-        assert_eq!(13, at(10_999, true, 1900, 200).now().position);
-        assert_eq!(12, at(12_499, false, 0, 200).now().position);
-        assert_eq!(13, at(12_500, false, 0, 200).now().position);
+        assert_eq!(13, position_now(&at(10_999, true, 1900, 200)).position);
+        assert_eq!(12, position_now(&at(12_499, false, 0, 200)).position);
+        assert_eq!(13, position_now(&at(12_500, false, 0, 200)).position);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_length_counts_in_whole_seconds() {
+        let with_length = |duration_ms| Position {
+            duration_ms,
+            ..at(10_000, true, 0, 0)
+        };
+        // 200.4 s and 200.9 s are both 200 s: the length did not change.
+        assert!(!position_moved(
+            Some(&with_length(200_400)),
+            Some(&with_length(200_900))
+        ));
+        // The position does not go past the length in whole seconds.
+        let end = Position {
+            position_ms: 200_600,
+            ..with_length(200_700)
+        };
+        assert_eq!(
+            media_player::Position {
+                position: 200,
+                duration: 200
+            },
+            position_now(&end)
+        );
     }
 }

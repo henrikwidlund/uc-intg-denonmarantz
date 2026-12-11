@@ -108,18 +108,6 @@ struct InfoChanged(u64, u64, Info);
 #[rtype(result = "()")]
 struct AbsentChanged(u64);
 
-/// The last position that HEOS reported and that moved, with the time it was taken. A send uses
-/// `HeosPosition::now`.
-#[derive(Debug, Clone, Copy)]
-struct HeosPosition {
-    /// The position in milliseconds at `at`.
-    position_ms: u64,
-    /// The length in seconds. 0 if it is not known.
-    duration: u64,
-    playing: bool,
-    at: tokio::time::Instant,
-}
-
 /// Result of a connect: the receiver, its changes and its address.
 struct Connected {
     avr: Arc<Avr>,
@@ -151,8 +139,6 @@ struct Timers {
     pages: Option<SpawnHandle>,
     /// The telnet connects after the start could not open telnet.
     telnet: Option<SpawnHandle>,
-    /// The HEOS connects after the first one failed.
-    heos: Option<SpawnHandle>,
     /// The save of the names of the tuner presets and network favorites, after their answers stop.
     names: Option<SpawnHandle>,
     /// The time limit of the wait of the first send for HEOS, see `DenonActor::start_first_emit`.
@@ -182,12 +168,9 @@ pub struct DenonActor {
     /// Incremented when HEOS is dropped. Changes of an older connection are ignored.
     heos_generation: u64,
     /// The last position that HEOS reported and that moved, see `position_moved` in
-    /// `heos_player.rs`. Each send has the position of `HeosPosition::now`, see `View::position`.
-    heos_position: Option<HeosPosition>,
-    /// When `keep_heos` opens HEOS again after a failed connect, while it runs.
-    heos_retries: Option<heos::Retries>,
-    /// The waits of `keep_heos` after a failed connect, see `heos::Retries::waits`.
-    heos_waits: &'static [Duration],
+    /// `heos_player.rs`. Each send has the position of `position_now` there, see
+    /// `View::position`.
+    heos_position: Option<denon_marantz::heos::Position>,
     /// The HEOS item at the last send of the media player that read HEOS and found an item with
     /// text (see `media_player::has_text`). A send without HEOS or without such an item keeps
     /// it. It stays after the connection is closed. See `View::keep_position`.
@@ -284,7 +267,7 @@ pub struct DenonActor {
     first_emit_limit: Duration,
     /// The end of the wait of the first send of the last connection for HEOS, see
     /// `start_first_emit`.
-    heos_wait_until: Option<Instant>,
+    heos_wait_until: Option<tokio::time::Instant>,
     /// The longest time that the sends of a connection are marked as not complete.
     start_answer_limit: Duration,
     /// An emit is scheduled.
@@ -344,8 +327,6 @@ impl DenonActor {
             heos: None,
             heos_generation: 0,
             heos_position: None,
-            heos_retries: None,
-            heos_waits: &heos::HEOS_WAITS,
             sent_item: None,
             player_state_sent: false,
             hold_play_state: false,

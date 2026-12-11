@@ -1227,6 +1227,7 @@ pub fn test_builder_with(
                 .with(std::cell::Cell::get)
                 .unwrap_or_default(),
         )
+        .heos_retry(Some(crate::device::heos::test_heos_retry()))
         .follow_up_read(None)
 }
 

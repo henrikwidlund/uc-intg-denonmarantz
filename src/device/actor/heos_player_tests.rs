@@ -11,7 +11,7 @@ use super::tests::{
     wants,
 };
 use crate::config_store::DeviceConfig;
-use crate::device::heos::{HEOS_WAITS, TEST_HEOS};
+use crate::device::heos::{TEST_HEOS, TEST_HEOS_WAIT, TEST_HEOS_WAITS};
 use crate::device::{
     Command, Connect, DeviceEvent, DeviceStatus, Disconnect, RefreshPosition, UpdateConfig,
 };
@@ -448,6 +448,7 @@ async fn a_failed_heos_connect_without_a_try_in_the_time_limit_ends_the_wait() {
     let answer_wait = Duration::from_secs(12);
     config.command_timeout = answer_wait;
     TEST_HEOS.with(|slot| slot.set(Some(config)));
+    TEST_HEOS_WAITS.with(|slot| slot.set(&LATE_HEOS_TRY));
     // The first read over HTTP gives the network source.
     let http = Fake::start(true).await;
     http.set_main_source("NET");
@@ -462,7 +463,6 @@ async fn a_failed_heos_connect_without_a_try_in_the_time_limit_ends_the_wait() {
                 .with_retry_delay(QUICK)
                 // Own limit: the wait for HEOS does not end at its limit in the test.
                 .with_first_emit_limit(Duration::from_secs(60))
-                .with_heos_waits(&LATE_HEOS_TRY)
                 // Own limit: the timer starts no read over HTTP in the test.
                 .with_poll_interval(Duration::from_secs(3600))
         },
@@ -571,7 +571,7 @@ async fn a_heos_connect_that_keeps_failing_sends_the_first_states_at_the_time_li
     .await;
     // The wait starts after `start`. It ends at the limit, or at a failed connect whose next try
     // comes after the limit.
-    let earliest = limit.saturating_sub(HEOS_WAITS[0]);
+    let earliest = limit.saturating_sub(TEST_HEOS_WAIT);
     assert!(start.elapsed() >= earliest, "{:?}", start.elapsed());
     assert_first_states_without_heos(&rig.events);
 }
@@ -646,6 +646,7 @@ async fn a_refresh_sends_only_a_known_position() {
                 .any(|a| a.get("sound_mode") == Some(&Value::from("DOLBY DIGITAL")))
     })
     .await;
+    until_start_end(&rig).await;
     until_quiet(&rig.events).await;
     let before = player_sends(&rig).len();
     rig.actor.send(RefreshPosition).await.expect("send");
@@ -717,7 +718,19 @@ async fn rig_at_100(heos: &FakeHeos) -> Rig {
             .any(|attrs| attrs.get("media_position").and_then(Value::as_u64) >= Some(100))
     })
     .await;
+    until_start_end(&rig).await;
     rig
+}
+
+/// Waits for the end of the start of the first connection. It sends all entities: it must not
+/// come during a later check.
+async fn until_start_end(rig: &Rig) {
+    until("the end of the start", || {
+        marked_changes_of_connection(&rig.events, 1)
+            .iter()
+            .any(|(start_pending, _)| !start_pending)
+    })
+    .await;
 }
 
 /// HEOS reports the song that plays again: with another picture, and after an item without

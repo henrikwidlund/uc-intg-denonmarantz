@@ -269,10 +269,11 @@ sequenceDiagram
     without the mark.
 - With HEOS, while the main zone is on and plays network audio, the first send waits until HEOS
   has the play mode, the last value that HEOS gives. It waits 1 s at most (`FIRST_EMIT_LIMIT`).
-  After a failed HEOS connect, the wait goes on only if the shortest wait of `keep_heos` comes
-  before this limit. Right after wake-up, the network can be not ready: a receiver that is
-  unreachable or whose host name is not resolved is tried again every 50 ms, so the wait goes on
-  (`heos_retry_in_time` in `src/device/actor/heos_player.rs`).
+  After a failed HEOS connect, the wait goes on only if the next try of the library
+  (`Avr::heos_next_try`) comes before this limit. Right after wake-up, the network can be not
+  ready: the library tries a receiver that is unreachable or whose host name is not resolved again
+  every 50 ms for 3 s after the start, so the wait goes on (`heos_retry_in_time` in
+  `src/device/actor/heos_player.rs`).
   A change to network audio in this time makes the next sends wait too, unless a wait has
   ended before. The end of the wait sends all entities.
 - The controller merges the attributes into its cache and sends only the changed ones as
@@ -281,7 +282,7 @@ sequenceDiagram
   playing, so it can show another position than the cache has. Without a position, no time is
   sent, and the Remote keeps its pair. The actor gives no time. Each send of the media player has
   the position at the time of the send: while HEOS plays, it counts on from the last position
-  that HEOS reported (`HeosPosition::now` in `src/device/actor/heos_player.rs`). The actor sends
+  that HEOS reported (`position_now` in `src/device/actor/heos_player.rs`). The actor sends
   on its own only for a position that moved (see `position_moved` there); between them, the
   Remote counts. At the start, `entities::keep_known` can take the position out with an unknown
   title: then the Remote keeps its pair.
