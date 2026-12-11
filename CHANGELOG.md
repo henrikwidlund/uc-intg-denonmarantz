@@ -10,6 +10,8 @@ A section without text stops the release.
 
 ## [Unreleased]
 
+## [0.0.9-pre05] - 2026-12-11
+
 ### Changed
 
 - The log warning for a failed HEOS connect comes from the library: "HEOS connect failed, trying again", with the
@@ -205,7 +207,8 @@ First public release. The notes of the previews `0.0.1-pre01` to `0.0.1-pre14` a
   closed.
 - Debug log on the Remote, and release files for the Remote and for Linux, macOS and Windows.
 
-[Unreleased]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.9-pre04...HEAD
+[Unreleased]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.9-pre05...HEAD
+[0.0.9-pre05]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre05
 [0.0.9-pre04]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre04
 [0.0.9-pre03]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre03
 [0.0.9-pre01]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre01
