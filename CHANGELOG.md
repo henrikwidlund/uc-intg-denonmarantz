@@ -10,6 +10,11 @@ A section without text stops the release.
 
 ## [Unreleased]
 
+### Fixed
+
+- With HEOS, after a wake-up of the Remote the progress bar does not jump back to the position before the
+  standby.
+
 ## [0.0.9-pre06] - 2026-12-11
 
 ### Fixed

@@ -1001,7 +1001,8 @@ impl TwoRemotes {
     }
 
     /// Make the cached time of the position more than 1 s old: a cached time then fails the
-    /// check of [`Self::until_new_time`].
+    /// check of [`Self::until_new_time`]. A send of the cache with the position counted on passes
+    /// it, see [`Self::until_actor_send`].
     async fn age_cache(&self) {
         // Part of the time check: the cached time is more than 1 s before the next step.
         tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -1020,6 +1021,26 @@ impl TwoRemotes {
         until("a position with a new time", || {
             positions(remote, &self.id)[from..]
                 .iter()
+                .any(|(p, at)| *p >= 150 && *at + jiff::SignedDuration::from_secs(1) > since)
+        })
+        .await;
+    }
+
+    /// Wait until `remote` gets the media player from the actor after a wake-up or a subscribe.
+    /// The first position from index `from` on is the send of the cache, with the position counted
+    /// on by the controller. A later position with a time as in [`Self::until_new_time`] comes
+    /// from the actor after `RefreshPosition`: its pair differs from the cached pair, so it goes
+    /// out. The count itself is checked in the controller tests.
+    async fn until_actor_send(
+        &self,
+        remote: &crate::controller::test_util::TestRemote,
+        from: usize,
+        since: jiff::Timestamp,
+    ) {
+        until("a position of the actor with a new time", || {
+            positions(remote, &self.id)[from..]
+                .iter()
+                .skip(1)
                 .any(|(p, at)| *p >= 150 && *at + jiff::SignedDuration::from_secs(1) > since)
         })
         .await;
@@ -1056,8 +1077,8 @@ fn positions(
 }
 
 /// When A wakes up with `exit_standby`, the cached position has the time of an older send, and
-/// A does not count on from it. A gets the position again with a time less than 1 s before the
-/// wake-up.
+/// A does not count on from it. A gets the cached state with the position counted on, and then
+/// the position of the actor with a time less than 1 s before the wake-up.
 #[actix::test]
 async fn a_remote_that_wakes_up_gets_the_position_with_a_new_time() {
     use crate::controller::R2EventMsg;
@@ -1070,11 +1091,11 @@ async fn a_remote_that_wakes_up_gets_the_position_with_a_new_time() {
         event: R2Event::ExitStandby,
     };
     rig.controller.send(exit).await.expect("send");
-    rig.until_new_time(&rig.a, from, wake).await;
+    rig.until_actor_send(&rig.a, from, wake).await;
 }
 
-/// A wakes up with a `get_entity_states` request: its answer has the cached position, and A
-/// then gets the position with a time less than 1 s before the wake-up.
+/// A wakes up with a `get_entity_states` request: A then gets the position with a time less than
+/// 1 s before the wake-up.
 #[actix::test]
 async fn a_remote_that_wakes_up_with_a_request_gets_the_position_with_a_new_time() {
     use crate::controller::test_util::entity_states;
@@ -1099,7 +1120,8 @@ async fn a_new_session_gets_the_position_with_a_new_time() {
 }
 
 /// A Remote that read the states and subscribes the media player later gets the cached state
-/// and then the position with a time less than 1 s before the subscribe.
+/// with the position counted on, and then the position of the actor with a time less than 1 s
+/// before the subscribe.
 #[actix::test]
 async fn a_subscribe_of_the_media_player_gets_the_position_with_a_new_time() {
     use crate::controller::test_util::{connect, entity_states, settle};
@@ -1113,9 +1135,10 @@ async fn a_subscribe_of_the_media_player_gets_the_position_with_a_new_time() {
     rig.until_new_time(&rig.b, from, read).await;
     settle(&rig.controller, &[&rig.b, &c]).await;
     rig.age_cache().await;
+    let from = positions(&c, &rig.id).len();
     let subscribed = jiff::Timestamp::now();
     subscribe(&rig.controller, "c", &rig.id).await;
-    rig.until_new_time(&c, 0, subscribed).await;
+    rig.until_actor_send(&c, from, subscribed).await;
 }
 
 /// The sends of the media player with all attributes that have this title.

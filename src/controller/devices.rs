@@ -19,6 +19,7 @@ use denon_marantz::ReceiverIds;
 use log::{Level, debug, info, log, warn};
 use serde::Serialize;
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -33,6 +34,9 @@ const MEDIA_POSITION: &str = "media_position";
 /// Attribute that changes with each new position.
 const POSITION_UPDATED_AT: &str = "media_position_updated_at";
 
+/// Attribute with the length in seconds. 0 for a live station.
+const MEDIA_DURATION: &str = "media_duration";
+
 /// `entity_change` data. Borrows the attributes, so that they are not copied to serialize them.
 #[derive(Serialize)]
 pub(super) struct EntityChangeRef<'a, A = &'a Map<String, Value>> {
@@ -40,6 +44,10 @@ pub(super) struct EntityChangeRef<'a, A = &'a Map<String, Value>> {
     entity_id: &'a str,
     attributes: A,
 }
+
+/// `entity_change` data of a cached entity, see [`cached_change`]. Only a counted position makes a
+/// copy of the attributes.
+pub(super) type CachedChange<'a> = EntityChangeRef<'a, Cow<'a, Map<String, Value>>>;
 
 /// `entity_change` event, the same as [`uc_api::ws::WsMessage::event`] gives.
 #[derive(Serialize)]
@@ -236,8 +244,9 @@ impl Controller {
     ///
     /// At the first read of a session, the receivers send the position of now, see
     /// [`Self::refresh_positions`]: a new session without `connect` has the cached position with
-    /// an old time.
-    pub(super) fn entity_states(&mut self, ws_id: &str) -> Vec<EntityChangeRef<'_>> {
+    /// an old time. The answer has the cached position of a playing media player counted on to
+    /// now, see [`count_on_position`]. The cache keeps the pair of the actor.
+    pub(super) fn entity_states(&mut self, ws_id: &str) -> Vec<CachedChange<'_>> {
         let mut first_read = false;
         if let Some(session) = self.sessions.get_mut(ws_id) {
             first_read = !session.read_states;
@@ -254,11 +263,12 @@ impl Controller {
             self.refresh_positions(ws_id);
         }
         let session = self.sessions.get(ws_id);
-        let mut states: Vec<EntityChangeRef<'_>> = self
+        let now = jiff::Timestamp::now();
+        let mut states: Vec<CachedChange<'_>> = self
             .entities
             .iter()
             .filter(|(id, _)| session.is_none_or(|s| !s.has_subscriptions() || s.subscribed(id)))
-            .filter_map(|(id, attrs)| entity_change(id, attrs))
+            .filter_map(|(id, attrs)| cached_change(id, attrs, now))
             .collect();
         let devices = &self.devices;
         states.sort_unstable_by(|a, b| send_order(devices, a.entity_id, b.entity_id));
@@ -292,7 +302,7 @@ impl Controller {
             let states = self.entity_states(ws_id);
             let text = super::response_text(req_id, msg, &states)?;
             for state in &states {
-                log_position(ws_id, state.entity_id, state.attributes, "answer");
+                log_position(ws_id, state.entity_id, &state.attributes, "answer");
             }
             text
         };
@@ -398,6 +408,8 @@ impl Controller {
     /// connection.
     ///
     /// `None` means all entities, also the entities that come later. An empty list means none.
+    /// The sent state has the cached position of a playing media player counted on to now, see
+    /// [`count_on_position`]. The cache keeps the pair of the actor.
     pub(super) fn subscribe(&mut self, ws_id: &str, entity_ids: Option<Vec<String>>) {
         if entity_ids.as_ref().is_some_and(Vec::is_empty) {
             return;
@@ -444,8 +456,13 @@ impl Controller {
         }
         let devices = &self.devices;
         send.sort_unstable_by(|a, b| send_order(devices, a, b));
+        let now = jiff::Timestamp::now();
         for id in &send {
-            if let Some(change) = self.entities.get(id).and_then(|a| entity_change(id, a)) {
+            if let Some(change) = self
+                .entities
+                .get(id)
+                .and_then(|a| cached_change(id, a, now))
+            {
                 self.send_entity_change(ws_id, &change, "subscribe");
             }
             // The cached position can have an old time.
@@ -463,7 +480,9 @@ impl Controller {
     /// the event queue of the Remote.
     ///
     /// Entities that the Remote did not subscribe stay in the list: a Remote that read all states
-    /// before it subscribed gets them when it subscribes.
+    /// before it subscribed gets them when it subscribes. The sent state has the cached position of
+    /// a playing media player counted on to now, see [`count_on_position`]. The cache keeps the
+    /// pair of the actor.
     pub(super) fn send_missed_states(&mut self, ws_id: &str) {
         let Some(session) = self.sessions.get_mut(ws_id) else {
             return;
@@ -478,8 +497,13 @@ impl Controller {
             .collect();
         let devices = &self.devices;
         missed.sort_unstable_by(|a, b| send_order(devices, a, b));
+        let now = jiff::Timestamp::now();
         for id in &missed {
-            if let Some(change) = self.entities.get(id).and_then(|a| entity_change(id, a)) {
+            if let Some(change) = self
+                .entities
+                .get(id)
+                .and_then(|a| cached_change(id, a, now))
+            {
                 self.send_entity_change(ws_id, &change, "missed");
             }
         }
@@ -643,9 +667,9 @@ impl Controller {
         Ok((device.addr.clone(), kind))
     }
 
-    fn send_entity_change(&self, ws_id: &str, change: &EntityChangeRef<'_>, via: &str) {
+    fn send_entity_change(&self, ws_id: &str, change: &CachedChange<'_>, via: &str) {
         if let Some(text) = entity_change_text(change) {
-            log_position(ws_id, change.entity_id, change.attributes, via);
+            log_position(ws_id, change.entity_id, &change.attributes, via);
             self.send_r2_msg(SendWsMessage::Text(text), ws_id);
         }
     }
@@ -748,7 +772,9 @@ impl Controller {
 /// Log the media player position and its time that go to the Remote `ws_id`, with the state. Only
 /// a message with `media_position_updated_at` is logged. A position or state that is not sent
 /// shows as `-`. `via` says how it goes: `change` (event), `subscribe` or `missed` (event with the
-/// cached state) or `answer` (`get_entity_states`).
+/// cached state) or `answer` (`get_entity_states`). For `answer`, `subscribe` and `missed` the
+/// position is counted on, see [`count_on_position`], so the logged pair can differ from the
+/// cache.
 fn log_position(ws_id: &str, entity_id: &str, attrs: &Map<String, Value>, via: &str) {
     if !log::log_enabled!(Level::Debug) {
         return;
@@ -851,6 +877,75 @@ fn same_position(cache: &Map<String, Value>, attrs: &Map<String, Value>) -> bool
         && same(MEDIA_POSITION)
 }
 
+/// The cached attributes of a playing media player with the position counted on to `now`, in
+/// whole seconds, for a send of the cache. After a wake-up the Remote does not count on from an
+/// old time: it would show the old position. `elapsed` is the number of whole seconds from
+/// `media_position_updated_at` to `now`. The position grows by `elapsed`, and the time by
+/// `elapsed` seconds, so the time stays in the last second. Sends in the same second have the
+/// same pair, as with the actor. With a length (`media_duration` > 0), the position stops at the
+/// length, with the time at which it reached the length.
+///
+/// Only the copy that is sent has the counted pair: the cache keeps the pair of the actor. A
+/// Remote in standby is not marked as missed for a count. If the cache had the counted pair, a
+/// pair of the actor equal to it would not be sent to such a Remote after its wake-up.
+///
+/// The cached attributes are returned without a copy when the state is not `PLAYING`, the
+/// position is not a whole number of 0 or more, the time is not a valid text, the time is not
+/// at least 1 s before `now`, or the position is at or after the length.
+fn count_on_position(
+    attrs: &Map<String, Value>,
+    now: jiff::Timestamp,
+) -> Cow<'_, Map<String, Value>> {
+    match counted_pair(attrs, now) {
+        Some((position, time)) => {
+            let mut counted = attrs.clone();
+            // Both attributes are there: `counted_pair` read them.
+            if let Some(value) = counted.get_mut(MEDIA_POSITION) {
+                *value = position.into();
+            }
+            if let Some(value) = counted.get_mut(POSITION_UPDATED_AT) {
+                *value = media_player::position_text(time).into();
+            }
+            Cow::Owned(counted)
+        }
+        None => Cow::Borrowed(attrs),
+    }
+}
+
+/// The counted position and time of [`count_on_position`], or `None` if nothing is counted.
+fn counted_pair(
+    attrs: &Map<String, Value>,
+    now: jiff::Timestamp,
+) -> Option<(u64, jiff::Timestamp)> {
+    if attrs.get("state").and_then(Value::as_str) != Some("PLAYING") {
+        return None;
+    }
+    let position = attrs.get(MEDIA_POSITION).and_then(Value::as_u64)?;
+    let time = attrs
+        .get(POSITION_UPDATED_AT)
+        .and_then(Value::as_str)
+        .and_then(|text| text.parse::<jiff::Timestamp>().ok())?;
+    // `as_secs` rounds toward zero: whole seconds rounded down for a time in the past.
+    let elapsed = u64::try_from(now.duration_since(time).as_secs()).ok()?;
+    let duration = attrs
+        .get(MEDIA_DURATION)
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let step = if duration > 0 && position.saturating_add(elapsed) >= duration {
+        // Also 0 when the position is at or after the length.
+        duration.saturating_sub(position)
+    } else {
+        elapsed
+    };
+    if step == 0 {
+        return None;
+    }
+    let new_time = time
+        .checked_add(jiff::SignedDuration::from_secs(i64::try_from(step).ok()?))
+        .ok()?;
+    Some((position.saturating_add(step), new_time))
+}
+
 /// The first attributes of an entity: a position without a time gets the time of now, so that
 /// the Remote counts on from the start.
 fn stamp_first_position(attrs: &mut Map<String, Value>) {
@@ -894,11 +989,19 @@ fn rank_and_key(entity_id: &str) -> (u8, &str) {
     }
 }
 
-fn entity_change<'a>(
+/// `entity_change` data of a cached entity. A media player has its position counted on to
+/// `now`, see [`count_on_position`].
+fn cached_change<'a>(
     entity_id: &'a str,
     attributes: &'a Map<String, Value>,
-) -> Option<EntityChangeRef<'a>> {
+    now: jiff::Timestamp,
+) -> Option<CachedChange<'a>> {
     let (_, kind) = EntityKind::parse(entity_id)?;
+    let attributes = if kind == EntityKind::MediaPlayer {
+        count_on_position(attributes, now)
+    } else {
+        Cow::Borrowed(attributes)
+    };
     Some(EntityChangeRef {
         entity_type: kind.entity_type(),
         entity_id,
@@ -2101,7 +2204,7 @@ mod tests {
         use uc_api::MediaPlayerAttribute as Attr;
         assert_eq!(Attr::MediaPosition.as_ref(), MEDIA_POSITION);
         assert_eq!(Attr::MediaPositionUpdatedAt.as_ref(), POSITION_UPDATED_AT);
-        assert_eq!(Attr::MediaDuration.as_ref(), "media_duration");
+        assert_eq!(Attr::MediaDuration.as_ref(), MEDIA_DURATION);
     }
 
     #[test]
@@ -2285,6 +2388,264 @@ mod tests {
         let mut other = map(json!({ "state": "ON" }));
         stamp_first_position(&mut other);
         assert_eq!(None, other.get(POSITION_UPDATED_AT));
+    }
+
+    /// The time of the cached pair in the tests of [`count_on_position`].
+    const CACHED_AT: &str = "2026-12-10T08:45:28.250000+00:00";
+
+    fn at(text: &str) -> jiff::Timestamp {
+        text.parse().expect("time")
+    }
+
+    /// `secs` seconds after [`CACHED_AT`].
+    fn after_cached(secs: f64) -> jiff::Timestamp {
+        at(CACHED_AT) + jiff::SignedDuration::from_secs_f64(secs)
+    }
+
+    /// A cached media player with the position 20 at [`CACHED_AT`].
+    fn cached_pair(state: &str, duration: u64) -> Map<String, Value> {
+        map(json!({
+            "state": state,
+            "media_title": "Song",
+            MEDIA_POSITION: 20,
+            MEDIA_DURATION: duration,
+            POSITION_UPDATED_AT: CACHED_AT,
+        }))
+    }
+
+    /// The position and the time of `attrs`.
+    fn pair(attrs: &Map<String, Value>) -> (Value, Value) {
+        (
+            attrs[MEDIA_POSITION].clone(),
+            attrs[POSITION_UPDATED_AT].clone(),
+        )
+    }
+
+    /// True if [`count_on_position`] counts nothing: the cached attributes are sent without a
+    /// copy.
+    fn not_counted(attrs: &Map<String, Value>, now: jiff::Timestamp) -> bool {
+        matches!(count_on_position(attrs, now), Cow::Borrowed(_))
+    }
+
+    #[test]
+    fn a_playing_pair_is_counted_on_in_whole_seconds() {
+        let cached = cached_pair("PLAYING", 300);
+        let attrs = count_on_position(&cached, after_cached(19.7));
+        assert_eq!(
+            (json!(39), json!("2026-12-10T08:45:47.250000+00:00")),
+            pair(&attrs)
+        );
+        // The other attributes stay.
+        assert_eq!(json!(300), attrs[MEDIA_DURATION]);
+        assert_eq!(json!("PLAYING"), attrs["state"]);
+        assert_eq!(json!("Song"), attrs["media_title"]);
+        // A live station has no length: no stop.
+        let live = cached_pair("PLAYING", 0);
+        assert_eq!(
+            json!(1020),
+            count_on_position(&live, after_cached(1000.0))[MEDIA_POSITION]
+        );
+    }
+
+    #[test]
+    fn counts_in_the_same_second_give_the_same_pair() {
+        let cached = cached_pair("PLAYING", 300);
+        let first = count_on_position(&cached, after_cached(19.1));
+        let second = count_on_position(&cached, after_cached(19.9));
+        assert_eq!(pair(&first), pair(&second));
+        // A count of the counted pair in the same second counts nothing.
+        assert!(not_counted(&first, after_cached(19.9)));
+    }
+
+    #[test]
+    fn only_a_playing_pair_is_counted_on() {
+        for state in ["PAUSED", "ON", "BUFFERING", "OFF", "UNAVAILABLE"] {
+            let attrs = cached_pair(state, 300);
+            assert!(not_counted(&attrs, after_cached(19.7)), "{state}");
+        }
+        let mut no_state = cached_pair("PLAYING", 300);
+        no_state.remove("state");
+        assert!(not_counted(&no_state, after_cached(19.7)));
+    }
+
+    #[test]
+    fn a_count_stops_at_the_length() {
+        let attrs = cached_pair("PLAYING", 30);
+        // The length was reached 10 s after the cached time.
+        assert_eq!(
+            (json!(30), json!("2026-12-10T08:45:38.250000+00:00")),
+            pair(&count_on_position(&attrs, after_cached(19.7)))
+        );
+        // Exactly at the length.
+        let exact = cached_pair("PLAYING", 39);
+        assert_eq!(
+            (json!(39), json!("2026-12-10T08:45:47.250000+00:00")),
+            pair(&count_on_position(&exact, after_cached(19.7)))
+        );
+        // A position at or after the length stays.
+        for duration in [20, 10] {
+            let attrs = cached_pair("PLAYING", duration);
+            assert!(not_counted(&attrs, after_cached(19.7)), "{duration}");
+        }
+    }
+
+    #[test]
+    fn a_pair_without_a_valid_past_time_is_not_counted_on() {
+        for time in [Value::Null, json!("T"), json!(5)] {
+            let mut attrs = cached_pair("PLAYING", 300);
+            attrs.insert(POSITION_UPDATED_AT.into(), time.clone());
+            assert!(not_counted(&attrs, after_cached(19.7)), "{time}");
+        }
+        let mut no_time = cached_pair("PLAYING", 300);
+        no_time.remove(POSITION_UPDATED_AT);
+        assert!(not_counted(&no_time, after_cached(19.7)));
+        // A time in the future, or less than 1 s ago.
+        for secs in [-5.0, -0.5, 0.0, 0.9] {
+            let attrs = cached_pair("PLAYING", 300);
+            assert!(not_counted(&attrs, after_cached(secs)), "{secs}");
+        }
+    }
+
+    #[test]
+    fn a_position_that_is_not_a_number_is_not_counted_on() {
+        for position in [Value::Null, json!("20"), json!(-1), json!(20.5)] {
+            let mut attrs = cached_pair("PLAYING", 300);
+            attrs.insert(MEDIA_POSITION.into(), position.clone());
+            assert!(not_counted(&attrs, after_cached(19.7)), "{position}");
+        }
+        let mut no_position = cached_pair("PLAYING", 300);
+        no_position.remove(MEDIA_POSITION);
+        assert!(not_counted(&no_position, after_cached(19.7)));
+    }
+
+    /// A cached media player with the position 20, with a time `secs` seconds before now.
+    fn old_pair(state: &str, secs: f64) -> Map<String, Value> {
+        map(json!({
+            "state": state,
+            MEDIA_POSITION: 20,
+            MEDIA_DURATION: 300,
+            POSITION_UPDATED_AT: ago(secs),
+        }))
+    }
+
+    /// The pair of `attrs` counted on by `secs` seconds.
+    fn pair_after(attrs: &Map<String, Value>, secs: i64) -> (Value, Value) {
+        let position = attrs[MEDIA_POSITION].as_u64().expect("position");
+        let time = attrs[POSITION_UPDATED_AT].as_str().map(at).expect("time");
+        let secs_u64 = u64::try_from(secs).expect("secs");
+        (
+            json!(position + secs_u64),
+            json!(media_player::position_text(
+                time + jiff::SignedDuration::from_secs(secs)
+            )),
+        )
+    }
+
+    /// The position and the time of the attributes of the only event in `texts`.
+    fn event_pair(texts: &Mutex<Vec<String>>) -> (Value, Value) {
+        let got = json_texts(texts);
+        assert_eq!(1, got.len(), "{got:?}");
+        let attrs = got[0]["msg_data"]["attributes"]
+            .as_object()
+            .cloned()
+            .expect("attributes");
+        pair(&attrs)
+    }
+
+    /// After a wake-up, the answer to `get_entity_states` has the cached pair of a playing media
+    /// player counted on to now. The cache keeps the pair of the actor. A second answer in the
+    /// same second has the same pair.
+    #[actix::test]
+    async fn an_answer_counts_on_the_cached_playing_pair() {
+        let (mut controller, _dir) = new_controller();
+        let id = "media_player.A";
+        // 0.05 s more than 19 s: the test has 0.95 s before the count reaches 20.
+        let cached = old_pair("PLAYING", 19.05);
+        controller.entities.insert(id.into(), cached.clone());
+        add_session(&mut controller, "a");
+        let answer = |controller: &mut Controller| {
+            let states = controller.entity_states("a");
+            assert_eq!(1, states.len());
+            pair(&states[0].attributes)
+        };
+        let expected = pair_after(&cached, 19);
+        assert_eq!(expected, answer(&mut controller));
+        assert_eq!(cached, controller.entities[id]);
+        assert_eq!(expected, answer(&mut controller));
+    }
+
+    #[actix::test]
+    async fn an_answer_keeps_the_cached_pair_of_a_paused_media_player() {
+        let (mut controller, _dir) = new_controller();
+        let id = "media_player.A";
+        let cached = old_pair("PAUSED", 19.5);
+        controller.entities.insert(id.into(), cached.clone());
+        add_session(&mut controller, "a");
+        let states = controller.entity_states("a");
+        assert!(matches!(states[0].attributes, Cow::Borrowed(_)));
+        assert_eq!(pair(&cached), pair(&states[0].attributes));
+        assert_eq!(cached, controller.entities[id]);
+    }
+
+    /// The cached states sent as events, for a missed change and at a subscribe, have the counted
+    /// pair too. The cache keeps the pair of the actor.
+    #[actix::test]
+    async fn missed_and_subscribed_states_count_on_the_cached_playing_pair() {
+        let (mut controller, _dir) = new_controller();
+        let id = "media_player.A";
+        // 0.05 s more than 19 s: the test has 0.95 s before the count reaches 20.
+        let cached = old_pair("PLAYING", 19.05);
+        let expected = pair_after(&cached, 19);
+        controller.entities.insert(id.into(), cached.clone());
+
+        let texts = Arc::default();
+        let mut remote = R2Session::new(Remote(Arc::clone(&texts)).start().recipient());
+        remote.subscribed_entities.insert(id.into());
+        remote.missed.insert(id.into());
+        controller.sessions.insert("a".into(), remote);
+        controller.send_missed_states("a");
+        until_sent(&texts, 1).await;
+        assert_eq!(expected, event_pair(&texts));
+        assert_eq!(cached, controller.entities[id]);
+
+        // A new cached pair, so that this part has its own 0.95 s.
+        let cached = old_pair("PLAYING", 19.05);
+        let expected = pair_after(&cached, 19);
+        controller.entities.insert(id.into(), cached.clone());
+        let texts = Arc::default();
+        let mut remote = R2Session::new(Remote(Arc::clone(&texts)).start().recipient());
+        remote.read_states = true;
+        controller.sessions.insert("b".into(), remote);
+        controller.subscribe("b", Some(vec![id.into()]));
+        until_sent(&texts, 1).await;
+        assert_eq!(expected, event_pair(&texts));
+        assert_eq!(cached, controller.entities[id]);
+    }
+
+    /// After a counted answer, a pair of the actor equal to the cached pair is not sent: the cache
+    /// has the pair of the actor. A new pair of the actor, equal to the counted pair, is sent.
+    #[actix::test]
+    async fn after_a_counted_answer_only_a_new_actor_pair_is_sent() {
+        let (mut controller, _dir) = new_controller();
+        add_idle_device(&mut controller, "A");
+        let id = "media_player.A";
+        let texts = subscribed_remote(&mut controller, &[id]);
+        // 0.05 s more than 19 s: the test has 0.95 s before the count reaches 20.
+        let cached = old_pair("PLAYING", 19.05);
+        controller.entities.insert(id.into(), cached.clone());
+        let counted = pair_after(&cached, 19);
+        assert_eq!(counted, pair(&controller.entity_states("a")[0].attributes));
+        let actor_pair = |(position, time): (Value, Value)| {
+            let attrs = map(json!({ MEDIA_POSITION: position, POSITION_UPDATED_AT: time }));
+            vec![(EntityKind::MediaPlayer, attrs)]
+        };
+        controller.apply_changes("A", actor_pair(pair(&cached)), false);
+        controller.apply_changes("A", actor_pair(counted.clone()), false);
+        until_sent(&texts, 1).await;
+        // Time for a send of the old pair that must not come.
+        pause().await;
+        assert_eq!(counted, event_pair(&texts));
+        assert_eq!(counted, pair(&controller.entities[id]));
     }
 
     /// A position without a time from the actor is sent each time with the time of now. A

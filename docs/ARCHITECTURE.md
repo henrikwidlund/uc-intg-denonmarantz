@@ -294,6 +294,18 @@ sequenceDiagram
   that moved (see `position_moved` there); between them, the Remote counts. At the start,
   `entities::keep_known` can take the position out with an unknown title: then the Remote keeps its
   pair.
+- A send of the cache (the answer to `get_entity_states`, the missed states and the states at a
+  subscribe) counts the cached pair of a playing media player on to the time of the send
+  (`count_on_position` in `src/controller/devices.rs`). After a wake-up, the Remote does not count
+  on from an old time: it would show the position before the standby until HEOS reports the
+  position. The count uses whole seconds, as the actor does: the position grows by the whole
+  seconds since `media_position_updated_at`, and the time by the same seconds, so sends in the same
+  second have the same pair. With a length, the count stops at the length, with the time at which
+  the position reached it. Only the sent copy has the counted pair: the cache keeps the pair of the
+  actor. A count does not mark a Remote in standby as missed. If the cache had the counted pair, a
+  pair of the actor equal to it would not go to that Remote after its wake-up. Nothing is counted
+  when the state is not `PLAYING`, without a position, without a valid time, with a time less
+  than 1 s before the send or in the future, or when the position is at or after the length.
 - When HEOS gives no position, the media player send has this position (`attributes` in
   `src/entities/media_player.rs`):
   - A new HEOS item gets the position 0 and the length 0: the Remote shows no progress bar
