@@ -741,7 +741,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2971,7 +2971,7 @@ dependencies = [
 [[package]]
 name = "ucr-integration"
 version = "0.1.0"
-source = "git+https://github.com/unfoldedcircle/integration-rust-sdk?rev=2e239a351a630184d1900792ff013190740539c3#2e239a351a630184d1900792ff013190740539c3"
+source = "git+https://github.com/unfoldedcircle/integration-rust-sdk?rev=a40cb4110f808d0638f60e35a518c8fd4a70050c#a40cb4110f808d0638f60e35a518c8fd4a70050c"
 dependencies = [
  "bytes",
  "formatjs_icu_messageformat",
@@ -2991,7 +2991,7 @@ dependencies = [
 [[package]]
 name = "ucr-integration-testing"
 version = "0.1.0"
-source = "git+https://github.com/unfoldedcircle/integration-rust-sdk?rev=2e239a351a630184d1900792ff013190740539c3#2e239a351a630184d1900792ff013190740539c3"
+source = "git+https://github.com/unfoldedcircle/integration-rust-sdk?rev=a40cb4110f808d0638f60e35a518c8fd4a70050c#a40cb4110f808d0638f60e35a518c8fd4a70050c"
 dependencies = [
  "futures-util",
  "serde_json",
