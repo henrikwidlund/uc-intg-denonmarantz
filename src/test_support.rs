@@ -274,7 +274,6 @@ pub fn test_cfg() -> DeviceConfig {
         network_favorite_names: Vec::new(),
         values: ReceiverValues::default(),
         missing: MissingSources::default(),
-        address_edit: crate::config_store::AddressField::Missing,
     }
 }
 

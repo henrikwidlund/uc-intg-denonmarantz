@@ -153,10 +153,6 @@ pub struct DeviceConfig {
     /// default.
     #[serde(skip_serializing_if = "is_default")]
     pub missing: MissingSources,
-    /// What a setup page did with the address, for [`merge`]. It is not stored, see
-    /// [`DeviceConfig::edit_address`].
-    #[serde(skip)]
-    pub address_edit: AddressField,
 }
 
 /// A receiver as it is read, before [`DeviceConfig::check`]. The readers of the fields take the
@@ -243,7 +239,6 @@ impl TryFrom<StoredDevice> for DeviceConfig {
             network_favorite_names: d.network_favorite_names,
             values: d.values,
             missing: d.missing,
-            address_edit: AddressField::Missing,
         };
         // A text that the driver learned never refuses the receiver: it is cleaned and cut. The
         // id, the address and the host name refuse it. After the clean, the receiver values pass
@@ -421,6 +416,53 @@ impl ReceiverValues {
     /// configuration keeps when two come together.
     fn is_newer(&self, probe: &ProbeResult) -> bool {
         self.probe.as_ref().is_none_or(|p| probe.number > p.number)
+    }
+
+    /// Returns true if the receiver values of `self` and `other` differ in more than what a
+    /// probe sets in them: the absent values and the reported quick selects. `self` changes only
+    /// during the compare, so that nothing is cloned.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the setup flow on ucr-integration is not used yet"
+        )
+    )]
+    fn differ_beyond_probe(&mut self, other: &Self) -> bool {
+        match (&mut self.info, &other.info) {
+            (None, None) => false,
+            (Some(info), Some(other)) => {
+                let absent = std::mem::replace(&mut info.absent, other.absent);
+                let reported = std::mem::replace(
+                    &mut info.reported_quick_selects,
+                    other.reported_quick_selects,
+                );
+                let differs = *info != *other;
+                info.absent = absent;
+                info.reported_quick_selects = reported;
+                differs
+            }
+            _ => true,
+        }
+    }
+
+    /// Replace the receiver values with the ones of `other`, in the stored form for the probe of
+    /// `self` (see [`Self::set_info`]). The probe stays. When `other` has receiver values, the
+    /// higher reported quick select of both stays.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the setup flow on ucr-integration is not used yet"
+        )
+    )]
+    fn set_info_of(&mut self, other: &Self) {
+        let reported = self.info.take().map_or(0, |i| i.reported_quick_selects);
+        if let Some(info) = &other.info {
+            let mut info = info.clone();
+            info.reported_quick_selects = info.reported_quick_selects.max(reported);
+            self.set_info(info);
+        }
     }
 
     /// The absent values of the stored probe: what the probes found missing, and the signal marks
@@ -1176,7 +1218,7 @@ impl DeviceConfig {
 
     /// Take the probe of `other` if it is newer than the stored one (a higher
     /// [`ProbeResult::number`]). Returns true if the absent values or the number of quick selects
-    /// changed. [`merge`] uses it, and so does [`Self::keep_learned`].
+    /// changed. [`Self::keep_learned`] uses it.
     fn keep_newer_probe(&mut self, other: &Self) -> bool {
         other
             .probe()
@@ -1489,20 +1531,6 @@ impl DeviceConfig {
             }
         }
     }
-
-    /// [`Self::apply_address`] for the address field of a configure page. The receiver keeps the
-    /// field, and [`merge`] applies it to the stored receiver. It is not stored.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the setup flow on ucr-integration is not used yet"
-        )
-    )]
-    pub fn edit_address(&mut self, field: AddressField) {
-        self.apply_address(field.clone());
-        self.address_edit = field;
-    }
 }
 
 /// The error text of a receiver with a character that breaks a log line.
@@ -1620,10 +1648,9 @@ impl ucr_integration::config::DeviceConfig for DeviceConfig {
         reason = "the setup flow on ucr-integration is not used yet"
     )
 )]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AddressField {
     /// The page has no address field, or the field has the address that it showed: both stay.
-    #[default]
     Missing,
     /// An empty field: the host name ends, the address stays.
     Empty,
@@ -1636,14 +1663,26 @@ pub enum AddressField {
     Searched(String),
 }
 
-/// The receiver to store after the setup changed a stored receiver: `stored`, the receiver as it is
-/// stored now, with the options of `edited`, and the probe of `edited` only if it is newer. The
-/// address field of the page (see [`DeviceConfig::edit_address`]) is applied to the address and
-/// the host name of `stored`: the driver can have learned a new address while the page was shown.
-/// What else the running driver stored meanwhile stays, for example the names of the presets.
-/// The id and its kind are the ones of `edited`: a new id keeps the serial number and the MAC
-/// address of both. The result has no address field ([`AddressField::Missing`]), as a receiver
-/// that is read from the file.
+/// The receiver to store when the setup stores `edited` in place of the stored receiver: after
+/// the configure page, or after a pairing of a configured receiver. `before` is the receiver as
+/// it was stored when the setup took its copy (`None` if it was stored only after that),
+/// `stored` is the receiver as it is stored now.
+///
+/// The running driver can store values while a page is shown, for example a new address or the
+/// names of the presets. So each value is the one of `edited` if the setup changed it (it
+/// differs from `before`), else the one of `stored`. Without `before`, the values of `edited`.
+/// Exceptions:
+///
+/// - The id and its kind are always the ones of `edited`.
+/// - The address and the host name: a changed address takes the host name of `edited` too,
+///   so the two stay a pair. With the address unchanged, the host name has its own rule, so an
+///   empty address field ends the host name and keeps an address that the driver learned.
+/// - The serial number and the MAC address: if the chosen one is missing, the other one, and
+///   with a new id the ones of the old id. A missing serial number or MAC address never removes
+///   a stored one: the driver finds the receiver by its ids.
+/// - The receiver values (`info`) compare without what a probe sets in them. The newer probe
+///   result and the higher reported quick select of both are kept, see
+///   [`DeviceConfig::keep_learned`].
 #[cfg_attr(
     not(test),
     expect(
@@ -1651,25 +1690,120 @@ pub enum AddressField {
         reason = "the setup flow on ucr-integration is not used yet"
     )
 )]
-pub fn merge(stored: &DeviceConfig, edited: DeviceConfig) -> DeviceConfig {
-    let mut cfg = stored.clone();
-    cfg.keep_newer_probe(&edited);
-    if (&cfg.id, cfg.id_kind) != (&edited.id, edited.id_kind) {
-        cfg.add_ids(stored.ids());
-        cfg.add_ids(edited.ids());
+pub fn merge(
+    before: Option<&DeviceConfig>,
+    stored: &DeviceConfig,
+    edited: DeviceConfig,
+) -> DeviceConfig {
+    // No `..`: a new field must get a rule here.
+    let DeviceConfig {
+        id,
+        id_kind,
+        serial,
+        mac,
+        name,
+        address,
+        host,
+        support_sound_mode,
+        show_all_inputs,
+        use_telnet,
+        is_denon,
+        is_dirac_supported,
+        signal_poll_secs,
+        volume_step,
+        receiver_type,
+        update_method,
+        comm_api_version,
+        has_tuner,
+        tuner,
+        tuner_presets_lettered,
+        tuner_preset_names,
+        network_favorite_names,
+        mut values,
+        missing,
+    } = edited;
+    macro_rules! kept {
+        ($field:ident) => {
+            kept(before.map(|b| &b.$field), &stored.$field, $field)
+        };
     }
-    cfg.id = edited.id;
-    cfg.id_kind = edited.id_kind;
-    cfg.show_all_inputs = edited.show_all_inputs;
-    cfg.is_denon = edited.is_denon;
-    cfg.use_telnet = edited.use_telnet;
-    cfg.is_dirac_supported = edited.is_dirac_supported;
-    cfg.tuner = edited.tuner;
-    cfg.signal_poll_secs = edited.signal_poll_secs;
-    cfg.volume_step = edited.volume_step;
-    cfg.apply_address(edited.address_edit);
-    cfg.address_edit = AddressField::Missing;
+    let address_by_setup = before.is_none_or(|b| b.address != address);
+    let host = if address_by_setup { host } else { kept!(host) };
+    if before.is_some_and(|b| !values.differ_beyond_probe(&b.values)) {
+        values.set_info_of(&stored.values);
+    }
+    let mut cfg = DeviceConfig {
+        serial: kept_id(before, stored, serial, |cfg| cfg.serial.as_deref()),
+        mac: kept_id(before, stored, mac, |cfg| cfg.mac.as_deref()),
+        name: kept!(name),
+        address: kept!(address),
+        host,
+        support_sound_mode: kept!(support_sound_mode),
+        show_all_inputs: kept!(show_all_inputs),
+        use_telnet: kept!(use_telnet),
+        is_denon: kept!(is_denon),
+        is_dirac_supported: kept!(is_dirac_supported),
+        signal_poll_secs: kept!(signal_poll_secs),
+        volume_step: kept!(volume_step),
+        receiver_type: kept!(receiver_type),
+        update_method: kept!(update_method),
+        comm_api_version: kept!(comm_api_version),
+        has_tuner: kept!(has_tuner),
+        tuner: kept!(tuner),
+        tuner_presets_lettered: kept!(tuner_presets_lettered),
+        tuner_preset_names: kept!(tuner_preset_names),
+        network_favorite_names: kept!(network_favorite_names),
+        values,
+        missing: kept!(missing),
+        id,
+        id_kind,
+    };
+    cfg.keep_learned(stored);
+    if (&cfg.id, cfg.id_kind) != (&stored.id, stored.id_kind) {
+        cfg.add_ids(stored.ids());
+    }
     cfg
+}
+
+/// The value of `edited` if the setup changed it (it differs from `before`, or there is no
+/// `before`), else the value of `stored`. `stored` is cloned only if its value differs.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the setup flow on ucr-integration is not used yet"
+    )
+)]
+fn kept<T: PartialEq + Clone>(before: Option<&T>, stored: &T, edited: T) -> T {
+    if before.is_none_or(|before| *before != edited) || *stored == edited {
+        edited
+    } else {
+        stored.clone()
+    }
+}
+
+/// [`kept`] for the serial number or the MAC address, which `field` reads: if the chosen one is
+/// missing, the other one.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the setup flow on ucr-integration is not used yet"
+    )
+)]
+fn kept_id(
+    before: Option<&DeviceConfig>,
+    stored: &DeviceConfig,
+    edited: Option<String>,
+    field: fn(&DeviceConfig) -> Option<&str>,
+) -> Option<String> {
+    let stored = field(stored);
+    let by_setup = before.is_none_or(|before| field(before) != edited.as_deref());
+    if (edited.is_some() && (by_setup || stored.is_none())) || stored == edited.as_deref() {
+        edited
+    } else {
+        stored.map(str::to_owned)
+    }
 }
 
 /// Opens the configured receivers in `config.json` of `dir`. A missing file gives an empty list.
@@ -2293,7 +2427,6 @@ mod tests {
             network_favorite_names: Vec::new(),
             missing: MissingSources::default(),
             values: ReceiverValues::default(),
-            address_edit: AddressField::Missing,
         }
     }
 
@@ -4175,22 +4308,49 @@ mod tests {
         assert_eq!("Living Room", by_serial.name());
     }
 
-    /// The merge keeps what the driver stored while the page was shown, and takes the setup
-    /// fields of the edited receiver. The address field of the page is applied to the stored
-    /// address.
+    /// Receiver values with the friendly name `name` and `reported` quick selects.
+    fn info_named(name: &str, reported: u8) -> denon_marantz::Info {
+        let mut info =
+            denon_marantz::Info::new("192.0.2.10".to_owned(), ReceiverType::AvrX2016, 8080);
+        info.friendly_name = name.into();
+        info.reported_quick_selects = reported;
+        info
+    }
+
+    /// A probe result with the number `number` and the absent values `absent`.
+    fn probe_of(number: u64, absent: &[Query]) -> ProbeResult {
+        let mut probe = ProbeResult {
+            number,
+            ..ProbeResult::default()
+        };
+        for query in absent {
+            probe.absent.insert(*query);
+        }
+        probe
+    }
+
+    /// After the configure page, the merge takes what the page changed and keeps what the
+    /// driver stored meanwhile: a learned address, the names of the presets, an id and new
+    /// receiver values.
     #[test]
-    fn merge_takes_the_setup_fields_and_keeps_learned_values() {
-        let stored = DeviceConfig {
-            tuner_preset_names: vec!["FM 1".into()],
+    fn merge_after_the_configure_page() {
+        let before = DeviceConfig {
             host: Some("avr.local".into()),
             ..device()
         }
-        .with_probe(Some(ProbeResult {
-            number: 3,
-            ..ProbeResult::default()
-        }));
-        let mut edited = DeviceConfig {
-            id: "SERIAL-1".into(),
+        .with_info(info_named("Old", 0))
+        .with_probe(Some(probe_of(3, &[])));
+        let mut stored = before.clone();
+        stored.set_address("192.0.2.98".into());
+        stored.tuner_preset_names = vec!["FM 1".into()];
+        stored.mac = Some("0005CD000009".into());
+        stored.receiver_type = Some(ReceiverGeneration::AvrX);
+        stored.update_method = Some(HttpReadMethod::StatusPages);
+        stored.comm_api_version = CommApiVersion::parse("0301");
+        stored.has_tuner = Some(true);
+        stored.missing.web_pages = WebPages::of(VIDEO_PAGE);
+        assert!(stored.take_info(&info_named("New", 6)).stored());
+        let options = |cfg: DeviceConfig| DeviceConfig {
             show_all_inputs: false,
             use_telnet: true,
             is_denon: true,
@@ -4198,89 +4358,178 @@ mod tests {
             tuner: Some(true),
             signal_poll_secs: Some(0),
             volume_step: VolumeStep::One,
-            address: "192.0.2.77".into(),
-            host: None,
-            // Not a setup field: the stored value stays.
-            name: "Other".into(),
-            ..device()
-        }
-        .with_probe(Some(ProbeResult {
-            number: 2,
-            ..ProbeResult::default()
-        }));
-        // The page did not change the address: the stored address and host name stay, also
-        // when `edited` has another address.
-        let kept = merge(&stored, edited.clone());
-        edited.edit_address(AddressField::Entered {
-            address: "192.0.2.77".into(),
-            host: None,
+            ..cfg
+        };
+        // The page changes the options and probes again: other absent values and more quick
+        // selects, which are no change of the receiver values by the page.
+        let mut edited = options(before.clone());
+        edited.add_probe(ProbeResult {
+            quick_selects: Some(8),
+            ..probe_of(0, &[Query::HdrFormat])
         });
-        let merged = merge(&stored, edited.clone());
-        let expected = DeviceConfig {
-            show_all_inputs: false,
-            use_telnet: true,
-            is_denon: true,
-            is_dirac_supported: Some(false),
-            tuner: Some(true),
-            signal_poll_secs: Some(0),
-            volume_step: VolumeStep::One,
-            address: "192.0.2.77".into(),
-            host: None,
-            ..stored.clone()
-        };
+        // The receiver values of `stored` with the newer probe of the page.
+        let expected = options(stored.clone()).with_probe(edited.probe().cloned());
+        assert_eq!(Some(4), expected.probe().map(|p| p.number));
+        assert!(expected.absent().contains(Query::HdrFormat));
+        assert_eq!(
+            Some(("New", 8)),
+            expected
+                .info()
+                .map(|i| (i.friendly_name.as_str(), i.reported_quick_selects))
+        );
+        let merged = merge(Some(&before), &stored, edited.clone());
         assert_eq!(expected, merged);
-        let expected = DeviceConfig {
-            address: stored.address.clone(),
-            host: stored.host.clone(),
-            ..expected
-        };
-        assert_eq!(expected, kept);
-        // The merged receiver has no address field: it equals the receiver read from its file.
-        assert_eq!(AddressField::Missing, merged.address_edit);
-        // Also when the stored receiver keeps one, as a receiver stored without a merge.
-        let mut kept_edit = stored.clone();
-        kept_edit.edit_address(AddressField::Empty);
-        let again = merge(&kept_edit, edited.clone());
-        assert_eq!(AddressField::Missing, again.address_edit);
+        assert_eq!(
+            ("192.0.2.98", Some("avr.local")),
+            (merged.address.as_str(), merged.host.as_deref())
+        );
+        // A newer probe of the driver wins over the one of the page.
+        let probed = stored.clone().with_probe(Some(probe_of(7, &[])));
+        let merged = merge(Some(&before), &probed, edited.clone());
+        assert_eq!(Some(7), merged.probe().map(|p| p.number));
+        assert!(!merged.absent().contains(Query::HdrFormat));
+        // The merged receiver loads again as it is.
         let json = serde_json::to_string(&merged).expect("json");
         assert_eq!(
             merged,
             serde_json::from_str::<DeviceConfig>(&json).expect("read")
         );
-        // An empty field keeps the stored address and ends the host name.
-        let mut emptied = edited.clone();
-        emptied.edit_address(AddressField::Empty);
-        let merged = merge(&stored, emptied);
-        assert_eq!((&stored.address, None), (&merged.address, merged.host));
-        // The clean of a learned text keeps the field.
-        let mut info =
-            denon_marantz::Info::new("192.0.2.10".to_owned(), ReceiverType::AvrX2016, 8080);
-        info.friendly_name = "A\nB".into();
-        let mut cleaned = edited.clone().with_info(info);
-        assert!(cleaned.clean_learned());
-        assert_eq!("192.0.2.77", merge(&stored, cleaned).address);
-        // A newer probe of the setup wins.
-        let newer = edited.with_probe(Some(ProbeResult {
-            number: 4,
-            complete: true,
-            ..ProbeResult::default()
-        }));
-        let merged = merge(&stored, newer);
-        assert_eq!(Some(4), merged.probe().map(|p| p.number));
-        assert!(merged.probe().is_some_and(|p| p.complete));
+        // The page changed the address, the driver did not: the address of the page.
+        let mut moved = edited.clone();
+        moved.apply_address(AddressField::Entered {
+            address: "192.0.2.31".into(),
+            host: None,
+        });
+        let merged = merge(Some(&before), &before, moved.clone());
+        assert_eq!(("192.0.2.31", None), (merged.address.as_str(), merged.host));
+        // Both changed it: the address of the page, with its host name, also when only the
+        // driver changed the host name.
+        let merged = merge(Some(&before), &stored, moved);
+        assert_eq!(("192.0.2.31", None), (merged.address.as_str(), merged.host));
+        assert_eq!(vec!["FM 1".to_owned()], merged.tuner_preset_names);
+        let mut renamed = stored.clone();
+        renamed.host = Some("den.local".into());
+        let mut moved = edited.clone();
+        moved.apply_address(AddressField::Entered {
+            address: "192.0.2.31".into(),
+            host: Some("avr.local".into()),
+        });
+        let merged = merge(Some(&before), &renamed, moved);
+        assert_eq!(
+            ("192.0.2.31", Some("avr.local")),
+            (merged.address.as_str(), merged.host.as_deref())
+        );
+        // An empty field ends the host name and keeps the learned address.
+        let mut emptied = edited;
+        emptied.apply_address(AddressField::Empty);
+        let merged = merge(Some(&before), &stored, emptied);
+        assert_eq!(("192.0.2.98", None), (merged.address.as_str(), merged.host));
+    }
+
+    /// After a pairing of a configured receiver, the merge takes what the pairing read and
+    /// keeps what the driver stored meanwhile: the names of the presets and the favorites, a
+    /// newer probe and a higher reported quick select.
+    #[test]
+    fn merge_after_a_pairing() {
+        let before = DeviceConfig {
+            host: Some("avr.local".into()),
+            mac: Some("0005CD000009".into()),
+            ..device()
+        }
+        .with_info(info_named("Old", 0))
+        .with_probe(Some(probe_of(3, &[])));
+        let mut stored = DeviceConfig {
+            tuner_presets_lettered: Some(true),
+            tuner_preset_names: vec!["FM 1".into()],
+            network_favorite_names: vec!["Radio".into()],
+            ..before.clone()
+        }
+        .with_probe(Some(probe_of(5, &[Query::HdrFormat])));
+        assert!(stored.raise_reported_quick_selects(8));
+        // The pairing read the receiver again, but not its MAC address.
+        let edited = DeviceConfig {
+            name: "Den".into(),
+            address: "192.0.2.40".into(),
+            host: None,
+            mac: None,
+            serial: Some("SERIAL-1".into()),
+            support_sound_mode: false,
+            receiver_type: Some(ReceiverGeneration::AvrX2016),
+            update_method: Some(HttpReadMethod::AppCommand),
+            has_tuner: Some(true),
+            ..before.clone()
+        }
+        .with_info(info_named("New", 2))
+        .with_probe(Some(probe_of(4, &[])));
+        let merged = merge(Some(&before), &stored, edited.clone());
+        let mut expected = DeviceConfig {
+            tuner_presets_lettered: Some(true),
+            tuner_preset_names: vec!["FM 1".into()],
+            network_favorite_names: vec!["Radio".into()],
+            mac: Some("0005CD000009".into()),
+            ..edited
+        }
+        .with_probe(Some(probe_of(5, &[Query::HdrFormat])));
+        assert!(expected.raise_reported_quick_selects(8));
+        assert_eq!(expected, merged);
+        assert_eq!(Some("New"), merged.info().map(|i| i.friendly_name.as_str()));
+        // The pairing read the same receiver values with more quick selects: the values of
+        // `stored` with the higher number of the pairing.
+        let edited = before.clone().with_info(info_named("Old", 9));
+        let merged = merge(Some(&before), &stored, edited);
+        assert_eq!(
+            Some(("Old", 9)),
+            merged
+                .info()
+                .map(|i| (i.friendly_name.as_str(), i.reported_quick_selects))
+        );
+    }
+
+    /// Without the receiver as it was stored before, the merge takes the receiver of the setup,
+    /// with the newer probe, the higher reported quick select and the ids of the stored one.
+    #[test]
+    fn merge_without_before_takes_the_setup_receiver() {
+        let mut stored = DeviceConfig {
+            mac: Some("0005CD000009".into()),
+            tuner_preset_names: vec!["FM 1".into()],
+            ..device()
+        }
+        .with_info(info_named("Old", 0))
+        .with_probe(Some(probe_of(5, &[Query::HdrFormat])));
+        assert!(stored.raise_reported_quick_selects(8));
+        let edited = DeviceConfig {
+            name: "Den".into(),
+            address: "192.0.2.40".into(),
+            ..device()
+        }
+        .with_info(info_named("New", 2))
+        .with_probe(Some(probe_of(4, &[])));
+        let mut expected = DeviceConfig {
+            mac: Some("0005CD000009".into()),
+            ..edited.clone()
+        }
+        .with_probe(Some(probe_of(5, &[Query::HdrFormat])));
+        assert!(expected.raise_reported_quick_selects(8));
+        assert_eq!(expected, merge(None, &stored, edited.clone()));
+        // A newer probe of the setup stays.
+        let newer = edited.with_probe(Some(probe_of(6, &[])));
+        let merged = merge(None, &stored, newer);
+        assert_eq!(Some(6), merged.probe().map(|p| p.number));
+        assert_eq!(Vec::<String>::new(), merged.tuner_preset_names);
     }
 
     /// A merge takes the id and its kind of the edited receiver, and keeps the serial number and
-    /// the MAC address that were the id.
+    /// the MAC address of both: the old id, one that the driver learned while the page was
+    /// shown, and one that a pairing could not read.
     #[test]
-    fn merge_keeps_the_old_id_when_the_kind_changes() {
+    fn merge_keeps_the_ids_of_both() {
         let stored = device();
         let renamed = DeviceConfig {
             id: "0005CD000003".into(),
             id_kind: IdKind::Mac,
             ..stored.clone()
         };
-        let merged = merge(&stored, renamed);
+        let merged = merge(Some(&stored), &stored, renamed);
         // The serial number that was the id stays.
         assert_eq!(Some("SERIAL-1"), merged.serial());
         assert_eq!(
@@ -4293,7 +4542,7 @@ mod tests {
             id_kind: IdKind::Serial,
             ..merged.clone()
         };
-        let merged = merge(&merged, by_serial);
+        let merged = merge(Some(&merged), &merged, by_serial);
         assert_eq!(Some("0005CD000003"), merged.mac());
         assert_eq!(
             ("SERIAL-3", IdKind::Serial),
@@ -4311,9 +4560,176 @@ mod tests {
             serial: Some("SERIAL-5".into()),
             ..by_mac.clone()
         };
-        let merged = merge(&by_mac, edited);
+        let merged = merge(Some(&by_mac), &by_mac, edited);
         assert_eq!(Some("SERIAL-5"), merged.serial.as_deref());
         assert_eq!(Some("0005CD000004"), merged.mac.as_deref());
+        // The driver learned a MAC address while the page was shown.
+        let before = device();
+        let learned = DeviceConfig {
+            mac: Some("0005CD000006".into()),
+            ..before.clone()
+        };
+        assert_eq!(learned, merge(Some(&before), &learned, before.clone()));
+        // A pairing that could not read the MAC address keeps the stored one.
+        assert_eq!(learned, merge(Some(&learned), &learned, before.clone()));
+        // A pairing that read a new MAC address takes it over the learned one.
+        let paired = DeviceConfig {
+            mac: Some("0005CD000007".into()),
+            ..before.clone()
+        };
+        assert_eq!(paired, merge(Some(&before), &learned, paired.clone()));
+        // Also for a receiver that was stored only after the setup took its copy.
+        assert_eq!(paired.mac, merge(None, &learned, paired.clone()).mac);
+        // The driver dropped the MAC address that the setup did not change: the one of the
+        // setup stays.
+        assert_eq!(learned, merge(Some(&learned), &before, learned.clone()));
+        // Without `before`, the ids of both.
+        let with_serial = DeviceConfig {
+            serial: Some("SERIAL-1".into()),
+            ..before
+        };
+        let merged = merge(None, &learned, with_serial);
+        assert_eq!(
+            (Some("SERIAL-1"), Some("0005CD000006")),
+            (merged.serial.as_deref(), merged.mac.as_deref())
+        );
+    }
+
+    /// The receiver that the merge tests start from: all ids, a host name, receiver values and
+    /// a probe.
+    fn merge_base() -> DeviceConfig {
+        DeviceConfig {
+            serial: Some("SERIAL-1".into()),
+            mac: Some("0005CD000001".into()),
+            host: Some("avr.local".into()),
+            ..device()
+        }
+        .with_info(info_named("Old", 2))
+        .with_probe(Some(probe_of(3, &[])))
+    }
+
+    /// `cfg` with another value in every field, the id and its kind included.
+    fn every_field_changed(cfg: &DeviceConfig) -> DeviceConfig {
+        // No `..`: a new field needs a value here.
+        let DeviceConfig {
+            id,
+            id_kind,
+            serial,
+            mac,
+            name,
+            address,
+            host,
+            support_sound_mode,
+            show_all_inputs,
+            use_telnet,
+            is_denon,
+            is_dirac_supported,
+            signal_poll_secs,
+            volume_step,
+            receiver_type,
+            update_method,
+            comm_api_version,
+            has_tuner,
+            tuner,
+            tuner_presets_lettered,
+            tuner_preset_names,
+            network_favorite_names,
+            values,
+            missing,
+        } = cfg;
+        let flip = |flag: &Option<bool>| Some(!flag.unwrap_or(false));
+        let probe = values.probe.as_ref().map_or(0, |p| p.number);
+        let reported = values.info.as_ref().map_or(0, |i| i.reported_quick_selects);
+        let changed = DeviceConfig {
+            id: "0005CD0000AA".into(),
+            id_kind: IdKind::Mac,
+            serial: Some("SERIAL-AA".into()),
+            mac: Some("0005CD0000AA".into()),
+            name: format!("{name} 2"),
+            address: "192.0.2.77".into(),
+            host: Some("den.local".into()),
+            support_sound_mode: !support_sound_mode,
+            show_all_inputs: !show_all_inputs,
+            use_telnet: !use_telnet,
+            is_denon: !is_denon,
+            is_dirac_supported: flip(is_dirac_supported),
+            signal_poll_secs: Some(signal_poll_secs.map_or(1, |secs| secs + 1)),
+            volume_step: match volume_step {
+                VolumeStep::Half => VolumeStep::One,
+                VolumeStep::One => VolumeStep::Half,
+            },
+            receiver_type: Some(ReceiverGeneration::Avr),
+            update_method: Some(HttpReadMethod::StatusPages),
+            comm_api_version: CommApiVersion::parse("0220"),
+            has_tuner: flip(has_tuner),
+            tuner: flip(tuner),
+            tuner_presets_lettered: flip(tuner_presets_lettered),
+            tuner_preset_names: [tuner_preset_names.as_slice(), &["FM 9".into()]].concat(),
+            network_favorite_names: [network_favorite_names.as_slice(), &["Radio".into()]]
+                .concat(),
+            values: ReceiverValues::default(),
+            missing: MissingSources {
+                tone_control: !missing.tone_control,
+                ..*missing
+            },
+        }
+        .with_probe(Some(probe_of(probe + 1, &[Query::HdrFormat])))
+        .with_info(info_named("Changed", reported + 1));
+        // The fixed values must differ from the ones of `cfg`.
+        assert_ne!(id, &changed.id);
+        assert_ne!(id_kind, &changed.id_kind);
+        assert_ne!(serial, &changed.serial);
+        assert_ne!(mac, &changed.mac);
+        assert_ne!(address, &changed.address);
+        assert_ne!(host, &changed.host);
+        assert_ne!(receiver_type, &changed.receiver_type);
+        assert_ne!(update_method, &changed.update_method);
+        assert_ne!(comm_api_version, &changed.comm_api_version);
+        assert_ne!(values, &changed.values);
+        changed
+    }
+
+    /// The driver changed every field while the page was shown, the page changed none: the
+    /// merge keeps every value of the driver, with the id and its kind of the page.
+    #[test]
+    fn merge_keeps_every_field_that_the_driver_changed() {
+        let before = merge_base();
+        let stored = every_field_changed(&before);
+        let expected = DeviceConfig {
+            id: before.id.clone(),
+            id_kind: before.id_kind,
+            ..stored.clone()
+        };
+        assert_eq!(expected, merge(Some(&before), &stored, before.clone()));
+    }
+
+    /// The page changed every field, the driver changed none: the merge takes every value of
+    /// the page.
+    #[test]
+    fn merge_takes_every_field_that_the_setup_changed() {
+        let before = merge_base();
+        let edited = every_field_changed(&before);
+        assert_eq!(edited, merge(Some(&before), &before, edited.clone()));
+    }
+
+    /// Receiver values that only one side has: the ones of the side that changed them. When both
+    /// sides changed them: the ones of the setup.
+    #[test]
+    fn merge_takes_the_receiver_values_of_the_side_that_set_them() {
+        let before = device();
+        let read = device().with_info(info_named("New", 2));
+        // The driver read the receiver, the page did not.
+        let merged = merge(Some(&before), &read, before.clone());
+        assert_eq!(read.info(), merged.info());
+        // The page read the receiver, the driver did not.
+        let merged = merge(Some(&before), &before, read.clone());
+        assert_eq!(read.info(), merged.info());
+        // Both read other values.
+        let before = device().with_info(info_named("Old", 0));
+        let driver = device().with_info(info_named("Driver", 0));
+        let page = device().with_info(info_named("Page", 0));
+        let merged = merge(Some(&before), &driver, page.clone());
+        assert_eq!(page.info(), merged.info());
     }
 
     /// The serial number rule: a clean text is borrowed, a text with a character that breaks a
@@ -4420,7 +4836,6 @@ mod tests {
                 web_pages: WebPages::of(VIDEO_PAGE),
                 ..MissingSources::default()
             },
-            address_edit: AddressField::Missing,
         }
         .with_info(info)
         .with_probe(Some(ProbeResult {
@@ -4645,7 +5060,6 @@ mod tests {
                 network_favorite_names,
                 values: ReceiverValues { info: None, probe },
                 missing: MissingSources::default(),
-                address_edit: AddressField::Missing,
             },
         )
     }

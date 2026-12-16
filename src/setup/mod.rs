@@ -73,7 +73,8 @@ pub fn denon_flow<N: Network>(
 /// The receiver part of the setup flow. See the module documentation.
 ///
 /// The running driver can store values that it learned from the receiver while a page is shown:
-/// [`DeviceSetup::merge`] keeps them for the receiver of an own action.
+/// [`DeviceSetup::merge`] keeps the ones that the setup did not change, after the configure page
+/// and after a pairing of a configured receiver.
 pub struct DenonSetup<N = Receivers> {
     host: ManagerHost,
     network: N,
@@ -194,7 +195,6 @@ fn new_config(
         // A new setup asks all sources again.
         missing: denon_marantz::MissingSources::default(),
         values: crate::config_store::ReceiverValues::default(),
-        address_edit: AddressField::Missing,
     };
     options.apply(&mut cfg);
     cfg.apply_address(if found.entered {
@@ -401,7 +401,7 @@ impl<N: Network> DenonSetup<N> {
         };
         let probe = options.use_telnet && values.checked(pages::PROBE_AGAIN);
         options.apply(&mut cfg);
-        cfg.edit_address(field);
+        cfg.apply_address(field);
         if probe {
             self.probe(ui, &mut cfg).await?;
         }
@@ -521,8 +521,13 @@ impl<N: Network> DeviceSetup for DenonSetup<N> {
     }
 
     /// See [`merge`].
-    fn merge(&self, stored: &DeviceConfig, edited: DeviceConfig) -> DeviceConfig {
-        merge(stored, edited)
+    fn merge(
+        &self,
+        before: Option<&DeviceConfig>,
+        stored: &DeviceConfig,
+        edited: DeviceConfig,
+    ) -> DeviceConfig {
+        merge(before, stored, edited)
     }
 }
 

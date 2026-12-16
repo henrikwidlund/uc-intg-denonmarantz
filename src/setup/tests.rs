@@ -550,28 +550,24 @@ mod props {
         ]
     }
 
-    /// The address rule of the setup: each kind of field, and the merge, which applies the field
-    /// of the page to the stored receiver.
+    /// The address rule of the setup: each kind of field, and the merge with an address that
+    /// the driver can have learned while the page was shown. A changed address of the page wins
+    /// with its host name. Else the address of the driver stays, and a changed host name of the
+    /// page wins.
     #[proptest]
     fn address_rule(
         #[strategy(address())] address: String,
         #[strategy(host())] host: Option<String>,
+        #[strategy(prop::option::of(address()))] learned: Option<String>,
         #[strategy(field())] field: AddressField,
     ) {
-        let cfg = DeviceConfig {
+        let before = DeviceConfig {
             address: address.clone(),
             host: host.clone(),
             ..test_cfg()
         };
-        let mut changed = cfg.clone();
-        changed.apply_address(field.clone());
-        // The page started from another address: the field goes to the stored one.
-        let mut edited = DeviceConfig {
-            address: "192.0.2.9".into(),
-            host: None,
-            ..cfg.clone()
-        };
-        edited.edit_address(field.clone());
+        let mut edited = before.clone();
+        edited.apply_address(field.clone());
         let expected = match field {
             AddressField::Missing => (address, host),
             AddressField::Empty => (address, None),
@@ -579,16 +575,28 @@ mod props {
             AddressField::Searched(found) if found == address => (address, host),
             AddressField::Searched(found) => (found, None),
         };
-        prop_assert_eq!(&expected, &(changed.address.clone(), changed.host.clone()));
+        prop_assert_eq!(&expected, &(edited.address.clone(), edited.host.clone()));
         // Nothing else changes.
         let rest = DeviceConfig {
-            address: cfg.address.clone(),
-            host: cfg.host.clone(),
-            ..changed.clone()
+            address: before.address.clone(),
+            host: before.host.clone(),
+            ..edited.clone()
         };
-        prop_assert_eq!(&cfg, &rest);
-        let merged = merge(&cfg, edited);
-        prop_assert_eq!(expected, (merged.address, merged.host));
+        prop_assert_eq!(&before, &rest);
+        let mut stored = before.clone();
+        if let Some(learned) = learned {
+            stored.set_address(learned);
+        }
+        let merged = merge(Some(&before), &stored, edited);
+        let (address, host) = (merged.address, merged.host);
+        if expected.0 == before.address {
+            prop_assert_eq!(&stored.address, &address);
+            let page_host = expected.1 != before.host;
+            let expected_host = if page_host { expected.1 } else { stored.host };
+            prop_assert_eq!(expected_host, host);
+        } else {
+            prop_assert_eq!(expected, (address, host));
+        }
     }
 }
 
@@ -1112,8 +1120,6 @@ async fn configure_keeps_an_address_learned_during_the_page() {
         ("192.0.2.96", None),
         (cfg.address.as_str(), cfg.host.as_deref())
     );
-    // The stored receiver has no address field left.
-    assert_eq!(AddressField::Missing, cfg.address_edit);
 }
 
 /// A backup in the old format, an object with a version, is refused with a text that says that

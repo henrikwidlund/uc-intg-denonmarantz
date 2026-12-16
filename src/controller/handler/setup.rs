@@ -787,7 +787,6 @@ impl Controller {
                         // A new setup asks all sources again.
                         missing: denon_marantz::MissingSources::default(),
                         values: crate::config_store::ReceiverValues::default(),
-                        address_edit: crate::config_store::AddressField::Missing,
                     };
                     let update = old.is_some();
                     // The id of the kind `IdKind::Serial` is the serial number (see
