@@ -2,30 +2,36 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! A fake receiver for the tests: a small HTTP server. It answers like a receiver of the AVR-X
-//! family and records the commands that it gets. Also fake telnet, HEOS and web servers, and the
-//! wait helpers of the tests, see [`WAIT_LIMIT`].
+//! family and records the commands that it gets. Also fake telnet, HEOS and web servers, the
+//! wait helpers of the tests, see [`WAIT_LIMIT`], and [`TestDriver`], a driver of
+//! `ucr-integration` for tests that talk to it as a Remote.
 
 use crate::config_store::{DeviceConfig, IdKind, ReceiverValues};
+use crate::configuration;
 use denon_marantz::{Avr, HttpConfig, MissingSources, Pacing, ReceiverType, TelnetConfig};
 use std::collections::VecDeque;
 use std::fmt::Debug;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, mpsc};
-use tokio::task::AbortHandle;
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::task::{AbortHandle, JoinHandle};
+use ucr_integration::{Integration, IntegrationBuilder, IntegrationHandle};
+use ucr_integration_testing::RemoteSimulator;
 
 /// Time limit of the wait-until loops of the tests: [`until`], [`until_with`] and [`until_async`].
 /// Also for `timeout(WAIT_LIMIT, ..)` and `set_read_timeout(Some(WAIT_LIMIT))` where no loop is
-/// needed, and as a limit given to the code under test that the test does not expect it to
-/// reach. A loaded CI machine with coverage can be many times slower than a local run. Any other
-/// limit in a `timeout`, a deadline, a read timeout or an `elapsed() >` check outside an `assert`
-/// (a limit that the test checks, a time given to the code under test, or a limit of a fake) has
-/// its own value and a `// Own limit: <reason>` comment, see `wait_limit_tests.rs`. A time check
-/// in an `assert` needs no comment.
+/// needed, for each wait for a message of the Remote simulator of [`TestDriver::remote`], and as
+/// a limit given to the code under test that the test does not expect it to reach. A loaded CI
+/// machine with coverage can be many times slower than a local run. Any other limit in a
+/// `timeout`, a deadline, a read timeout or an `elapsed() >` check outside an `assert` (a limit
+/// that the test checks, a time given to the code under test, or a limit of a fake) has its own
+/// value and a `// Own limit: <reason>` comment, see `wait_limit_tests.rs`. A time check in an
+/// `assert` needs no comment.
 pub const WAIT_LIMIT: Duration = Duration::from_secs(15);
 
 /// Runs of the measured code in [`alloc_count`].
@@ -96,6 +102,82 @@ pub async fn until_async<T: Debug>(
         );
         // Poll step: the wait checks its condition again after this time.
         tokio::time::sleep(POLL).await;
+    }
+}
+
+/// A driver of `ucr-integration` that runs in the background on a free local port, with the
+/// metadata of `resources/driver.json`. It is not advertised with mDNS.
+///
+/// Tests with it run in real time: the waits of the Remote simulator and of the library use tokio
+/// time, so with paused time they can end while real socket IO is still under way.
+pub struct TestDriver {
+    addr: SocketAddr,
+    handle: IntegrationHandle,
+    stop: oneshot::Sender<()>,
+    run: JoinHandle<Result<(), ucr_integration::Error>>,
+}
+
+impl TestDriver {
+    /// Starts the driver with the default settings of [`Self::start_with`].
+    pub async fn start() -> Self {
+        Self::start_with(|builder| builder).await
+    }
+
+    /// Starts the driver. `configure` sets a setup flow or other settings of the builder.
+    ///
+    /// A setup has no time limit, and `configure` can set one. A valid `UC_SETUP_TIMEOUT`
+    /// overrides it, so a test run must not set it. Each wait of the Remote ends after
+    /// [`WAIT_LIMIT`].
+    ///
+    /// The library reads its environment variables at the start: an invalid
+    /// `UC_INTEGRATION_HTTP_PORT`, `UC_INTEGRATION_INTERFACE` or `UC_SETUP_TIMEOUT` makes the start
+    /// fail, and a valid `UC_API_MSG_TRACING` is used.
+    pub async fn start_with(
+        configure: impl FnOnce(IntegrationBuilder) -> IntegrationBuilder,
+    ) -> Self {
+        let metadata = configuration::driver_metadata().expect("valid driver.json");
+        let builder = Integration::builder(metadata)
+            .listen(([127, 0, 0, 1], 0))
+            .mdns(false)
+            .setup_timeout(Duration::ZERO);
+        let integration = configure(builder).bind().await.expect("bind the driver");
+        let addr = integration.local_addr();
+        let handle = integration.handle();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let run = tokio::spawn(integration.run_until(async {
+            let _ = stopped.await;
+        }));
+        Self {
+            addr,
+            handle,
+            stop,
+            run,
+        }
+    }
+
+    /// The handle of the driver, to add devices and entities.
+    pub const fn handle(&self) -> &IntegrationHandle {
+        &self.handle
+    }
+
+    /// A Remote that is connected and authenticated. Each of its waits for a message ends after
+    /// [`WAIT_LIMIT`]. Only this helper builds a [`RemoteSimulator`], see `wait_limit_tests.rs`.
+    pub async fn remote(&self) -> RemoteSimulator {
+        RemoteSimulator::builder(self.addr)
+            .timeout(WAIT_LIMIT)
+            .connect()
+            .await
+            .expect("connect to the driver")
+    }
+
+    /// Stops the driver and returns the result of its run. Close the Remotes first: the driver
+    /// waits up to 5 s for a Remote that is still connected.
+    pub async fn stop(self) -> Result<(), ucr_integration::Error> {
+        let _ = self.stop.send(());
+        tokio::time::timeout(WAIT_LIMIT, self.run)
+            .await
+            .expect("the driver stops in time")
+            .expect("the driver does not panic")
     }
 }
 
@@ -1623,5 +1705,34 @@ fn heos_answer(name: &str, args: &str, ip: &str, item: &HeosItem) -> String {
             item.sid
         ),
         _ => format!("{{{}}}", head(args)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The driver starts with the metadata of `driver.json`, answers a Remote and stops cleanly.
+    #[tokio::test]
+    async fn test_driver_answers_a_remote() {
+        let driver = TestDriver::start().await;
+        let mut remote = driver.remote().await;
+        let response = remote
+            .request("get_driver_metadata", None)
+            .await
+            .expect("an answer");
+        assert_eq!(200, response["code"]);
+        assert_eq!("denonavr_rs", response["msg_data"]["driver_id"]);
+        assert_eq!(crate::APP_VERSION, response["msg_data"]["version"]);
+        // The handle reaches the Remote. The state starts as `Connected`, so only a change is sent.
+        driver
+            .handle()
+            .set_device_state(ucr_integration::DeviceState::Connecting)
+            .await
+            .expect("set the state");
+        let event = remote.expect_event("device_state").await.expect("an event");
+        assert_eq!("CONNECTING", event["msg_data"]["state"]);
+        remote.close().await;
+        driver.stop().await.expect("a clean stop");
     }
 }

@@ -777,8 +777,16 @@ Waits in tests:
 | | A delay of a fake or of the code under test, not a test step | `// Fake delay:` |
 | | A sleep in a loop with its own limit | `// Own limit:` |
 
-The test `waits_use_the_wait_limit` in `src/wait_limit_tests.rs` checks the forms that it can find and the labels
-of the sleeps. It does not check that the class is right.
+Tests that talk to the driver on `ucr-integration` as a Remote use `TestDriver` in `src/test_support.rs` and run
+in real time.
+
+- Only `TestDriver::remote` builds a Remote simulator. It gives the simulator `WAIT_LIMIT` for each wait for a
+  message.
+- `expect_silence` of the simulator waits a fixed time. It needs the label `// Time for ... that must not come`,
+  as a sleep of that class.
+
+The test `waits_use_the_wait_limit` in `src/wait_limit_tests.rs` checks the forms that it can find, the labels of
+the sleeps (not whether the class is right), and where a Remote simulator is built.
 
 ### Device tests
 

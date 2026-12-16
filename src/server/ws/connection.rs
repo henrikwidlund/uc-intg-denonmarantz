@@ -689,15 +689,15 @@ mod tests {
 
     #[test]
     fn an_invalid_message_gets_a_response_only_as_a_request_with_an_id() {
-        // `cat` is not a valid event category, so `WsMessage` cannot read it.
-        let text = r#"{"kind":"req","id":5,"msg":"get_version","cat":"x"}"#;
+        // `code` is not a number, so `WsMessage` cannot read it.
+        let text = r#"{"kind":"req","id":5,"msg":"get_version","code":"x"}"#;
         assert!(serde_json::from_str::<WsMessage>(text).is_err());
         let id: RequestId = serde_json::from_str(text).expect("id");
         assert_eq!((true, Some(5)), (id.is_req, id.id));
         // An escaped kind is read too.
         assert_eq!(
             Some(6),
-            invalid_request_id(r#"{"kind":"r\u0065q","id":6,"cat":"x"}"#)
+            invalid_request_id(r#"{"kind":"r\u0065q","id":6,"code":"x"}"#)
         );
         let id: RequestId = serde_json::from_str(r#"{"kind":"r\u0065q"}"#).expect("id");
         assert_eq!((true, None), (id.is_req, id.id));
@@ -709,20 +709,20 @@ mod tests {
         // A kind that is not a string is an error.
         assert!(serde_json::from_str::<RequestId>(r#"{"kind":5,"id":5}"#).is_err());
         assert!(serde_json::from_str::<RequestId>(r#"{"kind":null,"id":5}"#).is_err());
-        assert_eq!(None, invalid_request_id(r#"{"kind":5,"id":5,"cat":"x"}"#));
+        assert_eq!(None, invalid_request_id(r#"{"kind":5,"id":5,"code":"x"}"#));
         assert_eq!(
             None,
-            invalid_request_id(r#"{"kind":null,"id":5,"cat":"x"}"#)
+            invalid_request_id(r#"{"kind":null,"id":5,"code":"x"}"#)
         );
         assert_eq!(Some(5), invalid_request_id(text));
         // An array can match: the caller checks for a JSON object first.
         assert_eq!(Some(9), invalid_request_id(r#"["req",9]"#));
         assert_eq!(
             None,
-            invalid_request_id(r#"{"kind":"event","id":5,"cat":"x"}"#)
+            invalid_request_id(r#"{"kind":"event","id":5,"code":"x"}"#)
         );
-        assert_eq!(None, invalid_request_id(r#"{"kind":"req","cat":"x"}"#));
-        assert_eq!(None, invalid_request_id(r#"{"id":5,"cat":"x"}"#));
+        assert_eq!(None, invalid_request_id(r#"{"kind":"req","code":"x"}"#));
+        assert_eq!(None, invalid_request_id(r#"{"id":5,"code":"x"}"#));
         assert_eq!(None, invalid_request_id("{not json"));
     }
 
@@ -1057,11 +1057,12 @@ mod tests {
                 "{not json",
                 "[1,",
                 "[]",
-                // A JSON object of an unknown form: not counted. With an id: an error response.
-                r#"{"kind":"event","cat":"x"}"#,
-                r#" {"kind":"event","cat":"x"}"#,
-                r#"{"kind":"req","cat":"x"}"#,
-                r#"{"kind":"req","id":8,"msg":"x","cat":"x"}"#,
+                // A JSON object that `WsMessage` cannot read: not counted. With an id: an error
+                // response.
+                r#"{"kind":"event","code":"x"}"#,
+                r#" {"kind":"event","code":"x"}"#,
+                r#"{"kind":"req","code":"x"}"#,
+                r#"{"kind":"req","id":8,"msg":"x","code":"x"}"#,
                 // Valid with an id: a response.
                 r#"{"kind":"req","id":7,"msg":"get_driver_version"}"#,
                 // The 4th message that is not a JSON object.

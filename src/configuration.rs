@@ -11,6 +11,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 use uc_api::intg::IntegrationDriverUpdate;
+use ucr_integration::DriverMetadata;
 
 /// Environment variable for the driver setup flow timeout in seconds. `0` disables the timeout.
 pub const ENV_SETUP_TIMEOUT: &str = "UC_SETUP_TIMEOUT";
@@ -130,6 +131,25 @@ pub fn get_driver_metadata() -> Result<IntegrationDriverUpdate, io::Error> {
     Ok(driver)
 }
 
+/// The driver metadata for `ucr-integration`, from the compiled-in `driver.json`, with the version
+/// of this build and the release date of a release build. The library checks both when the driver
+/// starts.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "only the tests use it until main.rs runs on ucr-integration"
+    )
+)]
+pub fn driver_metadata() -> Result<DriverMetadata, ucr_integration::Error> {
+    let metadata = DriverMetadata::from_json(DRIVER_METADATA)?.with_version(APP_VERSION);
+    // Set by the release build.
+    Ok(match built_info::RELEASE_DATE {
+        Some(date) => metadata.with_release_date(date),
+        None => metadata,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,6 +180,18 @@ mod tests {
         if let Some(date) = built_info::RELEASE_DATE {
             let set = driver.release_date.map(|d| d.to_string());
             assert_eq!(Some(date), set.as_deref());
+        }
+    }
+
+    #[test]
+    fn library_driver_metadata_is_valid() {
+        let driver = driver_metadata().expect("valid driver.json");
+        assert_eq!("denonavr_rs", driver.driver_id());
+        assert_eq!(APP_VERSION, driver.version());
+        // A release build sets the date of `UC_RELEASE_DATE`.
+        if let Some(date) = built_info::RELEASE_DATE {
+            let driver = serde_json::to_value(&driver).expect("json");
+            assert_eq!(date, driver["release_date"]);
         }
     }
 }
