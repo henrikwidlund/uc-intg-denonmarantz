@@ -4,15 +4,14 @@
 //! Switch entities: settings that are on or off.
 
 use crate::config_store::{BeforeRead, DeviceConfig};
-use crate::entities::{SwitchKind, View, availability};
+use crate::entities::{EntityKind, SwitchKind, View, availability, entity_name};
 use crate::errors::ServiceError;
-use crate::logging::RemoteText;
 use denon_marantz::proto::Trigger;
 use denon_marantz::{Avr, Query, State};
 use serde_json::{Map, Value};
-use std::str::FromStr;
 use uc_api::intg::AvailableIntgEntity;
 use uc_api::{SwitchCommand, SwitchDeviceClass, SwitchFeature};
+use ucr_integration::entity as lib;
 
 pub fn definition(mut entity: AvailableIntgEntity) -> AvailableIntgEntity {
     entity.device_class = Some(SwitchDeviceClass::Switch.as_ref().into());
@@ -76,23 +75,21 @@ pub fn attributes(v: &View<'_>, kind: SwitchKind, out: &mut Map<String, Value>) 
     out.insert("state".into(), state.into());
 }
 
-/// The new state for a command: `on`, `off` or `toggle`. A toggle of an unknown state is
-/// `Blocked`: nothing is sent.
-fn target(cmd_id: &str, current: Option<bool>) -> Result<bool, ServiceError> {
-    match SwitchCommand::from_str(cmd_id) {
-        Ok(SwitchCommand::On) => Ok(true),
-        Ok(SwitchCommand::Off) => Ok(false),
-        Ok(SwitchCommand::Toggle) => current
+/// The new state for an operation. A toggle of an unknown state is `Blocked`: nothing is sent.
+fn target(op: SwitchOp, current: Option<bool>) -> Result<bool, ServiceError> {
+    match op {
+        SwitchOp::On => Ok(true),
+        SwitchOp::Off => Ok(false),
+        SwitchOp::Toggle => current
             .map(|on| !on)
             .ok_or_else(|| ServiceError::Blocked("the state of the switch is not known".into())),
-        Err(_) => Err(ServiceError::NotSupported(RemoteText(cmd_id).to_string())),
     }
 }
 
 /// Run a switch command: `on`, `off` or `toggle`.
-pub async fn command(avr: &Avr, kind: SwitchKind, cmd_id: &str) -> Result<(), ServiceError> {
+pub async fn command(avr: &Avr, kind: SwitchKind, op: SwitchOp) -> Result<(), ServiceError> {
     let current = avr.with_state(|state| value(state, kind));
-    let on = target(cmd_id, current)?;
+    let on = target(op, current)?;
     match kind {
         SwitchKind::ToneControl => avr.tone().set_enabled(on).await?,
         SwitchKind::DynamicEq => avr.audyssey().set_dynamic_eq(on).await?,
@@ -104,6 +101,45 @@ pub async fn command(avr: &Avr, kind: SwitchKind, cmd_id: &str) -> Result<(), Se
     Ok(())
 }
 
+/// The switch entity `kind` of a receiver.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the typed entities are used once main.rs runs on ucr-integration"
+    )
+)]
+pub fn entity(cfg: &DeviceConfig, kind: SwitchKind) -> lib::Entity<lib::Switch> {
+    let kind = EntityKind::Switch(kind);
+    lib::Switch::entity(kind.entity_id(cfg.key()), entity_name(&cfg.name, kind))
+        .with_device_class(lib::SwitchDeviceClass::Switch)
+        .with_features([lib::SwitchFeature::OnOff, lib::SwitchFeature::Toggle])
+}
+
+/// What a switch command does. A toggle reads the state when it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchOp {
+    /// Turn the switch on.
+    On,
+    /// Turn the switch off.
+    Off,
+    /// Turn the switch on when it is off, else off.
+    Toggle,
+}
+
+/// Map a switch command of the library to its name for the log and its operation. The name is the
+/// command id, or `"unknown"` for a command that this driver does not know.
+pub fn parse(cmd: lib::SwitchCommand) -> (&'static str, Result<SwitchOp, ServiceError>) {
+    use lib::SwitchCommand as C;
+    let (wire, op): (&'static SwitchCommand, _) = match cmd {
+        C::On => (&SwitchCommand::On, SwitchOp::On),
+        C::Off => (&SwitchCommand::Off, SwitchOp::Off),
+        C::Toggle => (&SwitchCommand::Toggle, SwitchOp::Toggle),
+        _ => return crate::entities::not_supported("unknown"),
+    };
+    (wire.as_ref(), Ok(op))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,39 +147,22 @@ mod tests {
     #[test]
     fn on_and_off_ignore_the_current_state() {
         for current in [None, Some(true), Some(false)] {
-            assert!(target("on", current).expect("on"));
-            assert!(!target("off", current).expect("off"));
+            assert!(target(SwitchOp::On, current).expect("on"));
+            assert!(!target(SwitchOp::Off, current).expect("off"));
         }
     }
 
     #[test]
     fn toggle_turns_the_state_around() {
-        assert!(!target("toggle", Some(true)).expect("toggle"));
-        assert!(target("toggle", Some(false)).expect("toggle"));
+        assert!(!target(SwitchOp::Toggle, Some(true)).expect("toggle"));
+        assert!(target(SwitchOp::Toggle, Some(false)).expect("toggle"));
     }
 
     #[test]
     fn toggle_of_an_unknown_state_is_blocked() {
         assert!(matches!(
-            target("toggle", None),
+            target(SwitchOp::Toggle, None),
             Err(ServiceError::Blocked(_))
         ));
-    }
-
-    #[test]
-    fn other_commands_are_not_supported() {
-        assert_eq!(
-            Err(ServiceError::NotSupported(r#""select_option""#.into())),
-            target("select_option", None)
-        );
-        // A name from the Remote is cut and stays on one line.
-        let long = format!("a\n{}", "x".repeat(60_000));
-        assert_eq!(
-            Err(ServiceError::NotSupported(format!(
-                r#""a\n{}"..."#,
-                "x".repeat(98)
-            ))),
-            target(&long, None)
-        );
     }
 }

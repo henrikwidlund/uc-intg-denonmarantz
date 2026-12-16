@@ -331,8 +331,8 @@ pub struct DenonActor {
     signal_interval: Option<Duration>,
     /// Commands run one after the other.
     cmd_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Gets a new value on `stop_send`, on a new remote run and when the connection is closed. A
-    /// remote run stops when it gets one after its command was received.
+    /// Gets a new value on each new command that can be sent (see `stop_runs`) and when the
+    /// connection is closed. A remote run stops when it gets one after its command was received.
     run_stop: watch::Sender<()>,
     expected: Arc<Expected>,
     timers: Timers,

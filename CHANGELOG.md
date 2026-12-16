@@ -10,6 +10,23 @@ A section without text stops the release.
 
 ## [Unreleased]
 
+### Added
+
+- The remote entity has `channel_up` and `channel_down` as simple commands.
+
+### Changed
+
+- A repeat of a remote sequence sends the whole sequence again: `A B A B`, not `A A B B`.
+- A new command ends a remote sequence or repeat that still runs. `stop_send` is not supported and answers
+  with an error (501).
+- A select step past the end of the list starts at the other end when the command has no `cycle`
+  parameter.
+- These commands answer with an error (400): a volume, number, repeat, delay or step that is a fraction,
+  text or negative; a bad `hold`; `seek` and `play_media` without their parameters.
+- These commands answer with an error (501): media player text that is empty or cannot be sent to the
+  receiver, and a media player command id sent to the remote entity.
+- The error texts of the driver start with a lowercase letter.
+
 ## [0.0.9-pre10] - 2026-12-11
 
 ### Changed

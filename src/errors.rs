@@ -5,10 +5,11 @@
 //! Service error with conversions from common errors.
 
 use crate::device::DeviceStopped;
-use crate::logging::RemoteError;
+use crate::logging::{RemoteError, error_text};
 use actix::MailboxError;
 use log::error;
 use std::io::ErrorKind;
+use ucr_integration::entity::CommandError;
 
 /// Errors returned to the Remote as WebSocket error responses.
 ///
@@ -110,6 +111,45 @@ impl ServiceError {
             | Self::NotFound(_)
             | Self::InternalServerError(_)
             | Self::SerializationError(_) => false,
+        }
+    }
+}
+
+/// The answer to the Remote from a command handler of `ucr-integration`. Each text goes through
+/// [`error_text`], so it is short and on one line. [`ServiceError::NotSupported`] is 501, as the
+/// library answers an unknown command. [`ServiceError::Blocked`] is 409: the handlers answer it
+/// OK (see [`ServiceError::answers_ok`]), so it does not reach the Remote.
+impl From<ServiceError> for CommandError {
+    fn from(e: ServiceError) -> Self {
+        // No `_` arm: a new variant must be added here.
+        match e {
+            ServiceError::InternalServerError(text) => Self::Failed(error_text(text)),
+            ServiceError::SerializationError(text) | ServiceError::BadRequest(text) => {
+                Self::BadRequest(error_text(text))
+            }
+            ServiceError::NotFound(text) => Self::NotFound(error_text(text)),
+            ServiceError::NotConnected => Self::ServiceUnavailable(e.to_string()),
+            ServiceError::ServiceUnavailable(text) => Self::ServiceUnavailable(error_text(text)),
+            ServiceError::Timeout => Self::Timeout,
+            ServiceError::NotSupported(text) => Self::NotImplemented(error_text(text)),
+            ServiceError::Blocked(text) => Self::Conflict(error_text(text)),
+        }
+    }
+}
+
+/// A command that the library refused when it read it: mostly a bad parameter (400) or an unknown
+/// command (501).
+impl From<CommandError> for ServiceError {
+    fn from(e: CommandError) -> Self {
+        match e {
+            CommandError::BadRequest(text) => Self::BadRequest(text),
+            CommandError::NotFound(text) => Self::NotFound(text),
+            CommandError::Timeout => Self::Timeout,
+            CommandError::Conflict(text) => Self::Blocked(text),
+            CommandError::NotImplemented(text) => Self::NotSupported(text),
+            CommandError::ServiceUnavailable(text) => Self::ServiceUnavailable(text),
+            CommandError::Failed(text) => Self::InternalServerError(text),
+            e => Self::InternalServerError(e.to_string()),
         }
     }
 }
@@ -372,6 +412,89 @@ mod tests {
     fn a_closed_heos_connection_is_unavailable_and_not_sent_again() {
         let e = ServiceError::from(denon_marantz::heos::Error::NotConnected);
         assert!(matches!(e, ServiceError::ServiceUnavailable(_)), "{e:?}");
+    }
+
+    /// Each error of the library keeps its kind. `Conflict` is `Blocked`, as the other way.
+    #[test]
+    fn library_errors_keep_their_kind() {
+        let text = || "x".to_owned();
+        for (from, to) in [
+            (
+                CommandError::BadRequest(text()),
+                ServiceError::BadRequest(text()),
+            ),
+            (
+                CommandError::NotFound(text()),
+                ServiceError::NotFound(text()),
+            ),
+            (CommandError::Timeout, ServiceError::Timeout),
+            (
+                CommandError::Conflict(text()),
+                ServiceError::Blocked(text()),
+            ),
+            (
+                CommandError::NotImplemented(text()),
+                ServiceError::NotSupported(text()),
+            ),
+            (
+                CommandError::ServiceUnavailable(text()),
+                ServiceError::ServiceUnavailable(text()),
+            ),
+            (
+                CommandError::Failed(text()),
+                ServiceError::InternalServerError(text()),
+            ),
+        ] {
+            assert_eq!(to, ServiceError::from(from));
+        }
+    }
+
+    /// Each error keeps its kind and its text, short and on one line.
+    #[test]
+    fn command_errors_keep_their_kind_and_a_short_text() {
+        use strum::IntoEnumIterator;
+        let long = format!("a\nb{}", "x".repeat(400));
+        let cut = error_text(long.clone());
+        assert!(cut.len() < long.len() && !cut.contains('\n'), "{cut}");
+        for e in ServiceError::iter() {
+            // No `_` arm: a new variant must be added here.
+            let (e, expected) = match e {
+                ServiceError::InternalServerError(_) => (
+                    ServiceError::InternalServerError(long.clone()),
+                    CommandError::Failed(cut.clone()),
+                ),
+                ServiceError::SerializationError(_) => (
+                    ServiceError::SerializationError(long.clone()),
+                    CommandError::BadRequest(cut.clone()),
+                ),
+                ServiceError::BadRequest(_) => (
+                    ServiceError::BadRequest(long.clone()),
+                    CommandError::BadRequest(cut.clone()),
+                ),
+                ServiceError::NotFound(_) => (
+                    ServiceError::NotFound(long.clone()),
+                    CommandError::NotFound(cut.clone()),
+                ),
+                ServiceError::NotConnected => (
+                    ServiceError::NotConnected,
+                    CommandError::ServiceUnavailable("Receiver is not connected".into()),
+                ),
+                ServiceError::ServiceUnavailable(_) => (
+                    ServiceError::ServiceUnavailable(long.clone()),
+                    CommandError::ServiceUnavailable(cut.clone()),
+                ),
+                ServiceError::Timeout => (ServiceError::Timeout, CommandError::Timeout),
+                ServiceError::NotSupported(_) => (
+                    ServiceError::NotSupported(long.clone()),
+                    CommandError::NotImplemented(cut.clone()),
+                ),
+                ServiceError::Blocked(_) => (
+                    ServiceError::Blocked(long.clone()),
+                    CommandError::Conflict(cut.clone()),
+                ),
+            };
+            assert_eq!(expected, CommandError::from(e));
+        }
     }
 
     #[test]

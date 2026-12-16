@@ -5,7 +5,7 @@
 
 use crate::config_store::{BeforeRead, DeviceConfig, Feature};
 use crate::entities::sensor::EMPTY;
-use crate::entities::{SelectKind, View, availability, is_off};
+use crate::entities::{EntityKind, SelectKind, View, availability, entity_name, is_off};
 use crate::errors::ServiceError;
 use crate::logging::RemoteText;
 use denon_marantz::proto::NetworkAudioCommand;
@@ -21,6 +21,7 @@ use denon_marantz::{
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::fmt::Write;
+use ucr_integration::entity as lib;
 
 /// Options of a select: the shown text, and the current one.
 pub struct Choices {
@@ -732,6 +733,51 @@ pub async fn select_option(
         }
     }
     Ok(())
+}
+
+/// The select entity `kind` of a receiver.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the typed entities are used once main.rs runs on ucr-integration"
+    )
+)]
+pub fn entity(cfg: &DeviceConfig, kind: SelectKind) -> lib::Entity<lib::Select> {
+    let kind = EntityKind::Select(kind);
+    lib::Select::entity(kind.entity_id(cfg.key()), entity_name(&cfg.name, kind))
+}
+
+/// What a select command does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectOp {
+    /// Select the option with this text.
+    Option(String),
+    /// The first option.
+    First,
+    /// The last option.
+    Last,
+    /// The option after the current one. With `cycle`, the first one after the last one.
+    Next { cycle: bool },
+    /// The option before the current one. With `cycle`, the last one before the first one.
+    Previous { cycle: bool },
+}
+
+/// Map a select command of the library to its name for the log and its operation. The library
+/// has checked the parameters. The name is the command id, or `"unknown"` for a command that this
+/// driver does not know.
+pub fn parse(cmd: lib::SelectCommand) -> (&'static str, Result<SelectOp, ServiceError>) {
+    use lib::SelectCommand as C;
+    use uc_api::SelectCommand as W;
+    let (wire, op): (&'static W, _) = match cmd {
+        C::Option(option) => (&W::SelectOption, SelectOp::Option(option)),
+        C::First => (&W::SelectFirst, SelectOp::First),
+        C::Last => (&W::SelectLast, SelectOp::Last),
+        C::Next { cycle, .. } => (&W::SelectNext, SelectOp::Next { cycle }),
+        C::Previous { cycle, .. } => (&W::SelectPrevious, SelectOp::Previous { cycle }),
+        _ => return crate::entities::not_supported("unknown"),
+    };
+    (wire.as_ref(), Ok(op))
 }
 
 #[cfg(test)]

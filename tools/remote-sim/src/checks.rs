@@ -2191,9 +2191,15 @@ pub async fn selects(ctx: &mut Ctx) -> Check {
     first_error(result, undo)
 }
 
-/// Part of the driver line when `stop_send` stops a run of the remote entity. The command name
-/// in quotes comes before it and the number of sent steps after it.
+/// Part of the driver line when a new run ends a run of the remote entity. The command name in
+/// quotes comes before it and the number of sent steps after it.
 const RUN_STOPPED_LINE: &str = " stopped, steps sent: ";
+
+/// The parameters of a run that ends a long run: a new run of more than one step ends the run
+/// before it. The steps are dimmer queries, so the run changes nothing.
+fn end_run() -> Value {
+    json!({ "sequence": ["DIM ?", "DIM ?"] })
+}
 
 /// The number of steps in the first driver line of `log` that says that a run of `command` was
 /// stopped.
@@ -2218,7 +2224,7 @@ async fn wait_run_stopped(ctx: &mut Ctx, from: LogMark, command: &str) -> Result
         }
         ensure!(
             Instant::now() < deadline,
-            "no driver line '{command}{RUN_STOPPED_LINE}' in 3 s after stop_send"
+            "no driver line '{command}{RUN_STOPPED_LINE}' in 3 s after the new run"
         );
         ctx.client.listen_ms(100).await?;
     }
@@ -2251,11 +2257,11 @@ fn two_toggles_clear(start: &str, first: &str, second: &str) -> bool {
 /// come before the second step.
 const REPEAT_DELAY_MS: u64 = 1000;
 
-/// Pause in ms between the steps of the run that [`remote_commands`] stops with `stop_send`.
+/// Pause in ms between the steps of the run that [`remote_commands`] ends with a new run.
 const STOPPED_DELAY_MS: u64 = 2000;
 
-/// Time in ms from the answer to the start of the long run of [`remote_commands`] until
-/// `stop_send` is sent.
+/// Time in ms from the answer to the start of the long run of [`remote_commands`] until the new
+/// run that ends it is sent.
 const STOP_AFTER_MS: u64 = 500;
 
 /// Pause in ms between the two steps of the sequence case of [`remote_commands`].
@@ -2280,14 +2286,14 @@ async fn still_two_toggles(
     Ok(())
 }
 
-/// Stop the long run of `command` that [`remote_commands`] sent and did not see stopped: send
-/// `stop_send`, without a look at its result, and wait for the driver line of the stop after
-/// `from`, see [`wait_run_stopped`]. An error says that the stop was not seen: the run may still
-/// go on.
+/// Stop the long run of `command` that [`remote_commands`] sent and did not see stopped: send a
+/// new run (see [`end_run`]), without a look at its result, and wait for the driver line of the
+/// stop after `from`, see [`wait_run_stopped`]. An error says that the stop was not seen: the run
+/// may still go on.
 async fn stop_run(ctx: &mut Ctx, remote: &str, from: LogMark, command: &str) -> Result<(), Fail> {
     let _ = ctx
         .client
-        .command("remote", remote, "stop_send", json!({}))
+        .command("remote", remote, "send_cmd_sequence", end_run())
         .await;
     wait_run_stopped(ctx, from, command)
         .await
@@ -2296,14 +2302,14 @@ async fn stop_run(ctx: &mut Ctx, remote: &str, from: LogMark, command: &str) -> 
 }
 
 /// Commands of the remote entity, all with `DIMMER_TOGGLE`: one command, a sequence of two, a
-/// repeat of two and a long run that `stop_send` stops. One and two toggles from the start value
+/// repeat of two and a long run that a new run ends. One and two toggles from the start value
 /// are sent first, to learn the values that they give. After each case the dimmer sensor must
 /// show the value of its number of toggles, and the dimmer is set back to its start option, also
 /// after a failure. If two toggles do not give a clear result (see [`two_toggles_clear`]), the
 /// values after the sequence and the repeat are not checked and the note says so. Else the value
 /// must also stay after the sequence and the repeat, see [`still_two_toggles`]. Skips if the
 /// start dimmer option is not known: the toggles could not be set back. A long run that can still
-/// be open (its stop was not seen) gets a `stop_send` before the dimmer is set back, see
+/// be open (its stop was not seen) gets a new run before the dimmer is set back, see
 /// [`stop_run`].
 pub async fn remote_commands(ctx: &mut Ctx) -> Check {
     const TOGGLE: &str = "DIMMER_TOGGLE";
@@ -2389,7 +2395,7 @@ pub async fn remote_commands(ctx: &mut Ctx) -> Check {
             ctx.client.listen_ms(REPEAT_DELAY_MS + 1000).await?;
         }
         set_option(ctx, "dimmer", &old, 6).await?;
-        // A long run stops at `stop_send`.
+        // A new run ends a long run.
         let mark = ctx.driver.line_end().await;
         open_run = Some(mark);
         ctx.client
@@ -2402,18 +2408,18 @@ pub async fn remote_commands(ctx: &mut Ctx) -> Check {
             .await?;
         ctx.client.listen_ms(STOP_AFTER_MS).await?;
         ctx.client
-            .command_ok("remote", &remote, "stop_send", json!({}))
+            .command_ok("remote", &remote, "send_cmd_sequence", end_run())
             .await?;
         let steps = wait_run_stopped(ctx, mark, TOGGLE).await?;
         open_run = None;
-        ensure!(steps < 20, "stop_send: the driver log says {steps} steps");
+        ensure!(steps < 20, "new run: the driver log says {steps} steps");
         // A run that goes on sends its next step in this time.
         ctx.client.listen_ms(STOPPED_DELAY_MS + 500).await?;
         let shown = ctx.client.text(&sensor, "value");
         if let Some(expected) = after_toggles(steps, &old, &first, &second) {
             ensure!(
                 shown == expected,
-                "stop_send after {steps} steps: the dimmer shows {shown}, not {expected}"
+                "run ended after {steps} steps: the dimmer shows {shown}, not {expected}"
             );
         }
         set_option(ctx, "dimmer", &old, 6).await?;
@@ -2437,7 +2443,7 @@ pub async fn remote_commands(ctx: &mut Ctx) -> Check {
         };
         Ok(format!(
             "dimmer {old} -> {first} by one toggle, {two}, repeat answered after {repeat} ms, \
-             stop_send stopped a run after {steps} steps"
+             a new run ended a run after {steps} steps"
         ))
     }
     .await;
@@ -5363,7 +5369,7 @@ pub async fn unreachable(ctx: &mut Ctx) -> Check {
             response["msg_data"]
         );
         let log = ctx.driver.log_from(sent).await;
-        if not_done(&log, &select, sent).is_some() {
+        if not_done(&log, "select_option", sent).is_some() {
             ensure!(
                 took < Duration::from_secs(10),
                 "the command took {} ms",
@@ -7038,23 +7044,26 @@ async fn sweep_back(
 /// reason follows.
 const IGNORED_LINE: &str = "\"select_option\" ignored: ";
 
-/// Parts of the driver line when a command was not done and the answer is OK. The entity id goes
-/// between them, the reason follows.
-const NOT_DONE_HEAD: &str = "command for ";
-const NOT_DONE_LINE: &str = " not done, the answer is OK: ";
+/// The parts of the driver line of the device actor when a command was not done: one of them
+/// follows `[{receiver}] "{cmd_id}"`, then `: ` and the reason. A line of a command that was
+/// answered first has " after the answer" before the `: `.
+const NOT_DONE_PARTS: [&str; 3] = [" not sent", " ignored", " failed"];
 
 /// The reason in the first driver line of `log` that starts at `since` or later and says that a
-/// command for `entity_id` was not done. The driver writes the line before it sends the OK
-/// answer. The line is a warning, or a debug line for a command that the receiver state does not
-/// allow, so the log level of the driver must show these levels.
-fn not_done<'a>(log: &'a LogText, entity_id: &str, since: LogMark) -> Option<&'a str> {
+/// command `cmd_id` was not done. The device actor writes the line before the OK answer. The line
+/// is at info, a warning, or a debug line for a command that the receiver state does not allow, so
+/// the log level of the driver must show these levels.
+fn not_done<'a>(log: &'a LogText, cmd_id: &str, since: LogMark) -> Option<&'a str> {
     log.driver_lines()
         .filter(|l| l.mark() >= since)
         .find_map(|l| {
-            l.message
-                .strip_prefix(NOT_DONE_HEAD)?
-                .strip_prefix(entity_id)?
-                .strip_prefix(NOT_DONE_LINE)
+            let (_, rest) = l.message.strip_prefix('[')?.split_once("] ")?;
+            let rest = rest
+                .strip_prefix('"')?
+                .strip_prefix(cmd_id)?
+                .strip_prefix('"')?;
+            let rest = NOT_DONE_PARTS.iter().find_map(|p| rest.strip_prefix(p))?;
+            Some(rest.split_once(": ")?.1)
         })
 }
 
@@ -9382,6 +9391,8 @@ mod tests {
             include_str!("../../../src/controller/devices.rs"),
         );
         let (command, ignored) = IGNORED_LINE.split_once(' ').unwrap();
+        // The log name of the command is the command id of the API enum.
+        assert_eq!("\"select_option\"", command);
         let ignored = ignored.strip_suffix(": ").unwrap();
         let mut texts = vec![
             ("PROBE_FAILED_LINE", PROBE_FAILED_LINE.to_owned(), setup),
@@ -9460,16 +9471,26 @@ mod tests {
                 devices,
             ),
             (
-                "NOT_DONE_LINE",
-                format!("\"{NOT_DONE_HEAD}{{entity_id}}{NOT_DONE_LINE}{{e}}\""),
-                devices,
+                "NOT_DONE_PARTS",
+                format!("\"[{{name}}] {{cmd_name}}{}{{after}}: ", NOT_DONE_PARTS[0]),
+                actor,
+            ),
+            (
+                "NOT_DONE_PARTS",
+                format!("\"[{{name}}] {{cmd_name}}{}{{after}}: ", NOT_DONE_PARTS[2]),
+                actor,
+            ),
+            (
+                "NOT_DONE_PARTS",
+                format!("\"[{{name}}] {{cmd_name}}{}{{after}}: ", NOT_DONE_PARTS[1]),
+                actor,
             ),
             (
                 "IGNORED_LINE",
-                command.to_owned(),
+                "C::Option(option) => (&W::SelectOption, ".to_owned(),
                 (
-                    "src/device/commands.rs",
-                    include_str!("../../../src/device/commands.rs"),
+                    "src/entities/select.rs",
+                    include_str!("../../../src/entities/select.rs"),
                 ),
             ),
             (
@@ -9512,54 +9533,60 @@ mod tests {
     }
 
     #[test]
-    fn not_done_finds_the_line_of_the_entity_after_the_mark() {
-        const DEVICES: &str = "uc_intg_denonmarantz::controller::devices";
-        let line = |level, id: &str, reason: &str| {
-            let message = format!("{NOT_DONE_HEAD}{id}{NOT_DONE_LINE}{reason}");
-            test_line(level, DEVICES, &message)
+    fn not_done_finds_the_line_of_the_command_after_the_mark() {
+        const ACTOR: &str = "uc_intg_denonmarantz::device::actor::command";
+        let line = |level, cmd: &str, part: &str, reason: &str| {
+            let message = format!("[A] \"{cmd}\"{part}: {reason}");
+            test_line(level, ACTOR, &message)
         };
-        let other = line("WARN", "select.A.eco_mode", "Timeout");
-        let first = line("WARN", "select.A.dimmer", "Not connected");
-        let second = line("DEBUG", "select.A.dimmer", "Blocked");
+        let other = line("WARN", "select_next", " failed", "Timeout");
+        let first = line(
+            "INFO",
+            "select_option",
+            " not sent",
+            "no time left after 9 ms",
+        );
+        let second = line("DEBUG", "select_option", " ignored", "Blocked");
         let log = LogText::at(100, &format!("{other}{first}{second}"));
         let at = 100 + other.len() as u64;
         assert_eq!(
-            not_done(&log, "select.A.dimmer", LogMark::at(100)),
-            Some("Not connected")
+            not_done(&log, "select_option", LogMark::at(100)),
+            Some("no time left after 9 ms")
         );
         assert_eq!(
-            not_done(&log, "select.A.dimmer", LogMark::at(at)),
-            Some("Not connected")
+            not_done(&log, "select_option", LogMark::at(at)),
+            Some("no time left after 9 ms")
         );
         // A line that starts before the mark does not count.
         assert_eq!(
-            not_done(&log, "select.A.dimmer", LogMark::at(at + 1)),
+            not_done(&log, "select_option", LogMark::at(at + 1)),
             Some("Blocked")
         );
         let end = at + (first.len() + second.len()) as u64;
+        assert_eq!(not_done(&log, "select_option", LogMark::at(end - 1)), None);
         assert_eq!(
-            not_done(&log, "select.A.dimmer", LogMark::at(end - 1)),
-            None
-        );
-        assert_eq!(
-            not_done(&log, "select.A.eco_mode", LogMark::START),
+            not_done(&log, "select_next", LogMark::START),
             Some("Timeout")
         );
-        assert_eq!(not_done(&log, "select.A.eco", LogMark::START), None);
-        assert_eq!(not_done(&log, "select.B.dimmer", LogMark::START), None);
+        assert_eq!(not_done(&log, "select", LogMark::START), None);
+        let late = line("WARN", "select_option", " failed after the answer", "x");
+        assert_eq!(
+            not_done(&LogText::of(&late), "select_option", LogMark::START),
+            Some("x")
+        );
         let library = test_line(
             "WARN",
             "denon_marantz::telnet",
-            &format!("{NOT_DONE_HEAD}select.A.dimmer{NOT_DONE_LINE}x"),
+            "[A] \"select_option\" not sent: x",
         );
         assert_eq!(
-            not_done(&LogText::of(&library), "select.A.dimmer", LogMark::START),
+            not_done(&LogText::of(&library), "select_option", LogMark::START),
             None,
             "a library line"
         );
-        let done = test_line("INFO", DEVICES, "command for select.A.dimmer done");
+        let done = test_line("DEBUG", ACTOR, "[A] \"select_option\" done in 5 ms");
         assert_eq!(
-            not_done(&LogText::of(&done), "select.A.dimmer", LogMark::START),
+            not_done(&LogText::of(&done), "select_option", LogMark::START),
             None
         );
     }
@@ -11863,7 +11890,7 @@ mod tests {
             .expect("the arm");
         assert!(value.trim_start_matches('{').starts_with("true"));
         let devices = code_part(include_str!("../../../src/controller/devices.rs"));
-        assert!(devices.contains("Err(e) if e.answers_ok() =>"));
+        assert!(devices.contains("Ok(Err(e)) if e.answers_ok() => Ok(()),"));
     }
 
     #[test]

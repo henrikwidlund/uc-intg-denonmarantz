@@ -264,7 +264,7 @@ impl<W: fmt::Write> fmt::Write for JoinLines<W> {
 }
 
 /// Longest text from the Remote in a log line or in an error answer, in characters.
-const REMOTE_TEXT_CHARS: usize = 100;
+pub const REMOTE_TEXT_CHARS: usize = 100;
 /// Longest error text in a log line or in an error answer, in characters before escaping. A
 /// [`RemoteText`] with few escapes and a short text before it fits.
 pub const ERROR_TEXT_CHARS: usize = 300;

@@ -9,6 +9,7 @@
 //! than the Python integration: the other selects and sensors, the switches
 //! (`switch.<kind>.<key>`) and the numbers (`number.<kind>.<key>`).
 
+pub mod command;
 pub mod media_player;
 pub mod number;
 pub mod remote;
@@ -23,6 +24,7 @@ mod alloc_tests;
 mod output_tests;
 
 use crate::config_store::DeviceConfig;
+use crate::errors::ServiceError;
 use denon_marantz::State;
 use denon_marantz::heos::PlayerState;
 use serde_json::{Map, Value};
@@ -305,7 +307,7 @@ pub fn definition(cfg: &DeviceConfig, kind: EntityKind) -> AvailableIntgEntity {
         device_id: None,
         entity_type: kind.entity_type(),
         device_class: None,
-        name: name(&cfg.name, entity_name_suffix(kind)),
+        name: HashMap::from([("en".to_string(), entity_name(&cfg.name, kind))]),
         icon: None,
         description: None,
         features: None,
@@ -455,13 +457,19 @@ const fn entity_name_suffix(kind: EntityKind) -> &'static str {
     }
 }
 
-fn name(device: &str, suffix: &str) -> HashMap<String, String> {
-    let name = if suffix.is_empty() {
+/// The log name `name` of a command that is not supported (501), and its error.
+pub fn not_supported<T>(name: &'static str) -> (&'static str, Result<T, ServiceError>) {
+    (name, Err(ServiceError::NotSupported(name.into())))
+}
+
+/// Name of an entity: the device name, then the name of the entity kind.
+pub fn entity_name(device: &str, kind: EntityKind) -> String {
+    let suffix = entity_name_suffix(kind);
+    if suffix.is_empty() {
         device.to_string()
     } else {
         format!("{device} {suffix}")
-    };
-    HashMap::from([("en".to_string(), name)])
+    }
 }
 
 /// The receiver is switched off or in standby.

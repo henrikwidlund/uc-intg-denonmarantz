@@ -557,6 +557,41 @@ async fn subscribe_and_unsubscribe_without_msg_data_mean_all_entities() {
     );
 }
 
+/// The controller checks a command before it goes to the receiver: a refused command gets its own
+/// answer and starts no connect. A command without a receiver command is answered OK.
+#[actix::test]
+async fn commands_are_checked_before_the_receiver() {
+    use_closed_port();
+    let controller = controller("command-check", Some(LOOPBACK_CONFIG));
+    let _remote = connect(&controller, "a").await;
+    for (entity_type, cmd_id, params, code) in [
+        ("remote", "stop_send", json!({}), 501),
+        ("media_player", "volume", json!({}), 400),
+        ("media_player", "volume", json!({ "volume": 101 }), 400),
+        ("media_player", "caf\u{e9}", json!({}), 501),
+        ("remote", "send_cmd", json!({ "command": "remote.on" }), 400),
+        ("media_player", "fast_forward", json!({}), 200),
+        ("remote", "send_cmd", json!({ "command": "send_cmd" }), 200),
+    ] {
+        let command = json!({
+            "entity_type": entity_type,
+            "entity_id": format!("{entity_type}.{LOOPBACK_KEY}"),
+            "cmd_id": cmd_id,
+            "params": params,
+        });
+        let answer = request(&controller, "a", R2Request::EntityCommand, Some(command)).await;
+        let got = match &answer {
+            Ok(Some(answer)) => answer.code,
+            Err(ServiceError::BadRequest(_)) => Some(400),
+            Err(ServiceError::NotSupported(_)) => Some(501),
+            _ => None,
+        };
+        assert_eq!(Some(code), got, "{cmd_id}: {answer:?}");
+    }
+    let state = actor(&controller).await.send(Wants).await.expect("send");
+    assert!(!state.want, "a refused command starts no connect");
+}
+
 #[actix::test]
 async fn requests_without_a_configuration_get_normal_answers() {
     use_closed_port();

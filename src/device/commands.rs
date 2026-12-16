@@ -6,17 +6,17 @@
 use crate::config_store::DeviceConfig;
 use crate::device::discovery::{self, GatedAvr};
 use crate::device::{Command as EntityCommand, heos};
+use crate::entities::command::DeviceOp;
 use crate::entities::media_player::{self, Action};
+use crate::entities::select::SelectOp;
 use crate::entities::{
     EntityKind, SelectKind, View, is_off, number, remote, select, simple_commands, switch,
 };
 use crate::errors::ServiceError;
-use crate::logging::RemoteText;
 use denon_marantz::heos::PlayState;
 use denon_marantz::proto::{PlayingKind, Power};
 use denon_marantz::{Avr, Command, RemoteKey, State, Toggle, Zone};
 use log::warn;
-use serde_json::{Map, Value};
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -56,11 +56,12 @@ impl Expected {
     }
 }
 
-/// Run the steps of a remote command one after the other. The lock is taken for each step only,
-/// so that other commands, for example the volume buttons, do not wait for a long run. The run
-/// ends before the next step when `stop` gets a new value or its sender is dropped, also while it
-/// waits for the delay or the lock. `Ok(Some(n))`: the run stopped after `n` steps. `Ok(None)`: all
-/// steps were sent.
+/// Run the steps of a remote command one after the other: the whole list of actions, `repeat`
+/// times (`[A, B]` twice is `A B A B`). The lock is taken for each step only, so that other
+/// commands, for example the volume buttons, do not wait for a long run. The run ends before the
+/// next step when `stop` gets a new value or its sender is dropped, also while it waits for the
+/// delay or the lock. `Ok(Some(n))`: the run stopped after `n` steps. `Ok(None)`: all steps were
+/// sent.
 pub async fn run_steps(
     target: &GatedAvr,
     heos: Option<&heos::Link>,
@@ -73,8 +74,8 @@ pub async fn run_steps(
     let avr: &Avr = target.avr();
     let mut sent: u64 = 0;
     let mut values = RunValues::default();
-    for action in &run.actions {
-        for _ in 0..run.repeat {
+    for _ in 0..run.repeat {
+        for action in &run.actions {
             if sent > 0 && !run.delay.is_zero() {
                 tokio::select! {
                     biased;
@@ -170,69 +171,52 @@ async fn send_toggle(
     }?)
 }
 
-/// What a parsed command does.
-#[derive(Debug)]
-enum Plan {
-    /// The action of a media player command, or of a remote command with one step.
-    Action(Action),
-    /// A remote command without a step, or a command of another entity. A command of another
-    /// entity is read when it runs.
-    None,
-}
-
-/// An entity command and what it does. The command is parsed one time, see [`Job::parse`].
+/// An entity command for [`run`].
 #[derive(Debug)]
 pub struct Job {
     msg: EntityCommand,
-    plan: Plan,
 }
 
-/// The result of [`Job::parse`].
+/// The result of [`Job::sort`].
 #[derive(Debug)]
-pub enum Parsed {
+pub enum Sorted {
     /// A command for [`run`].
     Single(Job),
-    /// A remote command with more than one step, for [`run_steps`].
+    /// A remote command with more than one step, for [`run_steps`]. The run is taken out of the
+    /// command: the command keeps the name and the deadline.
     Steps(remote::RemoteRun, EntityCommand),
-    /// A command that is not valid, a command for an entity without commands, or a command that
-    /// is `Blocked`.
-    Invalid(ServiceError, EntityCommand),
+    /// An operation of another entity kind than the command.
+    Mismatch(ServiceError, EntityCommand),
 }
 
 impl Job {
-    /// Parse an entity command. It needs no receiver.
-    pub fn parse(msg: EntityCommand) -> Parsed {
-        let plan = match msg.kind {
-            EntityKind::MediaPlayer => {
-                match media_player::command(&msg.cmd_id, msg.params.as_ref()) {
-                    Ok(action) => Plan::Action(action),
-                    Err(e) => return Parsed::Invalid(e, msg),
+    /// Sort an entity command by how it runs.
+    pub fn sort(mut msg: EntityCommand) -> Sorted {
+        let fits = match (msg.kind, &mut msg.op) {
+            (EntityKind::MediaPlayer, DeviceOp::Run(run)) => run.steps() == 1,
+            (EntityKind::Remote, DeviceOp::Run(run)) => {
+                if run.steps() > 1 {
+                    let run = std::mem::take(run);
+                    return Sorted::Steps(run, msg);
                 }
+                true
             }
-            EntityKind::Sensor(_) => {
-                let e = ServiceError::NotSupported(RemoteText(&msg.cmd_id).to_string());
-                return Parsed::Invalid(e, msg);
-            }
-            EntityKind::Remote => match remote::command(&msg.cmd_id, msg.params.as_ref()) {
-                Err(e) => return Parsed::Invalid(e, msg),
-                Ok(run) if run.steps() > 1 => return Parsed::Steps(run, msg),
-                Ok(run) if run.repeat > 0 => run
-                    .actions
-                    .into_iter()
-                    .next()
-                    .map_or(Plan::None, Plan::Action),
-                Ok(_) => Plan::None,
-            },
-            _ => Plan::None,
+            (EntityKind::Select(_), DeviceOp::Select(_))
+            | (EntityKind::Switch(_), DeviceOp::Switch(_))
+            | (EntityKind::Number(_), DeviceOp::Number(_)) => true,
+            _ => false,
         };
-        Parsed::Single(Self { msg, plan })
+        if !fits {
+            return Sorted::Mismatch(mismatch(msg.kind), msg);
+        }
+        Sorted::Single(Self { msg })
     }
 
     /// The job of a command for [`run`]. For tests.
     #[cfg(test)]
     pub(crate) fn single(msg: EntityCommand) -> Self {
-        match Self::parse(msg) {
-            Parsed::Single(job) => job,
+        match Self::sort(msg) {
+            Sorted::Single(job) => job,
             other => panic!("not a command for `run`: {other:?}"),
         }
     }
@@ -243,20 +227,18 @@ impl Job {
     }
 
     /// The action of a media player command, or of a remote command with one step.
-    pub const fn action(&self) -> Option<&Action> {
-        match &self.plan {
-            Plan::Action(action) => Some(action),
-            Plan::None => None,
+    pub fn action(&self) -> Option<&Action> {
+        match &self.msg.op {
+            DeviceOp::Run(run) => run.actions.first(),
+            _ => None,
         }
     }
 
     /// The command does not read the state, so it can run before the start has read it. Next,
     /// previous and stop read it on a receiver that can have HEOS: they go to HEOS while it plays.
     pub fn without_state(&self, cfg: &DeviceConfig) -> bool {
-        match &self.plan {
-            Plan::Action(action) => action_without_state(cfg, action),
-            Plan::None => self.msg.kind == EntityKind::Remote,
-        }
+        self.action()
+            .is_some_and(|action| action_without_state(cfg, action))
     }
 }
 
@@ -304,39 +286,43 @@ pub async fn run(
 ) -> Result<(), ServiceError> {
     let avr: &Avr = target.avr();
     let msg = &job.msg;
-    let (cmd_id, params, deadline) = (msg.cmd_id.as_str(), msg.params.as_ref(), msg.deadline);
-    match msg.kind {
-        EntityKind::MediaPlayer | EntityKind::Remote => match &job.plan {
-            Plan::Action(action) => {
-                action_run(target, heos, cfg, expected, action, Some(deadline)).await
+    match (msg.kind, &msg.op) {
+        (EntityKind::MediaPlayer | EntityKind::Remote, DeviceOp::Run(_)) => match job.action() {
+            Some(action) => {
+                action_run(target, heos, cfg, expected, action, Some(msg.deadline)).await
             }
-            Plan::None => Ok(()),
+            None => Ok(()),
         },
-        EntityKind::Select(select_kind) => {
+        (EntityKind::Select(select_kind), DeviceOp::Select(op)) => {
             let state = avr.snapshot();
             let view = command_view(&state, cfg);
             // The receiver ignores most settings while it is off.
             if is_off(&view) && select_kind != SelectKind::InputSource {
                 return Ok(());
             }
-            select_command(avr, &view, select_kind, cmd_id, params).await
+            select_command(avr, &view, select_kind, op).await
         }
-        // `Job::parse` gives no job for a sensor.
-        EntityKind::Sensor(_) => Err(ServiceError::NotSupported(RemoteText(cmd_id).to_string())),
-        EntityKind::Switch(switch_kind) => {
+        (EntityKind::Switch(switch_kind), DeviceOp::Switch(op)) => {
             // The receiver ignores most settings while it is off.
             if receiver_off(avr) {
                 return Ok(());
             }
-            switch::command(avr, switch_kind, cmd_id).await
+            switch::command(avr, switch_kind, *op).await
         }
-        EntityKind::Number(number_kind) => {
+        (EntityKind::Number(number_kind), DeviceOp::Number(op)) => {
             if receiver_off(avr) {
                 return Ok(());
             }
-            number::command(avr, number_kind, cmd_id, params).await
+            number::command(avr, number_kind, *op).await
         }
+        // `Job::sort` gives no job for an operation of another entity.
+        _ => Err(mismatch(msg.kind)),
     }
+}
+
+/// The error for an operation of another entity kind than its command.
+fn mismatch(kind: EntityKind) -> ServiceError {
+    ServiceError::InternalServerError(format!("the operation does not fit the {kind:?} entity"))
 }
 
 /// The main zone is in standby.
@@ -351,23 +337,15 @@ async fn select_command(
     avr: &Avr,
     view: &View<'_>,
     kind: SelectKind,
-    cmd_id: &str,
-    params: Option<&Map<String, Value>>,
+    op: &SelectOp,
 ) -> Result<(), ServiceError> {
     let choices = select::choices(view, kind);
-    let option = match cmd_id {
-        "select_option" => option_param(params)?,
-        "select_first" => choices.options.first().cloned().ok_or_else(no_option)?,
-        "select_last" => choices.options.last().cloned().ok_or_else(no_option)?,
-        "select_next" | "select_previous" => {
-            let cycle = params
-                .and_then(|p| p.get("cycle"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let forward = cmd_id == "select_next";
-            step(&choices, forward, cycle).ok_or_else(no_option)?
-        }
-        _ => return Err(ServiceError::NotSupported(RemoteText(cmd_id).to_string())),
+    let option = match op {
+        SelectOp::Option(option) => return select::select_option(avr, view, kind, option).await,
+        SelectOp::First => choices.options.first().cloned().ok_or_else(no_option)?,
+        SelectOp::Last => choices.options.last().cloned().ok_or_else(no_option)?,
+        SelectOp::Next { cycle } => step(&choices, true, *cycle).ok_or_else(no_option)?,
+        SelectOp::Previous { cycle } => step(&choices, false, *cycle).ok_or_else(no_option)?,
     };
     select::select_option(avr, view, kind, &option).await
 }
@@ -376,15 +354,6 @@ async fn select_command(
 /// without `cycle` is at the end of the list. The answer is OK, see `ServiceError::answers_ok`.
 fn no_option() -> ServiceError {
     ServiceError::Blocked("no option to select".into())
-}
-
-/// The option of a select command. The speaker preset has numbers.
-fn option_param(params: Option<&Map<String, Value>>) -> Result<String, ServiceError> {
-    match media_player::param(params, "option")? {
-        Value::String(s) => Ok(s.clone()),
-        Value::Number(n) => Ok(n.to_string()),
-        _ => Err(media_player::invalid_param("option")),
-    }
 }
 
 /// The option after or before the current one.
@@ -653,7 +622,9 @@ async fn action_run(
 mod tests {
     use super::*;
     use crate::config_store::VolumeStep;
+    use crate::entities::SwitchKind;
     use select::Choices;
+    use serde_json::Map;
 
     /// The result of a volume command with this step, and the number of receiver steps that
     /// were tried. The receiver step number `fails` gives an error. 0: no step fails.
@@ -703,29 +674,6 @@ mod tests {
     }
 
     #[test]
-    fn the_option_of_a_select_command_is_text_or_a_number() {
-        let bad = |text: &str| Err(ServiceError::BadRequest(text.into()));
-        let option = |value: Value| option_param(value.as_object());
-        assert_eq!(
-            Ok("CD".to_owned()),
-            option(serde_json::json!({ "option": "CD" }))
-        );
-        assert_eq!(
-            Ok("2".to_owned()),
-            option(serde_json::json!({ "option": 2 }))
-        );
-        assert_eq!(bad("Missing parameter: option"), option_param(None));
-        assert_eq!(
-            bad("Missing parameter: option"),
-            option(serde_json::json!({}))
-        );
-        assert_eq!(
-            bad("Invalid parameter: option"),
-            option(serde_json::json!({ "option": true }))
-        );
-    }
-
-    #[test]
     fn step_moves_in_the_list() {
         assert_eq!(Some("b".into()), step(&choices(Some("a")), true, false));
         assert_eq!(Some("a".into()), step(&choices(Some("b")), false, false));
@@ -749,17 +697,20 @@ mod tests {
         let avr = fake.avr().await;
         let cfg = crate::test_support::test_cfg();
         let known = fake.commands().len();
-        for (line, cmd) in [("ECOOFF", "select_next"), ("ECOON", "select_previous")] {
+        for (line, op) in [
+            ("ECOOFF", SelectOp::Next { cycle: false }),
+            ("ECOON", SelectOp::Previous { cycle: false }),
+        ] {
             let mut state = State::new(true);
             for line in ["PWON", line] {
                 state.apply_message(&Message::parse(line).expect("message"));
             }
             let view = command_view(&state, &cfg);
-            let result = select_command(&avr, &view, SelectKind::EcoMode, cmd, None).await;
+            let result = select_command(&avr, &view, SelectKind::EcoMode, &op).await;
             assert_eq!(
                 Err(ServiceError::Blocked("no option to select".into())),
                 result,
-                "{line} {cmd}"
+                "{line} {op:?}"
             );
         }
         assert_eq!(known, fake.commands().len());
@@ -775,7 +726,8 @@ mod tests {
             .expect("json")
         };
         let without_state = |cfg: &DeviceConfig, kind, cmd: &str| {
-            Job::single(EntityCommand::new(kind, cmd.into(), None)).without_state(cfg)
+            let params = Some(Map::from_iter([("option".into(), "CD".into())]));
+            Job::single(EntityCommand::api(kind, cmd, params)).without_state(cfg)
         };
         let media = |cmd: &str, heos: bool| without_state(&cfg(heos), EntityKind::MediaPlayer, cmd);
         for cmd in ["on", "off", "volume_up", "mute", "cursor_up", "MVUP"] {
@@ -800,29 +752,44 @@ mod tests {
     }
 
     #[test]
-    fn a_command_that_is_not_valid_gives_no_job() {
-        let invalid = |kind, cmd: &str| match Job::parse(EntityCommand::new(kind, cmd.into(), None))
-        {
-            Parsed::Invalid(e, msg) => {
-                assert_eq!(cmd, msg.cmd_id);
-                e
-            }
-            other => panic!("{cmd}: {other:?}"),
-        };
-        // The volume and the command to send are missing.
-        for (kind, cmd) in [
-            (EntityKind::MediaPlayer, "volume"),
-            (EntityKind::Remote, "volume"),
-            (EntityKind::Remote, "send_cmd"),
-        ] {
-            let e = invalid(kind, cmd);
-            assert!(matches!(e, ServiceError::BadRequest(_)), "{cmd}: {e:?}");
+    fn an_operation_of_another_entity_gives_no_job() {
+        let switch = EntityCommand::api(EntityKind::Switch(SwitchKind::DynamicEq), "on", None);
+        for kind in [EntityKind::MediaPlayer, EntityKind::Remote] {
+            let msg = EntityCommand {
+                kind,
+                ..switch.clone()
+            };
+            assert!(
+                matches!(
+                    Job::sort(msg),
+                    Sorted::Mismatch(ServiceError::InternalServerError(_), _)
+                ),
+                "{kind:?}"
+            );
         }
-        let sensor = EntityKind::Sensor(crate::entities::SensorKind::SleepTimer);
-        assert_eq!(
-            ServiceError::NotSupported(r#""on""#.into()),
-            invalid(sensor, "on")
-        );
+        let two = remote::RemoteRun {
+            actions: vec![Action::On, Action::Off],
+            repeat: 1,
+            delay: Duration::ZERO,
+        };
+        let player = EntityCommand {
+            kind: EntityKind::MediaPlayer,
+            op: DeviceOp::Run(two.clone()),
+            ..switch.clone()
+        };
+        assert!(matches!(Job::sort(player), Sorted::Mismatch(..)));
+        let remote = EntityCommand {
+            kind: EntityKind::Remote,
+            op: DeviceOp::Run(two),
+            ..switch
+        };
+        match Job::sort(remote) {
+            Sorted::Steps(run, msg) => {
+                assert_eq!(2, run.steps());
+                assert!(matches!(&msg.op, DeviceOp::Run(run) if run.actions.is_empty()));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

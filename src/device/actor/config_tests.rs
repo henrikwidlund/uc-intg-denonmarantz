@@ -125,18 +125,18 @@ async fn names_are_asked_only_while_they_are_used_and_then_stored() {
 
         // A saved favorite has a new name: the names are read again.
         let names = rig.telnet.count("NSH");
-        let save = Command::new(EntityKind::MediaPlayer, "NSC01".into(), None);
+        let save = Command::api(EntityKind::MediaPlayer, "NSC01", None);
         rig.actor.send(save).await.expect("send").expect("save");
         until("the names again", || rig.telnet.count("NSH") > names).await;
         let presets = rig.telnet.count("OPTPN ?");
-        let save = Command::new(EntityKind::MediaPlayer, "TPANMEM03".into(), None);
+        let save = Command::api(EntityKind::MediaPlayer, "TPANMEM03", None);
         rig.actor.send(save).await.expect("send").expect("save");
         until("the presets again", || {
             rig.telnet.count("OPTPN ?") > presets
         })
         .await;
         let presets = rig.telnet.count("OPTPN ?");
-        let save = Command::new(EntityKind::MediaPlayer, "TPHDMEM04".into(), None);
+        let save = Command::api(EntityKind::MediaPlayer, "TPHDMEM04", None);
         rig.actor.send(save).await.expect("send").expect("save");
         until("the presets after an HD Radio save", || {
             rig.telnet.count("OPTPN ?") > presets

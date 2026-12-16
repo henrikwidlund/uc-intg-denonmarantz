@@ -11,6 +11,7 @@ mod config_store;
 mod configuration;
 mod controller;
 mod device;
+mod driver;
 mod entities;
 mod errors;
 mod logging;

@@ -4,22 +4,20 @@
 //! HEOS link of the receiver: player state, position and commands.
 
 use super::DenonActor;
-use super::command::{command_name, sent};
+use super::command::{answer_to, command_name, sent};
 use super::ctx::Ctx;
 use super::probe::ProbeEvent;
 use super::state::{HEOS_PENDING, PART_PLAYER};
 use crate::device::commands;
-use crate::device::heos;
+use crate::device::{CommandReply, heos};
 use crate::entities::media_player;
 use crate::entities::media_player::Action;
-use crate::errors::ServiceError;
 use denon_marantz::heos::{Change as HeosChange, Position};
 use denon_marantz::proto::{PlayingKind, Power};
 use denon_marantz::{Avr, HeosPlayerStatus, State, Zone};
 use jiff::SignedDuration;
 use log::{debug, info};
 use std::sync::Arc;
-use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 
@@ -246,13 +244,13 @@ impl DenonActor {
     }
 
     /// Run a command of [`Self::heos_target`] on HEOS. It does not wait for the commands of the
-    /// receiver: HEOS is another connection. The answer goes to `reply`.
+    /// receiver: HEOS is another connection. The answer goes to `reply` if there is one.
     pub(super) fn heos_command(
         &self,
         link: heos::Link,
         action: Action,
         job: commands::Job,
-        reply: oneshot::Sender<Result<(), ServiceError>>,
+        reply: Option<CommandReply>,
         ctx: &mut Ctx<Self>,
     ) {
         let cfg = Arc::clone(&self.cfg);
@@ -261,9 +259,7 @@ impl DenonActor {
             let result = commands::heos_run(&link, &action, Some(msg.deadline)).await;
             sent(result, &cfg.name, command_name(msg), false)
         };
-        ctx.spawn(run, move |result, _, _| {
-            let _ = reply.send(result);
-        });
+        ctx.spawn(run, move |result, _, _| answer_to(reply, result));
     }
 
     /// A change of the HEOS players. The generation tells which connection sent it. `None` if

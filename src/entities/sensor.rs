@@ -4,12 +4,15 @@
 //! Sensor entities. Names, values and units are the ones of the Python integration.
 
 use crate::config_store::{BeforeRead, DeviceConfig, Feature};
-use crate::entities::{SelectKind, SensorKind, View, availability, is_off, select};
+use crate::entities::{
+    EntityKind, SelectKind, SensorKind, View, availability, entity_name, is_off, select,
+};
 use denon_marantz::proto::{InOut, SamplingRate, Sleep};
 use denon_marantz::{Query, Volume, Zone};
 use serde_json::{Map, Value, json};
 use uc_api::SensorDeviceClass;
 use uc_api::intg::AvailableIntgEntity;
+use ucr_integration::entity as lib;
 
 /// Shown for a value that is not known, and while the receiver is off.
 pub const EMPTY: &str = "--";
@@ -48,6 +51,36 @@ pub fn definition(mut entity: AvailableIntgEntity, kind: SensorKind) -> Availabl
     }
     entity.options = Some(options);
     entity
+}
+
+/// The sensor entity `kind` of a receiver. Mute is binary, the others are custom sensors.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the typed entities are used once main.rs runs on ucr-integration"
+    )
+)]
+pub fn entity(cfg: &DeviceConfig, kind: SensorKind) -> lib::Entity<lib::Sensor> {
+    let class = if kind == SensorKind::Mute {
+        lib::SensorDeviceClass::Binary
+    } else {
+        lib::SensorDeviceClass::Custom
+    };
+    let id = EntityKind::Sensor(kind);
+    let entity = lib::Sensor::entity(id.entity_id(cfg.key()), entity_name(&cfg.name, id))
+        .with_device_class(class);
+    match kind {
+        SensorKind::VolumeDb => entity.with_custom_unit("dB").with_decimals(1),
+        SensorKind::VolumeAbsolute => entity.with_decimals(1),
+        SensorKind::AudioDelay => entity.with_custom_unit("ms").with_decimals(0),
+        SensorKind::AudioSamplingRate => entity.with_custom_unit("kHz"),
+        SensorKind::DialogLevel
+        | SensorKind::StageWidth
+        | SensorKind::StageHeight
+        | SensorKind::BluetoothLevel => entity.with_custom_unit("dB").with_decimals(0),
+        _ => entity,
+    }
 }
 
 pub const fn name(kind: SensorKind) -> &'static str {

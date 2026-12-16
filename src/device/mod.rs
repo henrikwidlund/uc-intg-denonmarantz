@@ -20,9 +20,11 @@ pub use actor::tests::test_hooks::Wants;
 
 use crate::config_store::{DeviceConfig, ProbeResult};
 use crate::entities::EntityKind;
+use crate::entities::command::{DeviceOp, EntityCommand};
 use crate::errors::ServiceError;
 use actix::Message;
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -89,8 +91,9 @@ pub enum DeviceMsg {
     /// the configuration to the controller. The actor is the only place that numbers probe
     /// results.
     StoreProbe(Box<ProbeResult>),
-    /// Entity command, with the channel for the answer.
-    Command(Command, oneshot::Sender<Result<(), ServiceError>>),
+    /// Entity command, with the channel for the answer if the sender wants one. The actor logs
+    /// each error of a command.
+    Command(Command, Option<CommandReply>),
     /// A message of the actor to itself, from one of its futures.
     Internal(actor::Internal),
     /// Runs the function on the actor.
@@ -106,11 +109,21 @@ pub trait Request {
     fn into_msg(self, reply: oneshot::Sender<Self::Reply>) -> DeviceMsg;
 }
 
+/// The channel for the answer to an entity command.
+pub type CommandReply = oneshot::Sender<Result<(), ServiceError>>;
+
 impl Request for Command {
     type Reply = Result<(), ServiceError>;
 
     fn into_msg(self, reply: oneshot::Sender<Self::Reply>) -> DeviceMsg {
-        DeviceMsg::Command(self, reply)
+        DeviceMsg::Command(self, Some(reply))
+    }
+}
+
+impl From<Command> for DeviceMsg {
+    /// The command without a channel for the answer.
+    fn from(cmd: Command) -> Self {
+        Self::Command(cmd, None)
     }
 }
 
@@ -149,7 +162,12 @@ impl DeviceAddr {
 
     /// Queue a message. It is dropped if the actor has stopped.
     pub fn do_send(&self, msg: impl Into<DeviceMsg>) {
-        let _ = self.tx.send(msg.into());
+        let _ = self.try_send(msg);
+    }
+
+    /// Queue a message. Gives the message back if the actor has stopped.
+    pub fn try_send(&self, msg: impl Into<DeviceMsg>) -> Result<(), DeviceMsg> {
+        self.tx.send(msg.into()).map_err(|e| e.0)
     }
 
     /// Queue a message now and return its answer. The message is queued before the returned
@@ -184,24 +202,39 @@ pub enum ProbeAnswer {
     NoLink,
 }
 
-/// Entity command.
+/// Entity command with checked parameters, see [`Command::from_entity`].
 #[derive(Debug, Clone)]
 pub struct Command {
     pub kind: EntityKind,
-    pub cmd_id: String,
-    pub params: Option<Map<String, Value>>,
+    /// The name for the log, see [`EntityCommand::parse`].
+    pub name: Cow<'static, str>,
+    pub op: DeviceOp,
     /// The answer comes at the latest at this time.
     pub deadline: Instant,
 }
 
 impl Command {
-    /// A command that came now: the deadline is [`COMMAND_LIMIT`] from now.
-    pub fn new(kind: EntityKind, cmd_id: String, params: Option<Map<String, Value>>) -> Self {
-        Self {
-            kind,
-            cmd_id,
-            params,
-            deadline: Instant::now() + COMMAND_LIMIT,
+    /// The parse of an entity command, as a command that came now: the deadline is
+    /// [`COMMAND_LIMIT`] from now. A refused command gives its name for the log with the error.
+    pub fn from_entity(cmd: EntityCommand) -> Result<Self, (Cow<'static, str>, ServiceError)> {
+        let kind = cmd.kind();
+        match cmd.parse() {
+            (name, Ok(op)) => Ok(Self {
+                kind,
+                name,
+                op,
+                deadline: Instant::now() + COMMAND_LIMIT,
+            }),
+            (name, Err(e)) => Err((name, e)),
         }
+    }
+
+    /// The command of the Integration API `cmd_id` with `params` for the entity `kind`, parsed
+    /// as the Remote sends it. Panics when the parse refuses it.
+    #[cfg(test)]
+    pub(crate) fn api(kind: EntityKind, cmd_id: &str, params: Option<Map<String, Value>>) -> Self {
+        let cmd = EntityCommand::from_api(kind, cmd_id, params.unwrap_or_default())
+            .unwrap_or_else(|e| panic!("{cmd_id}: {e}"));
+        Self::from_entity(cmd).unwrap_or_else(|(_, e)| panic!("{cmd_id}: {e}"))
     }
 }

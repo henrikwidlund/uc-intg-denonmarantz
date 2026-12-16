@@ -432,7 +432,7 @@ async fn a_pause_shows_paused_until_the_source_changes() {
             media_state(&rig.events) == Some("PLAYING".into())
         })
         .await;
-        let command = Command::new(EntityKind::MediaPlayer, "play_pause".into(), None);
+        let command = Command::api(EntityKind::MediaPlayer, "play_pause", None);
         rig.actor.send(command).await.expect("send").expect("pause");
         until("paused", || {
             media_state(&rig.events) == Some("PAUSED".into())

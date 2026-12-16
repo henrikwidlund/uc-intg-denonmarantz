@@ -19,7 +19,7 @@ use super::tests::{
 use crate::config_store::{DeviceConfig, VolumeStep};
 use crate::device::discovery::{self, GatedAvr};
 use crate::device::{Command, DeviceEvent, DeviceMsg, DeviceStatus, commands};
-use crate::entities::{EntityKind, SelectKind, SensorKind, SwitchKind};
+use crate::entities::{EntityKind, SelectKind, SwitchKind};
 use crate::errors::ServiceError;
 use crate::test_support::{Fake, WAIT_LIMIT, quick_http, until, until_async};
 use actix::Actor;
@@ -56,7 +56,7 @@ async fn a_command_sends_only_the_media_player_and_only_when_the_pause_changes()
         })
         .await;
         until_quiet(&rig.events).await;
-        let command = |cmd_id: &str| Command::new(EntityKind::MediaPlayer, cmd_id.into(), None);
+        let command = |cmd_id: &str| Command::api(EntityKind::MediaPlayer, cmd_id, None);
         // The receiver does not answer the cursor: nothing changed, so nothing is sent.
         let before = changes_count(&rig.events);
         rig.actor
@@ -88,15 +88,15 @@ async fn a_command_sends_only_the_media_player_and_only_when_the_pause_changes()
 }
 
 #[tokio::test]
-async fn a_late_sequence_does_not_start_and_stop_send_stops_a_running_one() {
+async fn a_late_sequence_does_not_start() {
     local(async {
         let rig = rig(answers_all, QUICK).await;
         until("the first read", || rig.telnet.count("SLP?") >= 1).await;
         rig.telnet.send("PWON");
         let remote = |cmd_id: &str, params: Option<Value>| {
-            Command::new(
+            Command::api(
                 EntityKind::Remote,
-                cmd_id.into(),
+                cmd_id,
                 params.and_then(|p| p.as_object().cloned()),
             )
         };
@@ -118,16 +118,6 @@ async fn a_late_sequence_does_not_start_and_stop_send_stops_a_running_one() {
             .expect("send")
             .expect("run");
         until("the first step", || rig.telnet.count("MNCUP") >= 1).await;
-        rig.actor
-            .send(remote("stop_send", None))
-            .await
-            .expect("send")
-            .expect("stop");
-        let stopped = rig.telnet.count("MNCUP");
-        // Time for steps that must not come.
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        assert!(rig.telnet.count("MNCUP") <= stopped + 1, "the run goes on");
-        assert!(rig.telnet.count("MNCUP") < 10);
     })
     .await;
 }
@@ -138,9 +128,9 @@ async fn run_in_progress() -> Rig {
     until("the first read", || rig.telnet.count("SLP?") >= 1).await;
     rig.telnet.send("PWON");
     let params = serde_json::json!({ "sequence": ["cursor_up"], "repeat": 10, "delay": 200 });
-    let run = Command::new(
+    let run = Command::api(
         EntityKind::Remote,
-        "send_cmd_sequence".into(),
+        "send_cmd_sequence",
         params.as_object().cloned(),
     );
     rig.actor.send(run).await.expect("send").expect("run");
@@ -190,15 +180,64 @@ async fn a_lost_connection_stops_a_remote_run_in_progress() {
     .await;
 }
 
+/// The repeat count repeats the whole sequence: `[A, B]` twice is `A B A B`.
+#[tokio::test]
+async fn a_repeated_sequence_sends_the_whole_sequence_again() {
+    local(async {
+        let rig = rig(answers_all, QUICK).await;
+        until("the first read", || rig.telnet.count("SLP?") >= 1).await;
+        rig.telnet.send("PWON");
+        let params = serde_json::json!({ "sequence": ["cursor_up", "cursor_down"], "repeat": 2 });
+        let run = Command::api(
+            EntityKind::Remote,
+            "send_cmd_sequence",
+            params.as_object().cloned(),
+        );
+        rig.actor.send(run).await.expect("send").expect("run");
+        until("all steps", || rig.telnet.count("MNCDN") == 2).await;
+        let steps: Vec<String> = rig
+            .telnet
+            .received()
+            .into_iter()
+            .filter(|l| l == "MNCUP" || l == "MNCDN")
+            .collect();
+        assert_eq!(["MNCUP", "MNCDN", "MNCUP", "MNCDN"], steps.as_slice());
+    })
+    .await;
+}
+
+/// A single press before a run does not stop the run.
+#[tokio::test]
+async fn a_command_before_a_run_does_not_stop_it() {
+    local(async {
+        let rig = rig(answers_all, QUICK).await;
+        until("the first read", || rig.telnet.count("SLP?") >= 1).await;
+        rig.telnet.send("PWON");
+        let press = serde_json::json!({ "command": "cursor_down" });
+        let press = Command::api(EntityKind::Remote, "send_cmd", press.as_object().cloned());
+        rig.actor.do_send(press);
+        rig.actor
+            .send(cursor_up_sequence())
+            .await
+            .expect("send")
+            .expect("run");
+        until("the press and the 3 steps", || {
+            rig.telnet.count("MNCDN") == 1 && mncup_sent(&rig) == 3
+        })
+        .await;
+    })
+    .await;
+}
+
 /// One run at a time for each receiver.
 #[tokio::test]
 async fn a_new_remote_run_stops_the_run_in_progress() {
     local(async {
         let rig = run_in_progress().await;
         let params = serde_json::json!({ "sequence": ["cursor_down"], "repeat": 2 });
-        let run = Command::new(
+        let run = Command::api(
             EntityKind::Remote,
-            "send_cmd_sequence".into(),
+            "send_cmd_sequence",
             params.as_object().cloned(),
         );
         rig.actor.send(run).await.expect("send").expect("run");
@@ -208,38 +247,69 @@ async fn a_new_remote_run_stops_the_run_in_progress() {
     .await;
 }
 
-/// A command that is not valid or is `Blocked` when it is parsed is answered without a connect,
-/// also for an entity without commands.
+/// Any new command ends the run, also a single press of the remote or the media player, and one
+/// without an answer channel, as the handlers send it.
 #[tokio::test]
-async fn a_command_that_is_not_valid_does_not_connect() {
+async fn a_single_command_stops_the_run_in_progress() {
+    local(async {
+        let command = serde_json::json!({ "command": "cursor_down" });
+        let presses = [
+            (
+                Command::api(EntityKind::Remote, "send_cmd", command.as_object().cloned()),
+                "MNCDN",
+            ),
+            (
+                Command::api(EntityKind::MediaPlayer, "volume_up", None),
+                "MVUP",
+            ),
+        ];
+        for (press, line) in presses {
+            let rig = run_in_progress().await;
+            rig.actor.do_send(press);
+            until("the press", || rig.telnet.count(line) == 1).await;
+            the_run_has_ended(&rig).await;
+        }
+    })
+    .await;
+}
+
+/// A command whose deadline has passed does nothing, so the run goes on.
+#[tokio::test]
+async fn a_late_command_does_not_stop_the_run() {
+    local(async {
+        let rig = run_in_progress().await;
+        let late = Command {
+            deadline: Instant::now(),
+            ..Command::api(EntityKind::MediaPlayer, "volume_up", None)
+        };
+        let answer = rig.actor.send(late).await.expect("send");
+        assert_eq!(Err(ServiceError::Timeout), answer);
+        until("all steps", || rig.telnet.count("MNCUP") == 10).await;
+        assert_eq!(0, rig.telnet.count("MVUP"));
+    })
+    .await;
+}
+
+/// An operation that does not fit the entity of the command is answered without a connect.
+#[tokio::test]
+async fn an_operation_of_another_entity_does_not_connect() {
     local(async {
         let events = Arc::new(Mutex::new(Vec::new()));
         let collector = Collector(events).start();
         let actor = DenonActor::new("SERIAL0000001".into(), cfg(), collector.recipient()).start();
-        let stop_send = serde_json::json!({"command": "stop_send"});
-        for (kind, cmd_id, params, blocked) in [
-            (EntityKind::MediaPlayer, "volume", None, false),
-            (EntityKind::Remote, "send_cmd", None, false),
-            (
-                EntityKind::Sensor(SensorKind::SleepTimer),
-                "on",
-                None,
-                false,
-            ),
-            // `Blocked` when it is parsed.
-            (EntityKind::MediaPlayer, "fast_forward", None, true),
-            (EntityKind::Remote, "send_cmd", stop_send.as_object(), true),
-        ] {
-            let command = Command::new(kind, cmd_id.into(), params.cloned());
-            let answer = actor.send(command).await.expect("send");
-            let as_wanted = match &answer {
-                Err(ServiceError::Blocked(_)) => blocked,
-                Err(ServiceError::BadRequest(_) | ServiceError::NotSupported(_)) => !blocked,
-                _ => false,
+        let switch = Command::api(EntityKind::Switch(SwitchKind::ToneControl), "on", None);
+        for kind in [EntityKind::MediaPlayer, EntityKind::Remote] {
+            let command = Command {
+                kind,
+                ..switch.clone()
             };
-            assert!(as_wanted, "{kind:?} {cmd_id}: {answer:?}");
+            let answer = actor.send(command).await.expect("send");
+            assert!(
+                matches!(answer, Err(ServiceError::InternalServerError(_))),
+                "{kind:?}: {answer:?}"
+            );
             let state = actor.send(Wants).await.expect("send");
-            assert!(!state.want, "{kind:?} {cmd_id}");
+            assert!(!state.want, "{kind:?}");
             assert_eq!(DeviceStatus::Disconnected, state.status);
         }
     })
@@ -260,34 +330,12 @@ async fn a_pause_by_the_remote_entity_shows_paused() {
         })
         .await;
         let params = serde_json::json!({ "command": "play_pause" });
-        let command = Command::new(
-            EntityKind::Remote,
-            "send_cmd".into(),
-            params.as_object().cloned(),
-        );
+        let command = Command::api(EntityKind::Remote, "send_cmd", params.as_object().cloned());
         rig.actor.send(command).await.expect("send").expect("pause");
         until("paused", || {
             media_state(&rig.events) == Some("PAUSED".into())
         })
         .await;
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn a_stop_before_a_sequence_does_not_stop_it() {
-    local(async {
-        let rig = rig(answers_all, QUICK).await;
-        until("the first read", || rig.telnet.count("SLP?") >= 1).await;
-        rig.telnet.send("PWON");
-        let stop = Command::new(EntityKind::Remote, "stop_send".into(), None);
-        rig.actor.send(stop).await.expect("send").expect("stop");
-        rig.actor
-            .send(cursor_up_sequence())
-            .await
-            .expect("send")
-            .expect("run");
-        until("all steps", || rig.telnet.count("MNCUP") == 3).await;
     })
     .await;
 }
@@ -305,11 +353,7 @@ async fn a_repeated_toggle_switches_each_time() {
         })
         .await;
         let params = serde_json::json!({ "command": "DYNAMIC_EQ_TOGGLE", "repeat": 2 });
-        let command = Command::new(
-            EntityKind::Remote,
-            "send_cmd".into(),
-            params.as_object().cloned(),
-        );
+        let command = Command::api(EntityKind::Remote, "send_cmd", params.as_object().cloned());
         rig.actor.send(command).await.expect("send").expect("run");
         until("both steps", || {
             rig.telnet.count("PSDYNEQ ON") + rig.telnet.count("PSDYNEQ OFF") >= 2
@@ -334,7 +378,7 @@ async fn channel_up_and_down_use_the_presets_of_the_source() {
             until(query, || rig.telnet.count(query) > asked).await;
         };
         let channel = async |cmd_id: &str| {
-            let command = Command::new(EntityKind::MediaPlayer, cmd_id.into(), None);
+            let command = Command::api(EntityKind::MediaPlayer, cmd_id, None);
             rig.actor.send(command).await.expect("send").expect("run");
         };
         set_source("SIHDRADIO", "TPHD?").await;
@@ -359,18 +403,6 @@ async fn channel_up_and_down_use_the_presets_of_the_source() {
 }
 
 #[tokio::test]
-async fn stop_send_is_answered_while_the_receiver_is_not_connected() {
-    local(async {
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let collector = Collector(events).start();
-        let actor = DenonActor::new("SERIAL0000001".into(), cfg(), collector.recipient()).start();
-        let stop = Command::new(EntityKind::Remote, "stop_send".into(), None);
-        actor.send(stop).await.expect("send").expect("stop");
-    })
-    .await;
-}
-
-#[tokio::test]
 async fn a_command_that_the_state_of_the_receiver_does_not_allow_is_blocked() {
     local(async {
         let rig = rig(with_a_dirac_filter, QUICK).await;
@@ -379,11 +411,7 @@ async fn a_command_that_the_state_of_the_receiver_does_not_allow_is_blocked() {
             entity_state(&rig.events, filter, "current_option") == Some(Value::from("Slot 2"))
         })
         .await;
-        let command = Command::new(
-            EntityKind::Switch(SwitchKind::ToneControl),
-            "on".into(),
-            None,
-        );
+        let command = Command::api(EntityKind::Switch(SwitchKind::ToneControl), "on", None);
         // The library refuses it and sends nothing. The controller answers OK to the Remote.
         let answer = rig.actor.send(command).await.expect("send");
         assert!(
@@ -402,7 +430,7 @@ async fn a_command_sent_before_standby_reaches_the_receiver() {
     local(async {
         let rig = rig(answers_all, QUICK).await;
         until("the first read", || rig.telnet.count("SLP?") >= 1).await;
-        let command = Command::new(EntityKind::MediaPlayer, "off".into(), None);
+        let command = Command::api(EntityKind::MediaPlayer, "off", None);
         // A failed connect before can have sent this status already.
         let before = status_count(&rig.events, DeviceStatus::Disconnected);
         // The disconnect comes while the command runs.
@@ -444,7 +472,7 @@ async fn a_volume_step_of_1_db_sends_two_receiver_steps() {
             ("command".to_owned(), "volume_down".into()),
             ("repeat".to_owned(), 2.into()),
         ]);
-        let down = Command::new(EntityKind::Remote, "send_cmd".into(), Some(params));
+        let down = Command::api(EntityKind::Remote, "send_cmd", Some(params));
         assert_eq!(Ok(()), rig.actor.send(down).await.expect("send"));
         until("volume down", || rig.telnet.count("MVDOWN") == 4).await;
         // Time for a command that must not come.
@@ -516,7 +544,7 @@ fn job(msg: &Command) -> commands::Job {
 
 /// A media player command without parameters.
 fn media_command(cmd_id: &str) -> Command {
-    Command::new(EntityKind::MediaPlayer, cmd_id.into(), None)
+    Command::api(EntityKind::MediaPlayer, cmd_id, None)
 }
 
 /// A remote sequence of 3 `cursor_up` steps. The receiver gets `MNCUP` for each step.
@@ -525,7 +553,7 @@ fn cursor_up_sequence() -> Command {
         ("sequence".to_owned(), serde_json::json!(["cursor_up"])),
         ("repeat".to_owned(), 3.into()),
     ]);
-    Command::new(EntityKind::Remote, "send_cmd_sequence".into(), Some(params))
+    Command::api(EntityKind::Remote, "send_cmd_sequence", Some(params))
 }
 
 /// How often `MNCUP` was sent, by telnet and by HTTP.
@@ -592,18 +620,16 @@ async fn a_command_that_waits_for_the_start_is_answered_before_its_deadline() {
     .await;
 }
 
-/// Send a sequence of 3 steps while the start reads slowly, and with `stop` a stop after it.
-/// Returns how many steps the receiver got. Without `stop`, it first waits for the 3 steps.
-async fn sequence_during_the_start(stop: bool) -> usize {
+/// Send a sequence of 3 steps while the start reads slowly, and with `again` the same sequence
+/// after it. Returns how many steps the receiver got, after it first waits for 3 steps.
+async fn sequence_during_the_start(again: bool) -> usize {
     let (rig, connected) = slow_start_rig().await;
-    rig.actor
-        .send(cursor_up_sequence())
-        .await
-        .expect("send")
-        .expect("run");
-    if stop {
-        let stop = Command::new(EntityKind::Remote, "stop_send".into(), None);
-        rig.actor.send(stop).await.expect("send").expect("stop");
+    for _ in 0..=u8::from(again) {
+        rig.actor
+            .send(cursor_up_sequence())
+            .await
+            .expect("send")
+            .expect("run");
     }
     // The run waits for the start.
     assert_eq!(
@@ -614,9 +640,7 @@ async fn sequence_during_the_start(stop: bool) -> usize {
         status_count(&rig.events, DeviceStatus::Connected) > connected
     })
     .await;
-    if !stop {
-        until("the 3 steps", || mncup_sent(&rig) >= 3).await;
-    }
+    until("the 3 steps", || mncup_sent(&rig) >= 3).await;
     // Time for steps that must not come.
     tokio::time::sleep(Duration::from_millis(500)).await;
     mncup_sent(&rig)
@@ -630,10 +654,39 @@ async fn a_sequence_that_waits_for_the_start_is_sent_after_it() {
     .await;
 }
 
+/// A new run ends the run that waits for the start: only the steps of the new run are sent.
 #[tokio::test]
-async fn a_stop_while_a_sequence_waits_for_the_start_sends_nothing() {
+async fn a_new_sequence_ends_the_one_that_waits_for_the_start() {
     local(async {
-        assert_eq!(0, sequence_during_the_start(true).await);
+        assert_eq!(3, sequence_during_the_start(true).await);
+    })
+    .await;
+}
+
+/// A single press ends the run that waits for the start: only the press is sent.
+#[tokio::test]
+async fn a_single_press_ends_the_run_that_waits_for_the_start() {
+    local(async {
+        let (rig, connected) = slow_start_rig().await;
+        rig.actor
+            .send(cursor_up_sequence())
+            .await
+            .expect("send")
+            .expect("run");
+        let press = serde_json::json!({ "command": "cursor_down" });
+        let press = Command::api(EntityKind::Remote, "send_cmd", press.as_object().cloned());
+        rig.actor.do_send(press);
+        let presses = || {
+            rig.telnet.count("MNCDN") + rig.http.commands().iter().filter(|c| *c == "MNCDN").count()
+        };
+        until("connected", || {
+            status_count(&rig.events, DeviceStatus::Connected) > connected
+        })
+        .await;
+        until("the press", || presses() == 1).await;
+        // Time for steps that must not come.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!((0, 1), (mncup_sent(&rig), presses()));
     })
     .await;
 }
@@ -970,7 +1023,9 @@ async fn a_command_that_was_not_sent_is_sent_again_on_the_current_receiver() {
         until("the first read", || rig.telnet.count("SLP?") >= 1).await;
         let (cfg, expected) = (cfg(), commands::Expected::default());
         let msg = media_command("volume_up");
-        let result = send_again(&resend(&rig, false, 0), &cfg, &expected, &job(&msg), "AVR").await;
+        let result = send_again(&resend(&rig, false, 0), &cfg, &expected, &job(&msg), "AVR")
+            .await
+            .map_err(|f| f.error);
         assert_eq!(Ok(()), result);
         until("the command", || rig.telnet.count("MVUP") == 1).await;
     })
@@ -984,7 +1039,9 @@ async fn a_command_that_does_not_read_the_state_is_sent_again_before_the_start_e
         let (cfg, expected) = (cfg(), commands::Expected::default());
         let msg = media_command("volume_up");
         // `slow_start_rig` disconnected once.
-        let result = send_again(&resend(&rig, true, 1), &cfg, &expected, &job(&msg), "AVR").await;
+        let result = send_again(&resend(&rig, true, 1), &cfg, &expected, &job(&msg), "AVR")
+            .await
+            .map_err(|f| f.error);
         assert_eq!(Ok(()), result);
         assert_eq!(
             connected,
@@ -1007,7 +1064,9 @@ async fn a_command_is_not_sent_again_after_a_disconnect() {
         let (cfg, expected) = (cfg(), commands::Expected::default());
         let msg = media_command("volume_up");
         rig.actor.do_send(DeviceMsg::Disconnect);
-        let result = send_again(&resend(&rig, false, 0), &cfg, &expected, &job(&msg), "AVR").await;
+        let result = send_again(&resend(&rig, false, 0), &cfg, &expected, &job(&msg), "AVR")
+            .await
+            .map_err(|f| f.error);
         assert_eq!(Err(ServiceError::NotConnected), result);
         // Time for a command that must not come.
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1034,7 +1093,9 @@ async fn a_command_from_before_a_disconnect_is_not_sent_on_the_next_connection()
         let (cfg, expected) = (cfg(), commands::Expected::default());
         let msg = media_command("volume_up");
         // The command came before the disconnect.
-        let result = send_again(&resend(&rig, false, 0), &cfg, &expected, &job(&msg), "AVR").await;
+        let result = send_again(&resend(&rig, false, 0), &cfg, &expected, &job(&msg), "AVR")
+            .await
+            .map_err(|f| f.error);
         assert_eq!(Err(ServiceError::NotConnected), result);
         // Time for a command that must not come.
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1055,7 +1116,9 @@ async fn a_resend_that_waits_for_a_connect_until_its_time_is_over_is_a_timeout()
             ..media_command("mute_toggle")
         };
         // `slow_start_rig_with` disconnected once.
-        let result = send_again(&resend(&rig, false, 1), &cfg, &expected, &job(&msg), "AVR").await;
+        let result = send_again(&resend(&rig, false, 1), &cfg, &expected, &job(&msg), "AVR")
+            .await
+            .map_err(|f| f.error);
         assert_eq!(Err(ServiceError::Timeout), result);
         until("connected", || {
             status_count(&rig.events, DeviceStatus::Connected) > connected
@@ -1078,7 +1141,9 @@ async fn a_resend_whose_connect_fails_during_the_wait_is_not_connected() {
         let msg = media_command("mute_toggle");
         let start = Instant::now();
         // `slow_start_rig_with` disconnected once.
-        let result = send_again(&resend(&rig, false, 1), &cfg, &expected, &job(&msg), "AVR").await;
+        let result = send_again(&resend(&rig, false, 1), &cfg, &expected, &job(&msg), "AVR")
+            .await
+            .map_err(|f| f.error);
         assert_eq!(Err(ServiceError::NotConnected), result);
         assert!(
             start.elapsed() < Duration::from_secs(3),
@@ -1106,7 +1171,9 @@ async fn a_command_from_before_a_setup_change_is_not_sent_on_the_new_connection(
             .expect("update");
         let (cfg, expected) = (cfg(), commands::Expected::default());
         let msg = media_command("volume_up");
-        let result = send_again(&resend(&rig, false, 0), &cfg, &expected, &job(&msg), "AVR").await;
+        let result = send_again(&resend(&rig, false, 0), &cfg, &expected, &job(&msg), "AVR")
+            .await
+            .map_err(|f| f.error);
         assert_eq!(Err(ServiceError::NotConnected), result);
         // Time for a command that must not come.
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1126,7 +1193,9 @@ async fn a_command_is_not_sent_again_without_time_left() {
             deadline: Instant::now() + Duration::from_millis(500),
             ..media_command("volume_up")
         };
-        let result = send_again(&resend(&rig, false, 0), &cfg, &expected, &job(&msg), "AVR").await;
+        let result = send_again(&resend(&rig, false, 0), &cfg, &expected, &job(&msg), "AVR")
+            .await
+            .map_err(|f| f.error);
         assert_eq!(Err(ServiceError::Timeout), result);
         // Time for a command that must not come.
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1152,7 +1221,7 @@ async fn a_command_dropped_by_a_closed_telnet_connection_is_sent_again_over_http
     local(async {
         let rig = rig_on(Fake::start(false).await, |_| cfg(), in_standby, QUICK).await;
         until("the first read", || rig.telnet.count("SLP?") >= 1).await;
-        let command = |cmd_id: &str| Command::new(EntityKind::MediaPlayer, cmd_id.into(), None);
+        let command = |cmd_id: &str| Command::api(EntityKind::MediaPlayer, cmd_id, None);
         rig.actor
             .send(command("on"))
             .await
@@ -1299,7 +1368,7 @@ async fn command_with_a_step_between(
     let (reply, answer) = oneshot::channel();
     rig.actor
         .send(RunCtx(move |act: &mut DenonActor, ctx: &mut Ctx<_>| {
-            act.command(msg, reply, ctx);
+            act.command(msg, Some(reply), ctx);
             ctx.spawn(ready_rx(), move |_, act, ctx| between(act, ctx));
         }))
         .await

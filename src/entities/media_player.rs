@@ -5,7 +5,7 @@
 
 use crate::config_store::{DeviceConfig, Feature};
 use crate::entities::sensor::{self, absolute_volume};
-use crate::entities::{View, is_off, select, simple_commands};
+use crate::entities::{EntityKind, View, entity_name, is_off, select, simple_commands};
 use crate::errors::ServiceError;
 use crate::logging::RemoteText;
 use denon_marantz::heos::{MediaType, NowPlaying, PlayState, PlayerState, RepeatMode};
@@ -19,11 +19,12 @@ use uc_api::{
     MediaContentType, MediaPlayerAttribute as Attr, MediaPlayerCommand as Cmd,
     MediaPlayerDeviceClass, MediaPlayerFeature as F, MediaPlayerRepeatMode,
 };
+use ucr_integration::entity as lib;
 
 /// Highest volume that the Remote can set: the volume in dB plus 80.
 const MAX_VOLUME: f32 = Volume::MAX.db_above_min();
 /// Longest text that is sent to the receiver as it is. The same limit as in the Python integration.
-const MAX_RAW_LEN: usize = 28;
+pub(crate) const MAX_RAW_LEN: usize = 28;
 
 const FEATURES: &[F] = &[
     F::OnOff,
@@ -411,163 +412,254 @@ pub fn receiver_volume(volume: u8, scale: Option<ValueRange>) -> Volume {
     scale.map_or(volume, |range| volume.clamped_to(range))
 }
 
-/// Map a media player command to an action. A name that is not a command of the Remote is a
-/// command of the table or text for the receiver, see [`other_command`].
-pub fn command(cmd_id: &str, params: Option<&Map<String, Value>>) -> Result<Action, ServiceError> {
-    let Ok(cmd) = Cmd::from_str(cmd_id) else {
-        return other_command(cmd_id);
-    };
-    let action = match cmd {
-        Cmd::On => Action::On,
-        Cmd::Off => Action::Off,
-        Cmd::Toggle => Action::Toggle,
-        Cmd::PlayPause => Action::PlayPause,
-        Cmd::Stop => Action::Stop,
-        Cmd::Previous => Action::Previous,
-        Cmd::Next => Action::Next,
-        Cmd::Volume => {
-            let v = param_f64(params, "volume")?;
-            if !(0.0..=100.0).contains(&v) {
-                return Err(invalid_param("volume"));
-            }
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            Action::Volume(v.round() as u8)
-        }
-        Cmd::VolumeUp => Action::VolumeUp,
-        Cmd::VolumeDown => Action::VolumeDown,
-        Cmd::MuteToggle => Action::MuteToggle,
-        Cmd::Mute => Action::Mute(true),
-        Cmd::Unmute => Action::Mute(false),
-        Cmd::CursorUp => Action::CursorUp,
-        Cmd::CursorDown => Action::CursorDown,
-        Cmd::CursorLeft => Action::CursorLeft,
-        Cmd::CursorRight => Action::CursorRight,
-        Cmd::CursorEnter => Action::CursorEnter,
-        Cmd::Back => Action::Back,
-        Cmd::Menu => Action::Menu,
-        Cmd::ContextMenu => Action::ContextMenu,
-        Cmd::Info => Action::Info,
-        Cmd::ChannelUp => Action::ChannelUp,
-        Cmd::ChannelDown => Action::ChannelDown,
-        Cmd::SelectSource => Action::SelectSource(param_str(params, "source")?.into()),
-        Cmd::SelectSoundMode => Action::SelectSoundMode(param_str(params, "mode")?.into()),
-        Cmd::Repeat => {
-            let mode = MediaPlayerRepeatMode::from_str(param_str(params, "repeat")?)
-                .map_err(|_| invalid_param("repeat"))?;
-            Action::Repeat(match mode {
-                MediaPlayerRepeatMode::Off => RepeatMode::Off,
-                MediaPlayerRepeatMode::All => RepeatMode::OnAll,
-                MediaPlayerRepeatMode::One => RepeatMode::OnOne,
-            })
-        }
-        Cmd::Shuffle => Action::Shuffle(
-            param(params, "shuffle")?
-                .as_bool()
-                .ok_or_else(|| invalid_param("shuffle"))?,
-        ),
-        // A command of the Remote that the receiver does not have, for example `fast_forward`:
-        // nothing is sent, and the answer is OK, see `ServiceError::answers_ok`.
-        _ => return Err(no_command(cmd_id)),
-    };
-    Ok(action)
-}
-
 /// The error for a command name of the Remote that the receiver has no command for.
 pub fn no_command(name: &str) -> ServiceError {
     ServiceError::Blocked(format!("the receiver has no command for {name}"))
 }
 
-/// A command of the table, or text for the receiver: up to [`MAX_RAW_LEN`] characters of printable
-/// ASCII text.
-fn other_command(cmd_id: &str) -> Result<Action, ServiceError> {
-    if let Some(entry) = simple_commands::get(cmd_id) {
-        return Ok(Action::Simple(entry));
-    }
-    if cmd_id.len() > MAX_RAW_LEN || !cmd_id.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
-        return Err(ServiceError::BadRequest(format!(
-            "Unknown command: {}",
-            RemoteText(cmd_id)
-        )));
-    }
-    Ok(Action::Raw(cmd_id.to_owned()))
-}
-
-/// Value of a required parameter. The rule for all required command parameters: a parameter that
-/// is absent gives "Missing parameter: {name}". A parameter that is present with a wrong type or
-/// a bad value gives [`invalid_param`]. JSON `null` is present.
-pub fn param<'a>(
-    params: Option<&'a Map<String, Value>>,
-    name: &str,
-) -> Result<&'a Value, ServiceError> {
-    params
-        .and_then(|p| p.get(name))
-        .ok_or_else(|| ServiceError::BadRequest(format!("Missing parameter: {name}")))
-}
-
-/// Error "Invalid parameter: {name}", see [`param`].
+/// Error "invalid parameter: {name}", as the library writes it.
 pub fn invalid_param(name: &str) -> ServiceError {
-    ServiceError::BadRequest(format!("Invalid parameter: {name}"))
+    ServiceError::BadRequest(format!("invalid parameter: {name}"))
 }
 
-/// Text parameter, see [`param`].
-pub fn param_str<'a>(
-    params: Option<&'a Map<String, Value>>,
-    name: &str,
-) -> Result<&'a str, ServiceError> {
-    param(params, name)?
-        .as_str()
-        .ok_or_else(|| invalid_param(name))
+/// The features of every media player, see [`entity`].
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the typed entities are used once main.rs runs on ucr-integration"
+    )
+)]
+const TYPED_FEATURES: &[lib::MediaPlayerFeature] = {
+    use lib::MediaPlayerFeature as T;
+    &[
+        T::OnOff,
+        T::Toggle,
+        T::Volume,
+        T::VolumeUpDown,
+        T::MuteToggle,
+        T::Mute,
+        T::Unmute,
+        T::PlayPause,
+        T::Stop,
+        T::Next,
+        T::Previous,
+        T::MediaTitle,
+        T::MediaArtist,
+        T::MediaAlbum,
+        T::MediaImageUrl,
+        T::MediaType,
+        T::SelectSource,
+        T::DPad,
+        T::Menu,
+        T::ContextMenu,
+        T::Info,
+    ]
+};
+
+/// The features of HEOS. The Remote keeps the features of an entity: a receiver that may have
+/// HEOS gets them before HEOS answers.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the typed entities are used once main.rs runs on ucr-integration"
+    )
+)]
+const HEOS_FEATURES: [lib::MediaPlayerFeature; 4] = [
+    lib::MediaPlayerFeature::MediaPosition,
+    lib::MediaPlayerFeature::MediaDuration,
+    lib::MediaPlayerFeature::Repeat,
+    lib::MediaPlayerFeature::Shuffle,
+];
+
+/// The media player entity of a receiver.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the typed entities are used once main.rs runs on ucr-integration"
+    )
+)]
+pub fn entity(cfg: &DeviceConfig) -> lib::Entity<lib::MediaPlayer> {
+    use lib::MediaPlayerFeature as T;
+    let kind = EntityKind::MediaPlayer;
+    let features = TYPED_FEATURES
+        .iter()
+        .copied()
+        .chain(cfg.support_sound_mode.then_some(T::SelectSoundMode))
+        // Channel up and down select the tuner presets.
+        .chain(cfg.offers(Feature::Tuner).then_some(T::ChannelSwitcher))
+        .chain(
+            cfg.may_have_heos()
+                .then_some(HEOS_FEATURES)
+                .into_iter()
+                .flatten(),
+        );
+    lib::MediaPlayer::entity(kind.entity_id(cfg.key()), entity_name(&cfg.name, kind))
+        .with_device_class(lib::MediaPlayerDeviceClass::Receiver)
+        .with_features(features)
+        .with_simple_commands(simple_commands::supported(cfg))
 }
 
-/// Number parameter, see [`param`]. A number as text is accepted. `NaN` and infinite values are
-/// rejected.
-pub fn param_f64(params: Option<&Map<String, Value>>, name: &str) -> Result<f64, ServiceError> {
-    let value = param(params, name)?;
-    value
-        .as_f64()
-        .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
-        .filter(|v: &f64| v.is_finite())
-        .ok_or_else(|| invalid_param(name))
+/// Map the name of a media player command without parameters to an action, as the remote entity
+/// sends its commands: a command id of the Integration API, a command of the table or text for
+/// the receiver. The library reads the name, then [`parse`] maps it, so both entities share one
+/// mapping. The names `send_cmd`, `send_cmd_sequence` and `stop_send` are `Blocked`. A command
+/// that needs a parameter is a bad request with the text of the library: also `seek` and
+/// `play_media`, which need a parameter.
+pub fn named(name: &str) -> Result<Action, ServiceError> {
+    use uc_api::intg::IntgRemoteCommand as W;
+    if let Ok(W::SendCmd | W::SendCmdSequence | W::StopSend) = W::from_str(name) {
+        // Nothing is sent, and the answer is OK, see `ServiceError::answers_ok`.
+        return Err(no_command(name));
+    }
+    // Not a command id of the API: the text is read here, so it is copied only for the receiver.
+    if Cmd::from_str(name).is_err() {
+        return match simple_text(name) {
+            SimpleText::Entry(entry) => Ok(Action::Simple(entry)),
+            SimpleText::Raw => Ok(Action::Raw(name.to_owned())),
+            SimpleText::Bad => Err(unknown_command(name)),
+        };
+    }
+    // A command without its parameter. The library gives no other error here.
+    lib::MediaPlayerCommand::from_name(name, Map::new())
+        .map_err(ServiceError::from)
+        .and_then(|cmd| parse(cmd).1)
+}
+
+/// Map a media player command of the library to its name for the log and its action. The
+/// library has checked the parameters.
+///
+/// The name is the command id, the name of a command of the table, `"digit"` for a digit above
+/// 9, `"repeat"` for a repeat mode that this driver does not know, and `"unknown"` for a command
+/// that this driver does not know. For other simple commands the name is `"raw"` or `"simple"`,
+/// but the caller logs the text of the command in its place. A command of the Integration API
+/// without a receiver command is `Blocked`: nothing is sent, and the answer is OK. A simple
+/// command that is not valid text and an unknown command are not supported (501), as the library
+/// answers an unknown command id.
+pub fn parse(cmd: lib::MediaPlayerCommand) -> (&'static str, Result<Action, ServiceError>) {
+    use lib::MediaPlayerCommand as C;
+    let (wire, action): (&'static Cmd, Option<Action>) = match cmd {
+        C::On => (&Cmd::On, Some(Action::On)),
+        C::Off => (&Cmd::Off, Some(Action::Off)),
+        C::Toggle => (&Cmd::Toggle, Some(Action::Toggle)),
+        C::PlayPause => (&Cmd::PlayPause, Some(Action::PlayPause)),
+        C::Stop => (&Cmd::Stop, Some(Action::Stop)),
+        C::Previous => (&Cmd::Previous, Some(Action::Previous)),
+        C::Next => (&Cmd::Next, Some(Action::Next)),
+        C::FastForward => (&Cmd::FastForward, None),
+        C::Rewind => (&Cmd::Rewind, None),
+        C::Seek { .. } => (&Cmd::Seek, None),
+        C::Volume(volume) => (&Cmd::Volume, Some(Action::Volume(volume))),
+        C::VolumeUp => (&Cmd::VolumeUp, Some(Action::VolumeUp)),
+        C::VolumeDown => (&Cmd::VolumeDown, Some(Action::VolumeDown)),
+        C::MuteToggle => (&Cmd::MuteToggle, Some(Action::MuteToggle)),
+        C::Mute => (&Cmd::Mute, Some(Action::Mute(true))),
+        C::Unmute => (&Cmd::Unmute, Some(Action::Mute(false))),
+        C::Repeat(mode) => {
+            let mode = match mode {
+                lib::RepeatMode::Off => RepeatMode::Off,
+                lib::RepeatMode::All => RepeatMode::OnAll,
+                lib::RepeatMode::One => RepeatMode::OnOne,
+                _ => return crate::entities::not_supported("repeat"),
+            };
+            (&Cmd::Repeat, Some(Action::Repeat(mode)))
+        }
+        C::Shuffle(on) => (&Cmd::Shuffle, Some(Action::Shuffle(on))),
+        C::ChannelUp => (&Cmd::ChannelUp, Some(Action::ChannelUp)),
+        C::ChannelDown => (&Cmd::ChannelDown, Some(Action::ChannelDown)),
+        C::CursorUp => (&Cmd::CursorUp, Some(Action::CursorUp)),
+        C::CursorDown => (&Cmd::CursorDown, Some(Action::CursorDown)),
+        C::CursorLeft => (&Cmd::CursorLeft, Some(Action::CursorLeft)),
+        C::CursorRight => (&Cmd::CursorRight, Some(Action::CursorRight)),
+        C::CursorEnter => (&Cmd::CursorEnter, Some(Action::CursorEnter)),
+        C::Digit(0) => (&Cmd::Digit_0, None),
+        C::Digit(1) => (&Cmd::Digit_1, None),
+        C::Digit(2) => (&Cmd::Digit_2, None),
+        C::Digit(3) => (&Cmd::Digit_3, None),
+        C::Digit(4) => (&Cmd::Digit_4, None),
+        C::Digit(5) => (&Cmd::Digit_5, None),
+        C::Digit(6) => (&Cmd::Digit_6, None),
+        C::Digit(7) => (&Cmd::Digit_7, None),
+        C::Digit(8) => (&Cmd::Digit_8, None),
+        C::Digit(9) => (&Cmd::Digit_9, None),
+        C::Digit(_) => return crate::entities::not_supported("digit"),
+        C::FunctionRed => (&Cmd::FunctionRed, None),
+        C::FunctionGreen => (&Cmd::FunctionGreen, None),
+        C::FunctionYellow => (&Cmd::FunctionYellow, None),
+        C::FunctionBlue => (&Cmd::FunctionBlue, None),
+        C::Home => (&Cmd::Home, None),
+        C::Menu => (&Cmd::Menu, Some(Action::Menu)),
+        C::ContextMenu => (&Cmd::ContextMenu, Some(Action::ContextMenu)),
+        C::Guide => (&Cmd::Guide, None),
+        C::Info => (&Cmd::Info, Some(Action::Info)),
+        C::Back => (&Cmd::Back, Some(Action::Back)),
+        C::SelectSource(source) => (&Cmd::SelectSource, Some(Action::SelectSource(source))),
+        C::SelectSoundMode(mode) => (&Cmd::SelectSoundMode, Some(Action::SelectSoundMode(mode))),
+        C::Record => (&Cmd::Record, None),
+        C::MyRecordings => (&Cmd::MyRecordings, None),
+        C::Live => (&Cmd::Live, None),
+        C::Eject => (&Cmd::Eject, None),
+        C::OpenClose => (&Cmd::OpenClose, None),
+        C::AudioTrack => (&Cmd::AudioTrack, None),
+        C::Subtitle => (&Cmd::Subtitle, None),
+        C::Settings => (&Cmd::Settings, None),
+        C::PlayMedia { .. } => (&Cmd::PlayMedia, None),
+        C::ClearPlaylist => (&Cmd::ClearPlaylist, None),
+        C::Simple(name) => return simple(name),
+        _ => return crate::entities::not_supported("unknown"),
+    };
+    let name = wire.as_ref();
+    // A command of the Remote that the receiver does not have: nothing is sent, and the answer is
+    // OK, see `ServiceError::answers_ok`.
+    (name, action.ok_or_else(|| no_command(name)))
+}
+
+/// What the text of a simple command is.
+enum SimpleText {
+    /// A command of the table.
+    Entry(&'static simple_commands::Entry),
+    /// Text for the receiver: up to [`MAX_RAW_LEN`] characters of printable ASCII text.
+    Raw,
+    /// Other text, also empty text: not supported (501).
+    Bad,
+}
+
+fn simple_text(name: &str) -> SimpleText {
+    simple_commands::get(name).map_or_else(
+        || {
+            if name.is_empty()
+                || name.len() > MAX_RAW_LEN
+                || !name.bytes().all(|b| (0x20..=0x7e).contains(&b))
+            {
+                SimpleText::Bad
+            } else {
+                SimpleText::Raw
+            }
+        },
+        SimpleText::Entry,
+    )
+}
+
+/// The error for text that is not a simple command, see [`SimpleText::Bad`].
+fn unknown_command(name: &str) -> ServiceError {
+    ServiceError::NotSupported(format!("unknown command: {}", RemoteText(name)))
+}
+
+/// A simple command, see [`SimpleText`]. The names `"raw"` and `"simple"` reach no log: the
+/// caller logs the text.
+fn simple(name: String) -> (&'static str, Result<Action, ServiceError>) {
+    match simple_text(&name) {
+        SimpleText::Entry(entry) => (entry.name, Ok(Action::Simple(entry))),
+        SimpleText::Raw => ("raw", Ok(Action::Raw(name))),
+        SimpleText::Bad => ("simple", Err(unknown_command(&name))),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entities::tests::json_params;
-    use proptest::prelude::*;
-
-    #[test]
-    fn a_required_parameter_is_missing_or_invalid() {
-        let bad = |text: &str| Some(ServiceError::BadRequest(text.into()));
-        let params = |value: Value| value.as_object().cloned();
-        let shuffle = |value| command("shuffle", params(value).as_ref()).err();
-        assert_eq!(
-            bad("Missing parameter: shuffle"),
-            command("shuffle", None).err()
-        );
-        assert_eq!(bad("Missing parameter: shuffle"), shuffle(json!({})));
-        assert_eq!(
-            bad("Invalid parameter: shuffle"),
-            shuffle(json!({ "shuffle": "on" }))
-        );
-        assert_eq!(
-            bad("Invalid parameter: shuffle"),
-            shuffle(json!({ "shuffle": null }))
-        );
-        assert_eq!(None, shuffle(json!({ "shuffle": true })));
-
-        let text = |value| param_str(params(value).as_ref(), "source").map(str::to_owned);
-        assert_eq!(
-            bad("Missing parameter: source"),
-            param_str(None, "source").err()
-        );
-        assert_eq!(bad("Missing parameter: source"), text(json!({})).err());
-        assert_eq!(
-            bad("Invalid parameter: source"),
-            text(json!({ "source": 1 })).err()
-        );
-        assert_eq!(Ok("CD".to_owned()), text(json!({ "source": "CD" })));
-    }
 
     #[test]
     fn volume_maps_to_db() {
@@ -605,172 +697,16 @@ mod tests {
         assert!(ts.parse::<jiff::Timestamp>().is_ok(), "{ts}");
     }
 
+    /// Empty text is not sent: the receiver would get an empty line.
     #[test]
-    fn commands_map_to_actions() {
-        assert!(matches!(command("on", None), Ok(Action::On)));
-        let params = json!({ "volume": 40 });
-        assert!(matches!(
-            command("volume", params.as_object()),
-            Ok(Action::Volume(40))
-        ));
-        assert!(command("volume", None).is_err());
-        assert!(matches!(command("OUTPUT_1", None), Ok(Action::Simple(_))));
-        // Unknown text goes to the receiver, if it can take it.
-        assert!(matches!(command("PWON", None), Ok(Action::Raw(_))));
-        // A command of the Remote without a receiver command is not sent as text.
-        for name in [
-            "fast_forward",
-            "rewind",
-            "seek",
-            "digit_0",
-            "function_red",
-            "home",
-        ] {
-            assert!(
-                matches!(command(name, None), Err(ServiceError::Blocked(_))),
-                "{name}"
-            );
-        }
-        assert!(command(&"X".repeat(29), None).is_err());
-        assert!(command("caf\u{e9}", None).is_err());
-        assert!(command("PW\u{7f}", None).is_err());
-        assert_eq!(
-            Some(ServiceError::BadRequest(
-                r#"Unknown command: "PW\rZMOFF""#.into()
-            )),
-            command("PW\rZMOFF", None).err()
-        );
-    }
-
-    /// A command name of the Remote is never sent to the receiver as text.
-    #[test]
-    fn a_command_of_the_remote_is_an_action_or_blocked() {
-        use strum::VariantNames;
-        const WITH_ACTION: &[&str] = &[
-            "on",
-            "off",
-            "toggle",
-            "play_pause",
-            "stop",
-            "previous",
-            "next",
-            "volume",
-            "volume_up",
-            "volume_down",
-            "mute_toggle",
-            "mute",
-            "unmute",
-            "cursor_up",
-            "cursor_down",
-            "cursor_left",
-            "cursor_right",
-            "cursor_enter",
-            "back",
-            "menu",
-            "context_menu",
-            "info",
-            "channel_up",
-            "channel_down",
-            "select_source",
-            "select_sound_mode",
-            "repeat",
-            "shuffle",
-        ];
-        for name in WITH_ACTION {
-            assert!(Cmd::VARIANTS.contains(name), "{name}");
-        }
-        let params = json!({
-            "volume": 40, "source": "CD", "mode": "STEREO", "repeat": "ALL", "shuffle": true
-        });
-        for name in Cmd::VARIANTS {
-            let result = command(name, params.as_object());
-            if WITH_ACTION.contains(name) {
-                assert!(
-                    matches!(result, Ok(ref a) if !matches!(a, Action::Raw(_) | Action::Simple(_))),
-                    "{name}: {result:?}"
-                );
-            } else {
-                assert!(
-                    matches!(result, Err(ServiceError::Blocked(_))),
-                    "{name}: {result:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn repeat_and_shuffle_take_their_parameter() {
-        let repeat = |mode: &str| command("repeat", json!({ "repeat": mode }).as_object());
-        assert!(matches!(
-            repeat("ALL"),
-            Ok(Action::Repeat(RepeatMode::OnAll))
-        ));
-        assert!(matches!(
-            repeat("ONE"),
-            Ok(Action::Repeat(RepeatMode::OnOne))
-        ));
-        assert!(matches!(repeat("OFF"), Ok(Action::Repeat(RepeatMode::Off))));
-        assert!(repeat("all").is_err());
-        assert!(command("repeat", None).is_err());
-        let shuffle = json!({ "shuffle": true });
-        assert!(matches!(
-            command("shuffle", shuffle.as_object()),
-            Ok(Action::Shuffle(true))
-        ));
-        let text = json!({ "shuffle": "true" });
-        assert!(command("shuffle", text.as_object()).is_err());
-    }
-
-    /// A media player command name, printable ASCII, any ASCII, or any text.
-    fn cmd_id() -> impl Strategy<Value = String> {
-        use strum::VariantNames;
-        prop_oneof![
-            proptest::sample::select(Cmd::VARIANTS).prop_map(str::to_owned),
-            "[ -~]{0,40}",
-            "[\\x00-\\x7f]{0,40}",
-            "\\PC{0,40}",
-        ]
-    }
-
-    proptest! {
-        #[test]
-        fn command_never_panics(
-            cmd_id in cmd_id(),
-            params in json_params(&["volume", "source", "mode", "repeat", "shuffle"]),
-        ) {
-            match command(&cmd_id, params.as_ref()) {
-                Ok(Action::Raw(text)) => {
-                    prop_assert_eq!(&cmd_id, &text);
-                    prop_assert!(text.len() <= MAX_RAW_LEN);
-                    prop_assert!(text.bytes().all(|b| (0x20..=0x7e).contains(&b)));
-                }
-                Ok(Action::Volume(v)) => prop_assert!(v <= 100),
-                _ => {}
-            }
-        }
-
-        #[test]
-        fn volume_accepts_0_to_100(v in any::<f64>(), as_text in any::<bool>()) {
-            let value = if as_text { Value::from(v.to_string()) } else { Value::from(v) };
-            let p = json!({ "volume": value });
-            let valid = v.is_finite() && (0.0..=100.0).contains(&v);
-            match command("volume", p.as_object()) {
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                Ok(Action::Volume(n)) => prop_assert!(valid && n == v.round() as u8),
-                Ok(other) => prop_assert!(false, "{other:?}"),
-                Err(_) => prop_assert!(!valid),
-            }
-        }
-
-        #[test]
-        fn volume_in_range_maps_to_the_rounded_value(v in 0.0..=100.0f64) {
-            let p = json!({ "volume": v });
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let expected = v.round() as u8;
-            prop_assert!(matches!(
-                command("volume", p.as_object()),
-                Ok(Action::Volume(n)) if n == expected
-            ));
-        }
+    fn empty_text_is_not_supported() {
+        assert!(matches!(simple_text(""), SimpleText::Bad));
+        let cmd = crate::entities::command::EntityCommand::from_api(
+            EntityKind::MediaPlayer,
+            "",
+            Map::new(),
+        )
+        .unwrap();
+        assert!(matches!(cmd.parse().1, Err(ServiceError::NotSupported(_))));
     }
 }

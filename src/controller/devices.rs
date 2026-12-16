@@ -5,7 +5,9 @@
 
 use crate::config_store::DeviceConfig;
 use crate::controller::{Controller, R2RequestMsg, SendWsMessage};
-use crate::device::{Command, DenonActor, DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus};
+use crate::device::{
+    Command, DenonActor, DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus, DeviceStopped,
+};
 use crate::entities::{self, EntityKind, media_player};
 use crate::errors::ServiceError;
 use crate::logging::RemoteText;
@@ -13,7 +15,7 @@ use crate::util::{DeserializeMsgData, return_fut_err};
 use actix::{AsyncContext, Context, Handler, ResponseFuture, SpawnHandle};
 use bytestring::ByteString;
 use denon_marantz::ReceiverIds;
-use log::{Level, debug, info, log, warn};
+use log::{Level, debug, info, warn};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -648,11 +650,27 @@ impl Controller {
                 command.entity_id
             )));
         }
-        // The deadline starts here. The actor answers by then, so this wait needs no timeout.
-        let request = addr.send(Command::new(kind, command.cmd_id, command.params));
+        // A command that the parse refuses does not reach the actor. The deadline starts here.
+        let params = command.params.unwrap_or_default();
+        let parsed = match entities::command::EntityCommand::from_api(kind, &command.cmd_id, params)
+        {
+            Ok(cmd) => Command::from_entity(cmd),
+            Err(e) => Err((Cow::Owned(command.cmd_id), e)),
+        };
+        // The actor answers by the deadline, so this wait needs no timeout. It logs each error.
+        let request = match parsed {
+            Ok(msg) => Ok(addr.send(msg)),
+            Err((name, e)) => {
+                entities::command::log_refused(&name, &command.entity_id, &e);
+                Err(e)
+            }
+        };
         let entity_id = command.entity_id;
         Box::pin(async move {
-            let result = request.await.unwrap_or_else(|e| Err(e.into()));
+            let result = match request {
+                Ok(request) => request.await,
+                Err(e) => Ok(Err(e)),
+            };
             command_answer(&entity_id, result)?;
             Ok(Some(command_ok_text(req_id)))
         })
@@ -793,23 +811,20 @@ fn log_position(ws_id: &str, entity_id: &str, attrs: &Map<String, Value>, via: &
 }
 
 /// The answer to an entity command. A command that was not done and that the user can send again
-/// is answered OK, with a line in the log, see [`ServiceError::answers_ok`]. The line is a
-/// warning, or a debug line for [`ServiceError::Blocked`]: the actor logged the reason at info.
-fn command_answer(entity_id: &str, result: Result<(), ServiceError>) -> Result<(), ServiceError> {
+/// is answered OK, see [`ServiceError::answers_ok`]. The parse or the actor logged the error. A
+/// command for a stopped actor (the receiver was removed) is answered OK with a line in the log,
+/// as the command handlers do.
+fn command_answer(
+    entity_id: &str,
+    result: Result<Result<(), ServiceError>, DeviceStopped>,
+) -> Result<(), ServiceError> {
     match result {
-        Err(e) if e.answers_ok() => {
-            let level = if matches!(e, ServiceError::Blocked(_)) {
-                Level::Debug
-            } else {
-                Level::Warn
-            };
-            log!(
-                level,
-                "command for {entity_id} not done, the answer is OK: {e}"
-            );
+        Err(DeviceStopped) => {
+            info!("command for {entity_id} not done: the receiver was removed");
             Ok(())
         }
-        other => other,
+        Ok(Err(e)) if e.answers_ok() => Ok(()),
+        Ok(other) => other,
     }
 }
 
@@ -3307,7 +3322,7 @@ mod tests {
             ServiceError::Timeout,
         ];
         for e in again {
-            assert_eq!(Ok(()), command_answer("media_player.a", Err(e)));
+            assert_eq!(Ok(()), command_answer("media_player.a", Ok(Err(e))));
         }
         let errors: [fn() -> ServiceError; 5] = [
             || ServiceError::BadRequest("x".into()),
@@ -3317,8 +3332,10 @@ mod tests {
             || ServiceError::InternalServerError("x".into()),
         ];
         for e in errors {
-            assert_eq!(Err(e()), command_answer("media_player.a", Err(e())));
+            assert_eq!(Err(e()), command_answer("media_player.a", Ok(Err(e()))));
         }
-        assert_eq!(Ok(()), command_answer("media_player.a", Ok(())));
+        assert_eq!(Ok(()), command_answer("media_player.a", Ok(Ok(()))));
+        // The receiver was removed.
+        assert_eq!(Ok(()), command_answer("media_player.a", Err(DeviceStopped)));
     }
 }

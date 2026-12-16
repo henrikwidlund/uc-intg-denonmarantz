@@ -41,11 +41,7 @@ async fn repeat_and_shuffle_go_to_heos_until_their_deadline() {
         assert_eq!(Some(Value::from(false)), attr("shuffle"));
 
         let send = |cmd_id: &str, params: Value| {
-            Command::new(
-                EntityKind::MediaPlayer,
-                cmd_id.into(),
-                params.as_object().cloned(),
-            )
+            Command::api(EntityKind::MediaPlayer, cmd_id, params.as_object().cloned())
         };
         let repeat = send("repeat", serde_json::json!({"repeat": "ALL"}));
         rig.actor.send(repeat).await.expect("send").expect("repeat");
@@ -107,6 +103,44 @@ async fn repeat_and_shuffle_go_to_heos_until_their_deadline() {
             "{answer:?}"
         );
         assert_eq!(2, heos.count("player/set_play_mode"));
+    })
+    .await;
+}
+
+/// A command that goes to HEOS also ends a remote run in progress.
+#[tokio::test]
+async fn a_heos_command_stops_the_run_in_progress() {
+    local(async {
+        let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+        TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
+        let rig = rig(answers_all, QUICK).await;
+        until("HEOS asked", || heos.count("player/get_players") > 0).await;
+        rig.telnet.send("PWON");
+        rig.telnet.send("SINET");
+        let attr = |name| entity_state(&rig.events, EntityKind::MediaPlayer, name);
+        until("the HEOS title", || {
+            attr("media_title") == Some("A Song".into())
+        })
+        .await;
+        let params = serde_json::json!({ "sequence": ["cursor_up"], "repeat": 10, "delay": 200 });
+        let run = Command::api(
+            EntityKind::Remote,
+            "send_cmd_sequence",
+            params.as_object().cloned(),
+        );
+        rig.actor.send(run).await.expect("send").expect("run");
+        until("the first step", || rig.telnet.count("MNCUP") >= 1).await;
+        let pause = Command::api(EntityKind::MediaPlayer, "play_pause", None);
+        rig.actor
+            .send(pause)
+            .await
+            .expect("send")
+            .expect("play_pause");
+        assert!(heos.count("player/set_play_state") >= 1);
+        let stopped = rig.telnet.count("MNCUP");
+        // Time for steps that must not come.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(rig.telnet.count("MNCUP") <= stopped + 1, "the run goes on");
     })
     .await;
 }
@@ -1455,7 +1489,7 @@ async fn the_media_player_shows_heos_on_network_audio() {
         until("the HEOS title", || title() == Some("A Song".into())).await;
         assert_eq!(Some("PLAYING".into()), media_state(&rig.events));
 
-        let command = Command::new(EntityKind::MediaPlayer, "play_pause".into(), None);
+        let command = Command::api(EntityKind::MediaPlayer, "play_pause", None);
         rig.actor.send(command).await.expect("send").expect("pause");
         assert!(
             heos.received()
@@ -1536,7 +1570,7 @@ async fn a_heos_command_without_an_answer_does_not_hold_up_the_receiver_commands
         let title = || entity_state(&rig.events, EntityKind::MediaPlayer, "media_title");
         until("the HEOS title", || title() == Some("A Song".into())).await;
         heos.hang();
-        let command = |cmd_id: &str| Command::new(EntityKind::MediaPlayer, cmd_id.into(), None);
+        let command = |cmd_id: &str| Command::api(EntityKind::MediaPlayer, cmd_id, None);
         let start = Instant::now();
         let pause = async {
             let result = rig.actor.send(command("play_pause")).await;
@@ -1967,7 +2001,7 @@ async fn a_pause_during_the_start_after_a_wake_up_sends_the_state_paused() {
                 == Some("A Title".into())
         })
         .await;
-        let command = Command::new(EntityKind::MediaPlayer, "play_pause".into(), None);
+        let command = Command::api(EntityKind::MediaPlayer, "play_pause", None);
         rig.actor.send(command).await.expect("send").expect("pause");
         until("the state paused", || {
             player_states(&rig, 2).contains(&(true, Some(Value::from("PAUSED"))))
@@ -2002,7 +2036,7 @@ async fn a_resume_during_the_start_after_a_wake_up_sends_the_state_playing() {
                 == Some("A Title".into())
         })
         .await;
-        let command = || Command::new(EntityKind::MediaPlayer, "play_pause".into(), None);
+        let command = || Command::api(EntityKind::MediaPlayer, "play_pause", None);
         rig.actor
             .send(command())
             .await
@@ -2042,7 +2076,7 @@ async fn a_stop_during_the_start_after_a_wake_up_sends_the_state() {
         let (_, player) = first_player(&rig, 2).await;
         assert_eq!(None, player.get("state"), "{player:?}");
         // HEOS is not ready: the command goes to the receiver.
-        let command = Command::new(EntityKind::MediaPlayer, "stop".into(), None);
+        let command = Command::api(EntityKind::MediaPlayer, "stop", None);
         rig.actor.send(command).await.expect("send").expect("stop");
         until("the state on", || {
             player_states(&rig, 2).contains(&(true, Some(Value::from("ON"))))

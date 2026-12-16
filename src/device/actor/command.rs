@@ -9,15 +9,15 @@ use super::{Connecting, DenonActor, OwnAddr};
 use crate::config_store::DeviceConfig;
 use crate::device::commands::{self, Expected};
 use crate::device::discovery::GatedAvr;
-use crate::device::{Command, DeviceStatus, heos};
-use crate::entities::{EntityKind, remote};
+use crate::device::{Command, CommandReply, DeviceStatus, heos};
+use crate::entities::remote;
 use crate::errors::ServiceError;
 use crate::logging::{RemoteError, RemoteText};
 use denon_marantz::Avr;
 use log::{debug, info, warn};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 /// The wait of a command for the connect and for the commands before it ends this long before
@@ -68,19 +68,12 @@ impl DenonActor {
         stale(attempt, disconnects, self.disconnects)
     }
 
-    /// The answer to a command that needs no receiver. A stop ends the remote runs that were
-    /// received before it. A command that waited in the mailbox until its time is over does
-    /// nothing, also no connect. A remote command with more steps can run longer once it has
-    /// started.
+    /// The answer to a command whose deadline has passed: it does nothing, also no connect, and it
+    /// ends no remote run. A remote command with more steps can run longer once it has started.
     fn answer_at_once(&self, msg: &Command) -> Option<Result<(), ServiceError>> {
-        if msg.kind == EntityKind::Remote && remote::is_stop(&msg.cmd_id) {
-            self.run_stop.send_replace(());
-            return Some(Ok(()));
-        }
         if Instant::now() >= msg.deadline {
-            let name = &self.cfg.name;
-            info!("[{name}] {} not sent: no time left", command_name(msg));
-            return Some(Err(ServiceError::Timeout));
+            let failure = Failure::not_sent(ServiceError::Timeout, NotSent::NoTime(None));
+            return Some(sent(Err(failure), &self.cfg.name, command_name(msg), false));
         }
         None
     }
@@ -88,21 +81,20 @@ impl DenonActor {
     /// Start a connect for a command if there is no connection, see
     /// [`Self::connect_for_command`]. Gives the running connect that the command waits for.
     /// `NotConnected`: there is no connection, and no connect that a command waits for.
-    fn command_link(&mut self, ctx: &mut Ctx<Self>) -> Result<Option<Connecting>, ServiceError> {
+    fn command_link(&mut self, ctx: &mut Ctx<Self>) -> Result<Option<Connecting>, Failure> {
         self.connect_for_command(ctx);
         // A command can come right after the Remote wakes up, while the connect still runs.
         let connecting = self.running_connect();
         if self.avr.is_none() && connecting.is_none() {
-            return Err(ServiceError::NotConnected);
+            return Err(Failure::not_sent(ServiceError::NotConnected, NOT_CONNECTED));
         }
         Ok(connecting)
     }
 
     /// Run the steps of a remote command in the background. It first waits for a running connect,
-    /// until the deadline of `msg`. A stop ends the wait and the run. A close of the connection
-    /// also stops the run. A run that still waits for the connect then logs that the command is
-    /// not sent, or that the receiver is not connected. A run in progress logs the number of sent
-    /// steps at debug.
+    /// until the deadline of `msg`. A new command ends the wait and the run (see
+    /// [`Self::stop_runs`]). A close of the connection also stops the run. A run that still waits
+    /// for the connect then logs why it is not sent, see [`sent`]. A run in progress logs the number of sent steps at debug.
     fn spawn_run(
         &self,
         run: remote::RemoteRun,
@@ -114,14 +106,12 @@ impl DenonActor {
         let cfg = Arc::clone(&self.cfg);
         let expected = self.expected.clone();
         let received = Instant::now();
-        // One run at a time: a run that is in progress or waits ends.
-        self.run_stop.send_replace(());
         let mut stop = self.run_stop.subscribe();
         let disconnects = self.disconnects;
         let attempt = connecting.as_ref().map(|c| c.attempt.clone());
         let deadline = msg.deadline;
         let wait = async move {
-            // A stop ends the wait for the connect.
+            // A new command or a close ends the wait for the connect.
             let stopped = tokio::select! {
                 biased;
                 _ = stop.changed() => true,
@@ -130,8 +120,8 @@ impl DenonActor {
             (stop, stopped)
         };
         // Two steps: the run below is polled in the next pass, so messages can come between the
-        // steps. A stop of the run, a new run and a close of the connection change `stop`: the
-        // run checks it at its first poll and sends nothing.
+        // steps. A new command and a close of the connection change `stop`: the run checks it at
+        // its first poll and sends nothing.
         ctx.spawn(wait, move |(stop, stopped), act: &mut Self, ctx| {
             let avr = act.gated();
             let heos = act.heos.clone();
@@ -142,7 +132,8 @@ impl DenonActor {
                 let name = cfg.name.as_str();
                 // A close of the connection also stops the run: its reason is logged first.
                 if stale {
-                    log_stale(name, &msg);
+                    let failure = Failure::not_sent(ServiceError::NotConnected, NotSent::Stale);
+                    let _ = sent(Err(failure), name, command_name(&msg), false);
                     return;
                 }
                 let stopped = stopped || stop.has_changed().unwrap_or(true);
@@ -150,10 +141,14 @@ impl DenonActor {
                     if stopped && !no_link {
                         debug!("[{name}] {} stopped, steps sent: 0", command_name(&msg));
                     } else {
-                        warn!(
-                            "[{name}] {}: the receiver is not connected",
-                            command_name(&msg)
-                        );
+                        // With a link, the connect still ran at the deadline.
+                        let failure = if no_link {
+                            Failure::not_sent(ServiceError::NotConnected, NOT_CONNECTED)
+                        } else {
+                            let why = NotSent::NoTime(Some(received));
+                            Failure::not_sent(ServiceError::Timeout, why)
+                        };
+                        let _ = sent(Err(failure), name, command_name(&msg), false);
                     }
                     return;
                 };
@@ -223,10 +218,12 @@ async fn wait_turn(
 /// Answer with the result of `send`, or with a timeout at `deadline`. A send that is not done then
 /// is not stopped: it ends in the background, so that a telnet line is not cut. A lock that `send`
 /// holds stays held until the send ends, so the next commands still come after it. `finish` gets
-/// the output of the send, and `true` when the answer was a timeout.
+/// the output of the send, and `true` when the answer was a timeout. `log_timeout` writes the log
+/// line for the timeout.
 async fn answer_by<T>(
     send: impl Future<Output = T> + 'static,
     deadline: Instant,
+    log_timeout: impl FnOnce(),
     finish: impl FnOnce(T, bool) -> Result<(), ServiceError> + 'static,
 ) -> Result<(), ServiceError> {
     let mut send = Box::pin(send);
@@ -234,6 +231,7 @@ async fn answer_by<T>(
         biased;
         result = &mut send => finish(result, false),
         () = sleep_until(deadline) => {
+            log_timeout();
             tokio::task::spawn_local(async move {
                 let _ = finish(send.await, true);
             });
@@ -298,17 +296,10 @@ impl DenonActor {
     }
 }
 
-/// The name of a command for the log: the command of a remote entity, else the command id. The
-/// name comes from the Remote, so it is written as [`RemoteText`].
+/// The name of a command for the log, see [`Command::name`]. The name can come from the Remote,
+/// so it is written as [`RemoteText`].
 pub(super) fn command_name(msg: &Command) -> RemoteText<'_> {
-    RemoteText(
-        msg.params
-            .as_ref()
-            .filter(|_| msg.kind == EntityKind::Remote)
-            .and_then(|p| p.get("command"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(&msg.cmd_id),
-    )
+    RemoteText(&msg.name)
 }
 
 /// Run a command. With `attempt`, the command stops once another connect attempt starts or the
@@ -383,7 +374,7 @@ async fn send_to(
     expected: &Expected,
     job: &commands::Job,
     name: &str,
-) -> Result<(), ServiceError> {
+) -> Result<(), Failure> {
     let first = match &target.avr {
         Some(avr) => {
             let heos = target.heos.as_ref();
@@ -396,7 +387,7 @@ async fn send_to(
         Err(ServiceError::NotConnected) => {
             Box::pin(send_again(resend, cfg, expected, job, name)).await
         }
-        other => other,
+        other => other.map_err(Failure::from),
     }
 }
 
@@ -405,7 +396,7 @@ async fn send_to(
 /// until [`SEND_TIME`] before the deadline of the command. Nothing is sent after a
 /// [`Disconnect`] or a reconnect after a setup change since the command came. When nothing is
 /// sent, the answer is `Timeout` if the time was over or the connect still runs after the wait,
-/// else `NotConnected`.
+/// else `NotConnected`, with the reason for the log, see [`sent`].
 /// A source command sends power on and then the source: power on can be sent twice.
 ///
 /// [`Disconnect`]: crate::device::DeviceMsg::Disconnect
@@ -415,16 +406,16 @@ pub(super) async fn send_again(
     expected: &Expected,
     job: &commands::Job,
     name: &str,
-) -> Result<(), ServiceError> {
+) -> Result<(), Failure> {
     let msg = job.msg();
     let cmd = command_name(msg);
-    let not_sent = |reason: &str| {
-        info!("[{name}] {cmd} not sent: {reason}");
-        Err(ServiceError::NotConnected)
+    let not_sent = |reason: &'static str| {
+        let why = NotSent::Reason(reason);
+        Err(Failure::not_sent(ServiceError::NotConnected, why))
     };
     let no_time = || {
-        log_no_time(name, msg, resend.received);
-        Err(ServiceError::Timeout)
+        let why = NotSent::NoTime(Some(resend.received));
+        Err(Failure::not_sent(ServiceError::Timeout, why))
     };
     let Some(end) = send_end(msg.deadline) else {
         return no_time();
@@ -477,22 +468,86 @@ pub(super) async fn send_again(
         name,
     )
     .await
+    .map_err(Failure::from)
 }
 
-/// The answer to a sent command, and its log. `late`: the command was answered with a timeout
-/// before the send ended.
+/// Why a command was not sent, for the log line of its error, see [`sent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NotSent {
+    /// Its time was over. With the time when the command came, for the wait in the log.
+    NoTime(Option<Instant>),
+    /// A close or a setup change during the wait for a connect, see [`stale`].
+    Stale,
+    /// Another reason, as text for the log.
+    Reason(&'static str),
+}
+
+impl std::fmt::Display for NotSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoTime(None) => f.write_str("no time left"),
+            Self::NoTime(Some(received)) => {
+                let waited = received.elapsed().as_millis();
+                write!(f, "no time left after {waited} ms")
+            }
+            Self::Stale => f.write_str("disconnected or setup changed during the wait"),
+            Self::Reason(reason) => f.write_str(reason),
+        }
+    }
+}
+
+/// The reason for a command when there is no connection and no connect that it can wait for.
+const NOT_CONNECTED: NotSent = NotSent::Reason("the receiver is not connected");
+
+/// The error of a command, with the reason when it was not sent. Only [`sent`] logs it.
+#[derive(Debug, PartialEq)]
+pub(super) struct Failure {
+    pub(super) error: ServiceError,
+    pub(super) not_sent: Option<NotSent>,
+}
+
+impl Failure {
+    const fn not_sent(error: ServiceError, why: NotSent) -> Self {
+        Self {
+            error,
+            not_sent: Some(why),
+        }
+    }
+}
+
+impl From<ServiceError> for Failure {
+    fn from(error: ServiceError) -> Self {
+        Self {
+            error,
+            not_sent: None,
+        }
+    }
+}
+
+/// The answer to a command, and the one log line of its error. `late`: the command was answered
+/// with a timeout before the send ended. A command that was not sent is logged at info with its
+/// reason.
 pub(super) fn sent(
-    result: Result<(), ServiceError>,
+    result: Result<(), impl Into<Failure>>,
     name: &str,
     cmd_name: RemoteText<'_>,
     late: bool,
 ) -> Result<(), ServiceError> {
     let after = if late { " after the answer" } else { "" };
-    match result {
+    let result = result.map_err(Into::into);
+    if let Err(Failure {
+        error,
+        not_sent: Some(why),
+    }) = result
+    {
+        info!("[{name}] {cmd_name} not sent{after}: {why}");
+        return Err(error);
+    }
+    match result.map_err(|f| f.error) {
         // The command is not possible, see `ServiceError::Blocked`. The answer to the Remote is OK,
         // see `ServiceError::answers_ok`.
         Err(ServiceError::Blocked(reason)) => {
-            info!(
+            debug!(
                 "[{name}] {cmd_name} ignored{after}: {}",
                 RemoteError(&reason)
             );
@@ -517,13 +572,11 @@ pub(super) fn sent(
     }
 }
 
-/// Log a command that is not sent because its time is over.
-fn log_no_time(name: &str, msg: &Command, received: Instant) {
-    let waited = received.elapsed().as_millis();
-    info!(
-        "[{name}] {} not sent: no time left after {waited} ms",
-        command_name(msg)
-    );
+/// Send the answer to a command if its sender wants one.
+pub(super) fn answer_to(reply: Option<CommandReply>, answer: Result<(), ServiceError>) {
+    if let Some(reply) = reply {
+        let _ = reply.send(answer);
+    }
 }
 
 /// Whether a command that came during a connect must not be sent: since it came, a [`Disconnect`]
@@ -538,12 +591,19 @@ fn stale(attempt: Option<&watch::Receiver<u64>>, then: u64, now: u64) -> bool {
     then != now && attempt.is_some_and(|a| a.has_changed().unwrap_or(true))
 }
 
-/// Log a command that waited for a connect and is not sent, see [`stale`].
-fn log_stale(name: &str, msg: &Command) {
-    info!(
-        "[{name}] {} not sent: disconnected or setup changed during the wait",
-        command_name(msg)
-    );
+/// The log line of [`answer_by`] for a command that is answered with a timeout. The send takes
+/// the command, so the line gets a copy of its name. Only a name from the Remote is not static,
+/// and it is short.
+fn timeout_line(cfg: &Arc<DeviceConfig>, msg: &Command) -> impl FnOnce() + use<> {
+    let cfg = Arc::clone(cfg);
+    let cmd = msg.name.clone();
+    move || {
+        debug!(
+            "[{}] {} answered with a timeout, the send goes on",
+            cfg.name,
+            RemoteText(&cmd)
+        );
+    }
 }
 
 /// Log how long a command waited before it goes to the receiver.
@@ -557,41 +617,67 @@ fn log_sending(name: &str, msg: &Command, received: Instant, early: bool) {
 }
 
 impl DenonActor {
-    /// Run an entity command. The answer goes to `reply`, at once or from a future of the actor.
+    /// The end of the remote runs that run or wait, for a new command. Each run stops before its
+    /// next step, so the new command does not wait for the rest of the run.
+    fn stop_runs(&self) {
+        self.run_stop.send_replace(());
+    }
+
+    /// Start a remote command with more than one step. It is answered at once, as the Python
+    /// integration does: the Remote waits at most 10 s for an answer. The steps do not hold up the
+    /// other commands.
+    fn start_steps(
+        &mut self,
+        run: remote::RemoteRun,
+        msg: Command,
+        reply: Option<CommandReply>,
+        ctx: &mut Ctx<Self>,
+    ) {
+        match self.command_link(ctx) {
+            Ok(connecting) => {
+                self.stop_runs();
+                self.spawn_run(run, msg, connecting, ctx);
+                answer_to(reply, Ok(()));
+            }
+            Err(e) => self.answer_error(&msg, e, reply),
+        }
+    }
+
+    /// Log the error of a command that does not run and answer it, see [`sent`].
+    fn answer_error(&self, msg: &Command, e: impl Into<Failure>, reply: Option<CommandReply>) {
+        answer_to(
+            reply,
+            sent(Err(e), &self.cfg.name, command_name(msg), false),
+        );
+    }
+
+    /// Run an entity command. The answer goes to `reply` if there is one, at once or from a future
+    /// of the actor. Each error is logged, see [`sent`]. A command that can be sent first ends the
+    /// remote runs before it, see [`Self::stop_runs`].
     pub(super) fn command(
         &mut self,
         msg: Command,
-        reply: oneshot::Sender<Result<(), ServiceError>>,
+        reply: Option<CommandReply>,
         ctx: &mut Ctx<Self>,
     ) {
         if let Some(answer) = self.answer_at_once(&msg) {
-            let _ = reply.send(answer);
+            answer_to(reply, answer);
             return;
         }
-        // The command is parsed before the connect: a command that is not valid or is `Blocked`
-        // starts none.
-        let (job, connecting) = match commands::Job::parse(msg) {
-            commands::Parsed::Single(job) => match self.command_link(ctx) {
-                Ok(connecting) => (job, connecting),
-                Err(e) => {
-                    let _ = reply.send(Err(e));
-                    return;
+        // An operation that does not fit the entity starts no connect.
+        let (job, connecting) = match commands::Job::sort(msg) {
+            commands::Sorted::Single(job) => match self.command_link(ctx) {
+                Ok(connecting) => {
+                    self.stop_runs();
+                    (job, connecting)
                 }
+                Err(e) => return self.answer_error(job.msg(), e, reply),
             },
-            // A remote command with more than one step is answered at once, as the Python
-            // integration does: the Remote waits at most 10 s for an answer. The steps do not
-            // hold up the other commands.
-            commands::Parsed::Steps(run, msg) => {
-                let answer = self
-                    .command_link(ctx)
-                    .map(|connecting| self.spawn_run(run, msg, connecting, ctx));
-                let _ = reply.send(answer);
+            commands::Sorted::Steps(run, msg) => {
+                self.start_steps(run, msg, reply, ctx);
                 return;
             }
-            commands::Parsed::Invalid(e, msg) => {
-                let _ = reply.send(sent(Err(e), &self.cfg.name, command_name(&msg), false));
-                return;
-            }
+            commands::Sorted::Mismatch(e, msg) => return self.answer_error(&msg, e, reply),
         };
         if let Some((link, action)) = self.heos_target(&job) {
             self.heos_command(link, action, job, reply, ctx);
@@ -629,23 +715,23 @@ impl DenonActor {
             let send = async move {
                 // The name of the configuration that the command came with.
                 let name = cfg.name.as_str();
+                let not_sent = |error, why| {
+                    let failure = Failure::not_sent(error, why);
+                    sent(Err(failure), name, command_name(job.msg()), false)
+                };
+                let no_time = NotSent::NoTime(Some(received));
                 let guard = match guard {
                     Ok(guard) => guard,
-                    Err(ServiceError::Timeout) => {
-                        log_no_time(name, job.msg(), received);
-                        return Err(ServiceError::Timeout);
-                    }
-                    Err(e) => return Err(e),
+                    Err(ServiceError::Timeout) => return not_sent(ServiceError::Timeout, no_time),
+                    Err(e) => return sent(Err(e), name, command_name(job.msg()), false),
                 };
                 if stale {
-                    log_stale(name, job.msg());
-                    return Err(ServiceError::NotConnected);
+                    return not_sent(ServiceError::NotConnected, NotSent::Stale);
                 }
                 // The wait can end late when the actor is busy. The send needs `SEND_TIME` before
                 // the deadline, as in `wait_turn`.
                 if send_end(deadline).is_none() {
-                    log_no_time(name, job.msg(), received);
-                    return Err(ServiceError::Timeout);
+                    return not_sent(ServiceError::Timeout, no_time);
                 }
                 // The connection was closed or replaced after the first step.
                 if target.attempt.is_none() && link.has_changed().unwrap_or(true) {
@@ -660,15 +746,21 @@ impl DenonActor {
                     disconnects,
                     received,
                 };
+                let log_timeout = timeout_line(&cfg, job.msg());
                 let send = async move {
                     let _guard = guard;
                     let result = send_to(target, &resend, &cfg, &expected, &job, &cfg.name).await;
                     (result, cfg, job)
                 };
-                let finish = |(result, cfg, job): (_, Arc<DeviceConfig>, commands::Job), late| {
+                let finish = |(result, cfg, job): (
+                    Result<(), Failure>,
+                    Arc<DeviceConfig>,
+                    commands::Job,
+                ),
+                              late| {
                     sent(result, &cfg.name, command_name(job.msg()), late)
                 };
-                answer_by(send, deadline, finish).await
+                answer_by(send, deadline, log_timeout, finish).await
             };
             ctx.spawn(send, move |result, act: &mut Self, ctx| {
                 // The receiver does not tell a pause from a stop: the pause is remembered here, as
@@ -678,7 +770,7 @@ impl DenonActor {
                 {
                     act.track_pause(change, was_playing, ctx);
                 }
-                let _ = reply.send(result);
+                answer_to(reply, result);
             });
         });
     }
@@ -688,6 +780,7 @@ impl DenonActor {
 mod tests {
     use super::super::tests::local;
     use super::*;
+    use crate::entities::EntityKind;
     use serde_json::Map;
     use std::sync::atomic::Ordering;
     use tokio::sync::oneshot;
@@ -823,7 +916,7 @@ mod tests {
             };
             assert_eq!(
                 Err(ServiceError::Timeout),
-                answer_by(send, deadline, finish).await
+                answer_by(send, deadline, || {}, finish).await
             );
             let waited = start.elapsed();
             assert!(waited >= Duration::from_millis(100), "{waited:?}");
@@ -847,10 +940,15 @@ mod tests {
             let failed = async { Err(ServiceError::NotConnected) };
             assert_eq!(
                 Err(ServiceError::NotConnected),
-                answer_by(failed, deadline, |result, late| {
-                    assert!(!late);
-                    result
-                })
+                answer_by(
+                    failed,
+                    deadline,
+                    || {},
+                    |result, late| {
+                        assert!(!late);
+                        result
+                    }
+                )
                 .await
             );
         })
@@ -860,37 +958,49 @@ mod tests {
     #[test]
     fn the_log_names_the_remote_command_else_the_command_id() {
         let cmd = |kind, cmd_id: &str, command: Option<&str>| {
-            Command::new(
+            Command::api(
                 kind,
-                cmd_id.to_owned(),
+                cmd_id,
                 command.map(|c| Map::from_iter([("command".to_owned(), c.into())])),
             )
         };
         let remote = cmd(EntityKind::Remote, "send_cmd", Some("MUTE_TOGGLE"));
         assert_eq!(r#""MUTE_TOGGLE""#, command_name(&remote).to_string());
-        let sequence = cmd(EntityKind::Remote, "send_cmd_sequence", None);
+        let sequence = Command::api(
+            EntityKind::Remote,
+            "send_cmd_sequence",
+            Some(Map::from_iter([(
+                "sequence".to_owned(),
+                vec!["back"].into(),
+            )])),
+        );
         assert_eq!(
             r#""send_cmd_sequence""#,
             command_name(&sequence).to_string()
         );
-        let media = cmd(EntityKind::MediaPlayer, "volume", Some("x"));
-        assert_eq!(r#""volume""#, command_name(&media).to_string());
+        let media = cmd(EntityKind::MediaPlayer, "volume_up", Some("x"));
+        assert_eq!(r#""volume_up""#, command_name(&media).to_string());
+        let raw = cmd(EntityKind::MediaPlayer, "MVUP", None);
+        assert_eq!(r#""MVUP""#, command_name(&raw).to_string());
         // A name from the Remote is cut and stays on one line.
         let long = format!("a\n{}", "x".repeat(60_000));
-        let name = command_name(&cmd(EntityKind::Remote, "send_cmd", Some(&long))).to_string();
+        let mut msg = remote;
+        msg.name = long.into();
+        let name = command_name(&msg).to_string();
         assert!(name.starts_with(r#""a\nxxx"#), "{name}");
         assert!(name.ends_with(r#"x"..."#), "{name}");
         // 100 characters, one of them escaped, the quotes and `...`. All are ASCII, so the
         // length in bytes is the count of characters.
-        assert_eq!(100 + 1 + 2 + 3, name.len(), "{name}");
-        let name = command_name(&cmd(EntityKind::MediaPlayer, &long, None)).to_string();
         assert_eq!(100 + 1 + 2 + 3, name.len(), "{name}");
     }
 
     #[test]
     fn sent_passes_each_error_on() {
         for late in [false, true] {
-            assert_eq!(Ok(()), sent(Ok(()), "A", RemoteText("c"), late));
+            assert_eq!(
+                Ok(()),
+                sent(Ok::<(), ServiceError>(()), "A", RemoteText("c"), late)
+            );
             let errors: [fn() -> ServiceError; 4] = [
                 || ServiceError::Blocked("x".into()),
                 || ServiceError::NotSupported("x".into()),
@@ -899,7 +1009,25 @@ mod tests {
             ];
             for e in errors {
                 assert_eq!(Err(e()), sent(Err(e()), "A", RemoteText("c"), late));
+                // A command that was not sent keeps its error.
+                let failure = Failure::not_sent(e(), NotSent::Reason("x"));
+                assert_eq!(Err(e()), sent(Err(failure), "A", RemoteText("c"), late));
             }
         }
+    }
+
+    #[test]
+    fn the_reason_of_a_command_that_was_not_sent_is_text() {
+        assert_eq!("no time left", NotSent::NoTime(None).to_string());
+        let text = NotSent::NoTime(Some(Instant::now())).to_string();
+        assert!(
+            text.starts_with("no time left after ") && text.ends_with(" ms"),
+            "{text}"
+        );
+        assert_eq!(
+            "disconnected or setup changed during the wait",
+            NotSent::Stale.to_string()
+        );
+        assert_eq!("x", NotSent::Reason("x").to_string());
     }
 }

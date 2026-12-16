@@ -222,8 +222,14 @@ sequenceDiagram
     C->>R: entity_change (subscribed Remotes not in standby)
 ```
 
-- The result comes after the send. A send that is not done at the deadline answers with a
-  timeout and ends in the background.
+- The controller and the command handler parse the command first. A refused command is answered
+  at once (OK when the user can send it again, see below), reaches no actor and starts no
+  connect.
+- The command handler answers right after the parse and does not wait for the result. The actor
+  logs each error. The diagram shows the controller path; on the handler path the handler takes
+  the place of the controller and answers before the actor runs the command.
+- On the controller path, the result comes after the send. A send that is not done at the
+  deadline answers with a timeout and ends in the background.
 - The wait for the connect and the commands before it ends 1 s before the deadline. Then
   nothing is sent and the answer is a timeout.
 - A command that does not read the receiver state does not wait for the end of the connect. It
@@ -233,8 +239,9 @@ sequenceDiagram
 - The Remote gets OK for a command that was not done and that the user can send again: blocked,
   not connected, service unavailable or timeout (`ServiceError::answers_ok`). The log has the
   reason.
-- A remote command with more than one step answers at once and runs in the background. A stop
-  command, a new command with more than one step, or a closed connection ends it.
+- A remote command with more than one step answers at once and runs in the background. Any new
+  command that can be sent, or a closed connection, ends it. A command past its deadline does
+  not.
 - Play, pause, stop, next, previous, repeat and shuffle go to HEOS while the media player shows
   HEOS.
 

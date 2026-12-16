@@ -126,7 +126,7 @@ async fn command_during_connect(ctx: &mut Ctx, from: LogMark, option: Option<&st
         return Err(Fail::skip(ENDED));
     }
     // A command that was not done is answered OK too.
-    if let Some(reason) = not_done(&log, &dimmer, sent) {
+    if let Some(reason) = not_done(&log, "select_option", sent) {
         return Err(Fail::new(format!(
             "dimmer {option} not done during the connect, answer in {ms} ms: {reason}"
         )));

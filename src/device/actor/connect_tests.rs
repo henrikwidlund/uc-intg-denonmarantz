@@ -331,7 +331,7 @@ async fn a_connect_during_the_disconnect_wait_keeps_the_connection_like_a_new_on
         .await;
         let connected = http.app_commands();
         until("the first poll", || http.app_commands() > connected).await;
-        let command = Command::new(EntityKind::MediaPlayer, "off".into(), None);
+        let command = Command::api(EntityKind::MediaPlayer, "off", None);
         let disconnects = status_count(&events, DeviceStatus::Disconnected);
         // The disconnect waits for the command, and the connect comes during that wait.
         let sent = actor.send(command);

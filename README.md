@@ -71,6 +71,9 @@ Audyssey. Please report problems as [issues](https://github.com/henrikwidlund/uc
   - Up to 15 UI pages, button mapping, repeat and button sequences.
   - A command repeats up to 20 times, a sequence has up to 100 commands, and the delay between commands is
     up to 5 seconds. A repeat of 4 counts as 1: the Remote sends 4 for a held button.
+  - A repeat of a sequence sends the whole sequence again. A new command ends a sequence or a repeat that
+    still runs.
+  - `channel_up` and `channel_down` are simple commands too, so that the buttons of the Remote can use them.
   - `SUBWOOFER_ON`, `SUBWOOFER_OFF`, `SUBWOOFER_TOGGLE` and `MDAX_MEDIUM` send the form that the receiver
     reports on telnet: `CVSW` on some stereo receivers, `PSMDAX MED` on some Marantz receivers. Until the
     receiver has reported its form, they send `PSSWR` and `PSMDAX MID`. `SUBWOOFER_TOGGLE` sends nothing
@@ -135,7 +138,7 @@ answers OK and writes the reason to the log:
   without Dynamic EQ, the tone control with a Dirac filter, or the Auro settings outside the Auro sound modes.
 - These commands are not sent:
   - a select option that is not in the list;
-  - a select step past the end of the list without `cycle`;
+  - a select step past the end of the list with `cycle` set to false;
   - a switch toggle while the state of the switch is not known;
   - a bass or treble step above 1 while the level is not known.
 - A HEOS command that HEOS refuses because it is busy is sent once more after 0.25 seconds. If HEOS is still

@@ -761,8 +761,8 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
 - `unreachable` configures the documentation address `192.0.2.1`, where nothing answers.
   - The receiver must become unavailable.
   - Then the Dim dimmer command is sent: the driver must answer OK in less than 10 s and write the line
-    "command for ... not done, the answer is OK" to its log, unless the driver finds the receiver again by its
-    id. An error answer fails the check.
+    a line that the `select_option` command was not sent (or ignored, or failed) to its log, unless the driver finds
+    the receiver again by its id. An error answer fails the check.
   - Then the address is configured again and the dimmer is set back to its start option. If the start option
     is not known, no dimmer command is sent.
 - `configure_options` (after `http_mode`) changes "Show all sources", sets it back and checks the source list
@@ -781,9 +781,10 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
     between the two steps (0.3 s in the sequence, 1 s in the repeat) plus 0.5 s.
   - If two toggles do not give a clear result (the dimmer is back at its start value, or the value did not
     change again), these two values are not checked, and the note says so.
-  - Stop: a run with repeat 20 and 2 s between the steps is stopped with `stop_send` after 0.5 s. The driver
-    log must have the line "stopped, steps sent" for it, and the dimmer must not change in the next 2.5 s.
-  - After a failure, a run that can still be open (its stop was not seen) gets a `stop_send` before the dimmer
+  - Stop: a run with repeat 20 and 2 s between the steps is ended after 0.5 s by a new run of two `DIM ?`
+    queries. The driver log must have the line "stopped, steps sent" for it, and the dimmer must not change in
+    the next 2.5 s.
+  - After a failure, a run that can still be open (its stop was not seen) gets such a new run before the dimmer
     is set back.
 - `debug_log` checks the debug log option of the setup with a driver that is started without `RUST_LOG`. It
   changes only the `debug_log` value of `settings.json` and sets the file back at the end.
