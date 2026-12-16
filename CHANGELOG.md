@@ -26,6 +26,14 @@ A section without text stops the release.
 - These commands answer with an error (501): media player text that is empty or cannot be sent to the
   receiver, and a media player command id sent to the remote entity.
 - The error texts of the driver start with a lowercase letter.
+- A restore and `config.json` accept a receiver name or serial number with control characters or over 100
+  characters: the control characters are removed and the text is cut. A restore refused such a backup.
+
+### Fixed
+
+- The setup stores a serial number with control characters without them. Such a `config.json` could not be
+  read on the next start, and all receivers were gone.
+- The setup does not add a receiver without an id.
 
 ## [0.0.9-pre10] - 2026-12-11
 

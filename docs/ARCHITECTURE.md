@@ -131,7 +131,7 @@ stateDiagram-v2
 - The chosen receiver is read again (`identify_host`). A failed read ends the setup with an
   error.
 - `Configure` first asks the receiver for Dirac, and for the tuner when it was never set
-  (`detect_opt`).
+  (`Receivers::detect` in `src/setup/network.rs`).
 - A new host name is resolved before the save. A new IP address is checked before the save: if
   another receiver answers there, the page shows again with an error.
 - With telnet, a new receiver is probed before the save (`probe_and_save`). The probe finds the

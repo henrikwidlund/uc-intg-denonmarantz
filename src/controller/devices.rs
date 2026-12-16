@@ -182,7 +182,8 @@ impl Controller {
         );
     }
 
-    /// The configured receiver with `ids`. See [`ReceiverIds::same`].
+    /// The configured receiver with `ids`, see [`DeviceConfig::same_receiver`]. A receiver with
+    /// an empty id is never found.
     pub(super) fn find_device(&self, ids: ReceiverIds<'_>) -> Option<&DeviceConfig> {
         self.devices
             .values()

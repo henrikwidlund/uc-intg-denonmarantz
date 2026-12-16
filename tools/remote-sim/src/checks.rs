@@ -4052,7 +4052,7 @@ struct SetupValues {
     volume_step_one: Option<bool>,
 }
 
-// The signal times are the same as in `config_store.rs` and `setup.rs` of the driver.
+// The signal times are the same as in `config_store.rs` and `setup/pages.rs` of the driver.
 
 /// Default signal time of the driver in seconds.
 const DEFAULT_SIGNAL_SECS: u16 = 5;
@@ -11140,7 +11140,7 @@ mod tests {
         assert!(store.contains(&format!(
             "pub const MIN_SIGNAL_SECS: u16 = {MIN_SIGNAL_SECS};"
         )));
-        let setup = code_part(include_str!("../../../src/controller/handler/setup.rs"));
+        let setup = code_part(include_str!("../../../src/setup/pages.rs"));
         assert!(setup.contains(&format!(
             "const MAX_SIGNAL_POLL_SECS: u16 = {MAX_SIGNAL_SECS};"
         )));

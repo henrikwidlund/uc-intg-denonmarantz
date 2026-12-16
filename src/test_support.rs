@@ -274,6 +274,7 @@ pub fn test_cfg() -> DeviceConfig {
         network_favorite_names: Vec::new(),
         values: ReceiverValues::default(),
         missing: MissingSources::default(),
+        address_edit: crate::config_store::AddressField::Missing,
     }
 }
 
@@ -400,10 +401,16 @@ pub struct Fake {
 /// The description with empty serial numbers. Each part keeps its `serialNumber` element: the
 /// library chooses the part by it.
 fn description_with_empty_serial() -> Vec<u8> {
+    description_with_serial("")
+}
+
+/// The description with the serial number `serial` in each part. `serial` must be valid XML
+/// text: it is not escaped.
+fn description_with_serial(serial: &str) -> Vec<u8> {
     String::from_utf8_lossy(DESCRIPTION)
         .replace(
             "<serialNumber>XXX</serialNumber>",
-            "<serialNumber></serialNumber>",
+            &format!("<serialNumber>{serial}</serialNumber>"),
         )
         .into_bytes()
 }
@@ -458,6 +465,12 @@ impl Fake {
     /// Start an old receiver whose description has an empty serial number. The main zone is on.
     pub async fn start_old_with_empty_serial() -> Self {
         Self::start_with(true, description_with_empty_serial(), Some(OLD_INFO)).await
+    }
+
+    /// Start an old receiver whose description has the serial number `serial`. The main zone is
+    /// on.
+    pub async fn start_old_with_serial(serial: &str) -> Self {
+        Self::start_with(true, description_with_serial(serial), Some(OLD_INFO)).await
     }
 
     /// Start a receiver with this device information. The main zone is on.

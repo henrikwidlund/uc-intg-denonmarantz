@@ -8,6 +8,9 @@
 //!
 //! The data is serialized on the caller thread. One background thread writes the files in order,
 //! so the actor thread does not wait for the disk.
+//!
+//! [`open_devices`] opens the same `config.json` in a [`DeviceStore`] of `ucr-integration`, for
+//! the setup flow of the library.
 
 use crate::logging::breaks_line;
 use denon_marantz::proto::PresetForm;
@@ -18,6 +21,7 @@ use denon_marantz::{
 use log::{error, info, warn};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
+use std::borrow::Cow;
 use std::fs;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv6Addr};
@@ -26,6 +30,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::oneshot;
+use ucr_integration::config::{ConfigError, ConfigStore as JsonFile, DeviceStore};
 
 const CONFIG_FILE: &str = "config.json";
 const SETTINGS_FILE: &str = "settings.json";
@@ -58,36 +63,31 @@ pub enum BeforeRead {
 ///
 /// The field names are the ones of the Python integration, so its `config.json` loads without
 /// changes. Unknown fields of the file are ignored.
+///
+/// A receiver is read only if its id, address and host name pass their rules, and it passes
+/// [`DeviceConfig::check`] after [`DeviceConfig::clean_learned`]: in `config.json` and in a
+/// restored backup. A long id, an id with a character that breaks a log line, or a bad address
+/// or host name refuses it. A MAC address that is not one is dropped. The name, the serial number
+/// and the other learned texts are cleaned and cut. `StoredDevice` reads the fields.
 #[expect(
     clippy::struct_excessive_bools,
     reason = "each flag is one field of `config.json`"
 )]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "StoredDevice")]
 pub struct DeviceConfig {
     /// MAC address or serial number of the receiver, see `id_kind`. It is also the device key of
     /// the entity ids.
     pub id: String,
     /// What `id` is. Missing in older files: then it is the serial number. It is not written for
     /// the serial number, so a file of the Python integration stays the same.
-    #[serde(
-        default,
-        skip_serializing_if = "IdKind::is_serial",
-        deserialize_with = "serial_if_unknown"
-    )]
+    #[serde(skip_serializing_if = "IdKind::is_serial")]
     pub id_kind: IdKind,
     /// Serial number of the receiver, if known.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "none_if_blank"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub serial: Option<String>,
     /// MAC address of the receiver as 12 uppercase hexadecimal digits, if known.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "mac_if_valid"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mac: Option<String>,
     pub name: String,
     /// The address that the driver connects to: an IP address, or a host name (not resolved in the
@@ -95,99 +95,50 @@ pub struct DeviceConfig {
     pub address: String,
     /// The host name from the setup, or an old `address` that was a host name. A connect resolves it
     /// when the receiver does not answer at `address`.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "none_if_unknown"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
-    #[serde(default = "default_true", deserialize_with = "true_if_null")]
     pub support_sound_mode: bool,
-    #[serde(default, deserialize_with = "false_if_null")]
     pub show_all_inputs: bool,
     /// Telnet and HTTP, or HTTP only.
-    #[serde(default = "default_true", deserialize_with = "true_if_null")]
     pub use_telnet: bool,
-    #[serde(default = "default_true", deserialize_with = "true_if_null")]
     pub is_denon: bool,
-    #[serde(default, deserialize_with = "none_if_unknown")]
     pub is_dirac_supported: Option<bool>,
     /// Seconds between signal checks. `None`: `DEFAULT_SIGNAL_SECS`. Use `signal_secs` to read or
     /// compare it.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "none_if_unknown"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub signal_poll_secs: Option<u16>,
     /// The volume change of one volume up or down command. The file has `1.0` for 1 dB, as the
     /// Python integration writes it, and no value for 0.5 dB.
-    #[serde(
-        default,
-        skip_serializing_if = "VolumeStep::is_half",
-        deserialize_with = "volume_step_of"
-    )]
+    #[serde(skip_serializing_if = "VolumeStep::is_half")]
     pub volume_step: VolumeStep,
     /// The receiver generation. It is found at the setup and checked at each connect.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "none_if_unknown"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub receiver_type: Option<ReceiverGeneration>,
     /// How the receiver is read over HTTP. It is found at the setup and checked at each connect.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "none_if_unknown"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub update_method: Option<HttpReadMethod>,
     /// `CommApiVers` of `Deviceinfo.xml`: the protocol generation. It decides HEOS and the commands
     /// of older receivers. It is found at the setup and checked at each connect.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "none_if_unknown"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub comm_api_version: Option<CommApiVersion>,
     /// The receiver has a tuner. `None` if `Deviceinfo.xml` and the model name do not say. It is
     /// found at the setup and checked at each connect.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "none_if_unknown"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub has_tuner: Option<bool>,
     /// The setup option "Receiver has a tuner". It wins over `has_tuner`. `None` until the
     /// receiver is set up with this driver.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "none_if_unknown"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tuner: Option<bool>,
     /// The tuner presets are `A1` to `G8` (`true`) or `01` to `56` (`false`). The receiver shows it
     /// in its preset answers. `None` until it did.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "none_if_unknown"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tuner_presets_lettered: Option<bool>,
     /// The tuner presets as the select shows them: the name, or the frequency for a preset without
     /// a name. The first is preset 1. Kept, so the select shows them before the receiver is asked.
-    #[serde(
-        default,
-        skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "default_if_unknown"
-    )]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tuner_preset_names: Vec<String>,
     /// The names of the network favorites. The first is favorite 1, empty if it has no name.
-    #[serde(
-        default,
-        skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "default_if_unknown"
-    )]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub network_favorite_names: Vec<String>,
     /// The receiver values and the result of the last telnet probe (`info` and `probe` in the
     /// file).
@@ -200,12 +151,108 @@ pub struct DeviceConfig {
     /// replaces another one clears the missing pages. It also holds the two web interface flags,
     /// stored as the library gives them, see `note_http_reads`. A value that does not load is the
     /// default.
-    #[serde(
-        default,
-        skip_serializing_if = "is_default",
-        deserialize_with = "default_if_unknown"
-    )]
+    #[serde(skip_serializing_if = "is_default")]
     pub missing: MissingSources,
+    /// What a setup page did with the address, for [`merge`]. It is not stored, see
+    /// [`DeviceConfig::edit_address`].
+    #[serde(skip)]
+    pub address_edit: AddressField,
+}
+
+/// A receiver as it is read, before [`DeviceConfig::check`]. The readers of the fields take the
+/// shapes of the older versions and of the Python integration.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is one field of `config.json`"
+)]
+#[derive(Deserialize)]
+struct StoredDevice {
+    id: String,
+    #[serde(default, deserialize_with = "serial_if_unknown")]
+    id_kind: IdKind,
+    #[serde(default, deserialize_with = "none_if_blank")]
+    serial: Option<String>,
+    #[serde(default, deserialize_with = "mac_if_valid")]
+    mac: Option<String>,
+    name: String,
+    address: String,
+    #[serde(default, deserialize_with = "none_if_unknown")]
+    host: Option<String>,
+    #[serde(default = "default_true", deserialize_with = "true_if_null")]
+    support_sound_mode: bool,
+    #[serde(default, deserialize_with = "false_if_null")]
+    show_all_inputs: bool,
+    #[serde(default = "default_true", deserialize_with = "true_if_null")]
+    use_telnet: bool,
+    #[serde(default = "default_true", deserialize_with = "true_if_null")]
+    is_denon: bool,
+    #[serde(default, deserialize_with = "none_if_unknown")]
+    is_dirac_supported: Option<bool>,
+    #[serde(default, deserialize_with = "none_if_unknown")]
+    signal_poll_secs: Option<u16>,
+    #[serde(default, deserialize_with = "volume_step_of")]
+    volume_step: VolumeStep,
+    #[serde(default, deserialize_with = "none_if_unknown")]
+    receiver_type: Option<ReceiverGeneration>,
+    #[serde(default, deserialize_with = "none_if_unknown")]
+    update_method: Option<HttpReadMethod>,
+    #[serde(default, deserialize_with = "none_if_unknown")]
+    comm_api_version: Option<CommApiVersion>,
+    #[serde(default, deserialize_with = "none_if_unknown")]
+    has_tuner: Option<bool>,
+    #[serde(default, deserialize_with = "none_if_unknown")]
+    tuner: Option<bool>,
+    #[serde(default, deserialize_with = "none_if_unknown")]
+    tuner_presets_lettered: Option<bool>,
+    #[serde(default, deserialize_with = "default_if_unknown")]
+    tuner_preset_names: Vec<String>,
+    #[serde(default, deserialize_with = "default_if_unknown")]
+    network_favorite_names: Vec<String>,
+    #[serde(flatten)]
+    values: ReceiverValues,
+    #[serde(default, deserialize_with = "default_if_unknown")]
+    missing: MissingSources,
+}
+
+impl TryFrom<StoredDevice> for DeviceConfig {
+    type Error = &'static str;
+
+    fn try_from(d: StoredDevice) -> Result<Self, Self::Error> {
+        let mut cfg = Self {
+            id: d.id,
+            id_kind: d.id_kind,
+            serial: d.serial,
+            mac: d.mac,
+            name: d.name,
+            address: d.address,
+            host: d.host,
+            support_sound_mode: d.support_sound_mode,
+            show_all_inputs: d.show_all_inputs,
+            use_telnet: d.use_telnet,
+            is_denon: d.is_denon,
+            is_dirac_supported: d.is_dirac_supported,
+            signal_poll_secs: d.signal_poll_secs,
+            volume_step: d.volume_step,
+            receiver_type: d.receiver_type,
+            update_method: d.update_method,
+            comm_api_version: d.comm_api_version,
+            has_tuner: d.has_tuner,
+            tuner: d.tuner,
+            tuner_presets_lettered: d.tuner_presets_lettered,
+            tuner_preset_names: d.tuner_preset_names,
+            network_favorite_names: d.network_favorite_names,
+            values: d.values,
+            missing: d.missing,
+            address_edit: AddressField::Missing,
+        };
+        // A text that the driver learned never refuses the receiver: it is cleaned and cut. The
+        // id, the address and the host name refuse it. After the clean, the receiver values pass
+        // the check (see `clean_learned`), so only the other texts are checked.
+        cfg.check_fields()?;
+        cfg.clean_learned();
+        cfg.check_texts()?;
+        Ok(cfg)
+    }
 }
 
 /// The receiver values of the last full connect and the result of the last telnet probe. The
@@ -713,9 +760,38 @@ impl DeviceConfig {
         }
     }
 
-    /// Whether the receiver with `other` is this one. See [`ReceiverIds::same`].
+    /// Returns true, with a warning in the log, if the id is empty, for example after
+    /// [`Self::clean_serial_id`] of a serial number of only control characters. A setup must not
+    /// store such a receiver: the driver skips it.
+    pub fn lacks_id(&self) -> bool {
+        let empty = self.id.is_empty();
+        if empty {
+            warn!(
+                "[{}] cannot be stored: no id",
+                crate::logging::RemoteText(&self.name)
+            );
+        }
+        empty
+    }
+
+    /// Makes an id of the kind [`IdKind::Serial`] the one of [`clean_serial`], so it stays equal
+    /// to the stored serial number and the reader takes it. An id with nothing left becomes
+    /// empty: the driver skips such a receiver.
+    pub fn clean_serial_id(&mut self) {
+        if self.id_kind == IdKind::Serial {
+            self.id = clean_serial(std::mem::take(&mut self.id)).unwrap_or_default();
+        }
+    }
+
+    /// Whether the receiver with `other` is this one. See [`ReceiverIds::same`]. The serial
+    /// number of `other` is compared as it is stored, see [`cleaned_serial`]. `None` for a
+    /// receiver with an empty id: the driver skips it, and a setup stores the receiver again with
+    /// a new id.
     pub fn same_receiver(&self, other: ReceiverIds<'_>) -> Option<bool> {
-        self.ids().same(other)
+        if self.id.is_empty() {
+            return None;
+        }
+        same_ids(self.ids(), other)
     }
 
     /// The address for the user: the host name if there is one, else `address`.
@@ -737,12 +813,14 @@ impl DeviceConfig {
         }
     }
 
-    /// The ids of `ids` that [`Self::add_ids`] adds: the ones that are not stored yet. A blank
-    /// serial number and a text that is not a MAC address are not added.
-    fn ids_to_add<'a>(&self, ids: ReceiverIds<'a>) -> (Option<&'a str>, Option<MacAddress>) {
+    /// The ids of `ids` that [`Self::add_ids`] adds: the ones that are not stored yet. The serial
+    /// number is the one of [`cleaned_serial`]. A blank serial number and a text that is not a
+    /// MAC address are not added.
+    fn ids_to_add<'a>(&self, ids: ReceiverIds<'a>) -> (Option<Cow<'a, str>>, Option<MacAddress>) {
         (
             ids.serial_number
-                .filter(|s| self.serial.is_none() && !s.trim().is_empty()),
+                .filter(|_| self.serial.is_none())
+                .and_then(cleaned_serial),
             ids.mac_address
                 .filter(|_| self.mac.is_none())
                 .and_then(MacAddress::parse),
@@ -761,7 +839,7 @@ impl DeviceConfig {
         let (serial, mac) = self.ids_to_add(ids);
         let added = serial.is_some() || mac.is_some();
         if let Some(serial) = serial {
-            self.serial = Some(serial.to_owned());
+            self.serial = Some(serial.into_owned());
         }
         if let Some(mac) = mac {
             self.mac = Some(mac.to_string());
@@ -1089,7 +1167,8 @@ impl DeviceConfig {
     }
 
     /// Store a new result of a probe, with the next [`ProbeResult::number`]. See
-    /// [`Self::set_probe`]. Only the device actor calls it.
+    /// [`Self::set_probe`]. The device actor calls it, and the setup for a probe on its own
+    /// connection.
     pub fn add_probe(&mut self, mut probe: ProbeResult) -> bool {
         probe.number = self.probe().map_or(0, |p| p.number).saturating_add(1);
         self.set_probe(probe)
@@ -1097,7 +1176,7 @@ impl DeviceConfig {
 
     /// Take the probe of `other` if it is newer than the stored one (a higher
     /// [`ProbeResult::number`]). Returns true if the absent values or the number of quick selects
-    /// changed. A merge of configurations uses [`Self::keep_learned`].
+    /// changed. [`merge`] uses it, and so does [`Self::keep_learned`].
     fn keep_newer_probe(&mut self, other: &Self) -> bool {
         other
             .probe()
@@ -1280,6 +1359,354 @@ impl DeviceConfig {
         self.comm_api_version = kind.comm_api_version;
         self.has_tuner = kind.has_tuner;
     }
+
+    /// Checks a receiver before it is used or stored: the rules of [`DeviceConfig::check_fields`],
+    /// the name and the serial number have at most [`MAX_TEXT_CHARS`] characters, and no
+    /// text has a character that breaks a log line (see [`breaks_line`]), also not in the
+    /// receiver values and the probe. An empty id passes. The error text does not contain the
+    /// values.
+    ///
+    /// The reader of `config.json` and of a backup reads a receiver only if its id, address and
+    /// host name pass their rules, and it passes this check after [`Self::clean_learned`].
+    ///
+    /// [`Self::clean_learned`] makes the texts that the driver learns from the receiver pass.
+    pub fn check(&self) -> Result<(), &'static str> {
+        self.check_fields()?;
+        self.check_texts()?;
+        self.check_values()
+    }
+
+    /// The part of [`Self::check`] for the texts outside the receiver values: the length of the
+    /// name and the serial number, and no character that breaks a log line.
+    fn check_texts(&self) -> Result<(), &'static str> {
+        let long = |text: &str| text.chars().nth(MAX_TEXT_CHARS).is_some();
+        if long(&self.name) {
+            return Err("the name is too long");
+        }
+        if self.serial.as_deref().is_some_and(long) {
+            return Err("the serial number is too long");
+        }
+        let breaks = |text: &str| text.contains(breaks_line);
+        let mut names = (self.tuner_preset_names.iter()).chain(&self.network_favorite_names);
+        if breaks(&self.id)
+            || breaks(&self.name)
+            || self.serial.as_deref().is_some_and(breaks)
+            || self.mac.as_deref().is_some_and(breaks)
+            || names.any(|name| breaks(name))
+        {
+            return Err(BREAKS_A_LINE);
+        }
+        Ok(())
+    }
+
+    /// The part of [`Self::check`] for the receiver values and the probe.
+    fn check_values(&self) -> Result<(), &'static str> {
+        if self.values.info.is_none() && self.values.probe.is_none() {
+            return Ok(());
+        }
+        let values =
+            serde_json::to_value(&self.values).map_err(|_| "the receiver cannot be written")?;
+        if breaks_a_line(&values) {
+            return Err(BREAKS_A_LINE);
+        }
+        Ok(())
+    }
+
+    /// Makes the texts that the driver learns from the receiver pass [`Self::check`]: the serial
+    /// number becomes the one of [`cleaned_serial`], the name is cut to [`MAX_TEXT_CHARS`]
+    /// characters, and the characters that break a log line are removed from it, from the names
+    /// of the presets and favorites, and from the receiver values and the probe. Returns true if
+    /// a text changed. Without receiver values and without such a text it does not allocate.
+    ///
+    /// The id, the MAC address, the address and the host name are not cleaned: a receiver with a
+    /// bad one still fails the check. An id of the kind [`IdKind::Serial`] is the serial number:
+    /// the setup takes it from the cleaned serial number of a new receiver, so both match.
+    pub fn clean_learned(&mut self) -> bool {
+        let mut changed = clean_text(&mut self.name, Some(MAX_TEXT_CHARS));
+        if let Some(serial) = &self.serial {
+            let cleaned = cleaned_serial(serial);
+            if cleaned.as_deref() != Some(serial.as_str()) {
+                self.serial = cleaned.map(Cow::into_owned);
+                changed = true;
+            }
+        }
+        let names = self.tuner_preset_names.iter_mut();
+        for name in names.chain(&mut self.network_favorite_names) {
+            changed |= clean_text(name, None);
+        }
+        if self.values.info.is_none() && self.values.probe.is_none() {
+            return changed;
+        }
+        let Ok(mut values) = serde_json::to_value(&self.values) else {
+            return changed;
+        };
+        if clean_value(&mut values) {
+            // A value that does not load again is dropped, see `StoredValues`.
+            self.values = serde_json::from_value(values).unwrap_or_default();
+            changed = true;
+        }
+        changed
+    }
+
+    /// Checks the fields that the reader refuses and does not clean: `id` has at most
+    /// [`MAX_TEXT_CHARS`] characters, and `address` and `host` pass [`is_address_text`].
+    /// The name and the serial number are learned texts: [`Self::clean_learned`] cuts them. The
+    /// check for a character that breaks a log line in the id is in [`Self::check_texts`].
+    fn check_fields(&self) -> Result<(), &'static str> {
+        if self.id.chars().nth(MAX_TEXT_CHARS).is_some() {
+            Err("the id is too long")
+        } else if !is_address_text(&self.address) {
+            Err("the address is not valid")
+        } else if !self.host.as_deref().is_none_or(is_address_text) {
+            Err("the host name is not valid")
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Sets the address and the host name from a setup page or a search, see [`AddressField`].
+    /// Each change of the address or the host name by a setup page or a search goes through it.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the setup flow on ucr-integration is not used yet"
+        )
+    )]
+    pub fn apply_address(&mut self, field: AddressField) {
+        match field {
+            AddressField::Missing => {}
+            AddressField::Empty => self.host = None,
+            AddressField::Entered { address, host } => {
+                self.address = address;
+                self.host = host;
+            }
+            AddressField::Searched(address) => {
+                if address != self.address {
+                    self.address = address;
+                    self.host = None;
+                }
+            }
+        }
+    }
+
+    /// [`Self::apply_address`] for the address field of a configure page. The receiver keeps the
+    /// field, and [`merge`] applies it to the stored receiver. It is not stored.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the setup flow on ucr-integration is not used yet"
+        )
+    )]
+    pub fn edit_address(&mut self, field: AddressField) {
+        self.apply_address(field.clone());
+        self.address_edit = field;
+    }
+}
+
+/// The error text of a receiver with a character that breaks a log line.
+const BREAKS_A_LINE: &str = "a text has a control character";
+
+/// A serial number as the driver stores and compares it: without the characters that break a log
+/// line, without white space at the start and the end, and cut to [`MAX_TEXT_CHARS`]
+/// characters, so the reader takes it. `None` if nothing is left. It allocates only if the text
+/// has a character that breaks a log line.
+pub fn cleaned_serial(serial: &str) -> Option<Cow<'_, str>> {
+    fn cut(text: &str) -> &str {
+        let text = text.trim();
+        let at = text.char_indices().nth(MAX_TEXT_CHARS);
+        at.map_or(text, |(at, _)| text[..at].trim_end())
+    }
+    let text = if serial.contains(breaks_line) {
+        let kept: String = serial.chars().filter(|c| !breaks_line(*c)).collect();
+        if cut(&kept).len() == kept.len() {
+            Cow::Owned(kept)
+        } else {
+            Cow::Owned(cut(&kept).to_owned())
+        }
+    } else {
+        Cow::Borrowed(cut(serial))
+    };
+    (!text.is_empty()).then_some(text)
+}
+
+/// [`cleaned_serial`] for an owned text. It keeps the text if it does not change.
+pub fn clean_serial(serial: String) -> Option<String> {
+    match cleaned_serial(&serial)? {
+        Cow::Borrowed(cleaned) if cleaned.len() == serial.len() => Some(serial),
+        cleaned => Some(cleaned.into_owned()),
+    }
+}
+
+/// Whether the receiver with the stored ids `stored` is the one with `other`, see
+/// [`ReceiverIds::same`]. The serial number of `other` is compared as [`cleaned_serial`] gives
+/// it.
+pub fn same_ids(stored: ReceiverIds<'_>, other: ReceiverIds<'_>) -> Option<bool> {
+    let serial = other.serial_number.and_then(cleaned_serial);
+    stored.same(ReceiverIds {
+        serial_number: serial.as_deref(),
+        mac_address: other.mac_address,
+    })
+}
+
+/// Removes the characters of `text` that break a log line, then cuts it to `max` characters.
+/// Returns true if it changed.
+fn clean_text(text: &mut String, max: Option<usize>) -> bool {
+    let mut changed = text.contains(breaks_line);
+    if changed {
+        text.retain(|c| !breaks_line(c));
+    }
+    if let Some((at, _)) = max.and_then(|max| text.char_indices().nth(max)) {
+        text.truncate(at);
+        changed = true;
+    }
+    changed
+}
+
+/// [`clean_text`] without a limit for each text and field name in `value`. Returns true if one
+/// changed.
+fn clean_value(value: &mut serde_json::Value) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => clean_text(text, None),
+        Value::Array(values) => values.iter_mut().fold(false, |c, v| clean_value(v) | c),
+        Value::Object(fields) => {
+            let changed = fields.keys().any(|name| name.contains(breaks_line));
+            if changed {
+                *fields = std::mem::take(fields)
+                    .into_iter()
+                    .map(|(mut name, value)| {
+                        clean_text(&mut name, None);
+                        (name, value)
+                    })
+                    .collect();
+            }
+            fields.values_mut().fold(changed, |c, v| clean_value(v) | c)
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+impl ucr_integration::config::DeviceConfig for DeviceConfig {
+    /// The key: the entity ids use it.
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The key, the serial number or the MAC address. A search finds a receiver by one of them.
+    /// `id` must be in the stored form: a MAC address as [`mac_text`] gives it, a serial number
+    /// as [`cleaned_serial`] gives it. The serial number of this receiver is compared in that
+    /// form too, as in [`Self::same_receiver`]. A receiver with an empty id matches nothing: the
+    /// driver skips it, and a setup stores the receiver again with a new id.
+    fn matches(&self, id: &str) -> bool {
+        !self.id.is_empty()
+            && (self.id == id
+                || self.serial().and_then(cleaned_serial).as_deref() == Some(id)
+                || self.mac() == Some(id))
+    }
+}
+
+/// The address field of a setup page, or the address of a search, for
+/// [`DeviceConfig::apply_address`].
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the setup flow on ucr-integration is not used yet"
+    )
+)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum AddressField {
+    /// The page has no address field, or the field has the address that it showed: both stay.
+    #[default]
+    Missing,
+    /// An empty field: the host name ends, the address stays.
+    Empty,
+    /// An entered address: the address and the host name of the entry.
+    Entered {
+        address: String,
+        host: Option<String>,
+    },
+    /// A search found the receiver at this IP address. Another address ends the host name.
+    Searched(String),
+}
+
+/// The receiver to store after the setup changed a stored receiver: `stored`, the receiver as it is
+/// stored now, with the options of `edited`, and the probe of `edited` only if it is newer. The
+/// address field of the page (see [`DeviceConfig::edit_address`]) is applied to the address and
+/// the host name of `stored`: the driver can have learned a new address while the page was shown.
+/// What else the running driver stored meanwhile stays, for example the names of the presets.
+/// The id and its kind are the ones of `edited`: a new id keeps the serial number and the MAC
+/// address of both. The result has no address field ([`AddressField::Missing`]), as a receiver
+/// that is read from the file.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the setup flow on ucr-integration is not used yet"
+    )
+)]
+pub fn merge(stored: &DeviceConfig, edited: DeviceConfig) -> DeviceConfig {
+    let mut cfg = stored.clone();
+    cfg.keep_newer_probe(&edited);
+    if (&cfg.id, cfg.id_kind) != (&edited.id, edited.id_kind) {
+        cfg.add_ids(stored.ids());
+        cfg.add_ids(edited.ids());
+    }
+    cfg.id = edited.id;
+    cfg.id_kind = edited.id_kind;
+    cfg.show_all_inputs = edited.show_all_inputs;
+    cfg.is_denon = edited.is_denon;
+    cfg.use_telnet = edited.use_telnet;
+    cfg.is_dirac_supported = edited.is_dirac_supported;
+    cfg.tuner = edited.tuner;
+    cfg.signal_poll_secs = edited.signal_poll_secs;
+    cfg.volume_step = edited.volume_step;
+    cfg.apply_address(edited.address_edit);
+    cfg.address_edit = AddressField::Missing;
+    cfg
+}
+
+/// Opens the configured receivers in `config.json` of `dir`. A missing file gives an empty list.
+///
+/// A file that cannot be read, or that has a receiver that is not read, is moved to
+/// `config.json.bad-<unix time>`, so the next save does not overwrite it. Then the list starts
+/// empty. A receiver is read only if its id, address and host name pass their rules, and it
+/// passes [`DeviceConfig::check`] after [`DeviceConfig::clean_learned`]. A receiver with an
+/// empty id is read: the driver skips it. A receiver with the id of a receiver before it is left
+/// out: the next save writes the file without it.
+///
+/// # Errors
+///
+/// The error of the second open.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the setup flow on ucr-integration is not used yet"
+    )
+)]
+pub async fn open_devices(dir: &Path) -> Result<DeviceStore<DeviceConfig>, ConfigError> {
+    let path = dir.join(CONFIG_FILE);
+    // The text names the position of an error, not the values.
+    let msg = match DeviceStore::with(JsonFile::at(&path)).await {
+        Ok(store) => return Ok(store),
+        Err(e) => e.to_string(),
+    };
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let bad = dir.join(format!("{CONFIG_FILE}.bad-{secs}"));
+    match fs::rename(&path, &bad) {
+        Ok(()) => error!("{msg}. The file was moved to {}", bad.display()),
+        Err(re) => error!("{msg}. Could not move the file to {}: {re}", bad.display()),
+    }
+    DeviceStore::with(JsonFile::at(path)).await
 }
 
 /// The Python integration reads a field that is `null` as the default. So does this driver.
@@ -1416,73 +1843,38 @@ pub fn is_address_text(text: &str) -> bool {
     text.len() <= MAX_ADDRESS_LEN && !text.contains(|c: char| c.is_whitespace() || c.is_control())
 }
 
-/// Longest `name`, `id` and `serial` of a receiver in a backup, in characters.
-const MAX_BACKUP_TEXT_CHARS: usize = 100;
+/// Longest `name`, `id` and `serial` of a receiver, in characters: in `config.json` and in a
+/// backup.
+const MAX_TEXT_CHARS: usize = 100;
 
 /// Read the devices of a backup. Returns `None` if the text is not a valid backup.
 ///
-/// The backup comes from the Remote, and its texts go to log lines. So a backup is refused if a
-/// text or a field name of a receiver has a character that breaks a log line (see
-/// [`breaks_line`]), if `name`, `id` or `serial` has more than [`MAX_BACKUP_TEXT_CHARS`]
-/// characters, or if `address` or `host` fails [`is_address_text`]. The log has the number of
-/// the receiver, and the field for a text that is too long or not an address. It never has the
-/// value.
+/// The backup comes from the Remote, and its texts go to log lines. The reader of each receiver
+/// (see [`DeviceConfig`]) cleans the texts that the driver learned from the receiver, as for
+/// `config.json`, and refuses a receiver with a bad field of the setup. Then the whole backup is
+/// refused. A refusal is not logged.
 ///
 /// The backup must be a JSON object with `devices`. The form of an array, which the reader of
-/// `Backup` also takes, is refused.
+/// `Backup` also takes, is refused. A receiver with an empty id, or with the id of a receiver
+/// before it, refuses the backup.
 pub fn parse_backup(text: &str) -> Option<Vec<DeviceConfig>> {
     let text = text.trim();
+    // The reader of `Backup` also takes the form of an array.
+    if !text.starts_with('{') {
+        return None;
+    }
     let backup: Backup = serde_json::from_str(text).ok()?;
     if backup.version != BACKUP_VERSION || backup.devices.is_empty() {
         return None;
     }
     let mut keys: Vec<&str> = Vec::with_capacity(backup.devices.len());
-    for (index, device) in backup.devices.iter().enumerate() {
+    for device in &backup.devices {
         if device.id.is_empty() || keys.contains(&device.id.as_str()) {
             return None;
         }
         keys.push(&device.id);
-        if let Some(field) = refused_field(device) {
-            warn!(
-                "backup refused: {field} of receiver {} is not valid",
-                index + 1
-            );
-            return None;
-        }
-    }
-    // All texts of the receivers, also the ones inside `info` and `probe`. The list has the
-    // same receivers in the same order as `backup.devices`.
-    let all: serde_json::Value = serde_json::from_str(text).ok()?;
-    let devices = all.get("devices")?.as_array()?;
-    if devices.len() != backup.devices.len() {
-        return None;
-    }
-    if let Some(index) = devices.iter().position(breaks_a_line) {
-        warn!(
-            "backup refused: a text of receiver {} has a control character",
-            index + 1
-        );
-        return None;
     }
     Some(backup.devices)
-}
-
-/// The name of the first field of a device of a backup that is too long or not an address.
-fn refused_field(device: &DeviceConfig) -> Option<&'static str> {
-    let long = |text: &str| text.chars().nth(MAX_BACKUP_TEXT_CHARS).is_some();
-    if long(&device.name) {
-        Some("name")
-    } else if long(&device.id) {
-        Some("id")
-    } else if device.serial.as_deref().is_some_and(long) {
-        Some("serial")
-    } else if !is_address_text(&device.address) {
-        Some("address")
-    } else if !device.host.as_deref().is_none_or(is_address_text) {
-        Some("host")
-    } else {
-        None
-    }
 }
 
 /// True if a text or a field name in `value` has a character that breaks a log line.
@@ -1552,9 +1944,12 @@ impl ConfigStore {
 
     /// Load the configured devices. A missing file gives an empty list.
     ///
-    /// A file that cannot be read or parsed is moved to `config.json.bad-<unix time>`, so the next
-    /// save does not overwrite it. A device with an empty id, or with the id of a device before
-    /// it in the file, is skipped: the next save writes the file without it.
+    /// A file that cannot be read or parsed, or that has a receiver that is not read, is moved to
+    /// `config.json.bad-<unix time>`, so the next save does not overwrite it. A receiver is read
+    /// only if its id, address and host name pass their rules, and it passes
+    /// [`DeviceConfig::check`] after [`DeviceConfig::clean_learned`]. A device with an empty id,
+    /// or with the id of a device before it in the file, is skipped: the next save writes the
+    /// file without it.
     pub fn load_devices(&self) -> Vec<DeviceConfig> {
         self.writer.flush();
         let path = self.dir.join(CONFIG_FILE);
@@ -1898,6 +2293,7 @@ mod tests {
             network_favorite_names: Vec::new(),
             missing: MissingSources::default(),
             values: ReceiverValues::default(),
+            address_edit: AddressField::Missing,
         }
     }
 
@@ -2448,6 +2844,47 @@ mod tests {
             mac_text("01:23:45:67:89:ab")
         );
         assert_eq!(None, mac_text("0123456789A"));
+    }
+
+    /// A serial number that a receiver reports is stored as the reader takes it: cleaned, trimmed
+    /// and cut. The receiver loads again unchanged.
+    #[test]
+    fn add_ids_stores_a_serial_number_that_loads_again() {
+        let long = "S".repeat(MAX_TEXT_CHARS + 1);
+        // The cut leaves white space at the end, which goes too.
+        let spaced = format!("{} x", "S".repeat(MAX_TEXT_CHARS - 1));
+        for (reported, stored) in [
+            (long.as_str(), &long[..MAX_TEXT_CHARS]),
+            (spaced.as_str(), &spaced[..MAX_TEXT_CHARS - 1]),
+            ("S\n1", "S1"),
+            (" S1 ", "S1"),
+        ] {
+            let mut cfg = DeviceConfig {
+                id: "0005CD000001".into(),
+                id_kind: IdKind::Mac,
+                ..device()
+            };
+            assert!(cfg.add_ids(ReceiverIds {
+                serial_number: Some(reported),
+                mac_address: None,
+            }));
+            assert_eq!(Some(stored), cfg.serial.as_deref(), "{reported:?}");
+            assert_eq!(
+                Some(true),
+                cfg.same_receiver(ReceiverIds {
+                    serial_number: Some(reported),
+                    mac_address: None,
+                })
+            );
+            let json = serde_json::to_string(&cfg).expect("json");
+            let read: DeviceConfig = serde_json::from_str(&json).expect("read");
+            assert_eq!(cfg, read, "{reported:?}");
+        }
+        let mut blank = device();
+        assert!(!blank.add_ids(ReceiverIds {
+            serial_number: Some(" \n"),
+            mac_address: None,
+        }));
     }
 
     #[test]
@@ -3321,8 +3758,10 @@ mod tests {
         serde_json::json!({ "version": BACKUP_VERSION, "devices": [device] }).to_string()
     }
 
+    /// A bad field of the setup refuses a backup. A learned text with a character that breaks a
+    /// log line is cleaned, as on the load of `config.json`.
     #[test]
-    fn a_backup_with_a_text_that_breaks_a_log_line_or_is_too_long_is_rejected() {
+    fn a_backup_with_a_bad_setup_field_is_rejected_and_learned_texts_are_cleaned() {
         use serde_json::json;
         let read = |change| parse_backup(&changed_backup(&change));
         // Other letters than ASCII and a text at the limit are valid.
@@ -3333,38 +3772,72 @@ mod tests {
                 .map(|d| d[0].name.clone())
                 .as_deref()
         );
-        let limit = "\u{e5}".repeat(MAX_BACKUP_TEXT_CHARS);
+        let limit = "\u{e5}".repeat(MAX_TEXT_CHARS);
         assert!(read(json!({ "name": limit, "id": limit, "serial": limit })).is_some());
         assert!(read(json!({ "address": "a".repeat(MAX_ADDRESS_LEN) })).is_some());
         assert!(read(json!({ "address": "fe80::1%eth0", "host": "avr.local" })).is_some());
 
-        let long = "x".repeat(MAX_BACKUP_TEXT_CHARS + 1);
+        let long = "x".repeat(MAX_TEXT_CHARS + 1);
         for change in [
-            json!({ "name": "A\nB" }),
-            json!({ "name": "A\u{2028}B" }),
-            json!({ "name": long }),
             json!({ "id": "A\rB" }),
             json!({ "id": long }),
-            json!({ "serial": "A\u{7f}B" }),
-            json!({ "serial": long }),
             json!({ "address": "192.0.2.1 x" }),
             json!({ "address": "192.0.2.1\n" }),
             json!({ "address": "a".repeat(MAX_ADDRESS_LEN + 1) }),
             json!({ "host": "avr local" }),
             json!({ "host": "a".repeat(MAX_ADDRESS_LEN + 1) }),
-            json!({ "tuner_preset_names": ["P1", "P\n2"] }),
-            json!({ "network_favorite_names": ["Radio\u{1b}"] }),
-            // A text inside the receiver values.
-            json!({ "info": { "friendly_name": "A\nB" } }),
-            json!({ "probe": { "firmware": { "a\nb": "x" } } }),
-            json!({ "other\n": 1 }),
         ] {
             assert_eq!(None, read(change.clone()), "{change}");
         }
+
+        let cleaned = |change: serde_json::Value| {
+            let devices = read(change.clone()).unwrap_or_else(|| panic!("refused: {change}"));
+            assert_eq!(Ok(()), devices[0].check(), "{change}");
+            devices.into_iter().next().expect("one")
+        };
+        assert_eq!("AB", cleaned(json!({ "name": "A\nB" })).name);
+        // A long name or serial number is cut.
+        let cut = &long[..MAX_TEXT_CHARS];
+        assert_eq!(cut, cleaned(json!({ "name": long })).name);
+        assert_eq!(
+            Some(cut),
+            cleaned(json!({ "serial": long })).serial.as_deref()
+        );
+        assert_eq!("AB", cleaned(json!({ "name": "A\u{2028}B" })).name);
+        assert_eq!(
+            Some("AB"),
+            cleaned(json!({ "serial": "A\u{7f}B" })).serial.as_deref()
+        );
+        let presets = cleaned(json!({ "tuner_preset_names": ["P1", "P\n2"] }));
+        assert_eq!(vec!["P1", "P2"], presets.tuner_preset_names);
+        let favorites = cleaned(json!({ "network_favorite_names": ["Radio\u{1b}"] }));
+        assert_eq!(vec!["Radio"], favorites.network_favorite_names);
+        // A text inside the receiver values, and a field that is not read.
+        let mut info =
+            denon_marantz::Info::new("192.0.2.10".to_owned(), ReceiverType::AvrX2016, 8080);
+        info.friendly_name = "A\nB".into();
+        let with_info = serde_json::to_value(device().with_info(info)).expect("json");
+        let values = cleaned(json!({ "info": with_info["info"] }));
+        assert_eq!("AB", values.info().expect("info").friendly_name);
+        let mut probed = device();
+        probed.add_probe(ProbeResult {
+            firmware: FirmwareIds {
+                description: Some("1.0\n2".into()),
+                ..FirmwareIds::default()
+            },
+            ..ProbeResult::default()
+        });
+        let probe = serde_json::to_value(probed).expect("json")["probe"].clone();
+        let probed = cleaned(json!({ "probe": probe }));
+        let firmware = &probed.probe().expect("probe").firmware;
+        assert_eq!(Some("1.02"), firmware.description.as_deref());
+        cleaned(json!({ "other\n": 1 }));
     }
 
+    /// A later receiver refuses the backup for a bad field of the setup, and its learned texts are
+    /// cleaned.
     #[test]
-    fn a_backup_is_rejected_for_a_text_of_a_later_receiver() {
+    fn a_backup_is_rejected_for_a_setup_field_of_a_later_receiver() {
         use serde_json::json;
         // A valid first receiver, and a second one with the fields of `change`.
         let read = |change: serde_json::Value| {
@@ -3382,17 +3855,18 @@ mod tests {
             Some(2),
             read(json!({ "name": "Wohnzimmer \u{e5}" })).map(|d| d.len())
         );
-        let long = "x".repeat(MAX_BACKUP_TEXT_CHARS + 1);
-        for change in [
-            // Found by the walk over all texts.
-            json!({ "name": "A\nB" }),
-            json!({ "network_favorite_names": ["Radio\u{2028}"] }),
-            // Found by the check of the fields.
-            json!({ "name": long }),
-            json!({ "address": "192.0.2.1 x" }),
-        ] {
+        let long = "x".repeat(MAX_TEXT_CHARS + 1);
+        for change in [json!({ "id": long }), json!({ "address": "192.0.2.1 x" })] {
             assert_eq!(None, read(change.clone()), "{change}");
         }
+        // A long name is cut.
+        let devices = read(json!({ "name": long })).expect("cut");
+        assert_eq!(&long[..MAX_TEXT_CHARS], devices[1].name);
+        // A learned text is cleaned.
+        let devices = read(json!({ "name": "A\nB", "network_favorite_names": ["Radio\u{2028}"] }))
+            .expect("cleaned");
+        assert_eq!("AB", devices[1].name);
+        assert_eq!(vec!["Radio"], devices[1].network_favorite_names);
     }
 
     #[test]
@@ -3454,6 +3928,572 @@ mod tests {
         );
 
         fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// A new empty directory for a test of [`open_devices`].
+    fn open_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "uc-intg-denonmarantz-test-open-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        dir
+    }
+
+    /// The names of the files in `dir` that start with `config.json.bad-`.
+    fn bad_files(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("config.json.bad-")
+            })
+            .map(|e| e.path())
+            .collect()
+    }
+
+    /// A receiver with an empty id is read: the driver skips it. The other receivers load and
+    /// the file stays.
+    #[tokio::test]
+    async fn open_devices_reads_a_receiver_with_an_empty_id() {
+        use ucr_integration::config::DeviceConfig as _;
+        let dir = open_dir("empty-id");
+        let devices = [
+            DeviceConfig {
+                id: String::new(),
+                name: "empty".into(),
+                ..device()
+            },
+            DeviceConfig {
+                id: "A".into(),
+                name: "first A".into(),
+                ..device()
+            },
+            DeviceConfig {
+                id: "A".into(),
+                name: "second A".into(),
+                ..device()
+            },
+        ];
+        fs::write(
+            dir.join(CONFIG_FILE),
+            serde_json::to_vec(&devices).expect("json"),
+        )
+        .expect("write");
+        let store = open_devices(&dir).await.expect("open");
+        let names: Vec<String> = store.all().iter().map(|d| d.name().to_owned()).collect();
+        assert_eq!(vec!["empty", "first A"], names);
+        assert!(dir.join(CONFIG_FILE).exists());
+        assert_eq!(Vec::<PathBuf>::new(), bad_files(&dir));
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// A file with a receiver that fails the check is moved aside, and the list starts empty. A
+    /// missing file is an empty list and is not created.
+    #[tokio::test]
+    async fn open_devices_moves_a_bad_file_aside() {
+        let dir = open_dir("bad");
+        assert!(open_devices(&dir).await.expect("open").is_empty());
+        assert!(!dir.join(CONFIG_FILE).exists());
+
+        let mut device = serde_json::to_value(device()).expect("json");
+        device["address"] = serde_json::json!("192.0.2.1 x");
+        let text = serde_json::json!([device]).to_string();
+        fs::write(dir.join(CONFIG_FILE), &text).expect("write");
+        let store = open_devices(&dir).await.expect("open");
+        assert!(store.is_empty());
+        assert!(!dir.join(CONFIG_FILE).exists());
+        let bad = bad_files(&dir);
+        assert_eq!(1, bad.len());
+        assert_eq!(text.as_bytes(), fs::read(&bad[0]).expect("read"));
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// The reader of `ConfigStore::load_devices` also moves a file with a receiver that fails the
+    /// check aside.
+    #[test]
+    fn load_devices_moves_a_file_with_a_bad_address_aside() {
+        let dir = open_dir("bad-old");
+        let mut device = serde_json::to_value(device()).expect("json");
+        device["address"] = serde_json::json!("192.0.2.1 x");
+        let text = serde_json::json!([device]).to_string();
+        fs::write(dir.join(CONFIG_FILE), &text).expect("write");
+        assert_eq!(
+            Vec::<DeviceConfig>::new(),
+            ConfigStore::new(&dir).load_devices()
+        );
+        assert!(!dir.join(CONFIG_FILE).exists());
+        let bad = bad_files(&dir);
+        assert_eq!(1, bad.len());
+        assert_eq!(text.as_bytes(), fs::read(&bad[0]).expect("read"));
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// A learned text with a control character does not refuse a file: both readers load the
+    /// receiver with the text cleaned, and the file stays. A name and a serial number over the
+    /// longest length are cut.
+    #[tokio::test]
+    async fn a_learned_text_with_a_control_character_is_cleaned_on_load() {
+        let mut info =
+            denon_marantz::Info::new("192.0.2.10".to_owned(), ReceiverType::AvrX2016, 8080);
+        info.friendly_name = "Den\u{2028}AVR".into();
+        let longest = "N".repeat(MAX_TEXT_CHARS);
+        let written = DeviceConfig {
+            name: format!("{longest}N\n"),
+            serial: Some(format!("\u{1b}{longest}N")),
+            tuner_preset_names: vec!["FM\u{1b} 1".into()],
+            network_favorite_names: vec!["Radio\n".into()],
+            ..device()
+        }
+        .with_info(info);
+        let mut expected = written.clone();
+        assert!(expected.clean_learned());
+        assert_eq!(vec!["FM 1".to_owned()], expected.tuner_preset_names);
+        assert_eq!(vec!["Radio".to_owned()], expected.network_favorite_names);
+        assert_eq!("DenAVR", expected.info().expect("info").friendly_name);
+        assert_eq!(
+            (longest.as_str(), Some(longest.as_str())),
+            (expected.name.as_str(), expected.serial.as_deref())
+        );
+        let dir = open_dir("cleaned");
+        let text = serde_json::to_vec(&[&written]).expect("json");
+        fs::write(dir.join(CONFIG_FILE), &text).expect("write");
+        let store = open_devices(&dir).await.expect("open");
+        assert_eq!(vec![expected.clone()], store.all());
+        assert_eq!(vec![expected], ConfigStore::new(&dir).load_devices());
+        assert!(dir.join(CONFIG_FILE).exists());
+        assert_eq!(Vec::<PathBuf>::new(), bad_files(&dir));
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// The file of the Python integration and the shapes of the older driver versions load
+    /// through [`open_devices`], and each receiver passes the check.
+    #[tokio::test]
+    async fn open_devices_reads_the_files_of_older_versions() {
+        let dir = open_dir("shapes");
+        let mut written = vec![device(), read_with_version(device(), "0301")];
+        written[1].id = "SERIAL-2".into();
+        let older = serde_json::to_string(&written).expect("json");
+        for text in [PYTHON_CONFIG, older.as_str()] {
+            fs::write(dir.join(CONFIG_FILE), text).expect("write");
+            let store = open_devices(&dir).await.expect("open");
+            let devices = store.all();
+            let in_file = serde_json::from_str::<Vec<serde_json::Value>>(text).expect("list");
+            assert_eq!(in_file.len(), devices.len(), "{text}");
+            for cfg in &devices {
+                assert_eq!(Ok(()), cfg.check(), "{text}");
+            }
+            assert_eq!(ConfigStore::new(&dir).load_devices(), devices, "{text}");
+            assert!(bad_files(&dir).is_empty(), "{text}");
+        }
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// The check refuses long texts, bad addresses and characters that break a log line, and
+    /// allows an empty id.
+    #[test]
+    fn check_refuses_long_texts_addresses_and_line_breaks() {
+        assert_eq!(Ok(()), device().check());
+        let empty_id = DeviceConfig {
+            id: String::new(),
+            ..device()
+        };
+        assert_eq!(Ok(()), empty_id.check());
+        let long = "x".repeat(MAX_TEXT_CHARS + 1);
+        let refused = [
+            DeviceConfig {
+                name: long.clone(),
+                ..device()
+            },
+            DeviceConfig {
+                id: long.clone(),
+                ..device()
+            },
+            DeviceConfig {
+                serial: Some(long),
+                ..device()
+            },
+            DeviceConfig {
+                address: "192.0.2.1 x".into(),
+                ..device()
+            },
+            DeviceConfig {
+                host: Some("avr local".into()),
+                ..device()
+            },
+            DeviceConfig {
+                mac: Some("A\nB".into()),
+                ..device()
+            },
+            DeviceConfig {
+                tuner_preset_names: vec!["P\u{2028}1".into()],
+                ..device()
+            },
+        ];
+        for cfg in refused {
+            assert!(cfg.check().is_err(), "{cfg:?}");
+            // The reader never gives it: it refuses it, cleans a learned text, or drops a MAC
+            // address that is not one.
+            let json = serde_json::to_string(&cfg).expect("json");
+            let read = serde_json::from_str::<DeviceConfig>(&json);
+            assert!(!read.is_ok_and(|read| read == cfg), "{json}");
+        }
+        // A text of the receiver values with a line break.
+        let mut info =
+            denon_marantz::Info::new("192.0.2.10".to_owned(), ReceiverType::AvrX2016, 8080);
+        info.friendly_name = "A\nB".into();
+        let cfg = device().with_info(info);
+        assert!(cfg.check().is_err());
+    }
+
+    /// A receiver matches its id, its serial number and its MAC address.
+    #[test]
+    fn a_receiver_matches_its_ids() {
+        use ucr_integration::config::DeviceConfig as _;
+        let cfg = DeviceConfig {
+            id: "0005CD000001".into(),
+            id_kind: IdKind::Mac,
+            serial: Some("SERIAL-9".into()),
+            ..device()
+        };
+        for id in ["0005CD000001", "SERIAL-9"] {
+            assert!(cfg.matches(id), "{id}");
+        }
+        assert!(!cfg.matches("SERIAL-1") && !cfg.matches(""));
+        let by_serial = DeviceConfig {
+            mac: Some("0005CD000002".into()),
+            ..device()
+        };
+        for id in ["SERIAL-1", "0005CD000002"] {
+            assert!(by_serial.matches(id), "{id}");
+        }
+        assert!(!by_serial.matches("0005CD000001"));
+        assert_eq!("SERIAL-1", by_serial.id());
+        assert_eq!("Living Room", by_serial.name());
+    }
+
+    /// The merge keeps what the driver stored while the page was shown, and takes the setup
+    /// fields of the edited receiver. The address field of the page is applied to the stored
+    /// address.
+    #[test]
+    fn merge_takes_the_setup_fields_and_keeps_learned_values() {
+        let stored = DeviceConfig {
+            tuner_preset_names: vec!["FM 1".into()],
+            host: Some("avr.local".into()),
+            ..device()
+        }
+        .with_probe(Some(ProbeResult {
+            number: 3,
+            ..ProbeResult::default()
+        }));
+        let mut edited = DeviceConfig {
+            id: "SERIAL-1".into(),
+            show_all_inputs: false,
+            use_telnet: true,
+            is_denon: true,
+            is_dirac_supported: Some(false),
+            tuner: Some(true),
+            signal_poll_secs: Some(0),
+            volume_step: VolumeStep::One,
+            address: "192.0.2.77".into(),
+            host: None,
+            // Not a setup field: the stored value stays.
+            name: "Other".into(),
+            ..device()
+        }
+        .with_probe(Some(ProbeResult {
+            number: 2,
+            ..ProbeResult::default()
+        }));
+        // The page did not change the address: the stored address and host name stay, also
+        // when `edited` has another address.
+        let kept = merge(&stored, edited.clone());
+        edited.edit_address(AddressField::Entered {
+            address: "192.0.2.77".into(),
+            host: None,
+        });
+        let merged = merge(&stored, edited.clone());
+        let expected = DeviceConfig {
+            show_all_inputs: false,
+            use_telnet: true,
+            is_denon: true,
+            is_dirac_supported: Some(false),
+            tuner: Some(true),
+            signal_poll_secs: Some(0),
+            volume_step: VolumeStep::One,
+            address: "192.0.2.77".into(),
+            host: None,
+            ..stored.clone()
+        };
+        assert_eq!(expected, merged);
+        let expected = DeviceConfig {
+            address: stored.address.clone(),
+            host: stored.host.clone(),
+            ..expected
+        };
+        assert_eq!(expected, kept);
+        // The merged receiver has no address field: it equals the receiver read from its file.
+        assert_eq!(AddressField::Missing, merged.address_edit);
+        // Also when the stored receiver keeps one, as a receiver stored without a merge.
+        let mut kept_edit = stored.clone();
+        kept_edit.edit_address(AddressField::Empty);
+        let again = merge(&kept_edit, edited.clone());
+        assert_eq!(AddressField::Missing, again.address_edit);
+        let json = serde_json::to_string(&merged).expect("json");
+        assert_eq!(
+            merged,
+            serde_json::from_str::<DeviceConfig>(&json).expect("read")
+        );
+        // An empty field keeps the stored address and ends the host name.
+        let mut emptied = edited.clone();
+        emptied.edit_address(AddressField::Empty);
+        let merged = merge(&stored, emptied);
+        assert_eq!((&stored.address, None), (&merged.address, merged.host));
+        // The clean of a learned text keeps the field.
+        let mut info =
+            denon_marantz::Info::new("192.0.2.10".to_owned(), ReceiverType::AvrX2016, 8080);
+        info.friendly_name = "A\nB".into();
+        let mut cleaned = edited.clone().with_info(info);
+        assert!(cleaned.clean_learned());
+        assert_eq!("192.0.2.77", merge(&stored, cleaned).address);
+        // A newer probe of the setup wins.
+        let newer = edited.with_probe(Some(ProbeResult {
+            number: 4,
+            complete: true,
+            ..ProbeResult::default()
+        }));
+        let merged = merge(&stored, newer);
+        assert_eq!(Some(4), merged.probe().map(|p| p.number));
+        assert!(merged.probe().is_some_and(|p| p.complete));
+    }
+
+    /// A merge takes the id and its kind of the edited receiver, and keeps the serial number and
+    /// the MAC address that were the id.
+    #[test]
+    fn merge_keeps_the_old_id_when_the_kind_changes() {
+        let stored = device();
+        let renamed = DeviceConfig {
+            id: "0005CD000003".into(),
+            id_kind: IdKind::Mac,
+            ..stored.clone()
+        };
+        let merged = merge(&stored, renamed);
+        // The serial number that was the id stays.
+        assert_eq!(Some("SERIAL-1"), merged.serial());
+        assert_eq!(
+            ("0005CD000003", IdKind::Mac),
+            (merged.id.as_str(), merged.id_kind)
+        );
+        // The MAC address that was the id stays.
+        let by_serial = DeviceConfig {
+            id: "SERIAL-3".into(),
+            id_kind: IdKind::Serial,
+            ..merged.clone()
+        };
+        let merged = merge(&merged, by_serial);
+        assert_eq!(Some("0005CD000003"), merged.mac());
+        assert_eq!(
+            ("SERIAL-3", IdKind::Serial),
+            (merged.id.as_str(), merged.id_kind)
+        );
+        // A new id of the same kind: the serial number of the edited receiver is kept.
+        let by_mac = DeviceConfig {
+            id: "0005CD000004".into(),
+            id_kind: IdKind::Mac,
+            serial: None,
+            ..device()
+        };
+        let edited = DeviceConfig {
+            id: "0005CD000005".into(),
+            serial: Some("SERIAL-5".into()),
+            ..by_mac.clone()
+        };
+        let merged = merge(&by_mac, edited);
+        assert_eq!(Some("SERIAL-5"), merged.serial.as_deref());
+        assert_eq!(Some("0005CD000004"), merged.mac.as_deref());
+    }
+
+    /// The serial number rule: a clean text is borrowed, a text with a character that breaks a
+    /// log line is copied, an owned text that does not change is kept, and a blank one is none.
+    #[test]
+    fn cleaned_serial_allocates_only_for_a_change() {
+        assert!(matches!(cleaned_serial("S1"), Some(Cow::Borrowed("S1"))));
+        assert!(matches!(cleaned_serial(" S1 "), Some(Cow::Borrowed("S1"))));
+        assert!(matches!(cleaned_serial("S\n1"), Some(Cow::Owned(s)) if s == "S1"));
+        assert_eq!(None, cleaned_serial(" \u{1b} "));
+        let text = String::from("S1");
+        let at = text.as_ptr();
+        let kept = clean_serial(text).expect("kept");
+        assert_eq!(at, kept.as_ptr());
+        assert_eq!(Some("S1".to_owned()), clean_serial("S\r1".to_owned()));
+        assert_eq!(None, clean_serial("\u{1b}".to_owned()));
+        // An id of the kind of a serial number with nothing left becomes empty; a MAC address
+        // stays.
+        let mut serial = DeviceConfig {
+            id: "\u{1b}".into(),
+            id_kind: IdKind::Serial,
+            ..device()
+        };
+        serial.clean_serial_id();
+        assert_eq!("", serial.id);
+        let mut mac = DeviceConfig {
+            id: "\u{1b}".into(),
+            id_kind: IdKind::Mac,
+            ..device()
+        };
+        mac.clean_serial_id();
+        assert_eq!("\u{1b}", mac.id);
+    }
+
+    /// A receiver with an empty id matches nothing, also by its MAC address, and is no receiver
+    /// that a search finds. A serial number is compared in its cleaned form.
+    #[test]
+    fn a_receiver_with_an_empty_id_matches_nothing() {
+        use ucr_integration::config::DeviceConfig as _;
+        let cfg = DeviceConfig {
+            id: "0005CD000001".into(),
+            id_kind: IdKind::Serial,
+            mac: Some("0005CD000002".into()),
+            ..device()
+        };
+        assert!(cfg.matches("0005CD000002"));
+        let both = ReceiverIds {
+            serial_number: Some("0005CD000001"),
+            mac_address: Some("0005CD000002"),
+        };
+        assert_eq!(Some(true), cfg.same_receiver(both));
+        let empty = DeviceConfig {
+            id: String::new(),
+            serial: Some("0005CD000001".into()),
+            ..cfg
+        };
+        assert!(!empty.matches("0005CD000002"));
+        assert_eq!(None, empty.same_receiver(both));
+        assert!(!empty.matches(""));
+        // A serial number as the id with white space around it, as in a file written by hand.
+        let padded = DeviceConfig {
+            id: " S1 ".into(),
+            id_kind: IdKind::Serial,
+            mac: None,
+            ..device()
+        };
+        assert!(padded.matches("S1"));
+    }
+
+    /// Each field of a receiver goes through the writer and the reader: a field that
+    /// `StoredDevice` does not read would come back as its default. The list of fields has no
+    /// `..`, so a new field must be added here.
+    #[test]
+    fn every_field_survives_a_round_trip() {
+        let mut info =
+            denon_marantz::Info::new("192.0.2.10".to_owned(), ReceiverType::AvrX2016, 8080);
+        info.friendly_name = "Den".into();
+        let values = ReceiverValues::default();
+        let all = DeviceConfig {
+            id: "0005CD000001".into(),
+            id_kind: IdKind::Mac,
+            serial: Some("SERIAL-1".into()),
+            mac: Some("0005CD000002".into()),
+            name: "Den".into(),
+            address: "192.0.2.10".into(),
+            host: Some("den.local".into()),
+            support_sound_mode: false,
+            show_all_inputs: true,
+            use_telnet: false,
+            is_denon: false,
+            is_dirac_supported: Some(true),
+            signal_poll_secs: Some(30),
+            volume_step: VolumeStep::One,
+            receiver_type: Some(ReceiverGeneration::AvrX),
+            update_method: Some(HttpReadMethod::StatusPages),
+            comm_api_version: CommApiVersion::parse("0301"),
+            has_tuner: Some(false),
+            tuner: Some(true),
+            tuner_presets_lettered: Some(true),
+            tuner_preset_names: vec!["FM 1".into()],
+            network_favorite_names: vec!["Radio".into()],
+            values,
+            missing: MissingSources {
+                web_pages: WebPages::of(VIDEO_PAGE),
+                ..MissingSources::default()
+            },
+            address_edit: AddressField::Missing,
+        }
+        .with_info(info)
+        .with_probe(Some(ProbeResult {
+            number: 2,
+            complete: true,
+            ..ProbeResult::default()
+        }));
+        assert!(all.info().is_some() && all.comm_api_version.is_some());
+        let json = serde_json::to_string(&all).expect("json");
+        let read: DeviceConfig = serde_json::from_str(&json).expect("read");
+        assert_eq!(all, read);
+    }
+
+    /// The learned texts are cleaned so that the receiver passes the check: the characters that
+    /// break a log line go, and the name and the serial number are cut on a character boundary.
+    #[test]
+    fn clean_learned_makes_the_learned_texts_pass_the_check() {
+        let mut clean = device();
+        assert!(!clean.clean_learned());
+        assert_eq!(device(), clean);
+
+        let mut info =
+            denon_marantz::Info::new("192.0.2.10".to_owned(), ReceiverType::AvrX2016, 8080);
+        info.friendly_name = "Den\u{2028}AVR".into();
+        let mut cfg = DeviceConfig {
+            name: format!("A\nB{}", "\u{e5}".repeat(MAX_TEXT_CHARS)),
+            serial: Some(format!("S\r{}", "1".repeat(MAX_TEXT_CHARS))),
+            tuner_preset_names: vec!["FM\u{1b} 1".into()],
+            network_favorite_names: vec!["Radio\n".into()],
+            ..device()
+        }
+        .with_info(info)
+        .with_probe(Some(ProbeResult {
+            number: 2,
+            firmware: FirmwareIds {
+                heos: None,
+                description: Some("1.0\n2".into()),
+            },
+            ..ProbeResult::default()
+        }));
+        assert!(cfg.check().is_err());
+        assert!(cfg.clean_learned());
+        assert_eq!(Ok(()), cfg.check());
+        let name = format!("AB{}", "\u{e5}".repeat(MAX_TEXT_CHARS - 2));
+        assert_eq!(name, cfg.name);
+        assert_eq!(
+            Some(format!("S{}", "1".repeat(MAX_TEXT_CHARS - 1))),
+            cfg.serial
+        );
+        assert_eq!(vec!["FM 1".to_owned()], cfg.tuner_preset_names);
+        assert_eq!(vec!["Radio".to_owned()], cfg.network_favorite_names);
+        assert_eq!("DenAVR", cfg.info().expect("info").friendly_name);
+        let probe = cfg.probe().expect("probe");
+        assert_eq!(Some("1.02"), probe.firmware.description.as_deref());
+        assert_eq!(2, probe.number);
+        assert!(!cfg.clean_learned());
+
+        // A serial number with only such characters is none, as the reader takes it.
+        let mut blank = DeviceConfig {
+            serial: Some("\u{1b}".into()),
+            ..device()
+        };
+        assert!(blank.clean_learned());
+        assert_eq!(None, blank.serial);
+        // Also a blank one that the clean does not change.
+        let mut spaces = DeviceConfig {
+            serial: Some("  ".into()),
+            ..device()
+        };
+        assert!(spaces.clean_learned());
+        assert_eq!(None, spaces.serial);
+        let json = serde_json::to_string(&blank).expect("json");
+        assert_eq!(blank, serde_json::from_str(&json).expect("read"));
     }
 
     /// A read error other than a missing file also moves the file, here a directory.
@@ -3525,14 +4565,15 @@ mod tests {
     fn device_config(id: String) -> impl Strategy<Value = DeviceConfig> {
         use proptest::option::of;
         use proptest::sample::select;
-        // No line or paragraph separator: a backup with one is refused.
+        // No character that breaks a log line: the reader refuses one in the id and removes it
+        // from the other texts, so a round trip would change the receiver.
         let text = || "[^\\p{C}\\u{2028}\\u{2029}]{0,20}";
         // An address has no white space.
         let address = || "[^\\p{C}\\p{White_Space}]{0,20}";
         let ids = (
             select(&[IdKind::Serial, IdKind::Mac][..]),
-            // A blank serial number reads as `None`.
-            of(text()).prop_map(|s| s.filter(|s| !s.trim().is_empty())),
+            // A serial number as the reader stores it, see `cleaned_serial`.
+            of(text()).prop_map(|s| s.as_deref().and_then(cleaned_serial).map(Cow::into_owned)),
             of("[0-9A-F]{12}"),
             text(),
             address(),
@@ -3604,6 +4645,7 @@ mod tests {
                 network_favorite_names,
                 values: ReceiverValues { info: None, probe },
                 missing: MissingSources::default(),
+                address_edit: AddressField::Missing,
             },
         )
     }
@@ -3632,7 +4674,11 @@ mod tests {
         prop_oneof![
             ("[a-z]{0,5}", breaks, "[a-z]{0,5}").prop_map(|(a, c, b)| format!("{a}{c}{b}")),
             // At the limits and over them.
-            (MAX_BACKUP_TEXT_CHARS..=MAX_BACKUP_TEXT_CHARS + 1).prop_map(|n| "\u{e5}".repeat(n)),
+            (MAX_TEXT_CHARS..=MAX_TEXT_CHARS + 1).prop_map(|n| "\u{e5}".repeat(n)),
+            // At the limit with a character that the clean removes.
+            Just(format!("{}\n", "\u{e5}".repeat(MAX_TEXT_CHARS))),
+            // White space at the place of the cut.
+            Just(format!("{} x", "a".repeat(MAX_TEXT_CHARS - 1))),
             (MAX_ADDRESS_LEN..=MAX_ADDRESS_LEN + 1).prop_map(|n| "a".repeat(n)),
             "[a-z]{1,5}[ \t\u{a0}][a-z]{1,5}",
             "[a-z0-9.]{1,20}",
@@ -3713,6 +4759,7 @@ mod tests {
             if let Some(devices) = parse_backup(&value.to_string()) {
                 prop_assert!(!devices.is_empty());
                 prop_assert!(devices.iter().all(|d| !d.id.is_empty()));
+                prop_assert!(devices.iter().all(|d| d.check().is_ok()));
             }
         }
 
@@ -3727,25 +4774,67 @@ mod tests {
                 "tuner_preset_names" | "network_favorite_names" => {
                     json[field] = serde_json::json!(["A", text]);
                 }
-                "info" => json[field] = serde_json::json!({ "friendly_name": text }),
+                "info" => {
+                    // A full `Info`, so that it loads and its clean runs.
+                    let mut info = denon_marantz::Info::new(
+                        "192.0.2.10".to_owned(),
+                        ReceiverType::AvrX2016,
+                        8080,
+                    );
+                    info.friendly_name.clone_from(&text);
+                    json[field] = serde_json::to_value(&info).expect("info");
+                }
                 "unknown" => json[format!("x_{text}")] = serde_json::json!(1),
                 _ => json[field] = serde_json::json!(text),
             }
+            // Only a field of the setup refuses: a learned text is cleaned.
             let has_break = text.contains(breaks_line);
-            let refused = has_break
-                || match field {
-                    "name" | "id" | "serial" => text.chars().count() > MAX_BACKUP_TEXT_CHARS,
-                    "address" | "host" => {
-                        text.len() > MAX_ADDRESS_LEN || text.contains(char::is_whitespace)
-                    }
-                    _ => false,
-                };
+            let long = text.chars().count() > MAX_TEXT_CHARS;
+            // The name and the serial number are learned texts: the clean cuts them.
+            let refused = match field {
+                "id" => has_break || long,
+                "address" | "host" => {
+                    has_break
+                        || text.len() > MAX_ADDRESS_LEN
+                        || text.contains(char::is_whitespace)
+                }
+                _ => false,
+            };
             let object = serde_json::json!({ "version": BACKUP_VERSION, "devices": [json] });
             let read = parse_backup(&object.to_string());
             prop_assert_eq!(refused, read.is_none(), "{} {:?}", field, text);
+            for cfg in read.iter().flatten() {
+                prop_assert_eq!(Ok(()), cfg.check());
+            }
             // The form of an array is always refused.
             let array = serde_json::json!([BACKUP_VERSION, [json]]);
             prop_assert_eq!(None, parse_backup(&array.to_string()));
+        }
+
+        /// Hostile learned texts with valid setup fields: after the clean the receiver passes the
+        /// check, a second clean changes nothing, and the reader gives the same receiver.
+        #[test]
+        fn clean_learned_makes_any_learned_text_pass(
+            device in device_config("ID".into()),
+            texts in proptest::collection::vec(hostile_text(), 5),
+        ) {
+            let mut info =
+                denon_marantz::Info::new("192.0.2.10".to_owned(), ReceiverType::AvrX2016, 8080);
+            info.friendly_name.clone_from(&texts[0]);
+            let mut cfg = DeviceConfig {
+                name: texts[1].clone(),
+                serial: Some(texts[2].clone()),
+                tuner_preset_names: vec![texts[3].clone()],
+                network_favorite_names: vec![texts[4].clone()],
+                ..device
+            }
+            .with_info(info);
+            cfg.clean_learned();
+            prop_assert_eq!(Ok(()), cfg.check());
+            prop_assert!(!cfg.clean_learned());
+            let json = serde_json::to_string(&cfg).expect("json");
+            let read: DeviceConfig = serde_json::from_str(&json).expect("read");
+            prop_assert_eq!(cfg, read);
         }
 
         #[test]

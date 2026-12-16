@@ -16,6 +16,7 @@ mod entities;
 mod errors;
 mod logging;
 mod server;
+mod setup;
 mod startup;
 #[cfg(test)]
 mod test_support;

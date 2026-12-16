@@ -5,8 +5,8 @@
 //! Driver setup flow: discovery, options and reconfiguration.
 
 use crate::config_store::{
-    DEFAULT_SIGNAL_SECS, DeviceConfig, DriverSettings, Feature, MIN_SIGNAL_SECS, ProbeResult,
-    SaveWait, VolumeStep, backup_json, is_address_text, is_ip, parse_backup,
+    DeviceConfig, DriverSettings, ProbeResult, SaveWait, VolumeStep, backup_json, is_ip,
+    parse_backup,
 };
 use crate::controller::devices::{ConnectTrigger, sorted_configs};
 use crate::controller::handler::AbortDriverSetup;
@@ -14,29 +14,31 @@ use crate::controller::{Controller, operation_mode};
 use crate::device::{DeviceMsg, DeviceStopped, ProbeAnswer, ProbeNow, discovery};
 use crate::errors::ServiceError;
 use crate::logging;
+use crate::setup::network::{
+    ENTERED_TIMEOUT, Entered, Found, Network, Receivers, StoredIds, resolve_within,
+};
+use crate::setup::pages::{
+    MAX_SIGNAL_POLL_SECS, Options, PROBE_AGAIN_NOTE, PROBE_NOTE, VOLUME_STEP_HALF, VOLUME_STEP_ONE,
+    probe_time,
+};
+use crate::setup::parse_address;
 use actix::{ActorFutureExt, AsyncContext, Context, Handler, Message, WrapFuture};
-use denon_marantz::{Avr, Error as AvrError, ReceiverIds, TunerInfo};
+use denon_marantz::Error as AvrError;
 use log::{debug, info, warn};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::Instant;
 use uc_api::intg::{DriverSetupChange, IntegrationSetup, SetupDriver};
 use uc_api::model::intg::{IntegrationSetupError, IntegrationSetupState, SetupChangeEventType};
 use uc_api::ws::{EventCategory, WsMessage};
+use ucr_integration::setup::InputValues;
 
 /// Time between the acknowledgment of a setup request and the next setup event, for the web
 /// configurator. The order does not depend on it: the acknowledgment goes first through the same
 /// queue.
 const ACK_DELAY: Duration = Duration::from_millis(100);
-/// Highest time between signal reads in seconds.
-const MAX_SIGNAL_POLL_SECS: u16 = 3600;
-/// Longest time for the resolve of one entered host name and the identify of all its IP
-/// addresses. The resolve takes at most 3 s, and an address that cannot be reached fails after
-/// about 3 s of connect tries: this leaves time for two such addresses.
-const ENTERED_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Start the setup flow.
 #[derive(Debug, Message)]
@@ -60,293 +62,97 @@ pub struct SetDriverUserDataMsg {
     pub ack: Option<(u32, &'static str)>,
 }
 
-/// Receiver found in the setup flow.
-#[derive(Debug, Clone)]
-pub struct Found {
-    /// Address of the receiver. Identifies the receiver on the setup pages.
-    address: String,
-    /// The host name that the user entered.
-    host: Option<String>,
-    name: String,
-    model: String,
-    serial: Option<String>,
-    /// 12 uppercase hexadecimal digits.
-    mac: Option<String>,
-    is_denon: bool,
-    is_dirac_supported: bool,
-    /// `None` if the setup could not find it out.
-    has_tuner: Option<bool>,
-    /// See `DeviceConfig::has_signal_check`. True if the setup could not find it out.
-    signal_check: bool,
-}
-
-impl Found {
-    /// The serial number and the MAC address.
-    fn ids(&self) -> ReceiverIds<'_> {
-        ReceiverIds {
-            serial_number: self.serial.as_deref(),
-            mac_address: self.mac.as_deref(),
-        }
-    }
-
-    fn new(receiver: &denon_marantz::DiscoveredReceiver, detected: Detected) -> Self {
-        Self {
-            address: receiver.host.clone(),
-            host: None,
-            name: receiver.display_name().to_owned(),
-            model: receiver.model_name.clone().unwrap_or_default(),
-            serial: receiver.serial_number.clone(),
-            mac: receiver
-                .mac_address
-                .as_deref()
-                .and_then(crate::config_store::mac_text),
-            is_denon: receiver.brand != denon_marantz::Brand::Marantz,
-            is_dirac_supported: detected.dirac,
-            has_tuner: detected.tuner,
-            signal_check: detected.signal_check,
-        }
-    }
-
-    /// A receiver that the user gave the address of.
-    fn from_identified(
-        entered: Entered,
-        id: &discovery::Identified,
-        has_tuner: Option<bool>,
-    ) -> Self {
-        Self {
-            address: entered.address,
-            host: entered.host,
-            name: id.name.clone(),
-            model: id.model.clone(),
-            serial: id.serial.clone(),
-            mac: id.mac.clone(),
-            is_denon: id.is_denon,
-            is_dirac_supported: id.is_dirac_supported,
-            has_tuner,
-            signal_check: signal_check(&id.info),
-        }
-    }
-}
-
-/// Ids of the items of the volume step field.
-const VOLUME_STEP_HALF: &str = "0.5";
-const VOLUME_STEP_ONE: &str = "1";
-
-/// Options of a receiver in the setup pages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each flag is one option of the setup page"
-)]
-pub struct Options {
-    show_all_inputs: bool,
-    is_denon: bool,
-    use_telnet: bool,
-    is_dirac_supported: bool,
-    has_tuner: bool,
-    /// The setup could not find out if the receiver has a tuner: the field asks the user.
-    tuner_unknown: bool,
-    signal_poll_secs: u16,
-    volume_step: VolumeStep,
-    /// Show the signal field. Without the check of the library it applies only to the reads over
-    /// HTTP (HTTP mode, and telnet mode while telnet is down), which are in steps of 10 s.
-    signal_check: bool,
-}
-
-/// First paragraph of the note at the end of the option fields.
-macro_rules! telnet_note {
-    () => {
-        "Using Telnet provides realtime updates for many values but older models allow a single connection only."
-    };
-}
-
-/// How long the probe takes, for the setup pages.
-macro_rules! probe_time {
-    () => {
-        "takes about 20 seconds, sometimes longer"
-    };
-}
-
-/// Note of a page that a probe follows when telnet is chosen.
-const PROBE_NOTE: &str = concat!(
-    telnet_note!(),
-    "\n\nWith Telnet, the next step asks the receiver which settings it has. This ",
-    probe_time!(),
-    ". Please wait and do not close the setup."
-);
-
-/// Note of the configure page, where a probe follows only with telnet and `probe_again`.
-const PROBE_AGAIN_NOTE: &str = concat!(
-    telnet_note!(),
-    "\n\nWith Telnet and the check box above, the next step asks the receiver again which settings it has. This ",
-    probe_time!(),
-    ". Please wait and do not close the setup."
-);
-
-impl Options {
-    fn of(cfg: &DeviceConfig) -> Self {
-        Self {
-            show_all_inputs: cfg.show_all_inputs,
-            is_denon: cfg.is_denon,
-            use_telnet: cfg.use_telnet,
-            is_dirac_supported: cfg.has_dirac(),
-            has_tuner: cfg.offers(Feature::Tuner),
-            tuner_unknown: cfg.tuner.is_none() && cfg.has_tuner.is_none(),
-            // A value from a backup or a changed file can be above the field limit.
-            signal_poll_secs: cfg.signal_secs().min(MAX_SIGNAL_POLL_SECS),
-            volume_step: cfg.volume_step,
-            signal_check: cfg.has_signal_check(),
-        }
-    }
-
-    const fn for_found(found: &Found) -> Self {
-        Self {
-            show_all_inputs: false,
-            is_denon: found.is_denon,
-            use_telnet: true,
-            is_dirac_supported: found.is_dirac_supported,
-            has_tuner: !matches!(found.has_tuner, Some(false)),
-            tuner_unknown: found.has_tuner.is_none(),
-            signal_poll_secs: DEFAULT_SIGNAL_SECS,
-            volume_step: VolumeStep::Half,
-            signal_check: found.signal_check,
-        }
-    }
-
-    /// Read the option fields of a page. A missing field keeps the value of `self`.
-    fn read(mut self, values: &HashMap<String, String>) -> Result<Self, String> {
-        self.show_all_inputs = parse_bool(values, "show_all_inputs", self.show_all_inputs);
-        if let Some(m) = values.get("manufacturer") {
-            self.is_denon = m.to_ascii_lowercase().starts_with("denon");
-        }
-        if let Some(mode) = values.get("connection_mode") {
-            self.use_telnet = mode == "use_telnet";
-        }
-        if let Some(v) = values.get("is_dirac_supported") {
-            self.is_dirac_supported = v.eq_ignore_ascii_case("true");
-        }
-        if let Some(v) = values.get("has_tuner") {
-            self.has_tuner = v.eq_ignore_ascii_case("true");
-        }
-        if let Some(step) = values.get("volume_step") {
-            self.volume_step = if step == VOLUME_STEP_ONE {
-                VolumeStep::One
+/// The option fields of a page, with the labels of the Python integration. `note` is the text of
+/// the last field.
+fn option_fields(o: Options, note: &'static str) -> Vec<Value> {
+    let mut fields = vec![
+        json!({
+            "id": "show_all_inputs",
+            "label": { "en": "Show all sources" },
+            "field": { "checkbox": { "value": o.show_all_inputs } }
+        }),
+        json!({
+            "id": "manufacturer",
+            "label": { "en": "Select manufacturer" },
+            "field": { "dropdown": {
+                "value": if o.is_denon { "denon" } else { "marantz" },
+                "items": [
+                    { "id": "denon", "label": { "en": "Denon" } },
+                    { "id": "marantz", "label": { "en": "Marantz" } }
+                ]
+            } }
+        }),
+        json!({
+            "id": "connection_mode",
+            "label": { "en": "Connection mode" },
+            "field": { "dropdown": {
+                "value": if o.use_telnet { "use_telnet" } else { "use_http" },
+                "items": [
+                    { "id": "use_telnet", "label": { "en": "Use Telnet connection" } },
+                    { "id": "use_http", "label": { "en": "Use HTTP connection" } }
+                ]
+            } }
+        }),
+        json!({
+            "id": "is_dirac_supported",
+            "label": { "en": "Device supports Dirac" },
+            "field": { "dropdown": {
+                "value": if o.is_dirac_supported { "True" } else { "False" },
+                "items": [
+                    { "id": "True", "label": { "en": "Yes" } },
+                    { "id": "False", "label": { "en": "No" } }
+                ]
+            } }
+        }),
+        json!({
+            "id": "has_tuner",
+            "label": { "en": if o.tuner_unknown {
+                "Receiver has an AM/FM tuner (the driver was unable to determine this capability)"
             } else {
-                VolumeStep::Half
-            };
-        }
-        if let Some(secs) = values.get("signal_poll_secs") {
-            let secs = secs.trim();
-            self.signal_poll_secs = if secs.is_empty() {
-                DEFAULT_SIGNAL_SECS
-            } else {
-                secs.parse()
-                    .ok()
-                    .filter(|s| {
-                        *s == 0 || (MIN_SIGNAL_SECS..=MAX_SIGNAL_POLL_SECS).contains(s)
-                    })
-                    .ok_or_else(|| {
-                        format!(
-                            "The signal check time must be 0 or from {MIN_SIGNAL_SECS} to {MAX_SIGNAL_POLL_SECS}"
-                        )
-                    })?
-            };
-        }
-        Ok(self)
+                "Receiver has an AM/FM tuner"
+            } },
+            "field": { "dropdown": {
+                "value": if o.has_tuner { "True" } else { "False" },
+                "items": [
+                    { "id": "True", "label": { "en": "Yes" } },
+                    { "id": "False", "label": { "en": "No" } }
+                ]
+            } }
+        }),
+        json!({
+            "id": "volume_step",
+            "label": { "en": "Volume step of the volume up and down commands" },
+            "field": { "dropdown": {
+                "value": match o.volume_step {
+                    VolumeStep::Half => VOLUME_STEP_HALF,
+                    VolumeStep::One => VOLUME_STEP_ONE,
+                },
+                "items": [
+                    { "id": VOLUME_STEP_HALF, "label": { "en": "0.5 dB" } },
+                    { "id": VOLUME_STEP_ONE, "label": { "en": "1 dB" } }
+                ]
+            } }
+        }),
+        json!({
+            "id": "info",
+            "label": { "en": "Please note:" },
+            "field": { "label": { "value": { "en": note } } }
+        }),
+    ];
+    // Without the check of the library, the field would apply only to the reads over HTTP.
+    if o.signal_check {
+        let signal = json!({
+            "id": "signal_poll_secs",
+            "label": { "en": "Check the signal info every N seconds (0: off, else 3 or more). Over HTTP (without Telnet or while it is down): rounded up to steps of 10 s; without Telnet 0 reads only the main signal values, not the signal web pages" },
+            "field": { "number": {
+                "value": o.signal_poll_secs, "min": 0, "max": MAX_SIGNAL_POLL_SECS,
+                "steps": 1, "decimals": 0, "unit": { "en": "s" }
+            } }
+        });
+        // Before the note.
+        fields.insert(fields.len() - 1, signal);
     }
-
-    /// The fields of the page, with the labels of the Python integration. `note` is the text of
-    /// the last field.
-    fn fields(self, note: &'static str) -> Vec<Value> {
-        let mut fields = vec![
-            json!({
-                "id": "show_all_inputs",
-                "label": { "en": "Show all sources" },
-                "field": { "checkbox": { "value": self.show_all_inputs } }
-            }),
-            json!({
-                "id": "manufacturer",
-                "label": { "en": "Select manufacturer" },
-                "field": { "dropdown": {
-                    "value": if self.is_denon { "denon" } else { "marantz" },
-                    "items": [
-                        { "id": "denon", "label": { "en": "Denon" } },
-                        { "id": "marantz", "label": { "en": "Marantz" } }
-                    ]
-                } }
-            }),
-            json!({
-                "id": "connection_mode",
-                "label": { "en": "Connection mode" },
-                "field": { "dropdown": {
-                    "value": if self.use_telnet { "use_telnet" } else { "use_http" },
-                    "items": [
-                        { "id": "use_telnet", "label": { "en": "Use Telnet connection" } },
-                        { "id": "use_http", "label": { "en": "Use HTTP connection" } }
-                    ]
-                } }
-            }),
-            json!({
-                "id": "is_dirac_supported",
-                "label": { "en": "Device supports Dirac" },
-                "field": { "dropdown": {
-                    "value": if self.is_dirac_supported { "True" } else { "False" },
-                    "items": [
-                        { "id": "True", "label": { "en": "Yes" } },
-                        { "id": "False", "label": { "en": "No" } }
-                    ]
-                } }
-            }),
-            json!({
-                "id": "has_tuner",
-                "label": { "en": if self.tuner_unknown {
-                    "Receiver has an AM/FM tuner (the driver was unable to determine this capability)"
-                } else {
-                    "Receiver has an AM/FM tuner"
-                } },
-                "field": { "dropdown": {
-                    "value": if self.has_tuner { "True" } else { "False" },
-                    "items": [
-                        { "id": "True", "label": { "en": "Yes" } },
-                        { "id": "False", "label": { "en": "No" } }
-                    ]
-                } }
-            }),
-            json!({
-                "id": "volume_step",
-                "label": { "en": "Volume step of the volume up and down commands" },
-                "field": { "dropdown": {
-                    "value": match self.volume_step {
-                        VolumeStep::Half => VOLUME_STEP_HALF,
-                        VolumeStep::One => VOLUME_STEP_ONE,
-                    },
-                    "items": [
-                        { "id": VOLUME_STEP_HALF, "label": { "en": "0.5 dB" } },
-                        { "id": VOLUME_STEP_ONE, "label": { "en": "1 dB" } }
-                    ]
-                } }
-            }),
-            json!({
-                "id": "info",
-                "label": { "en": "Please note:" },
-                "field": { "label": { "value": { "en": note } } }
-            }),
-        ];
-        // Without the check of the library, the field would apply only to the reads over HTTP.
-        if self.signal_check {
-            let signal = json!({
-                "id": "signal_poll_secs",
-                "label": { "en": "Check the signal info every N seconds (0: off, else 3 or more). Over HTTP (without Telnet or while it is down): rounded up to steps of 10 s; without Telnet 0 reads only the main signal values, not the signal web pages" },
-                "field": { "number": {
-                    "value": self.signal_poll_secs, "min": 0, "max": MAX_SIGNAL_POLL_SECS,
-                    "steps": 1, "decimals": 0, "unit": { "en": "s" }
-                } }
-            });
-            // Before the note.
-            fields.insert(fields.len() - 1, signal);
-        }
-        fields
-    }
+    fields
 }
 
 /// Page the setup flow waits for.
@@ -437,132 +243,6 @@ enum DeviceChange {
         replace: bool,
         probe: Option<ProbeResult>,
     },
-}
-
-/// An address of a setup page.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Entered {
-    /// See `DeviceConfig::address`.
-    address: String,
-    /// See `DeviceConfig::host`.
-    host: Option<String>,
-}
-
-impl Entered {
-    /// An IP address, without a host name.
-    const fn ip(address: String) -> Self {
-        Self {
-            address,
-            host: None,
-        }
-    }
-
-    /// The host name `host` with the first of its IP addresses where the receiver with `ids`
-    /// answers, or a receiver that cannot be compared with it. If none answers within `limit`, the
-    /// first IP address that did not answer as another receiver: its identify failed, or it had
-    /// no result within `limit`. If all IP addresses answer as other receivers, or the name cannot
-    /// be resolved in that time, the name. `limit` includes the resolve.
-    async fn resolve(host: String, ids: StoredIds, limit: Duration) -> Self {
-        let deadline = Instant::now() + limit;
-        let mut ips = Vec::new();
-        // The first IP address that failed, and the number of IP addresses with a result.
-        let mut failed = None;
-        let mut tried = 0;
-        let answered = tokio::time::timeout_at(deadline, async {
-            ips = resolve_name(&host).await;
-            for (i, ip) in ips.iter().enumerate() {
-                let result = discovery::identify(ip, None).await;
-                tried = i + 1;
-                match result {
-                    Ok(avr) if ids.same(&avr.info()) != Some(false) => return Some(i),
-                    Ok(_) => debug!("[{host}] another receiver answers at {ip}"),
-                    Err(e) => {
-                        debug!("[{host}] address {ip} failed: {e}");
-                        failed.get_or_insert(i);
-                    }
-                }
-            }
-            None
-        })
-        .await
-        .unwrap_or_else(|_| {
-            info!("[{host}] no answer within {limit:?}");
-            None
-        });
-        let untried = (tried < ips.len()).then_some(tried);
-        let address = if let Some(i) = answered.or(failed).or(untried) {
-            ips.swap_remove(i)
-        } else {
-            if !ips.is_empty() {
-                info!("[{host}] other receivers answer at all addresses");
-            }
-            host.clone()
-        };
-        Self {
-            address,
-            host: Some(host),
-        }
-    }
-}
-
-/// The serial number and the MAC address of a configured receiver, to find it at an address.
-struct StoredIds {
-    serial: Option<String>,
-    mac: Option<String>,
-}
-
-impl StoredIds {
-    fn of(cfg: &DeviceConfig) -> Self {
-        Self {
-            serial: cfg.serial().map(str::to_owned),
-            mac: cfg.mac().map(str::to_owned),
-        }
-    }
-
-    /// The serial number and the MAC address.
-    fn ids(&self) -> ReceiverIds<'_> {
-        ReceiverIds {
-            serial_number: self.serial.as_deref(),
-            mac_address: self.mac.as_deref(),
-        }
-    }
-
-    /// Whether the receiver of `info` is this one. See [`ReceiverIds::same`].
-    fn same(&self, info: &denon_marantz::Info) -> Option<bool> {
-        self.ids().same(info.ids())
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// The IP addresses of each host name in the tests on this thread. Empty: no name can be
-    /// resolved. `None`: the system resolves the names.
-    static TEST_RESOLVE: std::cell::RefCell<Option<Vec<String>>> = const {
-        std::cell::RefCell::new(None)
-    };
-}
-
-/// The IP addresses of a host name. Empty if it cannot be resolved within
-/// [`discovery::NETWORK_RETRY_TIMEOUT`].
-async fn resolve_name(host: &str) -> Vec<String> {
-    #[cfg(test)]
-    if let Some(ips) = TEST_RESOLVE.with(|slot| slot.borrow().clone()) {
-        return ips;
-    }
-    match tokio::time::timeout(discovery::NETWORK_RETRY_TIMEOUT, discovery::resolve(host)).await {
-        Ok(Ok(ips)) => {
-            info!("[{host}] host name resolved to {ips:?}");
-            ips
-        }
-        Ok(Err(e)) => {
-            info!("[{host}] host name not resolved: {e}");
-            Vec::new()
-        }
-        Err(_) => {
-            info!("[{host}] host name not resolved in time");
-            Vec::new()
-        }
-    }
 }
 
 /// Set the options of a setup page. `None` keeps the address and the host name.
@@ -876,7 +556,7 @@ impl Controller {
             return Err(InputError::Failed(IntegrationSetupError::NotFound));
         };
         // A field that the input does not have keeps the value that the page showed.
-        let options = match Options::of(&shown).read(values) {
+        let options = match Options::of(&shown).read(&input_values(values)) {
             Ok(o) => o,
             Err(e) => {
                 return Err(InputError::Invalid(
@@ -891,7 +571,7 @@ impl Controller {
         match address {
             Some(host) if !is_ip(&host) => {
                 let ids = StoredIds::of(&device.cfg);
-                let resolve = Entered::resolve(host, ids, ENTERED_TIMEOUT);
+                let resolve = resolve_within(host, ids, ENTERED_TIMEOUT);
                 ctx.spawn(resolve.into_actor(self).map(move |entered, act, ctx| {
                     if act.is_setup_flow(flow, &ws_id) {
                         act.configure(ws_id, key, Some(entered), options, probe, ctx);
@@ -901,7 +581,7 @@ impl Controller {
             Some(ip) => {
                 let ids = StoredIds::of(&device.cfg);
                 let check = async move {
-                    let other = other_receiver_at(&ip, &ids).await;
+                    let other = Receivers.other_receiver_at(&ip, &ids).await;
                     (ip, other)
                 };
                 ctx.spawn(check.into_actor(self).map(move |(ip, other), act, ctx| {
@@ -1043,7 +723,7 @@ impl Controller {
         ctx: &mut Context<Self>,
         step: impl FnOnce(Found) -> SetupState,
     ) -> Result<(), InputError> {
-        let options = match Options::for_found(&found).read(values) {
+        let options = match Options::for_found(&found).read(&input_values(values)) {
             Ok(o) => o,
             Err(e) => return Err(InputError::Invalid(Box::new(step(found)), e)),
         };
@@ -1082,7 +762,9 @@ impl Controller {
                     let mut cfg = DeviceConfig {
                         id: identified.id,
                         id_kind: identified.id_kind,
-                        serial: identified.serial,
+                        serial: identified
+                            .serial
+                            .and_then(crate::config_store::clean_serial),
                         mac: identified.mac,
                         name: identified.name,
                         address: found.address,
@@ -1105,9 +787,19 @@ impl Controller {
                         // A new setup asks all sources again.
                         missing: denon_marantz::MissingSources::default(),
                         values: crate::config_store::ReceiverValues::default(),
+                        address_edit: crate::config_store::AddressField::Missing,
                     };
                     let update = old.is_some();
+                    // The id of the kind `IdKind::Serial` is the serial number (see
+                    // `Info::stable_id`). A configured receiver keeps its own id.
+                    cfg.clean_serial_id();
+                    if cfg.lacks_id() {
+                        act.finish_setup(&ws_id, Some(IntegrationSetupError::Other), ctx);
+                        return;
+                    }
                     take_identified(&mut cfg, identified.info, old);
+                    // The reader cuts and cleans the learned texts: store them in that form.
+                    cfg.clean_learned();
                     let use_telnet = cfg.use_telnet;
                     let probed = Probed::Add {
                         cfg: Box::new(cfg),
@@ -1364,7 +1056,7 @@ impl Controller {
         let host = cfg.address.clone();
         let ask_tuner = cfg.tuner.is_none();
         ctx.spawn(
-            async move { detect_opt(&host, ask_tuner).await }
+            async move { Receivers.detect(&host, ask_tuner).await }
                 .into_actor(self)
                 .map(move |detected, act, ctx| {
                     if !act.is_setup_flow(flow, &ws_id) {
@@ -1920,7 +1612,7 @@ fn choose_device_page(found: &[Found]) -> Value {
     // With more than one device, the options come on the next page, with the defaults of the
     // chosen device.
     if let [only] = found {
-        settings.extend(Options::for_found(only).fields(PROBE_NOTE));
+        settings.extend(option_fields(Options::for_found(only), PROBE_NOTE));
     }
     json!({
         "title": { "en": "Please choose your Denon or Marantz AVR" },
@@ -1931,7 +1623,7 @@ fn choose_device_page(found: &[Found]) -> Value {
 fn device_options_page(found: &Found) -> Value {
     json!({
         "title": { "en": format!("Options for {}", device_label(found)) },
-        "settings": Options::for_found(found).fields(PROBE_NOTE)
+        "settings": option_fields(Options::for_found(found), PROBE_NOTE)
     })
 }
 
@@ -1941,7 +1633,7 @@ fn configure_page(cfg: &DeviceConfig) -> Value {
         "label": { "en": "IP address or hostname (leave unchanged to keep it)" },
         "field": { "text": { "value": cfg.shown_address() } }
     })];
-    settings.extend(Options::of(cfg).fields(PROBE_AGAIN_NOTE));
+    settings.extend(option_fields(Options::of(cfg), PROBE_AGAIN_NOTE));
     // Before the note at the end.
     settings.insert(
         settings.len() - 1,
@@ -1977,170 +1669,10 @@ fn turn_on_page(name: &str) -> Value {
 
 /// The receivers at one address, or all that answer the search.
 async fn find_receivers(address: Option<String>) -> Result<Vec<Found>, AvrError> {
-    if let Some(entered) = address {
-        let EnteredAvr { avr, at } = identify_entered(entered, ENTERED_TIMEOUT).await?;
-        let id = discovery::Identified::new(&avr).map_err(|reason| {
-            AvrError::InvalidRequest(format!("[{}] not used: {reason}", at.address))
-        })?;
-        let tuner = detect_tuner(&avr).await;
-        return Ok(vec![Found::from_identified(at, &id, tuner)]);
+    match address {
+        Some(entered) => Receivers.at_address(entered).await.map(|found| vec![found]),
+        None => Receivers.search().await,
     }
-    let receivers = discovery::discover().await?;
-    // The search does not say if the receiver has Dirac or a tuner: ask each one.
-    let detected = futures::future::join_all(receivers.iter().map(|r| detect(&r.host))).await;
-    Ok(receivers
-        .iter()
-        .zip(detected)
-        .map(|(r, d)| Found::new(r, d))
-        .collect())
-}
-
-/// A receiver that answered at an entered address.
-struct EnteredAvr {
-    avr: Avr,
-    /// The address that answered, and the entered host name.
-    at: Entered,
-}
-
-/// Identify the receiver at an entered address. A host name is resolved: the first of its IP
-/// addresses that answers is used. If it cannot be resolved, the receiver is identified by the
-/// name. If no address answers, the error of the last one. A host name gets `limit` for all of
-/// it, the resolve included. After that, the error of the last address that failed, or a
-/// timeout.
-async fn identify_entered(entered: String, limit: Duration) -> Result<EnteredAvr, AvrError> {
-    if is_ip(&entered) {
-        let avr = discovery::identify(&entered, None).await?;
-        return Ok(EnteredAvr {
-            avr,
-            at: Entered::ip(entered),
-        });
-    }
-    let deadline = Instant::now() + limit;
-    let mut last_error = None;
-    let answered = tokio::time::timeout_at(deadline, async {
-        let ips = resolve_name(&entered).await;
-        if ips.is_empty() {
-            let result = discovery::identify(&entered, None).await;
-            return Some(result.map(|avr| (avr, entered.clone())));
-        }
-        for ip in ips {
-            match discovery::identify(&ip, None).await {
-                Ok(avr) => return Some(Ok((avr, ip))),
-                Err(e) => {
-                    debug!("[{entered}] address {ip} failed: {e}");
-                    last_error = Some(e);
-                }
-            }
-        }
-        None
-    })
-    .await;
-    let (avr, address) = match answered {
-        Ok(Some(result)) => result?,
-        Ok(None) => return Err(last_error.unwrap_or_else(|| no_answer(&entered, limit))),
-        Err(_) => {
-            info!("[{entered}] no answer within {limit:?}");
-            return Err(last_error.unwrap_or_else(|| no_answer(&entered, limit)));
-        }
-    };
-    Ok(EnteredAvr {
-        avr,
-        at: Entered {
-            address,
-            host: Some(entered),
-        },
-    })
-}
-
-/// The error of an entered host name that got no answer within `limit`.
-fn no_answer(entered: &str, limit: Duration) -> AvrError {
-    AvrError::Timeout {
-        request: format!("identify {entered}"),
-        limit,
-        sent: true,
-    }
-}
-
-/// Time to wait for the answer of a receiver to the Dirac question, and for the receiver at a
-/// changed IP address of a configured receiver.
-const DETECT_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// Whether a receiver that is not the one with `ids` answers at `ip` within [`DETECT_TIMEOUT`].
-/// No answer is not another receiver: the receiver can be off.
-async fn other_receiver_at(ip: &str, ids: &StoredIds) -> bool {
-    match tokio::time::timeout(DETECT_TIMEOUT, discovery::identify(ip, None)).await {
-        Ok(Ok(avr)) => ids.same(&avr.info()) == Some(false),
-        Ok(Err(e)) => {
-            debug!("[{ip}] identify failed, the address is saved without a check: {e}");
-            false
-        }
-        Err(_) => {
-            info!(
-                "[{ip}] no answer within {DETECT_TIMEOUT:?}, the address is saved without a check"
-            );
-            false
-        }
-    }
-}
-
-/// What the setup asks the receiver for its option defaults.
-#[derive(Debug, Clone, Copy)]
-struct Detected {
-    dirac: bool,
-    /// `None` if it could not be found out.
-    tuner: Option<bool>,
-    /// See `DeviceConfig::has_signal_check`. True if it could not be found out.
-    signal_check: bool,
-}
-
-/// Ask the receiver if it supports Dirac Live and has a tuner. Without an answer: no Dirac, and
-/// the tuner is not known.
-async fn detect(host: &str) -> Detected {
-    detect_opt(host, true).await.unwrap_or(Detected {
-        dirac: false,
-        tuner: None,
-        signal_check: true,
-    })
-}
-
-/// `None` if the receiver does not answer. The tuner is not checked without `ask_tuner`.
-async fn detect_opt(host: &str, ask_tuner: bool) -> Option<Detected> {
-    let avr = tokio::time::timeout(DETECT_TIMEOUT, discovery::identify(host, None))
-        .await
-        .ok()?
-        .ok()?;
-    let tuner = if ask_tuner {
-        detect_tuner(&avr).await
-    } else {
-        None
-    };
-    Some(Detected {
-        dirac: avr.info().dirac_live,
-        tuner,
-        signal_check: signal_check(&avr.info()),
-    })
-}
-
-/// Telnet checks the signal itself (`CommApiVers` 0301 or higher), or the version is not known.
-/// The same rule as `DeviceConfig::has_signal_check` for the stored version: a receiver without
-/// `CommApiVers` has none, and a version that cannot be read is not known.
-fn signal_check(info: &denon_marantz::Info) -> bool {
-    discovery::receiver_kind(info).comm_api_version.is_none() || info.has_signal_check()
-}
-
-/// Time to open telnet for the tuner check, for each write and for each of its answers. The close
-/// at the end can take up to 1 s more.
-const TUNER_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
-
-/// The default of the tuner option: from `Deviceinfo.xml`, else from the telnet check while the
-/// receiver plays the tuner, else from the model name. `None` if it is not known: the user chooses.
-async fn detect_tuner(avr: &Avr) -> Option<bool> {
-    let info = avr.info();
-    let tuner = match info.tuner {
-        TunerInfo::Unknown => denon_marantz::probe_tuner(&info.host, TUNER_PROBE_TIMEOUT).await,
-        known => known,
-    };
-    discovery::has_tuner(tuner, info.model_name.as_deref())
 }
 
 /// Read the id and the name of the receiver at an address.
@@ -2154,46 +1686,16 @@ async fn identify_host(host: &str) -> Result<discovery::Identified, IntegrationS
     })
 }
 
-/// The number of characters of a refused address in the error message, before the escape of
-/// control characters.
-const ADDRESS_ECHO_LEN: usize = 60;
-
-/// Address of a setup page. An empty text is no address. An IPv6 address is stored without
-/// brackets, as `Info::host` gives it: a connect compares the stored address with it.
-///
-/// Refused: a text that fails [`is_address_text`] (white space, control characters, too long),
-/// `/` (a URL or a prefix length), and `:` in a text that is not an IP address (a port after the
-/// address).
-fn parse_address(value: Option<&str>) -> Result<Option<String>, String> {
-    let v = match value.map(str::trim) {
-        None | Some("") => return Ok(None),
-        Some(v) => v,
-    };
-    let bare = v
-        .strip_prefix('[')
-        .and_then(|v| v.strip_suffix(']'))
-        .unwrap_or(v);
-    if bare.is_empty() || !is_address_text(v) {
-        return Err(format!("Invalid address: {}", echo(v)));
-    }
-    if bare.contains('/') || (bare.contains(':') && !is_ip(bare)) {
-        return Err(format!(
-            "Enter only an IP address or a host name, without a port or a path: {}",
-            echo(v)
-        ));
-    }
-    Ok(Some(bare.to_owned()))
-}
-
-/// The start of a refused address for the error message and the log: in quotes, on one line.
-/// The text is cut to [`ADDRESS_ECHO_LEN`] characters first, so the `...` mark of `RemoteText`
-/// does not show.
-fn echo(address: &str) -> logging::RemoteText<'_> {
-    logging::RemoteText(logging::cut(address, ADDRESS_ECHO_LEN))
-}
-
 fn parse_bool(values: &HashMap<String, String>, key: &str, default: bool) -> bool {
     values.get(key).map_or(default, |v| v == "true")
+}
+
+/// The answers of a page for [`Options::read`].
+fn input_values(values: &HashMap<String, String>) -> InputValues {
+    values
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect()
 }
 
 const fn setup_error(e: &AvrError) -> IntegrationSetupError {
@@ -2210,8 +1712,7 @@ const fn setup_error(e: &AvrError) -> IntegrationSetupError {
 mod tests {
     use super::*;
 
-    use crate::config_store::MAX_ADDRESS_LEN;
-    use proptest::prelude::*;
+    use crate::setup::pages::telnet_note;
 
     #[test]
     fn a_new_setup_keeps_what_the_receiver_showed() {
@@ -2238,85 +1739,6 @@ mod tests {
             assert!(cfg.has_quick_select(6), "{take}");
             assert_eq!(Some(absent), cfg.info().map(|info| info.absent), "{take}");
         }
-    }
-
-    #[test]
-    fn addresses() {
-        assert_eq!(None, parse_address(None).expect("ok"));
-        assert_eq!(None, parse_address(Some(" ")).expect("ok"));
-        assert_eq!(
-            Some("192.0.2.2".to_owned()),
-            parse_address(Some(" 192.0.2.2 ")).expect("ok")
-        );
-        assert_eq!(
-            Some("avr.local".to_owned()),
-            parse_address(Some("avr.local")).expect("ok")
-        );
-        assert!(parse_address(Some("a b")).is_err());
-        assert_eq!(
-            Some("fe80::1".to_owned()),
-            parse_address(Some("[fe80::1]")).expect("ok")
-        );
-        assert_eq!(
-            Some("fe80::1".to_owned()),
-            parse_address(Some("fe80::1")).expect("ok")
-        );
-        assert!(parse_address(Some("[]")).is_err());
-        assert_eq!(
-            Some("fe80::1%eth0".to_owned()),
-            parse_address(Some("[fe80::1%eth0]")).expect("ok")
-        );
-        for refused in [
-            "192.0.2.6:8080",
-            "avr.local:23",
-            "http://192.0.2.6",
-            "avr.local/",
-            "[fe80::1]:80",
-            "[avr.local:80]",
-            "fe80::1%eth0/24",
-        ] {
-            let message = parse_address(Some(refused)).expect_err(refused);
-            assert!(message.ends_with(&format!("{refused:?}")), "{message}");
-        }
-        let name = "a".repeat(MAX_ADDRESS_LEN);
-        assert_eq!(Some(name.clone()), parse_address(Some(&name)).expect("ok"));
-        let long = "a".repeat(MAX_ADDRESS_LEN + 1);
-        let message = parse_address(Some(&long)).expect_err("too long");
-        // The message shows only the start of the text.
-        assert_eq!(
-            format!("Invalid address: {:?}", "a".repeat(ADDRESS_ECHO_LEN)),
-            message
-        );
-        // A line break or another control character is escaped: the message is on one line.
-        assert_eq!(
-            r#"Invalid address: "avr\nlocal\r\n2""#,
-            parse_address(Some("avr\nlocal\r\n2")).expect_err("line break")
-        );
-        let message = parse_address(Some("avr\u{7}:23")).expect_err("control character");
-        assert!(message.ends_with(r#": "avr\u{7}:23""#), "{message}");
-    }
-
-    #[test]
-    fn an_address_with_a_control_character_is_refused() {
-        // These are not white space.
-        for refused in [
-            "avr\u{0}local",
-            "avr\u{7}",
-            "\u{1b}[0mavr",
-            "192.0.2.6\u{7f}",
-            "avr\u{9b}local",
-            "[fe80::1%eth0\u{1}]",
-        ] {
-            assert_eq!(
-                Err(format!("Invalid address: {refused:?}")),
-                parse_address(Some(refused))
-            );
-        }
-        // Other characters that are not ASCII are not control characters.
-        assert_eq!(
-            Some("avr-\u{e5}.local".into()),
-            parse_address(Some("avr-\u{e5}.local")).expect("ok")
-        );
     }
 
     #[test]
@@ -2355,40 +1777,6 @@ mod tests {
         }
     }
 
-    fn values(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-        pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-            .collect()
-    }
-
-    #[test]
-    fn options_are_read() {
-        let o = options()
-            .read(&values(&[
-                ("manufacturer", "marantz"),
-                ("show_all_inputs", "true"),
-                ("connection_mode", "use_http"),
-                ("is_dirac_supported", "True"),
-                ("has_tuner", "False"),
-                ("signal_poll_secs", "10"),
-                ("volume_step", "1"),
-            ]))
-            .expect("ok");
-        assert!(!o.is_denon && o.show_all_inputs && !o.use_telnet && o.is_dirac_supported);
-        assert!(!o.has_tuner);
-        assert_eq!(10, o.signal_poll_secs);
-        assert_eq!(VolumeStep::One, o.volume_step);
-        // Each value other than `1` is 0.5 dB.
-        for value in ["0.5", "2", ""] {
-            let read = o.read(&values(&[("volume_step", value)])).expect("ok");
-            assert_eq!(VolumeStep::Half, read.volume_step, "{value}");
-        }
-        // Missing fields keep the values.
-        assert_eq!(options(), options().read(&HashMap::new()).expect("ok"));
-        assert_eq!(o, o.read(&HashMap::new()).expect("ok"));
-    }
-
     #[test]
     fn the_volume_step_field_shows_the_step() {
         let field = |volume_step| {
@@ -2396,8 +1784,7 @@ mod tests {
                 volume_step,
                 ..crate::test_support::test_cfg()
             };
-            Options::of(&cfg)
-                .fields(PROBE_NOTE)
+            option_fields(Options::of(&cfg), PROBE_NOTE)
                 .into_iter()
                 .find(|f| f["id"] == "volume_step")
                 .expect("volume step field")["field"]["dropdown"]
@@ -2418,6 +1805,7 @@ mod tests {
             let found = Found {
                 address: "h".into(),
                 host: None,
+                entered: false,
                 name: "N".into(),
                 model: "M".into(),
                 serial: None,
@@ -2427,8 +1815,7 @@ mod tests {
                 has_tuner,
                 signal_check: true,
             };
-            Options::for_found(&found)
-                .fields(PROBE_NOTE)
+            option_fields(Options::for_found(&found), PROBE_NOTE)
                 .into_iter()
                 .find(|f| f["id"] == "has_tuner")
                 .expect("tuner field")
@@ -2448,18 +1835,20 @@ mod tests {
     #[test]
     fn the_signal_field_shows_only_with_the_check_of_the_library() {
         let has_field = |signal_check| {
-            Options {
-                signal_check,
-                ..options()
-            }
-            .fields(PROBE_NOTE)
+            option_fields(
+                Options {
+                    signal_check,
+                    ..options()
+                },
+                PROBE_NOTE,
+            )
             .iter()
             .any(|f| f["id"] == "signal_poll_secs")
         };
         assert!(has_field(true));
         assert!(!has_field(false));
         // The note stays last.
-        let fields = options().fields(PROBE_NOTE);
+        let fields = option_fields(options(), PROBE_NOTE);
         assert_eq!(Some("info"), fields.last().and_then(|f| f["id"].as_str()));
     }
 
@@ -2468,7 +1857,7 @@ mod tests {
         for note in [PROBE_NOTE, PROBE_AGAIN_NOTE] {
             assert!(note.starts_with(telnet_note!()), "{note}");
             assert!(note.contains(probe_time!()), "{note}");
-            let fields = options().fields(note);
+            let fields = option_fields(options(), note);
             let text = &fields.last().expect("note")["field"]["label"]["value"]["en"];
             assert_eq!(Some(note), text.as_str());
         }
@@ -2496,38 +1885,11 @@ mod tests {
         assert!(text.contains(probe_time!()), "{text}");
     }
 
-    #[test]
-    fn the_signal_field_comes_from_the_configuration_and_the_search() {
-        let of =
-            |json: &str| Options::of(&serde_json::from_str::<DeviceConfig>(json).expect("json"));
-        let old = of(r#"{"id":"A","name":"N","address":"h","comm_api_version":"0300"}"#);
-        assert!(!old.signal_check);
-        let low = of(r#"{"id":"A","name":"N","address":"h","signal_poll_secs":1}"#);
-        assert!(low.signal_check);
-        assert_eq!(MIN_SIGNAL_SECS, low.signal_poll_secs);
-        let high = of(r#"{"id":"A","name":"N","address":"h","signal_poll_secs":60000}"#);
-        assert_eq!(MAX_SIGNAL_POLL_SECS, high.signal_poll_secs);
-        let found = Found {
-            address: "h".into(),
-            host: None,
-            name: "N".into(),
-            model: "M".into(),
-            serial: None,
-            mac: None,
-            is_denon: true,
-            is_dirac_supported: false,
-            has_tuner: None,
-            signal_check: false,
-        };
-        let options = Options::for_found(&found);
-        assert_eq!(DEFAULT_SIGNAL_SECS, options.signal_poll_secs);
-        assert!(!options.signal_check);
-    }
-
     pub(super) fn found_at(address: &str, has_tuner: Option<bool>) -> Found {
         Found {
             address: address.into(),
             host: None,
+            entered: false,
             name: "N".into(),
             model: "M".into(),
             serial: None,
@@ -2570,58 +1932,12 @@ mod tests {
         assert_eq!(json!("Options for N (M - b)"), options["title"]["en"]);
     }
 
-    #[test]
-    fn the_search_uses_the_signal_check_rule_of_the_configuration() {
-        let check = |version: Option<&str>| {
-            let cfg: DeviceConfig =
-                serde_json::from_str(r#"{"id":"A","name":"N","address":"h"}"#).expect("json");
-            let mut info = crate::config_store::read_with_version(cfg, "0301")
-                .info()
-                .cloned()
-                .expect("info");
-            info.comm_api_version = version.map(str::to_owned);
-            signal_check(&info)
-        };
-        assert!(check(Some("0301")));
-        assert!(!check(Some("0300")));
-        // A read without `CommApiVers` is an old receiver; a version that cannot be read is not
-        // known.
-        assert!(!check(None));
-        assert!(check(Some("abc")));
-    }
-
-    #[test]
-    fn the_signal_time_is_0_or_at_least_the_lowest_time() {
-        let read = |value| {
-            options()
-                .read(&values(&[("signal_poll_secs", value)]))
-                .map(|o| o.signal_poll_secs)
-        };
-        assert_eq!(Ok(0), read("0"));
-        assert_eq!(Ok(MIN_SIGNAL_SECS), read(" 3 "));
-        assert_eq!(Ok(DEFAULT_SIGNAL_SECS), read(""));
-        assert_eq!(Ok(MAX_SIGNAL_POLL_SECS), read("3600"));
-        for value in ["1", "2", "3601"] {
-            assert!(read(value).is_err(), "{value}");
-        }
-    }
-
-    #[test]
-    fn invalid_options_are_rejected() {
-        for (key, value) in [("signal_poll_secs", "-1"), ("signal_poll_secs", "99999")] {
-            assert!(
-                options().read(&values(&[(key, value)])).is_err(),
-                "{key}={value}"
-            );
-        }
-    }
-
     mod flow {
         use crate::config_store::DeviceConfig;
         use crate::config_store::backup_json;
         use crate::controller::handler::setup::{
-            DeviceChange, Entered, Found, InputError, Options, SetDriverUserDataMsg,
-            SetupDriverMsg, SetupState, StoredIds, TEST_RESOLVE, identify_entered,
+            DeviceChange, Found, InputError, Options, SetDriverUserDataMsg, SetupDriverMsg,
+            SetupState,
         };
         use crate::controller::test_util::{
             AvailableEntityIds, FlushStore, GetDeviceAddr, Subscribed, SubscribesAll, TestRemote,
@@ -2629,6 +1945,7 @@ mod tests {
             use_closed_port, wait_stopped,
         };
         use crate::controller::{Controller, R2RequestMsg, R2SessionDisconnect};
+        use crate::setup::network::{Entered, TEST_RESOLVE};
         use crate::test_support::{WAIT_LIMIT, until, until_async, until_with};
         use actix::Addr;
         use serde_json::{Value, json};
@@ -4778,6 +4095,63 @@ mod tests {
             assert_eq!(None, id.mac);
         }
 
+        /// An old receiver with a control character in its serial number is stored with the
+        /// cleaned serial number as the id and as the serial number, and the file loads again.
+        #[actix::test]
+        async fn a_serial_number_with_a_control_character_is_stored_cleaned() {
+            let _fake = old_fake_receiver("XX\u{2028}X").await;
+            let controller = controller("control-serial", None);
+            let events = connect(&controller, "a").await;
+            setup_fake(&controller, &events, false).await;
+            choose_fake(&controller, &events).await;
+            let device = &config_file("control-serial")[0];
+            assert_eq!(json!("XXX"), device["id"]);
+            assert_eq!(json!("XXX"), device["serial"]);
+            let dir = test_dir("control-serial");
+            let loaded = crate::config_store::ConfigStore::new(&dir).load_devices();
+            assert_eq!(1, loaded.len());
+            assert_eq!("XXX", loaded[0].id);
+        }
+
+        /// An old receiver at [`FAKE_HOST`] with the serial number `serial`.
+        async fn old_fake_receiver(serial: &str) -> crate::test_support::Fake {
+            use denon_marantz::ReceiverType;
+            let fake = crate::test_support::Fake::start_old_with_serial(serial).await;
+            let port = fake.port();
+            // An old receiver answers on the ports of its type, as in `identify_fake`.
+            let setup: crate::device::discovery::TestBuilder =
+                std::rc::Rc::new(move |_, builder| {
+                    crate::test_support::test_builder(port, 1, builder)
+                        .probes(&[(ReceiverType::AvrX, port), (ReceiverType::Avr, port)])
+                });
+            crate::device::discovery::TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
+            crate::device::discovery::TEST_DISCOVERY
+                .with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+            fake
+        }
+
+        /// An old receiver whose serial number has only a control character gets an empty id:
+        /// the setup fails before a probe, and nothing is stored. DEL is used because XML does not
+        /// allow most other control characters, and white space would be no serial number.
+        #[actix::test]
+        async fn a_receiver_without_an_id_is_not_added() {
+            let _fake = old_fake_receiver("\u{7f}").await;
+            let controller = controller("no-id", None);
+            let events = connect(&controller, "a").await;
+            setup_fake(&controller, &events, false).await;
+            controller
+                .send(values(
+                    "a",
+                    &[("choice", FAKE_HOST), ("connection_mode", "use_telnet")],
+                ))
+                .await
+                .expect("send")
+                .expect("ok");
+            wait_state(&events, "ERROR").await;
+            assert_eq!(json!("OTHER"), last(&events)["error"]);
+            assert!(!test_dir("no-id").join("config.json").exists());
+        }
+
         #[actix::test]
         async fn a_receiver_without_its_description_is_not_added() {
             let _fake =
@@ -4893,8 +4267,6 @@ mod tests {
         const FIRST_IP: &str = "192.0.2.1";
         /// The second IP address of [`HOST_NAME`].
         const SECOND_IP: &str = "192.0.2.2";
-        /// The third IP address of [`HOST_NAME`].
-        const THIRD_IP: &str = "192.0.2.3";
 
         /// Each host name resolves to these IP addresses on this thread. Empty: no name can be
         /// resolved.
@@ -5141,107 +4513,6 @@ mod tests {
             assert_eq!(json!(HOST_NAME), device["host"]);
         }
 
-        /// The ids of a receiver that is not the one of `Fake`.
-        fn ids_of_another_receiver() -> StoredIds {
-            StoredIds {
-                serial: None,
-                mac: Some("0123456789AC".into()),
-            }
-        }
-
-        #[actix::test]
-        async fn a_host_name_skips_an_address_where_another_receiver_answers() {
-            let other = crate::test_support::Fake::start(true).await;
-            // Another receiver answers at the first address, and nothing at the second one.
-            ports_by_address(other.port(), 1);
-            resolve_to(&[FIRST_IP, SECOND_IP]);
-            let entered =
-                Entered::resolve(HOST_NAME.into(), ids_of_another_receiver(), WAIT_LIMIT).await;
-            assert_eq!(
-                Entered {
-                    address: SECOND_IP.into(),
-                    host: Some(HOST_NAME.into()),
-                },
-                entered
-            );
-        }
-
-        #[actix::test]
-        async fn a_host_name_takes_the_address_without_a_result_at_the_time_limit() {
-            let other = crate::test_support::Fake::start(true).await;
-            let (port, task) = silent_port().await;
-            // Another receiver answers at the first address. The second one has no answer
-            // within the limit, which is below the request time of the tests (500 ms).
-            ports_by_address(other.port(), port);
-            resolve_to(&[FIRST_IP, SECOND_IP]);
-            let limit = Duration::from_millis(300);
-            let entered =
-                Entered::resolve(HOST_NAME.into(), ids_of_another_receiver(), limit).await;
-            assert_eq!(
-                Entered {
-                    address: SECOND_IP.into(),
-                    host: Some(HOST_NAME.into()),
-                },
-                entered
-            );
-            task.abort();
-        }
-
-        #[actix::test]
-        async fn a_host_name_takes_a_failed_address_before_one_without_a_result() {
-            let other = crate::test_support::Fake::start(true).await;
-            let (port, task) = silent_port().await;
-            let (closing, closing_task) = closing_port().await;
-            // Another receiver, a port that closes the connection, and no answer within the limit.
-            ports_by_ip(&[(FIRST_IP, other.port()), (SECOND_IP, closing)], port);
-            resolve_to(&[FIRST_IP, SECOND_IP, "192.0.2.3"]);
-            let limit = Duration::from_millis(300);
-            let entered =
-                Entered::resolve(HOST_NAME.into(), ids_of_another_receiver(), limit).await;
-            assert_eq!(
-                Entered {
-                    address: SECOND_IP.into(),
-                    host: Some(HOST_NAME.into()),
-                },
-                entered
-            );
-            closing_task.abort();
-            task.abort();
-        }
-
-        #[actix::test]
-        async fn a_host_name_is_kept_as_the_address_if_other_receivers_answer_at_all_addresses() {
-            let other = crate::test_support::Fake::start(true).await;
-            ports_by_address(other.port(), other.port());
-            resolve_to(&[FIRST_IP, SECOND_IP]);
-            let entered =
-                Entered::resolve(HOST_NAME.into(), ids_of_another_receiver(), WAIT_LIMIT).await;
-            assert_eq!(
-                Entered {
-                    address: HOST_NAME.into(),
-                    host: Some(HOST_NAME.into()),
-                },
-                entered
-            );
-        }
-
-        /// A port of the loopback address that takes connections and never answers. Abort the
-        /// task to close it.
-        async fn silent_port() -> (u16, tokio::task::JoinHandle<()>) {
-            let (listener, port) = crate::test_support::plain_listener(FAKE_HOST).await;
-            let task = tokio::spawn(async move {
-                #[expect(
-                    clippy::collection_is_never_read,
-                    reason = "keeps the connections open"
-                )]
-                let mut open = Vec::new();
-                while let Ok((socket, _)) = listener.accept().await {
-                    open.push(socket);
-                }
-            });
-            (port, task)
-        }
-
         /// A port of the loopback address that takes connections and does not answer. The first
         /// `Notify` tells each connection. After a call of `notify_one` on the second one the
         /// port closes each connection at once. Abort the task to close the port.
@@ -5273,203 +4544,6 @@ mod tests {
                 }
             });
             (port, connected, release, task)
-        }
-
-        /// A port of the loopback address that closes each connection at once, so a request
-        /// fails at once on all systems. A closed port does not do this on Windows, where a
-        /// refused connect is tried again. Abort the task to close it.
-        async fn closing_port() -> (u16, tokio::task::JoinHandle<()>) {
-            let (listener, port) = crate::test_support::plain_listener(FAKE_HOST).await;
-            let task = tokio::spawn(async move {
-                while let Ok((socket, _)) = listener.accept().await {
-                    drop(socket);
-                }
-            });
-            (port, task)
-        }
-
-        #[actix::test]
-        async fn the_addresses_of_a_host_name_get_one_time_limit() {
-            let (port, task) = silent_port().await;
-            ports_by_address(port, port);
-            resolve_to(&[FIRST_IP, SECOND_IP]);
-            // The identify of each address takes at least the request time of the tests (500 ms).
-            let limit = Duration::from_millis(200);
-            let Err(error) = identify_entered(HOST_NAME.into(), limit).await else {
-                panic!("no error");
-            };
-            assert!(error.is_timeout(), "{error}");
-            // The error of the limit, not of an address.
-            assert_eq!(
-                Some(format!("identify {HOST_NAME}").as_str()),
-                error.request()
-            );
-
-            // The first address fails at once and the second one has no answer: the error of
-            // the first address.
-            let (closing, closing_task) = closing_port().await;
-            ports_by_address(closing, port);
-            let Err(error) = identify_entered(HOST_NAME.into(), limit).await else {
-                panic!("no error");
-            };
-            closing_task.abort();
-            assert!(error.is_network(), "{error}");
-            assert_ne!(
-                Some(format!("identify {HOST_NAME}").as_str()),
-                error.request(),
-                "{error}"
-            );
-            // Three addresses: a limit for each address would also try the third one.
-            let tried = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-            let hosts = tried.clone();
-            let setup: crate::device::discovery::TestBuilder = std::rc::Rc::new(move |host, _| {
-                hosts.borrow_mut().push(host.to_owned());
-                crate::test_support::test_builder(port, 1, denon_marantz::Avr::builder(FAKE_HOST))
-            });
-            crate::device::discovery::TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
-            resolve_to(&[FIRST_IP, SECOND_IP, THIRD_IP]);
-            let ids = StoredIds {
-                serial: None,
-                mac: None,
-            };
-            let limit = Duration::from_millis(600);
-            let entered = Entered::resolve(HOST_NAME.into(), ids, limit).await;
-            // The same as when no address answers: the first one.
-            assert_eq!(
-                Entered {
-                    address: FIRST_IP.into(),
-                    host: Some(HOST_NAME.into()),
-                },
-                entered
-            );
-            let tried = tried.borrow();
-            assert!(tried.iter().any(|host| host == FIRST_IP), "{tried:?}");
-            assert!(!tried.iter().any(|host| host == THIRD_IP), "{tried:?}");
-            task.abort();
-        }
-    }
-
-    /// Text of white space around an address.
-    const PAD: &str = "[ \\t\\r\\n]{0,2}";
-
-    /// A name of an option field of a setup page, or a name that no page has.
-    fn option_name() -> impl Strategy<Value = String> {
-        prop_oneof![
-            Just("show_all_inputs"),
-            Just("manufacturer"),
-            Just("connection_mode"),
-            Just("is_dirac_supported"),
-            Just("has_tuner"),
-            Just("signal_poll_secs"),
-            Just("volume_step"),
-            Just("other"),
-        ]
-        .prop_map(str::to_owned)
-    }
-
-    proptest! {
-        #[test]
-        fn parse_address_never_panics(
-            value in proptest::option::of(prop_oneof![
-                "\\PC{0,40}",
-                "[a-z0-9.:/%\\[\\] ]{0,300}",
-                // With control characters and line separators.
-                "[a-z0-9.:\\x00-\\x1f\\x7f-\\u{9f}\\u{2028}\\u{2029}]{0,40}",
-            ]),
-        ) {
-            match parse_address(value.as_deref()) {
-                Ok(Some(address)) => {
-                    prop_assert!(!address.is_empty());
-                    prop_assert!(address.len() <= MAX_ADDRESS_LEN);
-                    prop_assert!(!address.contains(char::is_whitespace));
-                    prop_assert!(!address.contains(char::is_control));
-                    prop_assert!(!address.contains('/'));
-                    prop_assert!(!address.contains(':') || is_ip(&address));
-                }
-                Ok(None) => {}
-                // Some text before the echo, and the cut text of the echo in quotes. An
-                // escaped character takes at most 10 characters.
-                Err(message) => {
-                    prop_assert!(message.chars().count() <= 80 + 2 + 10 * ADDRESS_ECHO_LEN);
-                    prop_assert!(!message.contains(logging::breaks_line));
-                }
-            }
-        }
-
-        #[test]
-        fn options_read_never_panics_and_keeps_the_signal_time_in_range(
-            values in proptest::collection::hash_map(
-                option_name(),
-                prop_oneof!["\\PC{0,12}", "[ 0-9]{0,6}", "true|false|denon|use_telnet", "0\\.5|1"],
-                0..7,
-            ),
-            flags in any::<[bool; 7]>(),
-            secs in prop_oneof![Just(0), MIN_SIGNAL_SECS..=MAX_SIGNAL_POLL_SECS],
-            volume_step in proptest::sample::select(&[VolumeStep::Half, VolumeStep::One][..]),
-        ) {
-            let shown = Options {
-                show_all_inputs: flags[0],
-                is_denon: flags[1],
-                use_telnet: flags[2],
-                is_dirac_supported: flags[3],
-                has_tuner: flags[4],
-                tuner_unknown: flags[5],
-                signal_poll_secs: secs,
-                volume_step,
-                signal_check: flags[6],
-            };
-            match shown.read(&values) {
-                Ok(read) => {
-                    let secs_read = read.signal_poll_secs;
-                    prop_assert!(
-                        secs_read == 0
-                            || (MIN_SIGNAL_SECS..=MAX_SIGNAL_POLL_SECS).contains(&secs_read)
-                    );
-                    if !values.contains_key("signal_poll_secs") {
-                        prop_assert_eq!(secs, secs_read);
-                    }
-                    // A missing field keeps the step. Only the value `1` is 1 dB.
-                    let step = match values.get("volume_step").map(String::as_str) {
-                        None => volume_step,
-                        Some("1") => VolumeStep::One,
-                        Some(_) => VolumeStep::Half,
-                    };
-                    prop_assert_eq!(step, read.volume_step);
-                }
-                // Only the signal time can be refused.
-                Err(message) => prop_assert!(values.contains_key("signal_poll_secs"), "{}", message),
-            }
-        }
-
-        #[test]
-        fn ipv4_address_round_trips(ip in any::<std::net::Ipv4Addr>(), before in PAD, after in PAD) {
-            let text = format!("{before}{ip}{after}");
-            prop_assert_eq!(Ok(Some(ip.to_string())), parse_address(Some(&text)));
-        }
-
-        #[test]
-        fn ipv6_address_round_trips(
-            ip in any::<std::net::Ipv6Addr>(),
-            brackets in any::<bool>(),
-            before in PAD,
-            after in PAD,
-        ) {
-            let text = if brackets {
-                format!("{before}[{ip}]{after}")
-            } else {
-                format!("{before}{ip}{after}")
-            };
-            prop_assert_eq!(Ok(Some(ip.to_string())), parse_address(Some(&text)));
-        }
-
-        #[test]
-        fn host_name_round_trips(
-            host in "[a-z0-9]([a-z0-9-]{0,20}[a-z0-9])?(\\.[a-z0-9]{1,10}){0,3}",
-            before in PAD,
-            after in PAD,
-        ) {
-            let text = format!("{before}{host}{after}");
-            prop_assert_eq!(Ok(Some(host)), parse_address(Some(&text)));
         }
     }
 }
