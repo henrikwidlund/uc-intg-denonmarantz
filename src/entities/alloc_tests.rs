@@ -10,27 +10,10 @@
 
 use super::{EntityKind, SensorKind, View, attributes};
 use crate::config_store::DeviceConfig;
+use crate::test_support::alloc_count;
 use denon_marantz::State;
 use denon_marantz::proto::telnet::Message;
 use serde_json::Map;
-
-/// Runs of the measured code in each test.
-const RUNS: u64 = 100;
-
-/// Runs `warm_up` once, then `f` [`RUNS`] times. Returns the mean allocations and bytes of one run
-/// of `f`, rounded up.
-fn measure(warm_up: impl FnOnce(), mut f: impl FnMut()) -> (u64, u64) {
-    warm_up();
-    let info = allocation_counter::measure(|| {
-        for _ in 0..RUNS {
-            f();
-        }
-    });
-    (
-        info.count_total.div_ceil(RUNS),
-        info.bytes_total.div_ceil(RUNS),
-    )
-}
 
 fn cfg() -> DeviceConfig {
     DeviceConfig {
@@ -120,7 +103,7 @@ fn alloc_update_path() {
     let (state, cfg) = (state(), cfg());
     let mut keys = 0;
     // The warm-up builds the tables that are built once.
-    let (blocks, bytes) = measure(
+    let (blocks, bytes) = alloc_count(
         || {
             keys = build(&state, &cfg);
         },
@@ -141,7 +124,7 @@ fn alloc_update_path() {
 #[test]
 fn alloc_state_copy() {
     let state = state();
-    let (blocks, bytes) = measure(
+    let (blocks, bytes) = alloc_count(
         || {},
         || {
             std::hint::black_box(state.clone());
@@ -164,7 +147,7 @@ fn alloc_volume_update() {
                 | EntityKind::Sensor(SensorKind::VolumeDb | SensorKind::VolumeAbsolute)
         )
     };
-    let (blocks, bytes) = measure(
+    let (blocks, bytes) = alloc_count(
         || {
             build_some(&state, &cfg, keep);
         },

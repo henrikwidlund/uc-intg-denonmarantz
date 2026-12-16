@@ -28,6 +28,25 @@ use tokio::task::AbortHandle;
 /// in an `assert` needs no comment.
 pub const WAIT_LIMIT: Duration = Duration::from_secs(15);
 
+/// Runs of the measured code in [`alloc_count`].
+pub const ALLOC_RUNS: u64 = 100;
+
+/// Runs `warm_up` once, then `f` [`ALLOC_RUNS`] times. Returns the mean allocations and bytes of
+/// one run of `f`, rounded up. Only the allocations of the calling thread count, so these tests
+/// can run with the other tests.
+pub fn alloc_count(warm_up: impl FnOnce(), mut f: impl FnMut()) -> (u64, u64) {
+    warm_up();
+    let info = allocation_counter::measure(|| {
+        for _ in 0..ALLOC_RUNS {
+            f();
+        }
+    });
+    (
+        info.count_total.div_ceil(ALLOC_RUNS),
+        info.bytes_total.div_ceil(ALLOC_RUNS),
+    )
+}
+
 /// How often [`until`], [`until_with`] and [`until_async`] check their condition.
 const POLL: Duration = Duration::from_millis(20);
 

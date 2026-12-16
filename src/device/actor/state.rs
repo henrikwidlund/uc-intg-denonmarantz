@@ -3,15 +3,15 @@
 
 //! State changes of the receiver, entity updates, HTTP poll and signal reads.
 
+use super::DenonActor;
+use super::ctx::Ctx;
 use super::heos_player::{heos_source, position_now};
 use super::probe::ProbeEvent;
-use super::{Changed, DenonActor};
 use crate::config_store::DeviceConfig;
 use crate::device::DeviceEvent;
 use crate::device::discovery;
 use crate::entities::media_player::Action;
 use crate::entities::{self, EntityKind, SelectKind, SensorKind, View, media_player, select};
-use actix::prelude::*;
 use denon_marantz::heos::PlayerState;
 use denon_marantz::proto::Power;
 use denon_marantz::proto::telnet::query_for_text;
@@ -81,7 +81,7 @@ impl DenonActor {
     /// With HEOS on a network source, the first send waits until HEOS is ready, at most
     /// [`FIRST_EMIT_LIMIT`]. After a failed HEOS connect, the wait goes on only if the next try
     /// of the library comes before the limit.
-    pub(super) fn start_first_emit(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn start_first_emit(&mut self, ctx: &mut Ctx<Self>) {
         self.first_emit = START_PENDING;
         self.hold_play_state = self.player_state_sent;
         self.heos_wait_until = Some(tokio::time::Instant::now() + self.first_emit_limit);
@@ -100,7 +100,7 @@ impl DenonActor {
             }
         });
         if let Some(old) = self.timers.heos_limit.replace(limit) {
-            ctx.cancel_future(old);
+            ctx.cancel(old);
         }
         let limit = ctx.run_later(self.start_answer_limit, |act, ctx| {
             act.timers.start_limit = None;
@@ -113,7 +113,7 @@ impl DenonActor {
             }
         });
         if let Some(old) = self.timers.start_limit.replace(limit) {
-            ctx.cancel_future(old);
+            ctx.cancel(old);
         }
         if self.first_emit & HEOS_PENDING == 0 {
             self.first_send();
@@ -136,7 +136,7 @@ impl DenonActor {
     /// the mark. The source can come with these answers, so the wait for HEOS is checked before
     /// the send. Returns true if it sent all entities.
     #[must_use]
-    pub(super) fn start_answered(&mut self, ctx: &mut Context<Self>) -> bool {
+    pub(super) fn start_answered(&mut self, ctx: &mut Ctx<Self>) -> bool {
         if self.first_emit & START_PENDING == 0 {
             return false;
         }
@@ -144,7 +144,7 @@ impl DenonActor {
         // The sends below have the state.
         self.hold_play_state = false;
         if let Some(limit) = self.timers.start_limit.take() {
-            ctx.cancel_future(limit);
+            ctx.cancel(limit);
         }
         if let Some(at) = self.connected_at {
             debug!(
@@ -167,13 +167,13 @@ impl DenonActor {
 
     /// The wait for HEOS is over: send all entities. The time limit of the wait ends too: a
     /// later change does not start the wait again.
-    pub(super) fn end_heos_wait(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn end_heos_wait(&mut self, ctx: &mut Ctx<Self>) {
         if self.first_emit & HEOS_PENDING == 0 {
             return;
         }
         self.first_emit &= !HEOS_PENDING;
         if let Some(limit) = self.timers.heos_limit.take() {
-            ctx.cancel_future(limit);
+            ctx.cancel(limit);
         }
         self.first_send();
     }
@@ -373,7 +373,7 @@ impl DenonActor {
     /// more after `page_retry_delay`, see [`Self::reload_again`]. The library leaves a `DC?`
     /// that counts as not answered out of `unanswered`, so it is not asked again. A `DC?` that is
     /// still open at [`RELOAD_ANSWER_LIMIT`] is asked again.
-    fn schedule_reload(&mut self, ctx: &mut Context<Self>, queries: &[Query]) {
+    fn schedule_reload(&mut self, ctx: &mut Ctx<Self>, queries: &[Query]) {
         if !self.telnet_up {
             return;
         }
@@ -410,7 +410,7 @@ impl DenonActor {
                     _ = closed.changed() => None,
                 }
             };
-            ctx.spawn(read.into_actor(act).map(move |wait, act, ctx| {
+            ctx.spawn(read, move |wait, act: &mut Self, ctx| {
                 let unanswered = match wait {
                     Some(Ok(wait)) => wait.unanswered,
                     Some(Err(e)) => {
@@ -425,7 +425,7 @@ impl DenonActor {
                 ctx.run_later(act.page_retry_delay, move |act, _| {
                     act.reload_again(generation, &link, unanswered);
                 });
-            }));
+            });
         });
     }
 
@@ -459,7 +459,7 @@ impl DenonActor {
             cfg.name,
             unanswered.len()
         );
-        actix::spawn(async move {
+        tokio::task::spawn_local(async move {
             let asks: Vec<Ask<'_>> = unanswered.iter().map(|query| Ask::Raw(query)).collect();
             if let Err(e) = avr.ask(asks).await {
                 debug!("[{}] telnet queries not asked again: {e}", cfg.name);
@@ -468,14 +468,14 @@ impl DenonActor {
     }
 
     /// Send all entities soon.
-    pub(super) fn schedule_emit(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn schedule_emit(&mut self, ctx: &mut Ctx<Self>) {
         self.dirty_full = true;
         self.dirty_labels = true;
         self.arm_emit(ctx);
     }
 
     /// Send the entities of a changed setting soon.
-    fn schedule_emit_for(&mut self, change: Change, ctx: &mut Context<Self>) {
+    fn schedule_emit_for(&mut self, change: Change, ctx: &mut Ctx<Self>) {
         match setting_parts(change.setting) {
             Some(part) => self.dirty_part |= part,
             None => self.dirty_full = true,
@@ -488,7 +488,7 @@ impl DenonActor {
         self.arm_emit(ctx);
     }
 
-    pub(super) fn arm_emit(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn arm_emit(&mut self, ctx: &mut Ctx<Self>) {
         if !self.emit_due {
             self.emit_due = true;
             ctx.run_later(EMIT_DELAY, |act, _| {
@@ -501,7 +501,7 @@ impl DenonActor {
     /// Read the state over HTTP and show if the receiver answers. It does nothing while telnet
     /// reports the changes, or while an earlier read runs. The signal has its own timer, see
     /// `poll_signal`.
-    pub(super) fn poll_http(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn poll_http(&mut self, ctx: &mut Ctx<Self>) {
         if !self.needs_poll() || self.polling {
             return;
         }
@@ -509,7 +509,7 @@ impl DenonActor {
         self.polling = true;
         let generation = self.generation;
         let read = async move { avr.update().await };
-        let handle = ctx.spawn(read.into_actor(self).map(move |result, act, ctx| {
+        let handle = ctx.spawn(read, move |result, act: &mut Self, ctx| {
             // A result of an older connection must not clear the flag of the new one.
             if act.generation != generation {
                 return;
@@ -518,12 +518,12 @@ impl DenonActor {
                 debug!("[{}] read over HTTP failed: {e}", act.cfg.name);
             }
             act.poll_read_done(result.is_ok(), ctx);
-        }));
+        });
         self.timers.poll_read = Some(handle);
     }
 
     /// Take the result of the read of [`Self::poll_http`]: `ok` if the receiver answered.
-    pub(super) fn poll_read_done(&mut self, ok: bool, ctx: &mut Context<Self>) {
+    pub(super) fn poll_read_done(&mut self, ok: bool, ctx: &mut Ctx<Self>) {
         self.polling = false;
         self.timers.poll_read = None;
         self.note_http_reads();
@@ -574,7 +574,7 @@ impl DenonActor {
     /// them again after a reconnect. It reads only while the state read works; in telnet mode,
     /// only after a state read that worked since telnet went down. It runs on its own, so a web
     /// interface that does not answer does not delay the state. One read runs at a time.
-    pub(super) fn poll_signal(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn poll_signal(&mut self, ctx: &mut Ctx<Self>) {
         // A slow receiver must not get a new read before the old one is done.
         if self.signal_polling
             || !self.http_ok
@@ -586,29 +586,26 @@ impl DenonActor {
         self.signal_polling = true;
         let generation = self.generation;
         let pages = self.cfg.signal_secs() > 0;
-        let handle = ctx.spawn(
-            async move {
-                if pages {
-                    avr.refresh_signal_pages().await
-                } else {
-                    avr.update_signal_and_settings().await.map(|_| ())
-                }
+        let read = async move {
+            if pages {
+                avr.refresh_signal_pages().await
+            } else {
+                avr.update_signal_and_settings().await.map(|_| ())
             }
-            .into_actor(self)
-            .map(move |result, act, _| {
-                // `NothingRead`: no page gave values, for example all answered 404.
-                if let Err(e) = result
-                    && !matches!(e, AvrError::NothingRead)
-                {
-                    debug!("[{}] signal not read: {e}", act.cfg.name);
-                }
-                if act.generation == generation {
-                    act.signal_polling = false;
-                    act.timers.signal_read = None;
-                    act.note_http_reads();
-                }
-            }),
-        );
+        };
+        let handle = ctx.spawn(read, move |result, act: &mut Self, _| {
+            // `NothingRead`: no page gave values, for example all answered 404.
+            if let Err(e) = result
+                && !matches!(e, AvrError::NothingRead)
+            {
+                debug!("[{}] signal not read: {e}", act.cfg.name);
+            }
+            if act.generation == generation {
+                act.signal_polling = false;
+                act.timers.signal_read = None;
+                act.note_http_reads();
+            }
+        });
         self.timers.signal_read = Some(handle);
     }
 
@@ -637,7 +634,7 @@ impl DenonActor {
         &mut self,
         change: PauseChange,
         was_playing: bool,
-        ctx: &mut Context<Self>,
+        ctx: &mut Ctx<Self>,
     ) {
         let paused = match change {
             PauseChange::Flip => !self.paused && was_playing,
@@ -751,14 +748,14 @@ const fn ends_pause(setting: Setting, zone: Option<denon_marantz::Zone>, playing
     }
 }
 
-impl Handler<Changed> for DenonActor {
-    type Result = ();
-
-    fn handle(&mut self, msg: Changed, ctx: &mut Self::Context) {
-        if msg.0 != self.generation {
+impl DenonActor {
+    /// A state change of the receiver. The generation tells which connection sent it. `None` if
+    /// changes were lost.
+    pub(super) fn changed(&mut self, generation: u64, change: Option<Change>, ctx: &mut Ctx<Self>) {
+        if generation != self.generation {
             return;
         }
-        if let Some(change) = msg.1 {
+        if let Some(change) = change {
             let quiet = change.setting.quiet_changes(change.zone);
             if !quiet.is_empty() {
                 self.schedule_reload(ctx, quiet);

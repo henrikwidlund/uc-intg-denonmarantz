@@ -7,7 +7,7 @@
 use crate::config_store::DriverSettings;
 use crate::configuration::{HeartbeatSettings, Settings};
 use crate::controller::{Controller, NewR2Session, R2RequestMsg, SendWsMessage};
-use crate::device::DenonActor;
+use crate::device::{self, DeviceAddr};
 use crate::errors::ServiceError;
 use actix::{Actor, Addr, Context, Handler, Message};
 use serde_json::{Value, json};
@@ -51,12 +51,12 @@ impl Handler<Probe> for Controller {
 
 /// The actor of the receiver with this device key.
 #[derive(Message)]
-#[rtype(result = "Option<Addr<DenonActor>>")]
-pub(crate) struct DeviceAddr(pub &'static str);
+#[rtype(result = "Option<DeviceAddr>")]
+pub(crate) struct GetDeviceAddr(pub &'static str);
 
-impl Handler<DeviceAddr> for Controller {
-    type Result = Option<Addr<DenonActor>>;
-    fn handle(&mut self, msg: DeviceAddr, _: &mut Context<Self>) -> Self::Result {
+impl Handler<GetDeviceAddr> for Controller {
+    type Result = Option<DeviceAddr>;
+    fn handle(&mut self, msg: GetDeviceAddr, _: &mut Context<Self>) -> Self::Result {
         self.devices.get(msg.0).map(|d| d.addr.clone())
     }
 }
@@ -149,7 +149,7 @@ impl Handler<FlushStore> for Controller {
 }
 
 /// Wait until the actor has stopped, then until the store has done all queued file writes.
-pub(crate) async fn wait_stopped(controller: &Addr<Controller>, actor: &Addr<DenonActor>) {
+pub(crate) async fn wait_stopped(controller: &Addr<Controller>, actor: &DeviceAddr) {
     crate::test_support::until("the actor to stop", || !actor.connected()).await;
     controller.send(FlushStore).await.expect("send");
 }
@@ -276,11 +276,11 @@ pub(crate) const LOOPBACK_KEY: &str = "LOOP0000001";
 /// actor tries a refused connect again until `NETWORK_RETRY_TIMEOUT`, so it ends later on Linux
 /// and macOS than on Windows.
 pub(crate) fn use_closed_port() {
-    let setup: crate::device::discovery::TestBuilder = std::rc::Rc::new(|_, _| {
+    let setup: device::discovery::TestBuilder = std::rc::Rc::new(|_, _| {
         crate::test_support::test_builder(1, 1, denon_marantz::Avr::builder("127.0.0.1"))
     });
-    crate::device::discovery::TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
-    crate::device::discovery::TEST_DISCOVERY.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+    device::discovery::TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
+    device::discovery::TEST_DISCOVERY.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
 }
 
 /// Connect a Remote with the session id `id`.

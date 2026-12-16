@@ -3,19 +3,18 @@
 
 //! Connect, reconnect, look up and close of the receiver connection.
 
+use super::ctx::Ctx;
 use super::probe::ProbeEvent;
 use super::state::HEOS_PENDING;
-use super::{AbsentChanged, Changed, Connected, Connecting, DenonActor, InfoChanged, Timers};
+use super::{Connected, Connecting, DenonActor, InternalMsg, OwnAddr, Timers};
 use crate::config_store::DeviceConfig;
+use crate::device::DeviceStatus;
 use crate::device::discovery::{self, GatedAvr};
-use crate::device::{Connect, DeviceStatus, Disconnect, Stop};
-use actix::prelude::*;
 use denon_marantz::{Avr, Error as AvrError, Info, TelnetStatus, WebPages};
-use futures::StreamExt;
 use log::{debug, info, warn};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::time::{timeout, timeout_at};
+use std::time::Duration;
+use tokio::time::{Instant, timeout, timeout_at};
 use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -23,27 +22,6 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const STABLE_CONNECTION: Duration = Duration::from_secs(60);
 /// A disconnect waits at most this long for a command that is running.
 const DISCONNECT_WAIT: Duration = Duration::from_secs(2);
-
-/// The link to the receiver went up or down.
-#[derive(Message)]
-#[rtype(result = "()")]
-struct LinkChanged(u64, bool);
-
-/// The answers of the start are in. The generation tells which connection sent it.
-#[derive(Message)]
-#[rtype(result = "()")]
-struct StartSynced(u64);
-
-/// The start could not connect to the web interface. The generation tells which connection sent it.
-#[derive(Message)]
-#[rtype(result = "()")]
-struct WebUnreachable(u64);
-
-/// A running connect has a receiver that takes commands, before its start ends. It has the
-/// attempt of the connect.
-#[derive(Message)]
-#[rtype(result = "()")]
-struct Early(u64, Arc<Avr>);
 
 impl DenonActor {
     /// The status and the attempt of the first connect after a connect request, while it runs.
@@ -59,7 +37,7 @@ impl DenonActor {
             })
     }
 
-    pub(super) fn connect(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn connect(&mut self, ctx: &mut Ctx<Self>) {
         if !self.want
             || matches!(
                 self.status,
@@ -81,12 +59,12 @@ impl DenonActor {
             .then(|| self.cfg.info().cloned())
             .flatten();
 
-        let addr = ctx.address();
+        let addr = self.me.clone();
         let last = self.connect_times.fastest();
         let fut = connect_avr(cfg, known, last, move |avr| {
-            addr.do_send(Early(attempt, avr));
+            addr.send(InternalMsg::Early(attempt, avr));
         });
-        let handle = ctx.spawn(fut.into_actor(self).map(move |result, act, ctx| {
+        let handle = ctx.spawn(fut, move |result, act: &mut Self, ctx| {
             act.timers.connect = None;
             if *act.attempt.borrow() != attempt {
                 debug!(
@@ -112,14 +90,14 @@ impl DenonActor {
                     act.schedule_reconnect(ctx);
                 }
             }
-        }));
+        });
         self.timers.connect = Some(handle);
     }
 
     /// Stop a running connect.
-    fn cancel_connect(&mut self, ctx: &mut Context<Self>) {
+    fn cancel_connect(&mut self, ctx: &mut Ctx<Self>) {
         if let Some(handle) = self.timers.connect.take() {
-            ctx.cancel_future(handle);
+            ctx.cancel(handle);
             debug!("[{}] connect canceled", self.cfg.name);
         }
     }
@@ -129,7 +107,7 @@ impl DenonActor {
         connected: Connected,
         version: u64,
         start: Instant,
-        ctx: &mut Context<Self>,
+        ctx: &mut Ctx<Self>,
     ) {
         self.generation += 1;
         let generation = self.generation;
@@ -168,59 +146,47 @@ impl DenonActor {
             self.send_config();
         }
 
-        ctx.add_message_stream(
-            BroadcastStream::new(changes).map(move |change| Changed(generation, change.ok())),
-        );
-        let addr = ctx.address();
+        ctx.spawn_stream(BroadcastStream::new(changes), move |change, act, ctx| {
+            act.changed(generation, change.ok(), ctx);
+        });
         // The value of this connection: the configuration can change while it lives.
         let telnet = self.cfg.use_telnet;
         if let Some(old) = self.start_stopper.replace(started.stopper()) {
             old.stop();
         }
-        self.timers.pages = Some(
-            ctx.spawn(
-                discovery::after_start(
-                    GatedAvr::new(avr.clone(), self.gate.clone()),
-                    started,
-                    telnet,
-                    self.cfg.name.clone(),
-                    self.page_retry_delay,
-                    discovery::StartEvents {
-                        changed: {
-                            let addr = addr.clone();
-                            move |info| addr.do_send(InfoChanged(generation, version, info))
-                        },
-                        web_unreachable: {
-                            let addr = addr.clone();
-                            move || addr.do_send(WebUnreachable(generation))
-                        },
-                        synced: move || addr.do_send(StartSynced(generation)),
-                    },
-                )
-                .into_actor(self)
-                .map(move |(), act, ctx| {
-                    if act.generation == generation {
-                        act.note_http_reads();
-                        // Without telnet, no `StartSynced` comes: the pages of the start are in.
-                        if !telnet {
-                            let _ = act.start_answered(ctx);
-                        }
-                    }
-                }),
+        self.timers.pages = Some(ctx.spawn(
+            discovery::after_start(
+                GatedAvr::new(avr.clone(), self.gate.clone()),
+                started,
+                telnet,
+                self.cfg.name.clone(),
+                self.page_retry_delay,
+                start_events(self.me.clone(), generation, version),
             ),
-        );
+            move |(), act: &mut Self, ctx| {
+                if act.generation == generation {
+                    act.note_http_reads();
+                    // Without telnet, no `StartSynced` comes: the pages of the start are in.
+                    if !telnet {
+                        let _ = act.start_answered(ctx);
+                    }
+                }
+            },
+        ));
         if self.cfg.use_telnet {
-            let status = WatchStream::from_changes(avr.telnet_status())
-                .map(move |s| LinkChanged(generation, s == TelnetStatus::Connected));
-            ctx.add_message_stream(status);
+            let status = WatchStream::from_changes(avr.telnet_status());
+            ctx.spawn_stream(status, move |s, act, ctx| {
+                act.link_changed(generation, s == TelnetStatus::Connected, ctx);
+            });
             // The stream gives the current value first, then each change.
-            let absent =
-                WatchStream::new(avr.watch_absent()).map(move |_| AbsentChanged(generation));
-            ctx.add_message_stream(absent);
+            let absent = WatchStream::new(avr.watch_absent());
+            ctx.spawn_stream(absent, move |_, act, _| {
+                act.absent_values_changed(generation);
+            });
             if !self.telnet_up {
                 let fast_until = start + discovery::NETWORK_RETRY_TIMEOUT;
                 let keep = discovery::keep_telnet(avr.clone(), fast_until, self.cfg.name.clone());
-                self.timers.telnet = Some(ctx.spawn(keep.into_actor(self)));
+                self.timers.telnet = Some(ctx.spawn(keep, |(), _, _| {}));
             }
         }
         // Without telnet events, the state is read over HTTP. This also covers a telnet connection
@@ -247,10 +213,10 @@ impl DenonActor {
         self.on_probe(ProbeEvent::Connected, ctx);
     }
 
-    /// Drop the connection and mark the entities unavailable. Without `want`, a [`Disconnect`]
+    /// Drop the connection and mark the entities unavailable. Without `want`, a `Disconnect`
     /// waits for a running command: the loss is handled as that disconnect, and the entities
     /// keep their state.
-    pub(super) fn lost_connection(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn lost_connection(&mut self, ctx: &mut Ctx<Self>) {
         self.close(ctx);
         self.set_status(DeviceStatus::Disconnected);
         if !self.want {
@@ -268,10 +234,10 @@ impl DenonActor {
     /// It ends the wait for HEOS. Without `want`, a first send that waits for HEOS goes out
     /// first: with a link or `keep_state` it has the state of this connection, else the
     /// entities are unavailable.
-    pub(super) fn close(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn close(&mut self, ctx: &mut Ctx<Self>) {
         // Names that came before the close are saved now: the next connection may not ask again.
         if let Some(handle) = self.timers.names.take() {
-            ctx.cancel_future(handle);
+            ctx.cancel(handle);
             self.save_names();
         }
         // After the names: their send waits for HEOS too.
@@ -340,7 +306,7 @@ impl DenonActor {
         .into_iter()
         .flatten()
         {
-            ctx.cancel_future(handle);
+            ctx.cancel(handle);
         }
         self.early_tx.send_replace(None);
         if let Some(avr) = self.avr.take() {
@@ -353,7 +319,7 @@ impl DenonActor {
 
     /// Cancel the timers and reads of the receiver connection. It does not reset the flags of the
     /// reads: call `close` first. It ends the wait for HEOS and sends nothing.
-    fn cancel_timers(&mut self, ctx: &mut Context<Self>) {
+    fn cancel_timers(&mut self, ctx: &mut Ctx<Self>) {
         // No `..`: a new timer field must be handled here.
         let Timers {
             connect,
@@ -389,11 +355,11 @@ impl DenonActor {
         .into_iter()
         .flatten()
         {
-            ctx.cancel_future(handle);
+            ctx.cancel(handle);
         }
     }
 
-    fn schedule_reconnect(&mut self, ctx: &mut Context<Self>) {
+    fn schedule_reconnect(&mut self, ctx: &mut Ctx<Self>) {
         if !self.want {
             return;
         }
@@ -407,9 +373,9 @@ impl DenonActor {
         }));
     }
 
-    /// Start a connect if none runs. During the wait of a [`Disconnect`], see
+    /// Start a connect if none runs. During the wait of a `Disconnect`, see
     /// [`Self::want_again`].
-    fn start_connect(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn start_connect(&mut self, ctx: &mut Ctx<Self>) {
         if !self.want && self.avr.is_some() {
             self.want_again(ctx);
             return;
@@ -417,16 +383,16 @@ impl DenonActor {
         self.want = true;
         if self.status == DeviceStatus::Disconnected {
             if let Some(handle) = self.timers.reconnect.take() {
-                ctx.cancel_future(handle);
+                ctx.cancel(handle);
             }
             self.attempts = 0;
             self.connect(ctx);
         }
     }
 
-    /// Start a connect for a command if there is no connection. While a [`Disconnect`] waits for
+    /// Start a connect for a command if there is no connection. While a `Disconnect` waits for
     /// a running command, the connection is kept.
-    pub(super) fn connect_for_command(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn connect_for_command(&mut self, ctx: &mut Ctx<Self>) {
         // The core can send a command before `exit_standby`. While a retry after a failed connect
         // is pending, the receiver is not reachable: the command fails at once.
         let backoff = self.want && self.timers.reconnect.is_some();
@@ -452,35 +418,32 @@ impl DenonActor {
 
     /// Read what only HTTP gives and the extra values after a telnet reconnect, if no such read
     /// runs. Its end is [`ProbeEvent::RelinkSynced`].
-    pub(super) fn relink_refresh(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn relink_refresh(&mut self, ctx: &mut Ctx<Self>) {
         if self.refreshing {
             return;
         }
         let Some(avr) = self.gated() else { return };
         self.refreshing = true;
         let generation = self.generation;
-        let handle = ctx.spawn(
-            async move {
-                if let Err(e) = avr.update().await {
-                    debug!("read after reconnect failed: {e}");
-                }
-                discovery::read_extra_values(&avr).await;
+        let read = async move {
+            if let Err(e) = avr.update().await {
+                debug!("read after reconnect failed: {e}");
             }
-            .into_actor(self)
-            .map(move |(), act, ctx| {
-                if act.generation == generation {
-                    act.refreshing = false;
-                    act.timers.refresh = None;
-                    act.on_probe(ProbeEvent::RelinkSynced, ctx);
-                }
-            }),
-        );
+            discovery::read_extra_values(&avr).await;
+        };
+        let handle = ctx.spawn(read, move |(), act: &mut Self, ctx| {
+            if act.generation == generation {
+                act.refreshing = false;
+                act.timers.refresh = None;
+                act.on_probe(ProbeEvent::RelinkSynced, ctx);
+            }
+        });
         self.timers.refresh = Some(handle);
     }
 
-    /// Keep the connection during the wait of a [`Disconnect`]. After a setup change in the wait,
+    /// Keep the connection during the wait of a `Disconnect`. After a setup change in the wait,
     /// connects again with the new values.
-    fn want_again(&mut self, ctx: &mut Context<Self>) {
+    fn want_again(&mut self, ctx: &mut Ctx<Self>) {
         self.want = true;
         if self.stale_config {
             self.reconnect_for_config(ctx);
@@ -490,13 +453,31 @@ impl DenonActor {
     }
 
     /// Connect again after a setup change.
-    pub(super) fn reconnect_for_config(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn reconnect_for_config(&mut self, ctx: &mut Ctx<Self>) {
         info!("[{}] configuration changed, reconnecting", self.cfg.name);
         // A command from before the change is not sent again on the new connection.
         self.disconnects += 1;
         self.lost_connection(ctx);
         self.attempts = 0;
         self.connect(ctx);
+    }
+}
+
+/// The events of `discovery::after_start` for the connection `generation`, as messages of the
+/// actor to itself. `version` is the configuration version of the connect.
+fn start_events(
+    addr: OwnAddr,
+    generation: u64,
+    version: u64,
+) -> discovery::StartEvents<impl FnOnce(Info), impl FnOnce(), impl FnOnce()> {
+    let (changed, web_unreachable, synced) = (addr.clone(), addr.clone(), addr);
+    discovery::StartEvents {
+        changed: move |info| {
+            let info = Box::new(info);
+            changed.send(InternalMsg::InfoChanged(generation, version, info));
+        },
+        web_unreachable: move || web_unreachable.send(InternalMsg::WebUnreachable(generation)),
+        synced: move || synced.send(InternalMsg::StartSynced(generation)),
     }
 }
 
@@ -636,7 +617,7 @@ async fn identify_by_name(
     last_error: &mut Option<AvrError>,
 ) -> Option<(Avr, String)> {
     let deadline = deadline.max(Instant::now() + discovery::NETWORK_RETRY_TIMEOUT);
-    let ips = match timeout_at(deadline.into(), discovery::resolve(host)).await {
+    let ips = match timeout_at(deadline, discovery::resolve(host)).await {
         Ok(Ok(ips)) => ips,
         Ok(Err(e)) => {
             info!("[{}] host name {host} not resolved: {e}", cfg.name);
@@ -718,24 +699,19 @@ pub(super) fn other_receiver(cfg: &DeviceConfig, info: &Info) -> Option<AvrError
     })
 }
 
-impl Handler<WebUnreachable> for DenonActor {
-    type Result = ();
-
+impl DenonActor {
     /// The connection cannot read the web interface: connect again, so that the library looks for
-    /// the port.
-    fn handle(&mut self, msg: WebUnreachable, ctx: &mut Self::Context) {
-        if msg.0 == self.generation && self.forget_web_interface_port() {
+    /// the port. The generation tells which connection sent it.
+    pub(super) fn web_unreachable(&mut self, generation: u64, ctx: &mut Ctx<Self>) {
+        if generation == self.generation && self.forget_web_interface_port() {
             self.lost_connection(ctx);
             self.connect(ctx);
         }
     }
-}
 
-impl Handler<StartSynced> for DenonActor {
-    type Result = ();
-
-    fn handle(&mut self, msg: StartSynced, ctx: &mut Self::Context) {
-        if msg.0 != self.generation {
+    /// The answers of the start are in. The generation tells which connection sent it.
+    pub(super) fn start_synced(&mut self, generation: u64, ctx: &mut Ctx<Self>) {
+        if generation != self.generation {
             return;
         }
         // A receiver without a list has sent none until now: the groups are the choices.
@@ -748,40 +724,37 @@ impl Handler<StartSynced> for DenonActor {
         }
         self.on_probe(ProbeEvent::Synced, ctx);
     }
-}
 
-impl Handler<Early> for DenonActor {
-    type Result = ();
-
-    fn handle(&mut self, msg: Early, _: &mut Self::Context) {
+    /// A running connect has a receiver that takes commands, before its start ends. It has the
+    /// attempt of the connect.
+    pub(super) fn early(&self, attempt: u64, avr: Arc<Avr>) {
         // A receiver of an attempt that `close` has ended, or one that comes after the connect
         // result, is dropped. It closes unless it is the live receiver in `self.avr`. A newer
         // receiver of the same attempt replaces the one of a start that failed.
-        if msg.0 == *self.attempt.borrow() && self.want && self.status == DeviceStatus::Connecting {
-            self.early_tx.send_replace(Some(msg.1));
+        if attempt == *self.attempt.borrow() && self.want && self.status == DeviceStatus::Connecting
+        {
+            self.early_tx.send_replace(Some(avr));
         }
     }
-}
 
-impl Handler<LinkChanged> for DenonActor {
-    type Result = ();
-
-    fn handle(&mut self, msg: LinkChanged, ctx: &mut Self::Context) {
+    /// The link to the receiver went up (`up`) or down. The generation tells which connection
+    /// sent it.
+    fn link_changed(&mut self, generation: u64, up: bool, ctx: &mut Ctx<Self>) {
         #[cfg(test)]
         if self.probe.skip_links {
             return;
         }
-        if msg.0 != self.generation || self.telnet_up == msg.1 {
+        if generation != self.generation || self.telnet_up == up {
             return;
         }
         info!(
             "[{}] telnet {}",
             self.cfg.name,
-            if msg.1 { "connected" } else { "disconnected" }
+            if up { "connected" } else { "disconnected" }
         );
-        self.telnet_up = msg.1;
-        self.on_probe(ProbeEvent::Link(msg.1), ctx);
-        if msg.1 {
+        self.telnet_up = up;
+        self.on_probe(ProbeEvent::Link(up), ctx);
+        if up {
             // The failed reads over HTTP count only while telnet is down.
             self.poll_failures = 0;
             self.names_asked = 0;
@@ -789,31 +762,22 @@ impl Handler<LinkChanged> for DenonActor {
         }
         // After a reconnect, the library asks for its own groups again. The driver reads what only
         // HTTP gives and its extra values: asking for all groups again would repeat the queries.
-        if msg.1 {
+        if up {
             self.relink_refresh(ctx);
         }
         // While telnet is down, the state is read over HTTP. The signal waits for a read that
         // works: `http_ok` can be old.
-        if !msg.1 {
+        if !up {
             self.http_checked = false;
             self.poll_http(ctx);
         }
         self.schedule_emit(ctx);
     }
-}
 
-impl Handler<Connect> for DenonActor {
-    type Result = ();
-
-    fn handle(&mut self, _: Connect, ctx: &mut Self::Context) {
-        self.start_connect(ctx);
-    }
-}
-
-impl Handler<Disconnect> for DenonActor {
-    type Result = ();
-
-    fn handle(&mut self, _: Disconnect, ctx: &mut Self::Context) {
+    /// Disconnect, and stay disconnected, see [`DeviceMsg::Disconnect`].
+    ///
+    /// [`DeviceMsg::Disconnect`]: crate::device::DeviceMsg::Disconnect
+    pub(super) fn disconnect(&mut self, ctx: &mut Ctx<Self>) {
         self.disconnects += 1;
         // Not connected and not asked to connect: nothing to end. The entities keep their shown
         // state.
@@ -825,7 +789,7 @@ impl Handler<Disconnect> for DenonActor {
         // keeps the connection and needs them.
         self.cancel_connect(ctx);
         if let Some(handle) = self.timers.reconnect.take() {
-            ctx.cancel_future(handle);
+            ctx.cancel(handle);
         }
         // Asked for, for example at standby: with a live link, the entities keep their state.
         // Only a lost connection makes them unavailable.
@@ -838,37 +802,25 @@ impl Handler<Disconnect> for DenonActor {
         // A command that is running, for example power off before standby, is sent first.
         let lock = self.cmd_lock.clone();
         let disconnects = self.disconnects;
-        ctx.spawn(
-            async move { timeout(DISCONNECT_WAIT, lock.lock_owned()).await.ok() }
-                .into_actor(self)
-                .map(move |guard, act, ctx| {
-                    drop(guard);
-                    // A connect or command that came meanwhile keeps the connection. A later
-                    // `Disconnect` closes the connection itself.
-                    if act.want {
-                        // The connection was kept. Like after a connect: a lost link makes the
-                        // entities unavailable. Without a connection, a connect runs or has
-                        // failed: `on_connected` and `lost_connection` set the state.
-                        if act.avr.is_some() {
-                            act.keep_state = false;
-                            if !act.linked() {
-                                act.schedule_emit(ctx);
-                            }
-                        }
-                    } else if act.disconnects == disconnects {
-                        act.close(ctx);
-                        act.set_status(DeviceStatus::Disconnected);
+        let wait = async move { timeout(DISCONNECT_WAIT, lock.lock_owned()).await.ok() };
+        ctx.spawn(wait, move |guard, act: &mut Self, ctx| {
+            drop(guard);
+            // A connect or command that came meanwhile keeps the connection. A later
+            // `Disconnect` closes the connection itself.
+            if act.want {
+                // The connection was kept. Like after a connect: a lost link makes the
+                // entities unavailable. Without a connection, a connect runs or has
+                // failed: `on_connected` and `lost_connection` set the state.
+                if act.avr.is_some() {
+                    act.keep_state = false;
+                    if !act.linked() {
+                        act.schedule_emit(ctx);
                     }
-                }),
-        );
-    }
-}
-
-impl Handler<Stop> for DenonActor {
-    type Result = ();
-
-    fn handle(&mut self, _: Stop, ctx: &mut Self::Context) {
-        self.want = false;
-        ctx.stop();
+                }
+            } else if act.disconnects == disconnects {
+                act.close(ctx);
+                act.set_status(DeviceStatus::Disconnected);
+            }
+        });
     }
 }

@@ -4,6 +4,7 @@
 
 //! Service error with conversions from common errors.
 
+use crate::device::DeviceStopped;
 use crate::logging::RemoteError;
 use actix::MailboxError;
 use log::error;
@@ -66,7 +67,7 @@ impl From<std::io::Error> for ServiceError {
     }
 }
 
-/// For a message to a receiver actor, use [`ServiceError::from_device_mailbox`].
+/// For a message to a receiver actor, see [`DeviceStopped`].
 impl From<MailboxError> for ServiceError {
     fn from(e: MailboxError) -> Self {
         match e {
@@ -111,14 +112,13 @@ impl ServiceError {
             | Self::SerializationError(_) => false,
         }
     }
+}
 
-    /// Error for a message to a receiver actor that was not handled.
-    pub fn from_device_mailbox(e: MailboxError) -> Self {
-        match e {
-            // The receiver actor was stopped, for example because the receiver was removed.
-            MailboxError::Closed => Self::NotFound("The receiver is not configured".into()),
-            MailboxError::Timeout => Self::Timeout,
-        }
+/// Error for a message to a receiver actor that was not handled.
+impl From<DeviceStopped> for ServiceError {
+    fn from(_: DeviceStopped) -> Self {
+        // The receiver actor was stopped, for example because the receiver was removed.
+        Self::NotFound("The receiver is not configured".into())
     }
 }
 
@@ -283,11 +283,7 @@ mod tests {
     fn a_stopped_receiver_is_not_found() {
         assert_eq!(
             ServiceError::NotFound("The receiver is not configured".into()),
-            ServiceError::from_device_mailbox(MailboxError::Closed)
-        );
-        assert_eq!(
-            ServiceError::Timeout,
-            ServiceError::from_device_mailbox(MailboxError::Timeout)
+            ServiceError::from(DeviceStopped)
         );
     }
 

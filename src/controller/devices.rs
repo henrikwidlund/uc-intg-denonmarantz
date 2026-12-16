@@ -5,15 +5,12 @@
 
 use crate::config_store::DeviceConfig;
 use crate::controller::{Controller, R2RequestMsg, SendWsMessage};
-use crate::device::{
-    Command, Connect, DenonActor, DeviceEvent, DeviceStatus, Disconnect, RefreshPosition, Stop,
-    UpdateConfig,
-};
+use crate::device::{Command, DenonActor, DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus};
 use crate::entities::{self, EntityKind, media_player};
 use crate::errors::ServiceError;
 use crate::logging::RemoteText;
 use crate::util::{DeserializeMsgData, return_fut_err};
-use actix::{Actor, Addr, AsyncContext, Context, Handler, ResponseFuture, SpawnHandle};
+use actix::{AsyncContext, Context, Handler, ResponseFuture, SpawnHandle};
 use bytestring::ByteString;
 use denon_marantz::ReceiverIds;
 use log::{Level, debug, info, log, warn};
@@ -134,7 +131,7 @@ enum Settling {
 /// One configured receiver.
 pub(super) struct Device {
     pub cfg: DeviceConfig,
-    pub addr: Addr<DenonActor>,
+    pub addr: DeviceAddr,
     pub status: DeviceStatus,
     /// An awake Remote uses the device, see [`Controller::update_connections`].
     pub wanted: bool,
@@ -148,7 +145,8 @@ impl Device {
     /// Send `cfg` to the actor and count it in `cfg_version`.
     pub fn send_config(&mut self) {
         self.cfg_version += 1;
-        self.addr.do_send(UpdateConfig(self.cfg.clone()));
+        self.addr
+            .do_send(DeviceMsg::UpdateConfig(Box::new(self.cfg.clone())));
     }
 }
 
@@ -167,7 +165,7 @@ impl Controller {
         let addr = DenonActor::new(key.clone(), cfg.clone(), ctx.address().recipient()).start();
         // Remove first: `insert` keeps the old key, and events are matched by the key instance.
         if let Some(old) = self.devices.remove(&*key) {
-            old.addr.do_send(Stop);
+            old.addr.do_send(DeviceMsg::Stop);
         }
         self.devices.insert(
             key,
@@ -200,7 +198,7 @@ impl Controller {
     /// Stop the actor of a device and forget the cached states of its entities.
     pub(super) fn remove_device(&mut self, key: &str) -> Option<DeviceConfig> {
         let device = self.devices.remove(key)?;
-        device.addr.do_send(Stop);
+        device.addr.do_send(DeviceMsg::Stop);
         self.entities
             .retain(|id, _| EntityKind::parse(id).is_none_or(|(k, _)| k != key));
         Some(device.cfg)
@@ -518,9 +516,11 @@ impl Controller {
     /// the cached pair, which a send of the cache counts on, see [`count_on_position`]. A Remote
     /// with nothing missed gets the counted pair in the answer to its `get_entity_states` request,
     /// which the Remote sends after each `connect` and `exit_standby`.
+    ///
+    /// [`RefreshPosition`]: DeviceMsg::RefreshPosition
     pub(super) fn refresh_positions(&self, ws_id: &str) {
         for (_, device) in self.refresh_targets(ws_id) {
-            device.addr.do_send(RefreshPosition);
+            device.addr.do_send(DeviceMsg::RefreshPosition);
         }
     }
 
@@ -541,7 +541,7 @@ impl Controller {
         if let Some(device) = self.devices.get(key)
             && device.status == DeviceStatus::Connected
         {
-            device.addr.do_send(RefreshPosition);
+            device.addr.do_send(DeviceMsg::RefreshPosition);
         }
     }
 
@@ -582,7 +582,7 @@ impl Controller {
             let wanted = sessions.values().any(|s| s.awake() && s.uses(key));
             if wanted {
                 if trigger == ConnectTrigger::Wake || !device.wanted {
-                    device.addr.do_send(Connect);
+                    device.addr.do_send(DeviceMsg::Connect);
                     // A connected device keeps its value: its states can still be on the way.
                     if device.status != DeviceStatus::Connected {
                         device.settling = Settling::Connect;
@@ -596,7 +596,7 @@ impl Controller {
                 {
                     // A command can connect a device that is not used, see `entity_command`.
                     debug!("[{}] not in use, disconnecting", device.cfg.name);
-                    device.addr.do_send(Disconnect);
+                    device.addr.do_send(DeviceMsg::Disconnect);
                 }
             }
             device.wanted = wanted;
@@ -652,9 +652,7 @@ impl Controller {
         let request = addr.send(Command::new(kind, command.cmd_id, command.params));
         let entity_id = command.entity_id;
         Box::pin(async move {
-            let result = request
-                .await
-                .unwrap_or_else(|e| Err(ServiceError::from_device_mailbox(e)));
+            let result = request.await.unwrap_or_else(|e| Err(e.into()));
             command_answer(&entity_id, result)?;
             Ok(Some(command_ok_text(req_id)))
         })
@@ -662,7 +660,7 @@ impl Controller {
 
     /// The actor and the entity kind of an entity id. The id is text from the Remote. An id that
     /// is found here has only known parts and the key of a configured receiver.
-    fn device_for(&self, entity_id: &str) -> Result<(Addr<DenonActor>, EntityKind), ServiceError> {
+    fn device_for(&self, entity_id: &str) -> Result<(DeviceAddr, EntityKind), ServiceError> {
         let unknown =
             || ServiceError::NotFound(format!("Unknown entity: {}", RemoteText(entity_id)));
         let (key, kind) = EntityKind::parse(entity_id).ok_or_else(unknown)?;
@@ -1179,6 +1177,7 @@ mod tests {
     use crate::configuration::{HeartbeatSettings, Settings};
     use crate::controller::test_util::TestDir;
     use crate::controller::{R2EventMsg, R2Session};
+    use actix::Actor;
     use denon_marantz::WebPages;
     use serde_json::json;
     use std::sync::Mutex;
@@ -1538,12 +1537,12 @@ mod tests {
         assert_eq!(0, sent(&texts).len());
     }
 
-    /// A device whose actor never runs: the messages to it stay in its queue.
+    /// A device without an actor: its queue is closed, so a send to it fails at once.
     fn add_idle_device(controller: &mut Controller, key: &str) {
         let cfg: DeviceConfig =
             serde_json::from_value(json!({ "id": key, "name": key, "address": "192.0.2.1" }))
                 .expect("config");
-        let addr = Context::<DenonActor>::new().address();
+        let addr = DeviceAddr::new(tokio::sync::mpsc::unbounded_channel().0);
         controller.devices.insert(
             key.into(),
             Device {

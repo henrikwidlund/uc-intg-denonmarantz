@@ -18,9 +18,9 @@ use denon_marantz::{Avr, Command, RemoteKey, State, Toggle, Zone};
 use log::warn;
 use serde_json::{Map, Value};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::watch;
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep};
 
 /// A mute value from a command is used for the next toggle for this long.
 const EXPECTED_MAX_AGE: Duration = Duration::from_secs(3);
@@ -457,9 +457,9 @@ pub const fn is_heos_action(action: &Action) -> bool {
 pub async fn heos_run(
     heos: &heos::Link,
     action: &Action,
-    deadline: Option<tokio::time::Instant>,
+    deadline: Option<Instant>,
 ) -> Result<(), ServiceError> {
-    let now = tokio::time::Instant::now();
+    let now = Instant::now();
     let limit = now + HEOS_COMMAND_LIMIT;
     let end = deadline.map_or(limit, |deadline| deadline.min(limit));
     if now >= end {
@@ -487,7 +487,7 @@ async fn heos_transport(
     heos: Option<&heos::Link>,
     avr: &Avr,
     action: &Action,
-    deadline: Option<tokio::time::Instant>,
+    deadline: Option<Instant>,
 ) -> Option<Result<(), ServiceError>> {
     if !is_heos_action(action) {
         return None;
@@ -547,7 +547,7 @@ async fn action_run(
     cfg: &DeviceConfig,
     expected: &Expected,
     action: &Action,
-    deadline: Option<tokio::time::Instant>,
+    deadline: Option<Instant>,
 ) -> Result<(), ServiceError> {
     let avr: &Avr = target.avr();
     let zone = avr.zone(Zone::Main)?;

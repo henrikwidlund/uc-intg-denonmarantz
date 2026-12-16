@@ -5,36 +5,23 @@
 
 use super::DenonActor;
 use super::command::{command_name, sent};
+use super::ctx::Ctx;
 use super::probe::ProbeEvent;
 use super::state::{HEOS_PENDING, PART_PLAYER};
-use crate::device::RefreshPosition;
 use crate::device::commands;
 use crate::device::heos;
 use crate::entities::media_player;
 use crate::entities::media_player::Action;
 use crate::errors::ServiceError;
-use actix::prelude::*;
 use denon_marantz::heos::{Change as HeosChange, Position};
 use denon_marantz::proto::{PlayingKind, Power};
 use denon_marantz::{Avr, HeosPlayerStatus, State, Zone};
-use futures::StreamExt;
 use jiff::SignedDuration;
 use log::{debug, info};
 use std::sync::Arc;
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tokio_stream::wrappers::{BroadcastStream, WatchStream};
-
-/// A change of the HEOS players. The generation tells which connection sent it. `None` if changes
-/// were lost.
-#[derive(Message)]
-#[rtype(result = "()")]
-struct HeosChanged(u64, Option<HeosChange>);
-
-/// The HEOS player of the receiver is ready, or not anymore. The generation tells which connection
-/// sent it.
-#[derive(Message)]
-#[rtype(result = "()")]
-struct HeosStatusChanged(u64, HeosPlayerStatus);
 
 /// A HEOS position with the wall-clock time of its `at`.
 #[derive(Debug, Clone, Copy)]
@@ -129,19 +116,21 @@ pub(super) fn heos_source(state: &State) -> bool {
 impl DenonActor {
     /// Follow the HEOS player of the receiver, if it has one (`CommApiVers` 0301 or higher). The
     /// start of the library opens HEOS, finds the player and tries a failed first connect again.
-    pub(super) fn watch_heos(&self, ctx: &mut Context<Self>) {
+    pub(super) fn watch_heos(&self, ctx: &mut Ctx<Self>) {
         let Some(avr) = &self.avr else { return };
         if !avr.info().has_heos() {
             return;
         }
         let generation = self.heos_generation;
-        let status = WatchStream::new(avr.watch_heos_status())
-            .map(move |status| HeosStatusChanged(generation, status));
-        ctx.add_message_stream(status);
+        let status = WatchStream::new(avr.watch_heos_status());
+        ctx.spawn_stream(status, move |status, act, ctx| {
+            act.heos_status_changed(generation, status, ctx);
+        });
         // A lost change can be about this player.
-        let changes = BroadcastStream::new(avr.heos_changes())
-            .map(move |change| HeosChanged(generation, change.ok()));
-        ctx.add_message_stream(changes);
+        let changes = BroadcastStream::new(avr.heos_changes());
+        ctx.spawn_stream(changes, move |change, act, ctx| {
+            act.heos_changed(generation, change.ok(), ctx);
+        });
     }
 
     /// Stop following HEOS. Dropping the `Avr` in `close` closes the connection and ends the
@@ -192,7 +181,7 @@ impl DenonActor {
     /// Until the time limit of the first send: make the sends wait for HEOS, or end that wait, as
     /// [`Self::heos_pending`] says. Call it after each change of the HEOS status, the HEOS
     /// player, the main-zone power or the main-zone source.
-    pub(super) fn check_heos_wait(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn check_heos_wait(&mut self, ctx: &mut Ctx<Self>) {
         if self.timers.heos_limit.is_none() {
             return;
         }
@@ -204,7 +193,7 @@ impl DenonActor {
     }
 
     /// Show the HEOS player, or stop showing it.
-    fn set_heos(&mut self, link: Option<heos::Link>, ctx: &mut Context<Self>) {
+    fn set_heos(&mut self, link: Option<heos::Link>, ctx: &mut Ctx<Self>) {
         if link.is_none() && self.heos.is_none() {
             return;
         }
@@ -257,34 +246,37 @@ impl DenonActor {
     }
 
     /// Run a command of [`Self::heos_target`] on HEOS. It does not wait for the commands of the
-    /// receiver: HEOS is another connection.
+    /// receiver: HEOS is another connection. The answer goes to `reply`.
     pub(super) fn heos_command(
         &self,
         link: heos::Link,
         action: Action,
         job: commands::Job,
-    ) -> ResponseActFuture<Self, Result<(), ServiceError>> {
+        reply: oneshot::Sender<Result<(), ServiceError>>,
+        ctx: &mut Ctx<Self>,
+    ) {
         let cfg = Arc::clone(&self.cfg);
-        Box::pin(
-            async move {
-                let msg = job.msg();
-                let result = commands::heos_run(&link, &action, Some(msg.deadline)).await;
-                sent(result, &cfg.name, command_name(msg), false)
-            }
-            .into_actor(self),
-        )
+        let run = async move {
+            let msg = job.msg();
+            let result = commands::heos_run(&link, &action, Some(msg.deadline)).await;
+            sent(result, &cfg.name, command_name(msg), false)
+        };
+        ctx.spawn(run, move |result, _, _| {
+            let _ = reply.send(result);
+        });
     }
-}
 
-impl Handler<HeosChanged> for DenonActor {
-    type Result = ();
-
-    fn handle(&mut self, msg: HeosChanged, ctx: &mut Self::Context) {
-        let Some(link) = self.heos.as_ref().filter(|_| msg.0 == self.heos_generation) else {
+    /// A change of the HEOS players. The generation tells which connection sent it. `None` if
+    /// changes were lost.
+    fn heos_changed(&mut self, generation: u64, change: Option<HeosChange>, ctx: &mut Ctx<Self>) {
+        let Some(link) = self
+            .heos
+            .as_ref()
+            .filter(|_| generation == self.heos_generation)
+        else {
             return;
         };
-        if msg
-            .1
+        if change
             .as_ref()
             .is_some_and(|change| !heos::concerns(link.pid(), change))
         {
@@ -292,7 +284,7 @@ impl Handler<HeosChanged> for DenonActor {
         }
         // The library sends a play state change when the value changed, and after the library lost
         // changes. Changes lost here come as `None` and are not logged.
-        if matches!(msg.1, Some(HeosChange::PlayState(_))) {
+        if matches!(change, Some(HeosChange::PlayState(_))) {
             debug!(
                 "[{}] HEOS play state: {:?}",
                 self.cfg.name,
@@ -300,7 +292,7 @@ impl Handler<HeosChanged> for DenonActor {
             );
         }
         // A position that the Remote counts on by itself is not sent.
-        let progress = matches!(msg.1, Some(HeosChange::Progress(_)));
+        let progress = matches!(change, Some(HeosChange::Progress(_)));
         let send = self.update_position() || !progress;
         if send {
             self.dirty_part |= PART_PLAYER;
@@ -311,12 +303,11 @@ impl Handler<HeosChanged> for DenonActor {
             self.arm_emit(ctx);
         }
     }
-}
 
-impl Handler<RefreshPosition> for DenonActor {
-    type Result = ();
-
-    fn handle(&mut self, _: RefreshPosition, ctx: &mut Self::Context) {
+    /// See [`DeviceMsg::RefreshPosition`].
+    ///
+    /// [`DeviceMsg::RefreshPosition`]: crate::device::DeviceMsg::RefreshPosition
+    pub(super) fn refresh_position(&mut self, ctx: &mut Ctx<Self>) {
         // Takes the position again after a step of the wall clock, see `take_position`. A change
         // goes out like a HEOS change, also a position that HEOS cleared.
         let changed = self.update_position();
@@ -333,17 +324,20 @@ impl Handler<RefreshPosition> for DenonActor {
             self.arm_emit(ctx);
         }
     }
-}
 
-impl Handler<HeosStatusChanged> for DenonActor {
-    type Result = ();
-
-    fn handle(&mut self, msg: HeosStatusChanged, ctx: &mut Self::Context) {
-        if msg.0 != self.heos_generation {
+    /// The HEOS player of the receiver is ready, or not anymore. The generation tells which
+    /// connection sent it.
+    fn heos_status_changed(
+        &mut self,
+        generation: u64,
+        status: HeosPlayerStatus,
+        ctx: &mut Ctx<Self>,
+    ) {
+        if generation != self.heos_generation {
             return;
         }
         let name = &self.cfg.name;
-        let link = match msg.1 {
+        let link = match status {
             HeosPlayerStatus::Ready(_) => {
                 let link = self
                     .avr
@@ -353,7 +347,7 @@ impl Handler<HeosStatusChanged> for DenonActor {
                 if link.is_some() {
                     info!("[{name}] HEOS connected");
                 } else if self.heos.is_some() {
-                    debug!("[{name}] HEOS player lost: {:?}", msg.1);
+                    debug!("[{name}] HEOS player lost: {status:?}");
                 }
                 link
             }

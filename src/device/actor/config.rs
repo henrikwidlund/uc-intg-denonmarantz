@@ -3,13 +3,13 @@
 
 //! Values of the receiver that are saved in the configuration.
 
+use super::DenonActor;
 use super::connect::{FailedPages, other_receiver};
+use super::ctx::Ctx;
 use super::probe::ProbeEvent;
-use super::{AbsentChanged, DenonActor, InfoChanged};
 use crate::config_store::{DeviceConfig, InfoTaken, PortChange, with_signal_marks};
+use crate::device::DeviceEvent;
 use crate::device::discovery;
-use crate::device::{DeviceEvent, UpdateConfig};
-use actix::prelude::*;
 use denon_marantz::{Info, MissingSources};
 use log::{debug, info};
 use std::sync::Arc;
@@ -129,15 +129,15 @@ impl DenonActor {
             return;
         }
         self.names_asked |= names.bit();
-        actix::spawn(async move { avr.read_names(names).await });
+        tokio::task::spawn_local(async move { avr.read_names(names).await });
     }
 
     /// Save the names when no answer came for `NAMES_SAVE_DELAY`. The answers of all 56 presets
     /// take about 6 seconds.
-    pub(super) fn schedule_names_save(&mut self, names: discovery::Names, ctx: &mut Context<Self>) {
+    pub(super) fn schedule_names_save(&mut self, names: discovery::Names, ctx: &mut Ctx<Self>) {
         self.names_pending |= names.bit();
         if let Some(handle) = self.timers.names.take() {
-            ctx.cancel_future(handle);
+            ctx.cancel(handle);
         }
         self.timers.names = Some(ctx.run_later(NAMES_SAVE_DELAY, |act, _| {
             act.timers.names = None;
@@ -302,7 +302,7 @@ impl DenonActor {
     /// not used: the receiver is looked up until it is found. Otherwise the values and the receiver
     /// kind are stored. A new type, `AppCommand` port or update method changes how the receiver is
     /// read: it is connected again with them.
-    fn info_changed(&mut self, info: Info, version: u64, ctx: &mut Context<Self>) {
+    pub(super) fn info_changed(&mut self, info: Info, version: u64, ctx: &mut Ctx<Self>) {
         if let Some(e) = other_receiver(&self.cfg, &info) {
             info!("[{}] {e}", self.cfg.name);
             self.look_up = true;
@@ -379,35 +379,22 @@ pub(super) fn read_differently(old: &Info, new: &Info) -> bool {
         || old.update_method != new.update_method
 }
 
-impl Handler<InfoChanged> for DenonActor {
-    type Result = ();
-
-    fn handle(&mut self, msg: InfoChanged, ctx: &mut Self::Context) {
-        let InfoChanged(generation, version, info) = msg;
+impl DenonActor {
+    /// The absent values of the connection changed, see `Avr::watch_absent`. The generation tells
+    /// which connection sent it.
+    pub(super) fn absent_values_changed(&mut self, generation: u64) {
         if generation == self.generation {
-            self.info_changed(info, version, ctx);
-        }
-    }
-}
-
-impl Handler<AbsentChanged> for DenonActor {
-    type Result = ();
-
-    fn handle(&mut self, msg: AbsentChanged, _: &mut Self::Context) {
-        if msg.0 == self.generation {
             self.signal_marks_changed();
         }
     }
-}
 
-impl Handler<UpdateConfig> for DenonActor {
-    type Result = ();
-
-    fn handle(&mut self, msg: UpdateConfig, ctx: &mut Self::Context) {
+    /// New configuration of the device, see [`DeviceMsg::UpdateConfig`].
+    ///
+    /// [`DeviceMsg::UpdateConfig`]: crate::device::DeviceMsg::UpdateConfig
+    pub(super) fn update_config(&mut self, mut cfg: DeviceConfig, ctx: &mut Ctx<Self>) {
         // A change of the connection that is not handled yet goes to the stored probe first, so
         // that the new configuration does not undo it.
         self.signal_marks_changed();
-        let mut cfg = msg.0;
         // A running command keeps its own copy of the configuration.
         let old = Arc::make_mut(&mut self.cfg);
         // A setup copies the names and the form of the tuner presets from the controller. They

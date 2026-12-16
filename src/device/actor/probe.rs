@@ -3,11 +3,11 @@
 
 //! Probe of the values that the receiver has, for the actor and for the setup.
 
+use super::ctx::{Ctx, SpawnHandle};
 use super::{DenonActor, RunningProbe};
 use crate::config_store::ProbeResult;
+use crate::device::ProbeAnswer;
 use crate::device::discovery::GatedAvr;
-use crate::device::{ProbeAnswer, ProbeNow, StoreProbe};
-use actix::prelude::*;
 use denon_marantz::Error as AvrError;
 use log::{debug, info, warn};
 use std::sync::Arc;
@@ -17,11 +17,11 @@ use tokio::sync::oneshot;
 /// The result of a probe on the connection of the actor.
 type ProbeReply = Result<ProbeResult, AvrError>;
 
-/// The longest wait of a [`ProbeNow`] for the telnet connection of the actor and the reads of
-/// its start.
+/// The longest wait of a [`ProbeNow`](crate::device::ProbeNow) for the telnet connection of the
+/// actor and the reads of its start.
 pub(super) const PROBE_LINK_WAIT: Duration = Duration::from_secs(15);
 
-/// A [`ProbeNow`] that waits, see [`DenonActor::setup_step`].
+/// A [`ProbeNow`](crate::device::ProbeNow) that waits, see [`DenonActor::setup_step`].
 pub(super) struct SetupAsk {
     id: u64,
     reply: oneshot::Sender<ProbeAnswer>,
@@ -45,8 +45,8 @@ pub(super) enum ProbeEvent {
     Power,
     /// The configuration changed.
     Config,
-    /// The setup asks for a probe, see [`ProbeNow`]. The result is stored, and goes to the
-    /// sender too.
+    /// The setup asks for a probe, see [`ProbeNow`](crate::device::ProbeNow). The result is
+    /// stored, and goes to the caller too.
     Asked(oneshot::Sender<ProbeAnswer>),
     /// The wait of the setup ask with this id is over.
     AskTimeout(u64),
@@ -74,7 +74,7 @@ impl DenonActor {
     /// and no probe of the actor failed with another error than `MainZoneOff` or `NotConnected`.
     /// A probe of the setup ([`ProbeEvent::Asked`]) does not need the main zone check of the actor
     /// and ends a probe of the actor, see [`Self::setup_step`].
-    pub(super) fn on_probe(&mut self, event: ProbeEvent, ctx: &mut Context<Self>) {
+    pub(super) fn on_probe(&mut self, event: ProbeEvent, ctx: &mut Ctx<Self>) {
         // Check again if a probe is due: the configuration can have changed since the last event.
         // `Done` is skipped: `add_probe` does this check when it stores the result.
         if !matches!(event, ProbeEvent::Done(..)) && self.refresh_probe_due() {
@@ -176,21 +176,21 @@ impl DenonActor {
     /// - else (telnet down, the start reads run, a connect runs, a reconnect is planned, or a
     ///   [`Disconnect`] waits): wait for the next event, at most `probe_link_wait`.
     ///
-    /// [`Disconnect`]: crate::device::Disconnect
-    pub(super) fn setup_step(&mut self, ctx: &mut Context<Self>) {
+    /// [`Disconnect`]: crate::device::DeviceMsg::Disconnect
+    pub(super) fn setup_step(&mut self, ctx: &mut Ctx<Self>) {
         let Some(ask) = self.probe.asked.take() else {
             return;
         };
         if ask.reply.is_closed() {
             debug!("[{}] setup probe no longer asked", self.cfg.name);
-            ctx.cancel_future(ask.timer);
+            ctx.cancel(ask.timer);
             return;
         }
         let ready = self.telnet_up && self.probe.synced;
         let answer = if !self.cfg.use_telnet || (self.avr.is_none() && !self.want) {
             ProbeAnswer::NoLink
         } else if self.avr.is_some() && ready && self.want {
-            ctx.cancel_future(ask.timer);
+            ctx.cancel(ask.timer);
             self.stop_probe(ctx);
             self.spawn_probe(Some(ask.reply), ctx);
             return;
@@ -198,14 +198,14 @@ impl DenonActor {
             self.probe.asked = Some(ask);
             return;
         };
-        ctx.cancel_future(ask.timer);
+        ctx.cancel(ask.timer);
         let _ = ask.reply.send(answer);
     }
 
     /// Answer the waiting setup ask, if there is one.
-    fn end_ask(&mut self, answer: ProbeAnswer, ctx: &mut Context<Self>) {
+    fn end_ask(&mut self, answer: ProbeAnswer, ctx: &mut Ctx<Self>) {
         if let Some(ask) = self.probe.asked.take() {
-            ctx.cancel_future(ask.timer);
+            ctx.cancel(ask.timer);
             let _ = ask.reply.send(answer);
         }
     }
@@ -237,7 +237,7 @@ impl DenonActor {
     }
 
     /// Start a probe of the actor if one is due and can run now, see [`Self::on_probe`].
-    fn start_probe(&mut self, ctx: &mut Context<Self>) {
+    fn start_probe(&mut self, ctx: &mut Ctx<Self>) {
         let p = &self.probe;
         if p.due.is_none() || p.running.is_some() || p.finished || !p.synced || !self.telnet_up {
             return;
@@ -253,11 +253,7 @@ impl DenonActor {
 
     /// Run a probe on the connection of the actor, with the absent values of the connection: the
     /// ones of the stored probe and the signal marks. The result comes as [`ProbeEvent::Done`].
-    fn spawn_probe(
-        &mut self,
-        reply: Option<oneshot::Sender<ProbeAnswer>>,
-        ctx: &mut Context<Self>,
-    ) {
+    fn spawn_probe(&mut self, reply: Option<oneshot::Sender<ProbeAnswer>>, ctx: &mut Ctx<Self>) {
         let Some(avr) = self.gated() else { return };
         let stored = avr.avr().info().absent;
         self.probe.last_id += 1;
@@ -265,9 +261,9 @@ impl DenonActor {
         self.probe.power_changed = false;
         let (name, limit) = (self.cfg.name.clone(), self.probe_limit);
         let probe = async move { avr.probe(stored, &name, limit).await };
-        let handle = ctx.spawn(probe.into_actor(self).map(move |result, act, ctx| {
+        let handle = ctx.spawn(probe, move |result, act: &mut Self, ctx| {
             act.on_probe(ProbeEvent::Done(id, result), ctx);
-        }));
+        });
         self.probe.running = Some(RunningProbe {
             id,
             handle,
@@ -277,9 +273,9 @@ impl DenonActor {
     }
 
     /// End the running probe. Its end frees the reads of the driver. The setup gets an error.
-    fn stop_probe(&mut self, ctx: &mut Context<Self>) {
+    fn stop_probe(&mut self, ctx: &mut Ctx<Self>) {
         if let Some(running) = self.probe.running.take() {
-            ctx.cancel_future(running.handle);
+            ctx.cancel(running.handle);
         }
     }
 
@@ -336,22 +332,16 @@ impl DenonActor {
     }
 }
 
-impl Handler<ProbeNow> for DenonActor {
-    type Result = ();
-
-    fn handle(&mut self, msg: ProbeNow, ctx: &mut Self::Context) {
-        self.on_probe(ProbeEvent::Asked(msg.0), ctx);
-    }
-}
-
-impl Handler<StoreProbe> for DenonActor {
-    type Result = ();
-
-    fn handle(&mut self, msg: StoreProbe, ctx: &mut Self::Context) {
+impl DenonActor {
+    /// Store the result of a probe that the setup made on its own connection, see
+    /// [`DeviceMsg::StoreProbe`].
+    ///
+    /// [`DeviceMsg::StoreProbe`]: crate::device::DeviceMsg::StoreProbe
+    pub(super) fn store_setup_probe(&mut self, probe: ProbeResult, ctx: &mut Ctx<Self>) {
         info!("[{}] storing the probe of the setup", self.cfg.name);
         // A stored result ends the probes of the actor in this connection.
         self.probe.finished = true;
-        self.add_probe(msg.0);
+        self.add_probe(probe);
         self.on_probe(ProbeEvent::Config, ctx);
     }
 }

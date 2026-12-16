@@ -11,7 +11,7 @@ use crate::config_store::{
 use crate::controller::devices::{ConnectTrigger, sorted_configs};
 use crate::controller::handler::AbortDriverSetup;
 use crate::controller::{Controller, operation_mode};
-use crate::device::{ProbeAnswer, ProbeNow, StoreProbe, discovery};
+use crate::device::{DeviceMsg, DeviceStopped, ProbeAnswer, ProbeNow, discovery};
 use crate::errors::ServiceError;
 use crate::logging;
 use actix::{ActorFutureExt, AsyncContext, Context, Handler, Message, WrapFuture};
@@ -421,7 +421,7 @@ enum DeviceChange {
     Remove(String),
     /// Set the options of the device with this key. `None` keeps the address and the host name.
     /// A `probe` from the own connection of the setup goes to the device actor, see
-    /// [`StoreProbe`].
+    /// [`DeviceMsg::StoreProbe`].
     Configure {
         key: String,
         address: Option<Entered>,
@@ -430,7 +430,7 @@ enum DeviceChange {
     },
     /// Add a receiver. `update`: the receiver was configured when the setup read it.
     /// `replace`: remove all other devices. A `probe` from the own connection of the setup goes to
-    /// the device actor after the change, also to a new one, see [`StoreProbe`].
+    /// the device actor after the change, also to a new one, see [`DeviceMsg::StoreProbe`].
     Add {
         cfg: Box<DeviceConfig>,
         update: bool,
@@ -1156,13 +1156,11 @@ impl Controller {
         // connection needs the receiver values.
         let probe = async move {
             if let Some(actor) = actor {
-                let (reply, answer) = tokio::sync::oneshot::channel();
-                actor.do_send(ProbeNow(reply));
-                match answer.await {
+                match actor.send(ProbeNow).await {
                     Ok(ProbeAnswer::Probed(result)) => return Some((result, false)),
                     Ok(ProbeAnswer::NoLink) => {}
                     // The actor stopped, or it ended the probe: for example the connection closed.
-                    Err(_) => return Some((Err(AvrError::NotConnected), false)),
+                    Err(DeviceStopped) => return Some((Err(AvrError::NotConnected), false)),
                 }
             }
             let info = info?;
@@ -1536,7 +1534,7 @@ impl Controller {
                     set_options(&mut device.cfg, address.as_ref(), options);
                     device.send_config();
                     if let Some(probe) = probe {
-                        device.addr.do_send(StoreProbe(probe));
+                        device.addr.do_send(DeviceMsg::StoreProbe(Box::new(probe)));
                     }
                     Ok(())
                 } else {
@@ -1592,7 +1590,7 @@ impl Controller {
         if let (Some(probe), Some(key)) = (probe, key)
             && let Some(device) = self.devices.get(key.as_str())
         {
-            device.addr.do_send(StoreProbe(probe));
+            device.addr.do_send(DeviceMsg::StoreProbe(Box::new(probe)));
         }
         Ok(())
     }
@@ -2626,7 +2624,7 @@ mod tests {
             SetupDriverMsg, SetupState, StoredIds, TEST_RESOLVE, identify_entered,
         };
         use crate::controller::test_util::{
-            AvailableEntityIds, DeviceAddr, FlushStore, Subscribed, SubscribesAll, TestRemote,
+            AvailableEntityIds, FlushStore, GetDeviceAddr, Subscribed, SubscribesAll, TestRemote,
             available_entities, config_file, connect, controller, settle, test_dir, until_cached,
             use_closed_port, wait_stopped,
         };
@@ -3182,7 +3180,7 @@ mod tests {
             let controller = controller("remove", Some(PYTHON_CONFIG));
             let events = connect(&controller, "a").await;
             let actor = controller
-                .send(DeviceAddr("SERIAL0000001"))
+                .send(GetDeviceAddr("SERIAL0000001"))
                 .await
                 .expect("send")
                 .expect("actor");
@@ -3246,7 +3244,7 @@ mod tests {
             assert_eq!(json!("OTHER"), last(&events)["error"]);
             assert_eq!(PYTHON_ENTITIES, entity_ids(&controller).await.len());
             let actor = controller
-                .send(DeviceAddr("SERIAL0000001"))
+                .send(GetDeviceAddr("SERIAL0000001"))
                 .await
                 .expect("send")
                 .expect("actor");
@@ -4016,7 +4014,7 @@ mod tests {
 
         #[actix::test]
         async fn the_own_probe_of_the_setup_has_the_heos_version() {
-            use crate::controller::test_util::DeviceAddr;
+            use crate::controller::test_util::GetDeviceAddr;
             use crate::test_support::{FakeHeos, HEOS_VERSION, HeosItem};
             let heos = FakeHeos::start(FAKE_HOST, HeosItem::song()).await;
             crate::device::heos::TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
@@ -4056,7 +4054,7 @@ mod tests {
                 .to_owned()
                 .leak();
             let actor = controller
-                .send(DeviceAddr(key))
+                .send(GetDeviceAddr(key))
                 .await
                 .expect("send")
                 .expect("actor");
@@ -4078,7 +4076,7 @@ mod tests {
 
         #[actix::test]
         async fn the_setup_asks_the_device_actor_also_without_receiver_values() {
-            use crate::controller::test_util::DeviceAddr;
+            use crate::controller::test_util::GetDeviceAddr;
             let on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
             let (http, telnet) = fake_receiver_with_telnet(on).await;
             // The configuration of the fake receiver without receiver values and probe.
@@ -4111,7 +4109,7 @@ mod tests {
             let controller = controller(name, Some(&devices.to_string()));
             let events = connect(&controller, "a").await;
             let actor = controller
-                .send(DeviceAddr(key))
+                .send(GetDeviceAddr(key))
                 .await
                 .expect("send")
                 .expect("actor");

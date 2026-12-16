@@ -4,12 +4,12 @@
 //! Tests of the Remote sessions in the controller.
 
 use crate::controller::test_util::{
-    DeviceAddr, DeviceKey, LOOPBACK_CONFIG, LOOPBACK_KEY, Subscribed, SubscribesAll,
+    DeviceKey, GetDeviceAddr, LOOPBACK_CONFIG, LOOPBACK_KEY, Subscribed, SubscribesAll,
     TestController, TestRemote, available_entities, connect, controller, entity_states, request,
     settle, use_closed_port,
 };
 use crate::controller::{Controller, R2EventMsg, R2RequestMsg, R2SessionDisconnect};
-use crate::device::{DenonActor, DeviceEvent, DeviceStatus, Wants};
+use crate::device::{DeviceAddr, DeviceEvent, DeviceStatus, Wants};
 use crate::entities::EntityKind;
 use crate::errors::ServiceError;
 use actix::Addr;
@@ -28,9 +28,9 @@ async fn first_states(controller: &Addr<Controller>, remote: &TestRemote) -> Vec
     .await
 }
 
-async fn actor(controller: &Addr<Controller>) -> Addr<DenonActor> {
+async fn actor(controller: &Addr<Controller>) -> DeviceAddr {
     controller
-        .send(DeviceAddr(LOOPBACK_KEY))
+        .send(GetDeviceAddr(LOOPBACK_KEY))
         .await
         .expect("send")
         .expect("actor")
@@ -365,7 +365,7 @@ async fn an_abort_event_is_handled_before_a_later_setup_request() {
 }
 
 /// Wait until the actor plans a reconnect.
-async fn until_reconnect(actor: &Addr<DenonActor>) {
+async fn until_reconnect(actor: &DeviceAddr) {
     crate::test_support::until_async(
         "a planned reconnect",
         || async { actor.send(Wants).await.expect("send") },
