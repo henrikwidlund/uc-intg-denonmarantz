@@ -4665,8 +4665,7 @@ mod tests {
             tuner: flip(tuner),
             tuner_presets_lettered: flip(tuner_presets_lettered),
             tuner_preset_names: [tuner_preset_names.as_slice(), &["FM 9".into()]].concat(),
-            network_favorite_names: [network_favorite_names.as_slice(), &["Radio".into()]]
-                .concat(),
+            network_favorite_names: [network_favorite_names.as_slice(), &["Radio".into()]].concat(),
             values: ReceiverValues::default(),
             missing: MissingSources {
                 tone_control: !missing.tone_control,

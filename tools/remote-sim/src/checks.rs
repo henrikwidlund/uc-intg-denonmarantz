@@ -9391,7 +9391,7 @@ mod tests {
             include_str!("../../../src/controller/devices.rs"),
         );
         let (command, ignored) = IGNORED_LINE.split_once(' ').unwrap();
-        // The log name of the command is the command id of the API enum.
+        // The log name of the command is its command id: the `name()` of the library command.
         assert_eq!("\"select_option\"", command);
         let ignored = ignored.strip_suffix(": ").unwrap();
         let mut texts = vec![
@@ -9487,7 +9487,7 @@ mod tests {
             ),
             (
                 "IGNORED_LINE",
-                "C::Option(option) => (&W::SelectOption, ".to_owned(),
+                "let name = cmd.name();".to_owned(),
                 (
                     "src/entities/select.rs",
                     include_str!("../../../src/entities/select.rs"),
