@@ -173,7 +173,7 @@ fn media_player_parameters_reach_the_action() {
 }
 
 /// A media player command id of the API is never sent to the receiver as text: it has an action,
-/// or it is `Blocked`.
+/// or it is `Blocked`. Its log name is the command id, without a copy.
 #[test]
 fn a_media_player_command_id_is_an_action_or_blocked() {
     use strum::VariantNames;
@@ -212,6 +212,11 @@ fn a_media_player_command_id_is_an_action_or_blocked() {
         assert!(ids.contains(name), "{name}");
     }
     for name in ids {
+        let (log_name, _) = typed(EntityKind::MediaPlayer, name, media_params());
+        assert!(
+            matches!(log_name, Cow::Borrowed(n) if n == *name),
+            "{name}: {log_name:?}"
+        );
         let result = action(name, media_params());
         if WITH_ACTION.contains(name) {
             assert!(
@@ -314,6 +319,18 @@ fn the_log_name_is_the_command_id() {
     ] {
         assert_eq!(cmd_id, typed(kind, cmd_id, params).0, "{kind:?}");
     }
+}
+
+/// A digit above 9, which no Remote sends, is not supported (501). Its name is the name that the
+/// library gives it.
+#[test]
+fn a_digit_above_9_is_not_supported() {
+    let (name, result) = media_player::parse(lib::MediaPlayerCommand::Digit(10));
+    assert!(matches!(name, Cow::Borrowed("digit_9")), "{name:?}");
+    assert!(
+        matches!(result, Err(ServiceError::NotSupported(ref t)) if t == "digit_9"),
+        "{result:?}"
+    );
 }
 
 /// A command of the table and a command id of the API give a static log name. Only other text is

@@ -10,7 +10,7 @@ use denon_marantz::proto::Trigger;
 use denon_marantz::{Avr, Query, State};
 use serde_json::{Map, Value};
 use uc_api::intg::AvailableIntgEntity;
-use uc_api::{SwitchCommand, SwitchDeviceClass, SwitchFeature};
+use uc_api::{SwitchDeviceClass, SwitchFeature};
 use ucr_integration::entity as lib;
 
 pub fn definition(mut entity: AvailableIntgEntity) -> AvailableIntgEntity {
@@ -128,16 +128,18 @@ pub enum SwitchOp {
 }
 
 /// Map a switch command of the library to its name for the log and its operation. The name is the
-/// command id, or `"unknown"` for a command that this driver does not know.
+/// command id of the library, see [`lib::SwitchCommand::name`], also for a command that this
+/// driver does not know: that command is not supported (501).
 pub fn parse(cmd: lib::SwitchCommand) -> (&'static str, Result<SwitchOp, ServiceError>) {
     use lib::SwitchCommand as C;
-    let (wire, op): (&'static SwitchCommand, _) = match cmd {
-        C::On => (&SwitchCommand::On, SwitchOp::On),
-        C::Off => (&SwitchCommand::Off, SwitchOp::Off),
-        C::Toggle => (&SwitchCommand::Toggle, SwitchOp::Toggle),
-        _ => return crate::entities::not_supported("unknown"),
+    let name = cmd.name();
+    let op = match cmd {
+        C::On => SwitchOp::On,
+        C::Off => SwitchOp::Off,
+        C::Toggle => SwitchOp::Toggle,
+        _ => return crate::entities::not_supported(name),
     };
-    (wire.as_ref(), Ok(op))
+    (name, Ok(op))
 }
 
 #[cfg(test)]

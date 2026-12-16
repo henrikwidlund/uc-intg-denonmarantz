@@ -8,7 +8,6 @@ use crate::entities::{EntityKind, NumberKind, View, availability, entity_name};
 use crate::errors::ServiceError;
 use denon_marantz::{Avr, Query, State, ToneLevel, Zone};
 use serde_json::{Map, Value};
-use uc_api::NumberCommand;
 use uc_api::intg::AvailableIntgEntity;
 use ucr_integration::entity as lib;
 
@@ -149,17 +148,19 @@ pub enum NumberOp {
 }
 
 /// Map a number command of the library to its name for the log and its operation. The library
-/// has checked the parameters. The name is the command id, or `"unknown"` for a command that this
-/// driver does not know.
+/// has checked the parameters. The name is the command id of the library, see
+/// [`lib::NumberCommand::name`], also for a command that this driver does not know: that command
+/// is not supported (501).
 pub fn parse(cmd: lib::NumberCommand) -> (&'static str, Result<NumberOp, ServiceError>) {
     use lib::NumberCommand as C;
-    let (wire, op): (&'static NumberCommand, _) = match cmd {
-        C::SetValue { value, .. } => (&NumberCommand::SetValue, NumberOp::Set(value)),
-        C::Increment { step, .. } => (&NumberCommand::Increment, NumberOp::Increment(step)),
-        C::Decrement { step, .. } => (&NumberCommand::Decrement, NumberOp::Decrement(step)),
-        _ => return crate::entities::not_supported("unknown"),
+    let name = cmd.name();
+    let op = match cmd {
+        C::SetValue { value, .. } => NumberOp::Set(value),
+        C::Increment { step, .. } => NumberOp::Increment(step),
+        C::Decrement { step, .. } => NumberOp::Decrement(step),
+        _ => return crate::entities::not_supported(name),
     };
-    (wire.as_ref(), Ok(op))
+    (name, Ok(op))
 }
 
 #[cfg(test)]

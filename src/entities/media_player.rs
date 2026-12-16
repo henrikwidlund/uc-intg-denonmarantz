@@ -13,6 +13,7 @@ use denon_marantz::proto::PlayingKind;
 use denon_marantz::proto::Power;
 use denon_marantz::{ValueRange, Volume, Zone};
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::str::FromStr;
 use uc_api::intg::AvailableIntgEntity;
 use uc_api::{
@@ -531,89 +532,85 @@ pub fn named(name: &str) -> Result<Action, ServiceError> {
 /// Map a media player command of the library to its name for the log and its action. The
 /// library has checked the parameters.
 ///
-/// The name is the command id, the name of a command of the table, `"digit"` for a digit above
-/// 9, `"repeat"` for a repeat mode that this driver does not know, and `"unknown"` for a command
-/// that this driver does not know. For other simple commands the name is `"raw"` or `"simple"`,
-/// but the caller logs the text of the command in its place. A command of the Integration API
-/// without a receiver command is `Blocked`: nothing is sent, and the answer is OK. A simple
-/// command that is not valid text and an unknown command are not supported (501), as the library
-/// answers an unknown command id.
-pub fn parse(cmd: lib::MediaPlayerCommand) -> (&'static str, Result<Action, ServiceError>) {
+/// The name is the command id of the library, see [`lib::MediaPlayerCommand::name`], also for a
+/// command that this driver does not support. For a simple command it is the name of the command
+/// of the table, or `"raw"` or `"simple"` for other text; the caller logs the text in their place.
+/// A command of the Integration API without a receiver command is `Blocked`: nothing is sent, and
+/// the answer is OK. A simple command that is not valid text, a digit above 9, a repeat mode that
+/// this driver does not know and a command that this driver does not know are not supported
+/// (501), as the library answers an unknown command id.
+pub fn parse(cmd: lib::MediaPlayerCommand) -> (Cow<'static, str>, Result<Action, ServiceError>) {
     use lib::MediaPlayerCommand as C;
-    let (wire, action): (&'static Cmd, Option<Action>) = match cmd {
-        C::On => (&Cmd::On, Some(Action::On)),
-        C::Off => (&Cmd::Off, Some(Action::Off)),
-        C::Toggle => (&Cmd::Toggle, Some(Action::Toggle)),
-        C::PlayPause => (&Cmd::PlayPause, Some(Action::PlayPause)),
-        C::Stop => (&Cmd::Stop, Some(Action::Stop)),
-        C::Previous => (&Cmd::Previous, Some(Action::Previous)),
-        C::Next => (&Cmd::Next, Some(Action::Next)),
-        C::FastForward => (&Cmd::FastForward, None),
-        C::Rewind => (&Cmd::Rewind, None),
-        C::Seek { .. } => (&Cmd::Seek, None),
-        C::Volume(volume) => (&Cmd::Volume, Some(Action::Volume(volume))),
-        C::VolumeUp => (&Cmd::VolumeUp, Some(Action::VolumeUp)),
-        C::VolumeDown => (&Cmd::VolumeDown, Some(Action::VolumeDown)),
-        C::MuteToggle => (&Cmd::MuteToggle, Some(Action::MuteToggle)),
-        C::Mute => (&Cmd::Mute, Some(Action::Mute(true))),
-        C::Unmute => (&Cmd::Unmute, Some(Action::Mute(false))),
+    let cmd = match cmd {
+        C::Simple(text) => return simple(text),
+        cmd => cmd,
+    };
+    // Not a simple command: the name is static.
+    let name = cmd.name();
+    let action = match cmd {
+        C::On => Some(Action::On),
+        C::Off => Some(Action::Off),
+        C::Toggle => Some(Action::Toggle),
+        C::PlayPause => Some(Action::PlayPause),
+        C::Stop => Some(Action::Stop),
+        C::Previous => Some(Action::Previous),
+        C::Next => Some(Action::Next),
+        C::Volume(volume) => Some(Action::Volume(volume)),
+        C::VolumeUp => Some(Action::VolumeUp),
+        C::VolumeDown => Some(Action::VolumeDown),
+        C::MuteToggle => Some(Action::MuteToggle),
+        C::Mute => Some(Action::Mute(true)),
+        C::Unmute => Some(Action::Mute(false)),
         C::Repeat(mode) => {
             let mode = match mode {
                 lib::RepeatMode::Off => RepeatMode::Off,
                 lib::RepeatMode::All => RepeatMode::OnAll,
                 lib::RepeatMode::One => RepeatMode::OnOne,
-                _ => return crate::entities::not_supported("repeat"),
+                _ => return crate::entities::not_supported(name),
             };
-            (&Cmd::Repeat, Some(Action::Repeat(mode)))
+            Some(Action::Repeat(mode))
         }
-        C::Shuffle(on) => (&Cmd::Shuffle, Some(Action::Shuffle(on))),
-        C::ChannelUp => (&Cmd::ChannelUp, Some(Action::ChannelUp)),
-        C::ChannelDown => (&Cmd::ChannelDown, Some(Action::ChannelDown)),
-        C::CursorUp => (&Cmd::CursorUp, Some(Action::CursorUp)),
-        C::CursorDown => (&Cmd::CursorDown, Some(Action::CursorDown)),
-        C::CursorLeft => (&Cmd::CursorLeft, Some(Action::CursorLeft)),
-        C::CursorRight => (&Cmd::CursorRight, Some(Action::CursorRight)),
-        C::CursorEnter => (&Cmd::CursorEnter, Some(Action::CursorEnter)),
-        C::Digit(0) => (&Cmd::Digit_0, None),
-        C::Digit(1) => (&Cmd::Digit_1, None),
-        C::Digit(2) => (&Cmd::Digit_2, None),
-        C::Digit(3) => (&Cmd::Digit_3, None),
-        C::Digit(4) => (&Cmd::Digit_4, None),
-        C::Digit(5) => (&Cmd::Digit_5, None),
-        C::Digit(6) => (&Cmd::Digit_6, None),
-        C::Digit(7) => (&Cmd::Digit_7, None),
-        C::Digit(8) => (&Cmd::Digit_8, None),
-        C::Digit(9) => (&Cmd::Digit_9, None),
-        C::Digit(_) => return crate::entities::not_supported("digit"),
-        C::FunctionRed => (&Cmd::FunctionRed, None),
-        C::FunctionGreen => (&Cmd::FunctionGreen, None),
-        C::FunctionYellow => (&Cmd::FunctionYellow, None),
-        C::FunctionBlue => (&Cmd::FunctionBlue, None),
-        C::Home => (&Cmd::Home, None),
-        C::Menu => (&Cmd::Menu, Some(Action::Menu)),
-        C::ContextMenu => (&Cmd::ContextMenu, Some(Action::ContextMenu)),
-        C::Guide => (&Cmd::Guide, None),
-        C::Info => (&Cmd::Info, Some(Action::Info)),
-        C::Back => (&Cmd::Back, Some(Action::Back)),
-        C::SelectSource(source) => (&Cmd::SelectSource, Some(Action::SelectSource(source))),
-        C::SelectSoundMode(mode) => (&Cmd::SelectSoundMode, Some(Action::SelectSoundMode(mode))),
-        C::Record => (&Cmd::Record, None),
-        C::MyRecordings => (&Cmd::MyRecordings, None),
-        C::Live => (&Cmd::Live, None),
-        C::Eject => (&Cmd::Eject, None),
-        C::OpenClose => (&Cmd::OpenClose, None),
-        C::AudioTrack => (&Cmd::AudioTrack, None),
-        C::Subtitle => (&Cmd::Subtitle, None),
-        C::Settings => (&Cmd::Settings, None),
-        C::PlayMedia { .. } => (&Cmd::PlayMedia, None),
-        C::ClearPlaylist => (&Cmd::ClearPlaylist, None),
-        C::Simple(name) => return simple(name),
-        _ => return crate::entities::not_supported("unknown"),
+        C::Shuffle(on) => Some(Action::Shuffle(on)),
+        C::ChannelUp => Some(Action::ChannelUp),
+        C::ChannelDown => Some(Action::ChannelDown),
+        C::CursorUp => Some(Action::CursorUp),
+        C::CursorDown => Some(Action::CursorDown),
+        C::CursorLeft => Some(Action::CursorLeft),
+        C::CursorRight => Some(Action::CursorRight),
+        C::CursorEnter => Some(Action::CursorEnter),
+        C::Menu => Some(Action::Menu),
+        C::ContextMenu => Some(Action::ContextMenu),
+        C::Info => Some(Action::Info),
+        C::Back => Some(Action::Back),
+        C::SelectSource(source) => Some(Action::SelectSource(source)),
+        C::SelectSoundMode(mode) => Some(Action::SelectSoundMode(mode)),
+        C::FastForward
+        | C::Rewind
+        | C::Seek { .. }
+        | C::Digit(0..=9)
+        | C::FunctionRed
+        | C::FunctionGreen
+        | C::FunctionYellow
+        | C::FunctionBlue
+        | C::Home
+        | C::Guide
+        | C::Record
+        | C::MyRecordings
+        | C::Live
+        | C::Eject
+        | C::OpenClose
+        | C::AudioTrack
+        | C::Subtitle
+        | C::Settings
+        | C::PlayMedia { .. }
+        | C::ClearPlaylist => None,
+        // A digit above 9, and a command that this driver does not know.
+        _ => return crate::entities::not_supported(name),
     };
-    let name = wire.as_ref();
     // A command of the Remote that the receiver does not have: nothing is sent, and the answer is
     // OK, see `ServiceError::answers_ok`.
-    (name, action.ok_or_else(|| no_command(name)))
+    let action = action.ok_or_else(|| no_command(&name));
+    (name, action)
 }
 
 /// What the text of a simple command is.
@@ -649,11 +646,11 @@ fn unknown_command(name: &str) -> ServiceError {
 
 /// A simple command, see [`SimpleText`]. The names `"raw"` and `"simple"` reach no log: the
 /// caller logs the text.
-fn simple(name: String) -> (&'static str, Result<Action, ServiceError>) {
+fn simple(name: String) -> (Cow<'static, str>, Result<Action, ServiceError>) {
     match simple_text(&name) {
-        SimpleText::Entry(entry) => (entry.name, Ok(Action::Simple(entry))),
-        SimpleText::Raw => ("raw", Ok(Action::Raw(name))),
-        SimpleText::Bad => ("simple", Err(unknown_command(&name))),
+        SimpleText::Entry(entry) => (Cow::Borrowed(entry.name), Ok(Action::Simple(entry))),
+        SimpleText::Raw => (Cow::Borrowed("raw"), Ok(Action::Raw(name))),
+        SimpleText::Bad => (Cow::Borrowed("simple"), Err(unknown_command(&name))),
     }
 }
 

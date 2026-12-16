@@ -16,9 +16,7 @@ use denon_marantz::proto::Power;
 use serde_json::{Map, Value, json};
 use std::sync::LazyLock;
 use std::time::Duration;
-use uc_api::intg::{
-    AvailableIntgEntity, IntgRemoteCommand, IntgRemoteFeature, IntgRemoteOptionField,
-};
+use uc_api::intg::{AvailableIntgEntity, IntgRemoteFeature, IntgRemoteOptionField};
 use ucr_integration::entity as lib;
 
 /// Highest repeat count of a command.
@@ -202,30 +200,31 @@ pub fn entity(cfg: &DeviceConfig) -> lib::Entity<lib::Remote> {
 /// Map a remote command of the library to its name for the log and its run. The library has
 /// checked the parameters and limits them to its own maximums. This applies the limits of this
 /// driver and the `repeat: 4` rule, see [`limit_repeat`]. The hold time is not used: a receiver
-/// command has no hold. The name is the command id, or `"unknown"` for a command that this driver
-/// does not know.
+/// command has no hold. The name is the command id of the library, see
+/// [`lib::RemoteCommand::name`], also for a command that this driver does not know: that command
+/// is not supported (501).
 pub fn parse(cmd: lib::RemoteCommand) -> (&'static str, Result<RemoteRun, ServiceError>) {
-    use IntgRemoteCommand as W;
     use lib::RemoteCommand as C;
-    let (wire, run): (&'static W, _) = match cmd {
-        C::On => (&W::On, Ok(RemoteRun::once(Action::On))),
-        C::Off => (&W::Off, Ok(RemoteRun::once(Action::Off))),
-        C::Toggle => (&W::Toggle, Ok(RemoteRun::once(Action::Toggle))),
+    let name = cmd.name();
+    let run = match cmd {
+        C::On => Ok(RemoteRun::once(Action::On)),
+        C::Off => Ok(RemoteRun::once(Action::Off)),
+        C::Toggle => Ok(RemoteRun::once(Action::Toggle)),
         C::Send {
             command,
             repeat,
             delay,
             ..
-        } => (&W::SendCmd, send(&command, repeat, delay)),
+        } => send(&command, repeat, delay),
         C::SendSequence {
             sequence,
             repeat,
             delay,
             ..
-        } => (&W::SendCmdSequence, send_sequence(&sequence, repeat, delay)),
-        _ => return crate::entities::not_supported("unknown"),
+        } => send_sequence(&sequence, repeat, delay),
+        _ => return crate::entities::not_supported(name),
     };
-    (wire.as_ref(), run)
+    (name, run)
 }
 
 /// The run of `send_cmd`.

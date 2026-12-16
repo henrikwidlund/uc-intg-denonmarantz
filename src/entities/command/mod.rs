@@ -106,22 +106,22 @@ impl EntityCommand {
             }
             Self::Remote(cmd) => {
                 let (name, run) = remote::parse(cmd);
-                (name, run.map(DeviceOp::Run))
+                (Cow::Borrowed(name), run.map(DeviceOp::Run))
             }
             Self::Select(_, cmd) => {
                 let (name, op) = select::parse(cmd);
-                (name, op.map(DeviceOp::Select))
+                (Cow::Borrowed(name), op.map(DeviceOp::Select))
             }
             Self::Switch(_, cmd) => {
                 let (name, op) = switch::parse(cmd);
-                (name, op.map(DeviceOp::Switch))
+                (Cow::Borrowed(name), op.map(DeviceOp::Switch))
             }
             Self::Number(_, cmd) => {
                 let (name, op) = number::parse(cmd);
-                (name, op.map(DeviceOp::Number))
+                (Cow::Borrowed(name), op.map(DeviceOp::Number))
             }
         };
-        (text.unwrap_or(Cow::Borrowed(name)), op)
+        (text.unwrap_or(name), op)
     }
 }
 

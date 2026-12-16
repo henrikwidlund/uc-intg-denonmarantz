@@ -764,20 +764,21 @@ pub enum SelectOp {
 }
 
 /// Map a select command of the library to its name for the log and its operation. The library
-/// has checked the parameters. The name is the command id, or `"unknown"` for a command that this
-/// driver does not know.
+/// has checked the parameters. The name is the command id of the library, see
+/// [`lib::SelectCommand::name`], also for a command that this driver does not know: that command
+/// is not supported (501).
 pub fn parse(cmd: lib::SelectCommand) -> (&'static str, Result<SelectOp, ServiceError>) {
     use lib::SelectCommand as C;
-    use uc_api::SelectCommand as W;
-    let (wire, op): (&'static W, _) = match cmd {
-        C::Option(option) => (&W::SelectOption, SelectOp::Option(option)),
-        C::First => (&W::SelectFirst, SelectOp::First),
-        C::Last => (&W::SelectLast, SelectOp::Last),
-        C::Next { cycle, .. } => (&W::SelectNext, SelectOp::Next { cycle }),
-        C::Previous { cycle, .. } => (&W::SelectPrevious, SelectOp::Previous { cycle }),
-        _ => return crate::entities::not_supported("unknown"),
+    let name = cmd.name();
+    let op = match cmd {
+        C::Option(option) => SelectOp::Option(option),
+        C::First => SelectOp::First,
+        C::Last => SelectOp::Last,
+        C::Next { cycle, .. } => SelectOp::Next { cycle },
+        C::Previous { cycle, .. } => SelectOp::Previous { cycle },
+        _ => return crate::entities::not_supported(name),
     };
-    (wire.as_ref(), Ok(op))
+    (name, Ok(op))
 }
 
 #[cfg(test)]

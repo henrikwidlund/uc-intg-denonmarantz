@@ -457,9 +457,11 @@ const fn entity_name_suffix(kind: EntityKind) -> &'static str {
     }
 }
 
-/// The log name `name` of a command that is not supported (501), and its error.
-pub fn not_supported<T>(name: &'static str) -> (&'static str, Result<T, ServiceError>) {
-    (name, Err(ServiceError::NotSupported(name.into())))
+/// The log name `name` of a command that is not supported (501), and its error with the name as
+/// its text.
+pub fn not_supported<N: AsRef<str>, T>(name: N) -> (N, Result<T, ServiceError>) {
+    let error = ServiceError::NotSupported(name.as_ref().to_owned());
+    (name, Err(error))
 }
 
 /// Name of an entity: the device name, then the name of the entity kind.
