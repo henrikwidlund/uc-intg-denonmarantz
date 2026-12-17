@@ -43,10 +43,6 @@ async fn run() -> io::Result<()> {
         "denon_marantz",
         "ucr_integration",
     ]);
-    // `init` sets the max level of `log` to the start level, before it applies a kept choice of
-    // the setup. The driver logs with `log`, so a debug level from the setup would not reach its
-    // records. With the max level at trace, the filter of the library decides for each record.
-    log::set_max_level(log::LevelFilter::Trace);
     // Catches Ctrl-C and SIGTERM from here on, also while the driver starts. After the logger, so
     // that a failure to listen for a signal is logged.
     let signal = ShutdownSignal::new();
