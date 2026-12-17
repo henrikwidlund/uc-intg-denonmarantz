@@ -773,7 +773,8 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
   have more sources with the option on. Else it must have at least as many, and the note says "not tested: no
   hidden source".
 - `volume_step` (after `configure_options`) sets the setup option for the volume step to 1 dB and to 0.5 dB.
-  For each, it checks `config.json` and the size of one `volume_up` step. The volume starts 2 dB below the
+  For each, it checks `config.json` and the size of one `volume_up` step on the `volume_db` sensor. The
+  player must show the receiver volume rounded down (27.5 shows as 27). The volume starts 2 dB below the
   start value and stays below it. The option and the volume are set back. It skips like the `volume` check.
 - `remote_commands` sends `DIMMER_TOGGLE` with the remote entity and sets the dimmer back after each part, also
   after a failure. The check is skipped if the start dimmer option is not known: the toggles could not be set
@@ -834,7 +835,8 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
 - `mute` mutes and unmutes. See [Safety rules for the volume](#safety-rules-for-the-volume) for when it runs.
 - `sound_mode` selects another sound mode and sets it back. The change is watched (see the
   [volume watch](#volume-watch)).
-- `volume` lowers the volume by 2, sends one volume up and sets the volume back. The volume never goes above
+- `volume` lowers the volume by 2, sends one volume up and sets the volume back. It reads the step on the
+  `volume_db` sensor; the player must show the receiver volume rounded down. The volume never goes above
   its start value. It is skipped without the second connection, if the driver does not show the volume of the
   receiver, if the volume is above -40 dB, or if it is below 3 or not a whole number.
 - `power` switches the receiver off and on. `--no-power` skips it.

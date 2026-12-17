@@ -106,6 +106,25 @@ async fn entity_list(ctx: &mut Ctx) -> Result<Vec<Value>, Fail> {
         .unwrap_or_default())
 }
 
+/// The longest time [`settled_entity_list`] asks again.
+const ENTITY_LIST_WAIT: Duration = Duration::from_secs(3);
+
+/// The entity list after a setup. The setup ends before the driver has added all entities, and the
+/// sim does not get `entity_available` events: ask again every 100 ms until two lists in a row have
+/// the same length, for at most [`ENTITY_LIST_WAIT`].
+async fn settled_entity_list(ctx: &mut Ctx) -> Result<Vec<Value>, Fail> {
+    let end = Instant::now() + ENTITY_LIST_WAIT;
+    let mut list = entity_list(ctx).await?;
+    loop {
+        ctx.client.listen_ms(100).await?;
+        let next = entity_list(ctx).await?;
+        if next.len() == list.len() || Instant::now() >= end {
+            return Ok(next);
+        }
+        list = next;
+    }
+}
+
 async fn entity_ids(ctx: &mut Ctx) -> Result<BTreeSet<String>, Fail> {
     Ok(entity_list(ctx)
         .await?
@@ -1175,7 +1194,7 @@ fn set_key(ctx: &mut Ctx, list: &[Value]) -> Result<(), Fail> {
 }
 
 pub async fn entities(ctx: &mut Ctx) -> Check {
-    let list = entity_list(ctx).await?;
+    let list = settled_entity_list(ctx).await?;
     set_key(ctx, &list)?;
     read_tuner(ctx).await?;
     let count = |ty: &str| list.iter().filter(|e| e["entity_type"] == ty).count();
@@ -3732,7 +3751,8 @@ pub async fn sound_mode(ctx: &mut Ctx) -> Check {
 }
 
 /// Select the old mode again. Without `force`, nothing is sent if the old mode is shown. The
-/// receiver can report a name that is not in the list.
+/// receiver can report a name that is not in the list. The name comes from the list that the
+/// driver shows now, else from `list`, the list at the start of the check.
 async fn restore_sound(ctx: &mut Ctx, old: &str, list: &[String], force: bool) -> Result<(), Fail> {
     let mp = ctx.mp();
     let is_old = |v: &Value| v.as_str().is_some_and(|m| m.eq_ignore_ascii_case(old));
@@ -3743,12 +3763,22 @@ async fn restore_sound(ctx: &mut Ctx, old: &str, list: &[String], force: bool) -
     if !force && ctx.client.attr(&mp, "sound_mode").is_some_and(is_old) {
         return Ok(());
     }
-    let Some(name) = list.iter().find(|m| m.eq_ignore_ascii_case(old)) else {
+    let now = ctx
+        .client
+        .attr(&mp, "sound_mode_list")
+        .map(strings)
+        .unwrap_or_default();
+    let Some(name) = now
+        .iter()
+        .chain(list)
+        .find(|m| m.eq_ignore_ascii_case(old))
+        .cloned()
+    else {
         return Err(Fail::new(format!(
-            "the old mode {old} is not in the list {list:?}"
+            "the old mode {old} is not in the list {now:?} or {list:?}"
         )));
     };
-    select_sound(ctx, name).await?;
+    select_sound(ctx, &name).await?;
     ctx.client
         .wait_attr(&mp, "sound_mode", 10, is_old)
         .await
@@ -3767,17 +3797,21 @@ pub async fn volume(ctx: &mut Ctx) -> Check {
         ctx.client
             .command_ok("media_player", &mp, "volume_up", json!({}))
             .await?;
+        // The sensor shows a 0.5 dB step. The player shows the volume rounded down.
+        let sensor = ctx.sensor("volume_db");
         let up = ctx
             .client
-            .wait_attr(&mp, "volume", 6, |v| {
-                v.as_f64().is_some_and(|x| x > start - VOLUME_STEP_DOWN)
+            .wait_attr(&sensor, "value", 6, |v| {
+                v.as_f64()
+                    .is_some_and(|x| x + 80.0 > start - VOLUME_STEP_DOWN)
             })
             .await?;
-        let up = up.as_f64().unwrap_or(start);
+        let up = up.as_f64().map_or(start, |x| x + 80.0);
         ensure!(
             up <= start,
             "volume_up went to {up}, above the start value {start}"
         );
+        wait_player_floor(ctx, up).await?;
         Ok(format!("volume {start}, up step gave {up}, restored"))
     }
     .await;
@@ -3857,22 +3891,45 @@ async fn set_volume_step(ctx: &mut Ctx, one: bool) -> Result<(), Fail> {
     wait_available(ctx, 20).await.map(drop)
 }
 
-/// Send `volume_up` and check that the volume goes from `from` up by `step` and stays there.
+/// Wait until the player shows `volume` rounded down: the player volume is a whole number.
+async fn wait_player_floor(ctx: &mut Ctx, volume: f64) -> Result<(), Fail> {
+    let mp = ctx.mp();
+    let whole = volume.floor();
+    ctx.client
+        .wait_attr(&mp, "volume", 6, |v| v.as_f64() == Some(whole))
+        .await?;
+    Ok(())
+}
+
+/// Send `volume_up` and check that the volume goes from `from` up by `step` and stays there. The
+/// `volume_db` sensor shows the step; the player shows the volume rounded down.
 async fn volume_up_by(ctx: &mut Ctx, from: f64, step: f64) -> Result<(), Fail> {
     let mp = ctx.mp();
+    let to = from + step;
     ctx.client
         .command_ok("media_player", &mp, "volume_up", json!({}))
         .await?;
+    let sensor = ctx.sensor("volume_db");
     ctx.client
-        .wait_attr(&mp, "volume", 6, |v| v.as_f64() == Some(from + step))
+        .wait_attr(&sensor, "value", 6, |v| v.as_f64() == Some(to - 80.0))
         .await?;
+    wait_player_floor(ctx, to).await?;
     // Time for a step that must not come.
     ctx.client.listen_ms(700).await?;
-    let now = current_volume(ctx);
+    let now = ctx
+        .client
+        .attr(&sensor, "value")
+        .and_then(Value::as_f64)
+        .map(|x| x + 80.0);
     ensure!(
-        now == Some(from + step),
-        "volume_up with the step {step}: the volume is {now:?}, not {}",
-        from + step
+        now == Some(to),
+        "volume_up with the step {step}: the volume is {now:?}, not {to}"
+    );
+    let shown = current_volume(ctx);
+    ensure!(
+        shown == Some(to.floor()),
+        "volume_up with the step {step}: the player shows {shown:?}, not {}",
+        to.floor()
     );
     Ok(())
 }
