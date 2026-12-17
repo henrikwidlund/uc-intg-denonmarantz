@@ -386,6 +386,13 @@ fn current_volume(ctx: &Ctx) -> Option<f64> {
     ctx.client.attr(&ctx.mp(), "volume")?.as_f64()
 }
 
+/// The volume that the media player shows for the receiver volume `receiver`: the driver rounds
+/// it down to a whole number, for example 23.5 to 23. Use it only to compare with the player.
+/// Safety limits use the receiver volume, which is the higher one.
+fn player_volume_of(receiver: f64) -> f64 {
+    receiver.floor()
+}
+
 /// The higher of two volumes. A missing volume does not count.
 fn highest(a: Option<f64>, b: Option<f64>) -> Option<f64> {
     match (a, b) {
@@ -418,11 +425,21 @@ async fn receiver_volume(ctx: &Ctx) -> Result<Option<f64>, Fail> {
     }
 }
 
-/// The volume before a change, as the limit for a set back: the lower of the receiver and the
-/// driver volume.
+/// The volume before a change, as the limit for a set back, see [`baseline_of`].
 async fn baseline_volume(ctx: &mut Ctx) -> Result<Option<f64>, Fail> {
     let receiver = receiver_volume(ctx).await?;
-    Ok(lowest(receiver, driver_volume(ctx).await?))
+    Ok(baseline_of(receiver, driver_volume(ctx).await?))
+}
+
+/// The lower of the `receiver` and the `driver` volume. A driver volume that is the player volume
+/// of the receiver ([`player_volume_of`]) counts as the receiver volume: the player cannot show a
+/// half step. The result is never above the receiver volume.
+fn baseline_of(receiver: Option<f64>, driver: Option<f64>) -> Option<f64> {
+    let driver = match (receiver, driver) {
+        (Some(r), Some(d)) if d == player_volume_of(r) => Some(r),
+        _ => driver,
+    };
+    lowest(receiver, driver)
 }
 
 /// The highest known volume: the higher of the receiver and the driver volume. Fails without a
@@ -1388,8 +1405,9 @@ pub async fn values(ctx: &mut Ctx) -> Check {
         .client
         .attr(&ctx.sensor("volume_absolute"), "value")
         .and_then(Value::as_f64);
+    // The sensor keeps a half step, the player does not.
     ensure!(
-        sensor == Some(vol),
+        sensor.map(player_volume_of) == Some(vol),
         "absolute volume sensor {sensor:?}, player {vol}"
     );
     let muted = ctx.client.attr(&mp, "muted") == Some(&json!(true));
@@ -2522,12 +2540,12 @@ pub async fn mute(ctx: &mut Ctx) -> Check {
     // One read of each value: the limit and the check use the same pair.
     let receiver = receiver_volume(ctx).await?;
     let driver = driver_volume(ctx).await?;
-    if receiver.is_some() && receiver != driver {
+    if receiver.is_some() && receiver.map(player_volume_of) != driver {
         return Err(Fail::skip(format!(
             "the driver shows the volume {driver:?}, the receiver {receiver:?}: the driver value is old"
         )));
     }
-    let before = lowest(receiver, driver);
+    let before = baseline_of(receiver, driver);
     let high = highest(receiver, driver).ok_or_else(|| Fail::new("no volume"))?;
     if high > MAX_VOLUME {
         return Err(Fail::skip(format!(
@@ -3835,7 +3853,7 @@ async fn volume_start(ctx: &mut Ctx) -> Result<f64, Fail> {
         ));
     };
     let shown = driver_volume(ctx).await?;
-    if shown != Some(start) {
+    if shown != Some(player_volume_of(start)) {
         return Err(Fail::skip(format!(
             "the driver shows the volume {shown:?}, the receiver {start}: the driver value is old"
         )));
@@ -3855,13 +3873,8 @@ async fn volume_start(ctx: &mut Ctx) -> Result<f64, Fail> {
 
 /// Set the volume to [`VOLUME_STEP_DOWN`] below `start` and wait until the driver shows it.
 async fn set_volume_down(ctx: &mut Ctx, start: f64) -> Result<(), Fail> {
-    let mp = ctx.mp();
     set_volume(ctx, start - VOLUME_STEP_DOWN).await?;
-    ctx.client
-        .wait_attr(&mp, "volume", 6, |v| {
-            v.as_f64() == Some(start - VOLUME_STEP_DOWN)
-        })
-        .await?;
+    wait_player_floor(ctx, start - VOLUME_STEP_DOWN).await?;
     let sensor = ctx.sensor("volume_db");
     ctx.client
         .wait_attr(&sensor, "value", 6, |v| {
@@ -3891,10 +3904,10 @@ async fn set_volume_step(ctx: &mut Ctx, one: bool) -> Result<(), Fail> {
     wait_available(ctx, 20).await.map(drop)
 }
 
-/// Wait until the player shows `volume` rounded down: the player volume is a whole number.
+/// Wait until the player shows the receiver volume `volume`, see [`player_volume_of`].
 async fn wait_player_floor(ctx: &mut Ctx, volume: f64) -> Result<(), Fail> {
     let mp = ctx.mp();
-    let whole = volume.floor();
+    let whole = player_volume_of(volume);
     ctx.client
         .wait_attr(&mp, "volume", 6, |v| v.as_f64() == Some(whole))
         .await?;
@@ -3926,10 +3939,10 @@ async fn volume_up_by(ctx: &mut Ctx, from: f64, step: f64) -> Result<(), Fail> {
         "volume_up with the step {step}: the volume is {now:?}, not {to}"
     );
     let shown = current_volume(ctx);
+    let whole = player_volume_of(to);
     ensure!(
-        shown == Some(to.floor()),
-        "volume_up with the step {step}: the player shows {shown:?}, not {}",
-        to.floor()
+        shown == Some(whole),
+        "volume_up with the step {step}: the player shows {shown:?}, not {whole}"
     );
     Ok(())
 }
@@ -3975,7 +3988,6 @@ fn volume_back_target(fresh: f64, start: f64) -> Option<f64> {
 /// [`volume_back_target`]. `start` is not above [`MAX_VOLUME`]: the volume check skips a higher
 /// start volume.
 async fn volume_back(ctx: &mut Ctx, start: f64) -> Result<(), Fail> {
-    let mp = ctx.mp();
     let fresh = receiver_volume(ctx)
         .await?
         .ok_or_else(|| Fail::new("no second connection"))?;
@@ -3983,10 +3995,7 @@ async fn volume_back(ctx: &mut Ctx, start: f64) -> Result<(), Fail> {
         return Ok(());
     };
     let sent = set_volume(ctx, start).await?;
-    ctx.client
-        .wait_attr(&mp, "volume", 6, |v| v.as_f64() == Some(sent))
-        .await?;
-    Ok(())
+    wait_player_floor(ctx, sent).await
 }
 
 /// Switch the receiver off and on. Skips while the mute guard holds its mute
@@ -9817,6 +9826,35 @@ mod tests {
             check(first_error(Ok(1), Err(Fail::skip("undo")))),
             (None, "not set back: undo".to_owned(), false),
             "a failed undo is never a skip"
+        );
+    }
+
+    #[test]
+    fn the_player_shows_the_receiver_volume_rounded_down() {
+        assert_eq!(player_volume_of(23.0), 23.0);
+        assert_eq!(player_volume_of(23.5), 23.0);
+        assert_eq!(player_volume_of(0.5), 0.0);
+    }
+
+    #[test]
+    fn the_baseline_is_never_above_the_receiver() {
+        assert_eq!(baseline_of(None, None), None);
+        assert_eq!(baseline_of(Some(23.5), None), Some(23.5));
+        assert_eq!(baseline_of(None, Some(23.0)), Some(23.0));
+        assert_eq!(
+            baseline_of(Some(23.5), Some(23.0)),
+            Some(23.5),
+            "the player of 23.5"
+        );
+        assert_eq!(
+            baseline_of(Some(23.5), Some(22.0)),
+            Some(22.0),
+            "an old driver value"
+        );
+        assert_eq!(
+            baseline_of(Some(23.0), Some(24.0)),
+            Some(23.0),
+            "an old driver value"
         );
     }
 

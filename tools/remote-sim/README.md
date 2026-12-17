@@ -125,7 +125,7 @@ After a signal, the exit code is the code of the signal, also if a check failed.
   - the mute guard does not hold its mute (see step 6 of the [mute guard](#mute-guard));
   - the mute state is known and the receiver is not muted;
   - the receiver volume is at or below -40 dB;
-  - the driver shows the same volume as the receiver.
+  - the driver shows the receiver volume rounded down (the player shows whole numbers, 27.5 shows as 27).
 - An unmute comes only after the volume is at or below the volume before the change and at or below -40 dB (the
   volume of the receiver, or of the driver without the second connection).
 - While the mute guard holds its mute, the `volume` and `power` checks skip too: a volume command or a power on
@@ -564,7 +564,7 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
 - `values` compares the selects, sensors, switches and numbers with the second connection, also the HDR input and
   output sensors. An HDR sensor without a value on the second connection is compared only on a receiver with
   HEOS, which gives the signal on telnet; the other values that come from a web page are not compared without a
-  value.
+  value. The media player volume must be the absolute volume sensor rounded down.
 - `signal` (after `values`) asks you to play an HDR10 or Dolby Vision source, then an SDR source. Each question
   lists the sources in `--avoid-sources`: do not use them. With `--avoid-sources`, the check is skipped if the
   source names page cannot be read, or if the input levels of the current source do not pass (see
@@ -837,8 +837,8 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
   [volume watch](#volume-watch)).
 - `volume` lowers the volume by 2, sends one volume up and sets the volume back. It reads the step on the
   `volume_db` sensor; the player must show the receiver volume rounded down. The volume never goes above
-  its start value. It is skipped without the second connection, if the driver does not show the volume of the
-  receiver, if the volume is above -40 dB, or if it is below 3 or not a whole number.
+  its start value. It is skipped without the second connection, if the driver does not show the receiver
+  volume rounded down, if the volume is above -40 dB, or if it is below 3 or not a whole number.
 - `power` switches the receiver off and on. `--no-power` skips it.
 - `abort_setup` aborts a setup flow at its menu, two times. While the first flow is open, it sends the current
   dimmer option again (no change on the receiver). Within 11 s the driver must write a line that the
