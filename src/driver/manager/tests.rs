@@ -461,8 +461,14 @@ async fn a_receiver_added_again_gets_a_new_actor() {
             .add_or_update(a.clone())
             .await
             .expect("added");
-        until("the new actor", || actors.borrow().len() == 2).await;
-        assert_eq!(entities_of(&a), available(&mut remote).await);
+        // Wait for the entities: the manager starts the actor before it adds them.
+        until_async(
+            "the entities of the added receiver",
+            async || available(&mut remote).await,
+            |entities| *entities == entities_of(&a),
+        )
+        .await;
+        assert_eq!(2, actors.borrow().len());
         let moved = DeviceConfig {
             address: "192.0.2.9".into(),
             ..a.clone()
