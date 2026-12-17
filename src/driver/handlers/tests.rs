@@ -253,22 +253,25 @@ async fn a_refused_command_is_not_sent() {
     stop(driver, remote).await;
 }
 
-/// A command for an actor that has stopped is answered OK: the handler does not wait for the
-/// actor. The command is dropped with a line in the log.
+/// A command for an actor that has stopped is answered with `ServiceUnavailable` (503), never
+/// OK: the command is dropped with a warning in the log.
 #[tokio::test]
-async fn a_command_for_a_stopped_actor_is_answered_ok() {
+async fn a_command_for_a_stopped_actor_is_refused() {
     let (tx, actor) = mpsc::unbounded_channel();
     let addr = DeviceAddr::new(tx);
     let cmd = || Command::api(EntityKind::MediaPlayer, "on", None);
-    assert!(queue(&addr, cmd(), "media_player.a"));
+    assert!(queue(&addr, cmd(), "media_player.a").is_ok());
     drop(actor);
-    assert!(!queue(&addr, cmd(), "media_player.a"));
+    assert!(matches!(
+        queue(&addr, cmd(), "media_player.a"),
+        Err(CommandError::ServiceUnavailable(_))
+    ));
 
     let (tx, actor) = mpsc::unbounded_channel();
     let (driver, mut remote) = driver(DeviceAddr::new(tx)).await;
     drop(actor);
     let answer = command(&mut remote, EntityKind::MediaPlayer, "on", json!({})).await;
-    assert_eq!(200, answer["code"], "{answer}");
+    assert_eq!(503, answer["code"], "{answer}");
     stop(driver, remote).await;
 }
 

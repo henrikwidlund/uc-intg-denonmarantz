@@ -314,15 +314,16 @@ impl DenonActor {
         true
     }
 
-    /// Store the result of a probe and send it to the controller. If a probe is still due after it
-    /// (see `DeviceConfig::probe_due`), the actor probes again at the next connect.
+    /// Store the result of a probe and send it to the controller or the device manager. If a probe
+    /// is still due after it (see `DeviceConfig::probe_due`), the actor probes again at the next
+    /// connect.
     fn store_probe(&mut self, probe: ProbeResult) {
         self.probe.finished = true;
         self.add_probe(probe);
     }
 
     /// Store `probe` as a new result (see `DeviceConfig::add_probe`), set why a probe is due, and
-    /// send the result to the controller, with a new HEOS version (see
+    /// send the result to the controller or the device manager, with a new HEOS version (see
     /// [`Self::refresh_probe_due`]). The only place that numbers probe results.
     fn add_probe(&mut self, probe: ProbeResult) {
         Arc::make_mut(&mut self.cfg).add_probe(probe);

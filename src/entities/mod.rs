@@ -207,39 +207,31 @@ pub enum EntityKind {
 }
 
 impl EntityKind {
-    /// Every entity that a receiver with this configuration has.
-    pub fn all(cfg: &DeviceConfig) -> impl Iterator<Item = Self> + '_ {
+    /// Every entity kind, also those that a receiver does not have.
+    pub fn every() -> impl Iterator<Item = Self> {
         use strum::VariantArray;
         [Self::MediaPlayer, Self::Remote]
             .into_iter()
-            .chain(
-                SelectKind::VARIANTS
-                    .iter()
-                    .copied()
-                    .filter(|k| select::available(cfg, *k))
-                    .map(Self::Select),
-            )
-            .chain(
-                SensorKind::VARIANTS
-                    .iter()
-                    .copied()
-                    .filter(|k| sensor::available(cfg, *k))
-                    .map(Self::Sensor),
-            )
-            .chain(
-                SwitchKind::VARIANTS
-                    .iter()
-                    .copied()
-                    .filter(|k| switch::available(cfg, *k))
-                    .map(Self::Switch),
-            )
-            .chain(
-                NumberKind::VARIANTS
-                    .iter()
-                    .copied()
-                    .filter(|k| number::available(cfg, *k))
-                    .map(Self::Number),
-            )
+            .chain(SelectKind::VARIANTS.iter().map(|&k| Self::Select(k)))
+            .chain(SensorKind::VARIANTS.iter().map(|&k| Self::Sensor(k)))
+            .chain(SwitchKind::VARIANTS.iter().map(|&k| Self::Switch(k)))
+            .chain(NumberKind::VARIANTS.iter().map(|&k| Self::Number(k)))
+    }
+
+    /// Every entity that a receiver with this configuration has.
+    pub fn all(cfg: &DeviceConfig) -> impl Iterator<Item = Self> + '_ {
+        Self::every().filter(|kind| kind.has(cfg))
+    }
+
+    /// A receiver with this configuration has this entity.
+    pub fn has(self, cfg: &DeviceConfig) -> bool {
+        match self {
+            Self::MediaPlayer | Self::Remote => true,
+            Self::Select(k) => select::available(cfg, k),
+            Self::Sensor(k) => sensor::available(cfg, k),
+            Self::Switch(k) => switch::available(cfg, k),
+            Self::Number(k) => number::available(cfg, k),
+        }
     }
 
     pub const fn entity_type(self) -> EntityType {
@@ -492,6 +484,22 @@ pub(crate) mod tests {
     use super::*;
     use proptest::prelude::*;
     use serde_json::json;
+
+    /// `EntityKind::every` has each kind once.
+    #[test]
+    fn every_kind_is_listed_once() {
+        use std::collections::HashSet;
+        use strum::VariantArray;
+        let kinds: Vec<_> = EntityKind::every().collect();
+        let unique: HashSet<_> = kinds.iter().copied().collect();
+        assert_eq!(kinds.len(), unique.len());
+        let expected = 2
+            + SelectKind::VARIANTS.len()
+            + SensorKind::VARIANTS.len()
+            + SwitchKind::VARIANTS.len()
+            + NumberKind::VARIANTS.len();
+        assert_eq!(expected, kinds.len());
+    }
 
     pub(crate) fn cfg(use_telnet: bool, dirac: bool) -> DeviceConfig {
         DeviceConfig {

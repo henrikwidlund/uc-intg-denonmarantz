@@ -1171,7 +1171,7 @@ impl Handler<DeviceEvent> for Controller {
                     warn!("Saving the configuration failed: {e}");
                 }
             }
-            DeviceEvent::Status { key, status } => {
+            DeviceEvent::Status { key, status, .. } => {
                 let Some(device) = self.devices.get_mut(&*key) else {
                     return;
                 };
@@ -1832,6 +1832,8 @@ mod tests {
         DeviceEvent::Status {
             key: device_key(controller, "A"),
             status,
+            // The controller does not read it.
+            wanted: true,
         }
     }
 

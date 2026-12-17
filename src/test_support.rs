@@ -105,6 +105,13 @@ pub async fn until_async<T: Debug>(
     }
 }
 
+/// Runs `test` on a [`tokio::task::LocalSet`]: the device actors, the links and the device manager
+/// run as local tasks. The test runs boxed, so a large test future does not fill the stack.
+pub fn local<F: Future>(test: F) -> impl Future<Output = F::Output> {
+    let test = Box::pin(test);
+    async move { tokio::task::LocalSet::new().run_until(test).await }
+}
+
 /// A driver of `ucr-integration` that runs in the background on a free local port, with the
 /// metadata of `resources/driver.json`. It is not advertised with mDNS.
 ///

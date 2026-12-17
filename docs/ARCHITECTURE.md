@@ -52,6 +52,32 @@ its close frame and told the controller that it left. Then it stops the server, 
 3 s for its connections to end. A second signal ends the driver at once. The connections to the
 receivers are not closed: they end with the process.
 
+## Device manager and link (not used by main.rs yet)
+
+The driver on `ucr-integration` is in `src/driver/`. `main.rs` does not use it yet: the actix
+controller above runs the driver.
+
+- `Manager` (`manager.rs`) follows the `DeviceStore`. Each receiver gets one `DenonActor`, one
+  device in the library with its entities, and one `DeviceLink`, from when it is added until it
+  is removed. A receiver with an empty id is skipped.
+- A changed receiver keeps its actor: the actor gets `UpdateConfig`, and `entity_set::sync`
+  adds, removes and redefines entities to match the new configuration.
+- A removed receiver leaves the library first, then its link and its actor stop. So a command
+  handler rarely meets a stopped actor; it answers 503.
+- The actor sends found values (`ConfigChanged`) to the manager. The manager takes them, syncs
+  the entities when the receiver can have other entities, and stores them.
+- Found values that the actor sent before its newest `UpdateConfig` (an older version) count
+  only in part: the names of the tuner presets and favorites, the form of the tuner presets, a
+  newer probe and a higher reported quick select. The same holds in the store when another
+  writer, for example a setup, changed the stored receiver after the manager read it: the new
+  stored values win, in the store and then in memory. After a failed write, a found value is
+  stored only when the actor finds it again, for example at the next start. A setup write or a
+  later write of found values replaces it in memory.
+- The manager answers the probes of the setup flow (`setup/host.rs`) through the actor, on a
+  local task, so the manager does not wait.
+- `DeviceLink` (`link.rs`) connects the actor when a Remote starts to use the receiver, and
+  disconnects it when no Remote uses it. It sends the changes of the actor to the entities.
+
 ## Operation mode
 
 The `operation_mode` state machine in `src/controller/mod.rs` (`rust_fsm`). Labels on the arrows
@@ -378,7 +404,8 @@ sequenceDiagram
   presets and the names of tuner presets and network favorites. The controller saves it in
   `config.json`.
 - A `DeviceEvent::Config` that the actor sent before it got the newest `UpdateConfig` gives only
-  the names, the form of the tuner presets and a newer probe result.
+  the names, the form of the tuner presets, a newer probe result and a higher reported quick
+  select.
 - If the receiver can have other entities, the controller removes the cached states of the ones
   that are gone. It logs that the media player and remote entities must be added again: the
   Remote keeps the definitions that it got when they were added.

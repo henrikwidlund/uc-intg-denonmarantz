@@ -252,7 +252,7 @@ impl DenonActor {
                 Some("ON" | "PLAYING" | "PAUSED" | "BUFFERING")
             );
         }
-        self.controller.do_send(DeviceEvent::Changes {
+        self.events.do_send(DeviceEvent::Changes {
             key: self.key.clone(),
             changes,
             start_pending: self.start_pending(),

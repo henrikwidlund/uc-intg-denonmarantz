@@ -29,9 +29,8 @@ use crate::config_store::DeviceConfig;
 use crate::device::commands::Expected;
 use crate::device::discovery;
 use crate::device::{
-    DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus, DeviceStopped, ProbeAnswer, heos,
+    DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus, DeviceStopped, EventSink, ProbeAnswer, heos,
 };
-use actix::Recipient;
 use connect::FailedPages;
 use ctx::{Ctx, SpawnHandle};
 use denon_marantz::heos::NowPlaying;
@@ -200,7 +199,8 @@ pub struct DenonActor {
     /// Incremented on each `UpdateConfig`.
     cfg_version: u64,
     key: Arc<str>,
-    controller: Recipient<DeviceEvent>,
+    /// The events go to the controller, or to the link and the device manager, see [`EventSink`].
+    events: EventSink,
     avr: Option<Arc<Avr>>,
     /// The web interface port of `avr` at the connect, see `forget_web_interface_port`.
     connect_web_port: Option<u16>,
@@ -246,9 +246,11 @@ pub struct DenonActor {
     /// The receiver of a running connect, before its start ends. Commands that do not read the
     /// state use it and wait on it.
     early_tx: watch::Sender<Option<Arc<Avr>>>,
-    /// The controller or a command wants a connection. While connected, it is false only in the
-    /// wait of a [`DeviceMsg::Disconnect`].
+    /// The controller, the link or a command wants a connection. While connected, it is false only
+    /// in the wait of a [`DeviceMsg::Disconnect`].
     want: bool,
+    /// The `wanted` value of the last [`DeviceEvent::Status`].
+    shown_want: bool,
     /// The receiver answers: telnet is connected, or the last HTTP read worked.
     telnet_up: bool,
     /// The last read over HTTP worked.
@@ -350,15 +352,16 @@ pub struct DenonActor {
 }
 
 impl DenonActor {
-    /// `key` is shared with the controller, which uses it to tell this actor from an older one.
-    pub fn new(key: Arc<str>, cfg: DeviceConfig, controller: Recipient<DeviceEvent>) -> Self {
+    /// `key` is shared with the controller or the device manager, which uses it to tell this
+    /// actor from an older one. The events go to `events`, see [`EventSink`].
+    pub fn new(key: Arc<str>, cfg: DeviceConfig, events: impl Into<EventSink>) -> Self {
         let gate = discovery::ReadGate::new();
         gate.set_absent(cfg.absent());
         Self {
             key,
             cfg: Arc::new(cfg),
             cfg_version: 0,
-            controller,
+            events: events.into(),
             avr: None,
             connect_web_port: None,
             failed_pages: FailedPages::default(),
@@ -376,6 +379,7 @@ impl DenonActor {
             status_tx: watch::Sender::new(DeviceStatus::Disconnected),
             early_tx: watch::Sender::new(None),
             want: false,
+            shown_want: false,
             telnet_up: false,
             http_ok: false,
             http_checked: false,
@@ -426,15 +430,22 @@ impl DenonActor {
         self.http_ok || (self.cfg.use_telnet && self.telnet_up)
     }
 
-    /// Set the status and show it, if the shown status is different.
+    /// Set the status and show it, if the shown status is different. `Disconnected` is shown
+    /// again when [`Self::want`] changed, so that a disconnect that is asked for after a lost
+    /// connection is seen.
     fn set_status(&mut self, status: DeviceStatus) {
         self.status = status;
-        if *self.status_tx.borrow() != status {
+        let changed = *self.status_tx.borrow() != status;
+        if changed {
             let old = self.status_tx.send_replace(status);
             debug!("[{}] status {old:?} -> {status:?}", self.cfg.name);
-            self.controller.do_send(DeviceEvent::Status {
+        }
+        if changed || (status == DeviceStatus::Disconnected && self.shown_want != self.want) {
+            self.shown_want = self.want;
+            self.events.do_send(DeviceEvent::Status {
                 key: self.key.clone(),
                 status,
+                wanted: self.want,
             });
         }
     }

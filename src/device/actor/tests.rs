@@ -33,8 +33,9 @@ use super::ctx::tests::ready_rx;
 use super::{DenonActor, MAX_MESSAGES_IN_A_ROW, OwnAddr};
 use crate::config_store::{self, DeviceConfig};
 use crate::device::discovery::{TEST_BUILDER, TEST_DISCOVERY, TestBuilder};
-use crate::device::{DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus, DeviceStopped};
+use crate::device::{DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus, DeviceStopped, EventSink};
 use crate::entities::EntityKind;
+pub(super) use crate::test_support::local;
 use crate::test_support::{
     Fake, FakeTelnet, FakeWeb, HEOS_VERSION, Hold, WAIT_LIMIT, quick_http, quick_http_with_timeout,
     test_builder, test_builder_with, test_cfg, test_telnet_config, until, until_async,
@@ -48,7 +49,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use test_hooks::{CommandLockFree, GetProbeStatus, HoldCommandLock, ProbeStatus, WantState, Wants};
-pub(super) use test_hooks::{Nothing, Run, RunCtx, local};
+pub(super) use test_hooks::{Nothing, Run, RunCtx};
 use tokio::sync::{mpsc, oneshot};
 
 /// Collects what the actor sends to the controller. It needs a [`tokio::task::LocalSet`], as the
@@ -777,6 +778,105 @@ pub(super) fn idle_actor() -> DeviceAddr {
     new_actor().start()
 }
 
+/// An actor that is not connected, with a channel sink. Returns its address and the receiver of
+/// its events.
+fn channel_actor() -> (DeviceAddr, mpsc::UnboundedReceiver<DeviceEvent>) {
+    let (sink, events) = EventSink::channel(mpsc::unbounded_channel().0);
+    let actor = DenonActor::new("SERIAL0000001".into(), cfg(), sink).start();
+    (actor, events)
+}
+
+/// The statuses in `events`, with their `wanted` flag.
+fn statuses(events: &mut mpsc::UnboundedReceiver<DeviceEvent>) -> Vec<(DeviceStatus, bool)> {
+    std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            DeviceEvent::Status { status, wanted, .. } => Some((status, wanted)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The status tells whether the connection is wanted. A disconnect that is asked for after a
+/// lost connection sends `Disconnected` again, not wanted.
+#[tokio::test]
+async fn status_tells_whether_the_connection_is_wanted() {
+    local(async {
+        use DeviceStatus::{Connected, Disconnected};
+        let (actor, mut events) = channel_actor();
+        let connected = Run(|act: &mut DenonActor| {
+            act.want = true;
+            act.set_status(Connected);
+        });
+        actor.send(connected).await.expect("send");
+        let lost = RunCtx(|act: &mut DenonActor, ctx: &mut Ctx<DenonActor>| {
+            act.lost_connection(ctx);
+        });
+        actor.send(lost).await.expect("send");
+        actor.send(DeviceMsg::Disconnect).await.expect("send");
+        actor.send(DeviceMsg::Disconnect).await.expect("send");
+        assert_eq!(
+            vec![
+                (Connected, true),
+                (Disconnected, true),
+                (Disconnected, false)
+            ],
+            statuses(&mut events)
+        );
+    })
+    .await;
+}
+
+/// A disconnect that is asked for while the status is `Connected`, without a connection, sends
+/// `Disconnected`, not wanted.
+#[tokio::test]
+async fn a_requested_disconnect_is_not_wanted() {
+    local(async {
+        use DeviceStatus::{Connected, Disconnected};
+        let (actor, mut events) = channel_actor();
+        let connected = Run(|act: &mut DenonActor| {
+            act.want = true;
+            act.set_status(Connected);
+        });
+        actor.send(connected).await.expect("send");
+        actor.send(DeviceMsg::Disconnect).await.expect("send");
+        assert_eq!(
+            vec![(Connected, true), (Disconnected, false)],
+            statuses(&mut events)
+        );
+    })
+    .await;
+}
+
+/// A disconnect that is asked for with a connection to a fake receiver sends `Disconnected`, not
+/// wanted, after the wait for a running command.
+#[tokio::test]
+async fn a_requested_disconnect_of_a_connection_is_not_wanted() {
+    local(async {
+        use DeviceStatus::{Connected, Disconnected};
+        let rig = rig(answers_all, QUICK).await;
+        until("connected", || status_count(&rig.events, Connected) == 1).await;
+        rig.actor.send(DeviceMsg::Disconnect).await.expect("send");
+        until("disconnected", || {
+            status_count(&rig.events, Disconnected) == 1
+        })
+        .await;
+        let statuses: Vec<(DeviceStatus, bool)> = rig
+            .events
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter_map(|event| match event {
+                DeviceEvent::Status { status, wanted, .. } => Some((*status, *wanted)),
+                _ => None,
+            })
+            .collect();
+        // The statuses of the connect come before.
+        let last = &statuses[statuses.len().saturating_sub(2)..];
+        assert_eq!([(Connected, true), (Disconnected, false)], last);
+    })
+    .await;
+}
+
 /// The order in which test messages and callbacks ran.
 type Order = Arc<Mutex<Vec<&'static str>>>;
 
@@ -1099,13 +1199,6 @@ pub(in crate::device) mod test_hooks {
 
     /// A function that a test runs on the actor, see [`DeviceMsg::Run`].
     pub(crate) type TestFn = Box<dyn FnOnce(&mut DenonActor, &mut Ctx<DenonActor>) + Send>;
-
-    /// Runs `test` on a [`tokio::task::LocalSet`]: the actors run as local tasks. The test runs
-    /// boxed, so a large test future does not fill the stack.
-    pub(crate) fn local<F: Future>(test: F) -> impl Future<Output = F::Output> {
-        let test = Box::pin(test);
-        async move { tokio::task::LocalSet::new().run_until(test).await }
-    }
 
     /// For any message but `Command`: the answer `()` comes when the actor has handled it. A
     /// reply channel in the message gets its own answer.
