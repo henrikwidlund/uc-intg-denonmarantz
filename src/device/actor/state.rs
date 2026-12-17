@@ -622,6 +622,27 @@ impl DenonActor {
         })
     }
 
+    /// Log the size and the first names of the sound mode list. Nothing is read when debug is off.
+    fn log_sound_modes(&self) {
+        if !log::log_enabled!(log::Level::Debug) {
+            return;
+        }
+        let Some(avr) = &self.avr else { return };
+        avr.with_state(|state| {
+            let modes = state.device().sound_modes.as_slice();
+            let mut first = [""; 3];
+            for (name, mode) in first.iter_mut().zip(modes) {
+                *name = &mode.name;
+            }
+            let shown = &first[..modes.len().min(first.len())];
+            debug!(
+                "[{}] sound mode list: {} modes, first {shown:?}",
+                self.cfg.name,
+                modes.len()
+            );
+        });
+    }
+
     /// Remember the pause after a media command that worked, and end the hold of the play state.
     /// The receiver sends its own changes: only the media player is sent, and only if the pause
     /// changed or the state was held.
@@ -757,6 +778,7 @@ impl DenonActor {
             // The kept sound mode can be missing from a new list.
             if change.setting == Setting::SoundModes {
                 self.sound_mode = None;
+                self.log_sound_modes();
             }
             match change.setting {
                 Setting::Tuner => {

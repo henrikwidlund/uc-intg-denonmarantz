@@ -644,14 +644,21 @@ enum SoundModeChoice<'a> {
     Group(SoundModeGroup),
 }
 
-/// A name from the receiver list first, then the name of a group with a select code. The Remote
-/// can send a group name from the list it got before the receiver list arrived.
+/// A name from the receiver list first, then the name of a group with a select code, then a list
+/// name that the library knows, if its group has a select code. The Remote can send a name from
+/// the list it got before the receiver list arrived or changed.
 fn sound_mode_choice<'a>(modes: &'a [SoundModeEntry], option: &str) -> Option<SoundModeChoice<'a>> {
     modes
         .iter()
         .find(|e| e.name == option)
         .map(SoundModeChoice::Entry)
-        .or_else(|| SoundModeGroup::from_select_code(option).map(SoundModeChoice::Group))
+        .or_else(|| {
+            SoundModeGroup::from_select_code(option)
+                .or_else(|| {
+                    SoundModeGroup::from_list_name(option).filter(|g| g.select_code().is_some())
+                })
+                .map(SoundModeChoice::Group)
+        })
 }
 
 fn find<T: Copy>(all: &[T], label: fn(T) -> &'static str, option: &str) -> Option<T> {
@@ -1151,7 +1158,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sound_mode_is_found_by_receiver_name_or_group_name() {
+    fn a_sound_mode_is_found_by_receiver_name_group_name_or_list_name() {
         let modes = [entry("Dolby Surround"), entry("Stereo")];
         assert!(matches!(
             sound_mode_choice(&modes, "Stereo"),
@@ -1167,6 +1174,11 @@ mod tests {
             Some(SoundModeChoice::Group(SoundModeGroup::Stereo))
         ));
         assert!(sound_mode_choice(&modes, "Nonsense").is_none());
+        // A list name that is not in the receiver list.
+        assert!(matches!(
+            sound_mode_choice(&[entry("Stereo")], "Dolby Surround"),
+            Some(SoundModeChoice::Group(SoundModeGroup::DolbyDigital))
+        ));
         // A group without a select code.
         assert!(sound_mode_choice(&[], "ALL ZONE STEREO").is_none());
     }

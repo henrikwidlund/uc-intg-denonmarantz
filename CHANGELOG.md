@@ -18,6 +18,8 @@ A section without text stops the release.
 ### Changed
 
 - A repeat of a remote sequence sends the whole sequence again: `A B A B`, not `A A B B`.
+- A sound mode name that is not in the receiver list, for example from an activity, selects its group if
+  the driver knows the name.
 - A new command ends a remote sequence or repeat that still runs. `stop_send` is not supported and answers
   with an error (501).
 - A select step past the end of the list starts at the other end when the command has no `cycle`
