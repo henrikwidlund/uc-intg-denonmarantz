@@ -72,7 +72,7 @@ else
     LOG="$CONFIG_DIR/driver.log"
     mkdir -p "$CONFIG_DIR"
     # The driver runs as the current user and must be able to write these files.
-    for f in "$CONFIG_DIR" "$LOG" "$CONFIG_DIR"/config.json* "$CONFIG_DIR/settings.json"; do
+    for f in "$CONFIG_DIR" "$LOG" "$CONFIG_DIR"/config.json* "$CONFIG_DIR/log_level.json"; do
         if [[ -e "$f" ]] && [[ ! -w "$f" ]]; then
             echo "Cannot write $f. Check its owner (it may be root), fix it and run the script again."
             exit 1
@@ -195,7 +195,7 @@ check_export() {
     lines=$(awk -F'\t' -v t="$TEST_START_UTC" '$2 == "custom-intg-denonavr_rs" && $1 >= t' "$file")
     echo "Driver lines since $TEST_START_UTC UTC: $(grep -c . <<<"$lines")"
     echo "  from the driver:  $(grep -c 'uc_intg_denonmarantz' <<<"$lines")"
-    echo "  from the library: $(grep -cE 'denon_marantz(_[a-z]+)*(::|\])' <<<"$lines")"
+    echo "  from the library: $(grep -cE 'denon_marantz(_[a-z]+)*:' <<<"$lines")"
     echo "  'connected in' (info):         $(grep -c 'connected in' <<<"$lines")"
     echo "  'the start has ended' (debug): $(grep -c 'the start has ended' <<<"$lines")"
     echo "  'telnet connected' (debug):    $(grep -c 'telnet connected' <<<"$lines")"
@@ -482,13 +482,13 @@ The log shows 'connected in' and the time (with the driver on the Remote: see th
 if [[ "$MODE" = remote ]]; then
     step "Log export from the Remote" \
 "The steps above are done. Allow about 5 minutes." \
-"Press a few buttons that do not change the volume or the source. Let the Remote sleep for a minute
-and wake it, so that the driver connects again. Within a minute after the wake, export the log in the
-web configurator and save the file: the export can have only the newest lines. Press Enter and type
-the path." \
-"The driver line count and 'connected in' are above 0. The debug counts can be 0: this version cannot
-turn on the debug log on the Remote. Each line under 'Warnings and errors' is about a step above where
-something did not work." \
+"Start the setup with 'Advanced setup' ticked. On 'Configuration mode' choose 'Change the log level'
+and then 'Debug for this driver only'. Press a few buttons that do not change the volume or the source.
+Let the Remote sleep for a minute and wake it, so that the driver connects again. Within a minute after
+the wake, export the log in the web configurator and save the file: the export can have only the newest
+lines. Press Enter and type the path. At the end, choose the default on 'Change the log level' again." \
+"The driver line count, 'connected in' and the debug counts are above 0. Each line under 'Warnings and
+errors' is about a step above where something did not work." \
 "check_export"
 else
     step "Check the log for errors again" \

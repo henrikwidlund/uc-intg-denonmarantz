@@ -35,20 +35,23 @@ async fn main() -> io::Result<()> {
 }
 
 async fn run() -> io::Result<()> {
-    let config_home = ucr_integration::config::config_dir();
-    let loaded = config_store::load_settings(&config_home);
-    let driver_settings = loaded.as_ref().copied().unwrap_or_default();
-    logging::init(driver_settings.debug_log);
+    // The log level page of the setup also offers debug and trace for these targets only. A name
+    // matches each target that starts with it, so `denon_marantz` also covers the other crates of
+    // the receiver library.
+    let log = ucr_integration::logging::init().with_driver_targets([
+        env!("CARGO_CRATE_NAME"),
+        "denon_marantz",
+        "ucr_integration",
+    ]);
+    // `init` sets the max level of `log` to the start level, before it applies a kept choice of
+    // the setup. The driver logs with `log`, so a debug level from the setup would not reach its
+    // records. With the max level at trace, the filter of the library decides for each record.
+    log::set_max_level(log::LevelFilter::Trace);
     // Catches Ctrl-C and SIGTERM from here on, also while the driver starts. After the logger, so
     // that a failure to listen for a signal is logged.
     let signal = ShutdownSignal::new();
     info!("Starting {} {APP_VERSION}", built_info::PKG_NAME);
-    if let Err(e) = &loaded {
-        error!("{e}. Using the default settings");
-    }
-    if driver_settings.debug_log && !logging::rust_log_sets_filter() {
-        info!("Debug log is on");
-    }
+    let config_home = ucr_integration::config::config_dir();
     let metadata = configuration::driver_metadata()
         .inspect_err(|e| error!("Cannot read the driver metadata: {e}"))
         .map_err(io::Error::other)?;
@@ -59,9 +62,11 @@ async fn run() -> io::Result<()> {
         .map_err(io::Error::other)?;
 
     let (host, requests) = setup::host::host();
+    // The menu of the advanced setup offers the log level.
     let flow = setup::denon_flow(host, Receivers, store.clone())
         .inspect_err(|e| error!("Cannot read the setup texts: {e}"))
-        .map_err(io::Error::other)?;
+        .map_err(io::Error::other)?
+        .with_log_level(log);
     let integration = Integration::builder(metadata)
         .setup(flow)
         .bind()

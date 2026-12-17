@@ -56,8 +56,8 @@ impl Driver {
         self.start_with(true).await
     }
 
-    /// Start the driver. Without `rust_log`, the driver gets no `RUST_LOG` and no
-    /// `UC_API_MSG_TRACING`, so the debug log option of `settings.json` sets the debug log.
+    /// Start the driver. The driver never gets `UC_LOG_LEVEL`. Without `rust_log` it also gets no
+    /// `RUST_LOG`, so the level chosen on the log level page of the setup, or else info, is used.
     pub async fn start_with(&mut self, rust_log: bool) -> Result<(), Fail> {
         self.stop().await;
         // Another process on the port would look like a started driver.
@@ -107,21 +107,18 @@ impl Driver {
             .env("UC_INTEGRATION_INTERFACE", "127.0.0.1")
             .env("UC_INTEGRATION_HTTP_PORT", self.port.to_string())
             .env("UC_DISABLE_MDNS_PUBLISH", "true");
+        // The traced messages mark when the driver got an event, see `LogLine::is_traced_in`.
+        // `ucr-integration` logs them only if its target is at debug.
+        command
+            .env("UC_API_MSG_TRACING", "in")
+            .env_remove("UC_LOG_LEVEL");
         if rust_log {
-            // The traced messages mark when the driver got an event, see
-            // `LogLine::is_traced_in`.
-            command
-                .env(
-                    "RUST_LOG",
-                    log_filter(std::env::var("RUST_LOG").ok().as_deref()),
-                )
-                .env("UC_API_MSG_TRACING", "in");
+            command.env(
+                "RUST_LOG",
+                log_filter(std::env::var("RUST_LOG").ok().as_deref()),
+            );
         } else {
-            // With `UC_API_MSG_TRACING`, the driver logs the traced messages also with the
-            // debug log option off. They would count as debug lines.
-            command
-                .env_remove("RUST_LOG")
-                .env_remove("UC_API_MSG_TRACING");
+            command.env_remove("RUST_LOG");
         }
         command.stdin(Stdio::null()).kill_on_drop(true);
         #[cfg(unix)]
@@ -650,12 +647,6 @@ mod tests {
             "info,uc_intg_denonmarantz=debug,denon_marantz=debug,ucr_integration::msg=debug";
         assert_eq!(default, log_filter(None));
         assert_eq!(default, log_filter(Some("")));
-        // The driver uses the same names for the traced messages of `ucr-integration`.
-        let logging = log::code_part(include_str!("../../../src/logging.rs"));
-        assert!(
-            logging.contains(r#"const MSG_TRACING_FILTER: &str = "ucr_integration::msg=debug";"#)
-        );
-        assert!(logging.contains(r#"const ENV_API_MSG_TRACING: &str = "UC_API_MSG_TRACING";"#));
         assert_eq!(
             format!("{default},denon_marantz=trace"),
             log_filter(Some("denon_marantz=trace"))

@@ -1,11 +1,10 @@
 // Copyright (c) 2026 Henrik Widlund
 // SPDX-License-Identifier: MPL-2.0
 
-//! Configured receivers and driver settings.
+//! Configured receivers.
 //!
 //! [`open_devices`] opens `config.json` in a [`DeviceStore`] of `ucr-integration`: the store
-//! writes the file, and the setup flow and the device manager change it. [`load_settings`] reads
-//! `settings.json`.
+//! writes the file, and the setup flow and the device manager change it.
 
 use crate::logging::breaks_line;
 use denon_marantz::proto::PresetForm;
@@ -18,14 +17,12 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::borrow::Cow;
 use std::fs;
-use std::io;
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use ucr_integration::config::{ConfigError, ConfigStore as JsonFile, DeviceStore};
 
 const CONFIG_FILE: &str = "config.json";
-const SETTINGS_FILE: &str = "settings.json";
 
 /// The `Avr` methods that the HTTP mode calls on its timers: `update`, and
 /// `refresh_signal_pages` (it also does the read of `update_signal_and_settings`). With a signal
@@ -1899,57 +1896,6 @@ fn breaks_a_line(value: &serde_json::Value) -> bool {
     }
 }
 
-/// Driver settings that are not part of a device.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(Serialize))]
-pub struct DriverSettings {
-    /// Log debug messages of the driver and the library.
-    #[serde(default)]
-    pub debug_log: bool,
-}
-
-/// Load the driver settings. A missing file gives the defaults.
-///
-/// It is a free function, because the logger needs the settings before the store exists. So the
-/// caller logs the error of a file that cannot be read or parsed, and uses the defaults.
-pub fn load_settings(dir: &Path) -> io::Result<DriverSettings> {
-    let path = dir.join(SETTINGS_FILE);
-    let e = match read_json(&path) {
-        Ok(settings) => return Ok(settings.unwrap_or_default()),
-        Err(e) => e,
-    };
-    Err(io::Error::new(e.kind(), read_error_text(&path, &e)))
-}
-
-fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
-    match fs::read(path) {
-        Ok(data) => serde_json::from_slice(&data)
-            .map(Some)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-/// Text of a failed read. A parse error gives only its class and position, because serde
-/// messages can quote values of the file.
-fn read_error_text(path: &Path, e: &io::Error) -> String {
-    e.get_ref()
-        .and_then(<dyn std::error::Error + Send + Sync>::downcast_ref::<serde_json::Error>)
-        .map_or_else(
-            || format!("Error reading {}: {e}", path.display()),
-            |j| {
-                format!(
-                    "Invalid {}: {:?} error at line {} column {}",
-                    path.display(),
-                    j.classify(),
-                    j.line(),
-                    j.column()
-                )
-            },
-        )
-}
-
 /// The configuration as after a read of a current receiver that lists this many quick selects.
 #[cfg(test)]
 pub(crate) fn read_with_quick_selects(cfg: DeviceConfig, count: Option<u8>) -> DeviceConfig {
@@ -3341,33 +3287,6 @@ mod tests {
         assert_eq!(InfoTaken::QuickSelects, cfg.take_info(&marked));
     }
 
-    #[test]
-    fn settings_round_trip() {
-        let dir = std::env::temp_dir().join(format!(
-            "uc-intg-denonmarantz-test-settings-{}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("dir");
-        let _ = fs::remove_file(dir.join(SETTINGS_FILE));
-        // A missing file gives the defaults without an error.
-        assert_eq!(
-            DriverSettings::default(),
-            load_settings(&dir).expect("missing")
-        );
-
-        let settings = DriverSettings { debug_log: true };
-        let text = serde_json::to_vec(&settings).expect("json");
-        fs::write(dir.join(SETTINGS_FILE), text).expect("write");
-        assert_eq!(settings, load_settings(&dir).expect("load"));
-
-        // A broken file gives an error with the file name.
-        fs::write(dir.join(SETTINGS_FILE), b"{").expect("write");
-        let e = load_settings(&dir).expect_err("broken");
-        assert_eq!(io::ErrorKind::InvalidData, e.kind());
-        assert!(e.to_string().contains(SETTINGS_FILE), "{e}");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
     /// `device()` with the JSON fields of `change` set.
     fn changed_device(change: &serde_json::Value) -> serde_json::Value {
         let mut device = serde_json::to_value(device()).expect("device");
@@ -4289,33 +4208,6 @@ mod tests {
         assert_eq!(None, spaces.serial);
         let json = serde_json::to_string(&blank).expect("json");
         assert_eq!(blank, serde_json::from_str(&json).expect("read"));
-    }
-
-    /// A parse error of the settings does not quote the values of the file.
-    #[test]
-    fn settings_error_text_has_no_values() {
-        let dir = std::env::temp_dir().join(format!(
-            "uc-intg-denonmarantz-test-quoted-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("dir");
-        let text = r#"{"debug_log":"secret-marker"}"#;
-        fs::write(dir.join(SETTINGS_FILE), text).expect("write");
-
-        let serde = serde_json::from_str::<DriverSettings>(text).expect_err("wrong type");
-        assert!(
-            serde.to_string().contains("secret-marker"),
-            "serde quotes it"
-        );
-        let msg = load_settings(&dir).expect_err("wrong type").to_string();
-        assert!(!msg.contains("secret-marker"), "{msg}");
-        assert!(
-            msg.contains(SETTINGS_FILE) && msg.contains("line 1"),
-            "{msg}"
-        );
-
-        fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     fn probe_result() -> impl Strategy<Value = ProbeResult> {

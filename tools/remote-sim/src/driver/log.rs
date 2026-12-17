@@ -5,10 +5,11 @@
 //! of a line never counts as a line start, a level or a target. A second line of a message counts
 //! only if it starts like a log line.
 //!
-//! Line layout of the driver (`src/logging.rs`): `[<time> <LEVEL> <target>] <message>`, with the
-//! fields and spans after the message. The level name is padded to 5 characters. The driver
-//! writes no ANSI colors. A message with a new line in it goes on over lines without the start.
-//! The lines of `ucr-integration` have the same layout, as it logs through the same subscriber.
+//! Line layout of the log output of `ucr-integration` for a file:
+//! `<time> <LEVEL> <spans>: <target>: <message> <fields>`. Only a line with spans has the
+//! `<spans>: ` part. The level name is padded to 5 characters on the left. The output has no ANSI
+//! colors, as it is not a terminal. A message with a new line in it goes on over lines without
+//! the start. All crates log through the same subscriber, so all lines have this layout.
 
 use super::LogMark;
 
@@ -32,7 +33,7 @@ pub struct LogLine<'a> {
     pub line: &'a str,
     pub level: &'a str,
     pub target: &'a str,
-    /// The message with its fields and spans.
+    /// The message with its fields.
     pub message: &'a str,
     /// Position of the line in the log file.
     mark: LogMark,
@@ -81,19 +82,93 @@ fn has_target(target: &str, base: &str, seps: &[&str]) -> bool {
 }
 
 /// The parts of `line`, which starts at `mark` in the log file. `None` for a line without
-/// the `[<time> <level> <target>]` start, for example the second line of a message or a panic.
+/// the `<time> <level> <target>:` start, for example the second line of a message or a panic.
 fn parse_line(line: &str, mark: LogMark) -> Option<LogLine<'_>> {
-    let (head, message) = line.strip_prefix('[')?.split_once(']')?;
-    // The level name is padded, so more than one space can come after it.
-    let mut words = head.split(' ').filter(|w| !w.is_empty());
-    let (_time, level, target) = (words.next()?, words.next()?, words.next()?);
-    (LEVELS.contains(&level) && words.next().is_none()).then(|| LogLine {
+    let (_time, rest) = line.split_once(' ')?;
+    // The level name is padded, so more than one space can come before it.
+    let (level, rest) = rest.trim_start_matches(' ').split_once(' ')?;
+    if !LEVELS.contains(&level) {
+        return None;
+    }
+    let (target, message) = split_target(after_spans(rest))?;
+    Some(LogLine {
         line,
         level,
         target,
-        message: message.strip_prefix(' ').unwrap_or(message),
+        message,
         mark,
     })
+}
+
+/// The target and the message of `<target>: <message>`. `None` if `text` does not start with a
+/// target.
+fn split_target(text: &str) -> Option<(&str, &str)> {
+    let end = text
+        .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+        .unwrap_or(text.len());
+    let target = text[..end].strip_suffix(':')?;
+    let message = match &text[end..] {
+        "" => "",
+        rest => rest.strip_prefix(' ')?,
+    };
+    (!target.is_empty() && !target.ends_with(':')).then_some((target, message))
+}
+
+/// `text` without the spans at its start: `<name>{<fields>}` or `<name>`, joined with `:`, then
+/// `: `. Returns `text` if it starts with no spans. Spans without fields look like a target: they
+/// count as spans only when a target with `::`, the driver target or the library target comes
+/// after them.
+fn after_spans(text: &str) -> &str {
+    let mut rest = text;
+    let mut fields = false;
+    loop {
+        let name = rest
+            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        if name == 0 {
+            return text;
+        }
+        rest = &rest[name..];
+        if rest.starts_with('{') {
+            let Some(end) = fields_end(rest) else {
+                return text;
+            };
+            rest = &rest[end..];
+            fields = true;
+        }
+        let Some(next) = rest.strip_prefix(':') else {
+            return text;
+        };
+        if let Some(after) = next.strip_prefix(' ') {
+            let target = || {
+                split_target(after).is_some_and(|(t, _)| {
+                    t.contains("::") || t == DRIVER_TARGET || t == LIBRARY_TARGET
+                })
+            };
+            return if fields || target() { after } else { text };
+        }
+        // `::` is part of a target.
+        if next.starts_with(':') {
+            return text;
+        }
+        rest = next;
+    }
+}
+
+/// The length of the `{<fields>}` at the start of `text`. A `}` in a quoted value does not end
+/// the fields.
+fn fields_end(text: &str) -> Option<usize> {
+    let (mut quoted, mut escaped) = (false, false);
+    for (at, c) in text.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            '}' if !quoted => return Some(at + 1),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// A part of the driver log as read from the file, from `start` on. The lines borrow
@@ -159,7 +234,7 @@ impl LogText {
 /// A log line at `level` with `target` and `message`, with a line end.
 #[cfg(test)]
 pub fn test_line(level: &str, target: &str, message: &str) -> String {
-    format!("[2026-11-26T22:04:31.442Z {level:<5} {target}] {message}\n")
+    format!("2026-11-26T22:04:31.442817Z {level:>5} {target}: {message}\n")
 }
 
 /// The part of `src` before the first inline test module: a `#[cfg(test)]` line with a
@@ -210,44 +285,77 @@ mod tests {
 
     #[test]
     fn real_lines_are_parsed() {
-        let lib = "[2026-11-26T22:04:31.442Z DEBUG denon_marantz::telnet] telnet connected \
-                   host=10.0.0.1 avr{id=1 host=10.0.0.1}";
+        let lib = "2026-11-26T22:04:31.442817Z DEBUG avr{id=1 host=10.0.0.1}: \
+                   denon_marantz::telnet: telnet connected host=10.0.0.1";
         let l = parse(lib).expect("a library line");
         assert_eq!(lib, l.line);
         assert_eq!(
             (
                 "DEBUG",
                 "denon_marantz::telnet",
-                "telnet connected host=10.0.0.1 avr{id=1 host=10.0.0.1}"
+                "telnet connected host=10.0.0.1"
             ),
             (l.level, l.target, l.message)
         );
         assert!(l.is_library() && !l.is_driver() && !l.is_problem());
         let deep = parse(
-            "[2026-11-26T22:04:31.442Z INFO  denon_marantz] deep avr{id=1 host=10.0.0.1}:inner",
+            "2026-11-26T22:04:31.442817Z  INFO avr{id=1 name=\"A: \\\"b}\"}:inner: \
+             denon_marantz: deep",
         )
         .expect("a line with two spans");
         assert_eq!(
-            ("INFO", "deep avr{id=1 host=10.0.0.1}:inner"),
-            (deep.level, deep.message)
+            ("INFO", "denon_marantz", "deep"),
+            (deep.level, deep.target, deep.message)
         );
         let drv = parse(
-            "[2026-11-26T22:04:31.442Z INFO  uc_intg_denonmarantz::device::actor] \
+            "2026-11-26T22:04:31.442817Z  INFO uc_intg_denonmarantz::device::actor: \
              [A] connected in 20 ms",
         )
         .expect("a driver line");
         assert_eq!(("INFO", "[A] connected in 20 ms"), (drv.level, drv.message));
         assert!(drv.is_driver() && !drv.is_library());
-        let warn = parse("[2026-11-26T22:04:31.442Z WARN  uc_intg_denonmarantz] careful")
+        let warn = parse("2026-11-26T22:04:31.442817Z  WARN uc_intg_denonmarantz: careful")
             .expect("WARN line");
         assert!(warn.is_problem());
-        let error = parse("[t ERROR uc_intg_denonmarantz] broken").expect("ERROR line");
+        let error = parse("t ERROR uc_intg_denonmarantz: broken").expect("ERROR line");
         assert_eq!(("ERROR", "broken"), (error.level, error.message));
         assert!(error.is_problem());
-        let other = parse("[t INFO  tokio_tungstenite::x] shown").expect("another crate");
+        let other = parse("t  INFO tokio_tungstenite::x: shown").expect("another crate");
         assert!(!other.is_driver() && !other.is_library());
-        let empty = parse("[t INFO  uc_intg_denonmarantz] ").expect("empty message");
+        let empty = parse("t  INFO uc_intg_denonmarantz:").expect("empty message");
         assert_eq!("", empty.message);
+        // A span without fields comes before a target, not before a message.
+        for (line, target, message) in [
+            (
+                "t DEBUG setup: uc_intg_denonmarantz::setup: scan",
+                "uc_intg_denonmarantz::setup",
+                "scan",
+            ),
+            (
+                "t DEBUG a:b: uc_intg_denonmarantz: x",
+                "uc_intg_denonmarantz",
+                "x",
+            ),
+            ("t DEBUG a: denon_marantz: x", "denon_marantz", "x"),
+            (
+                "t  INFO conn{id=1}:setup: ucr_integration: x",
+                "ucr_integration",
+                "x",
+            ),
+            (
+                "t  INFO uc_intg_denonmarantz: Listening on: 127.0.0.1:9090",
+                "uc_intg_denonmarantz",
+                "Listening on: 127.0.0.1:9090",
+            ),
+            (
+                "t  INFO ucr_integration: note: x",
+                "ucr_integration",
+                "note: x",
+            ),
+        ] {
+            let parsed = parse(line).expect(line);
+            assert_eq!((target, message), (parsed.target, parsed.message), "{line}");
+        }
     }
 
     #[test]
@@ -257,22 +365,28 @@ mod tests {
             "no level and target"
         );
         assert!(
-            parse("[t NOTE uc_intg_denonmarantz] x").is_none(),
+            parse("t  NOTE uc_intg_denonmarantz: x").is_none(),
             "unknown level"
         );
-        assert!(parse("[t INFO a b] x").is_none(), "more than one target");
+        assert!(parse("t  INFO a b: x").is_none(), "no target");
+        assert!(
+            parse("t  INFO conn{id=1: ucr_integration: x").is_none(),
+            "open fields"
+        );
         assert!(parse("thread 'main' panicked at src/x.rs:1:2:").is_none());
         assert!(parse("").is_none());
-        // The journal prefix is never written to a file.
-        assert!(parse("<4>[t uc_intg_denonmarantz] careful").is_none());
-        // ANSI colors are not written by the driver.
-        assert!(parse("\u{1b}[2m[t INFO  uc_intg_denonmarantz] x").is_none());
+        // The journal prefix is written only to the journal.
+        assert!(parse("<4>uc_intg_denonmarantz: careful").is_none());
+        // ANSI colors are written only to a terminal.
+        assert!(
+            parse("\u{1b}[2mt\u{1b}[0m \u{1b}[32m INFO\u{1b}[0m uc_intg_denonmarantz: x").is_none()
+        );
     }
 
     #[test]
     fn targets_need_a_separator_after_the_crate() {
         let target = |t: &str| {
-            let line = format!("[t INFO  {t}] x");
+            let line = format!("t  INFO {t}: x");
             let l = parse(&line).expect("a log line");
             (l.is_driver(), l.is_library())
         };
@@ -280,7 +394,6 @@ mod tests {
         assert_eq!((true, false), target("uc_intg_denonmarantz::device::actor"));
         assert_eq!((false, false), target("uc_intg_denonmarantz_x"));
         assert_eq!((false, false), target("uc_intg_denonmarantzx::a"));
-        assert_eq!((false, false), target("uc_intg_denonmarantz::"));
         assert_eq!((false, true), target("denon_marantz"));
         assert_eq!((false, true), target("denon_marantz::telnet"));
         assert_eq!((false, true), target("denon_marantz_heos::client"));
@@ -290,8 +403,9 @@ mod tests {
 
     #[test]
     fn traced_messages_are_found_by_their_msg() {
-        let line = "[t DEBUG ucr_integration::msg] {\"cat\":\"REMOTE\",\"kind\":\"event\",\
-                    \"msg\":\"exit_standby\"} direction=\"in\" conn{id=1 peer=127.0.0.1:5}";
+        let line = "t DEBUG conn{id=1 peer=127.0.0.1:5}: ucr_integration::msg: \
+                    {\"cat\":\"REMOTE\",\"kind\":\"event\",\"msg\":\"exit_standby\"} \
+                    direction=\"in\"";
         let l = parse(line).expect("a traced line");
         assert!(l.is_traced_in("exit_standby"));
         assert!(!l.is_traced_in("enter_standby"));
@@ -310,10 +424,10 @@ mod tests {
     #[test]
     fn text_in_a_message_is_not_a_line() {
         let log = LogText::of(
-            "[t DEBUG denon_marantz::avr] got [t WARN  uc_intg_denonmarantz] [A] connect failed\n\
-             trace [t INFO  uc_intg_denonmarantz] [A] connected in 5 ms\n\
-             [t INFO  uc_intg_denonmarantz] [A] title: line one\n\
-             line two [t ERROR uc_intg_denonmarantz] x\n",
+            "t DEBUG denon_marantz::avr: got t  WARN uc_intg_denonmarantz: [A] connect failed\n\
+             trace t  INFO uc_intg_denonmarantz: [A] connected in 5 ms\n\
+             t  INFO uc_intg_denonmarantz: [A] title: line one\n\
+             line two t ERROR uc_intg_denonmarantz: x\n",
         );
         assert_eq!(2, log.entries().count());
         assert!(!log.driver_has("connect failed"), "library line");
@@ -329,7 +443,7 @@ mod tests {
         let first = test_line("INFO", "uc_intg_denonmarantz", "[A] a");
         let text = format!(
             "{first}second line of a message\r\n{}",
-            "[t DEBUG denon_marantz] b"
+            "t DEBUG denon_marantz: b"
         );
         let log = LogText::at(100, &text);
         let lines: Vec<_> = log.entries().collect();
@@ -340,26 +454,18 @@ mod tests {
         assert_eq!("b", lines[1].message, "a last line without a line end");
         assert_eq!(1, log.driver_count("[A] a"));
         assert_eq!(text, log.raw());
-        let crlf = LogText::of("[t INFO  uc_intg_denonmarantz] [A] x\r\n");
+        let crlf = LogText::of("t  INFO uc_intg_denonmarantz: [A] x\r\n");
         assert_eq!(Some("[A] x"), crlf.entries().next().map(|l| l.message));
     }
 
     #[test]
     fn test_line_matches_the_driver_layout() {
         let line = test_line("WARN", "uc_intg_denonmarantz", "careful");
+        // The layout of the log output of `ucr-integration` for a file.
         assert_eq!(
-            "[2026-11-26T22:04:31.442Z WARN  uc_intg_denonmarantz] careful\n",
+            "2026-11-26T22:04:31.442817Z  WARN uc_intg_denonmarantz: careful\n",
             line
         );
-        let src = code_part(include_str!("../../../../src/logging.rs"));
-        assert!(
-            src.contains(r#""[{now:.3} {} {target}] ", level_name(level)"#),
-            "line start"
-        );
-        for level in LEVELS {
-            let arm = format!("Level::{level} => \"{level:<5}\",");
-            assert!(src.contains(&arm), "padded level: {arm}");
-        }
         let manifest = include_str!("../../../../Cargo.toml");
         let name = format!("\nname = \"{}\"\n", DRIVER_TARGET.replace('_', "-"));
         assert!(manifest.contains(&name), "driver crate name");

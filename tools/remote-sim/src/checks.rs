@@ -5785,38 +5785,42 @@ pub async fn driver_restart(ctx: &mut Ctx) -> Check {
     ))
 }
 
-/// Settings file of the driver. It holds the debug log option.
-const SETTINGS_FILE: &str = "settings.json";
+/// File of `ucr-integration` with the log level that was chosen in the setup. There is no file
+/// while the default level is chosen.
+const LEVEL_FILE: &str = "log_level.json";
 
-/// Driver line at the start when the debug log option is on.
-const DEBUG_START_LINE: &str = "Debug log is on";
+/// The menu action of `ucr-integration` for the log level page.
+const LOG_LEVEL_ACTION: &str = "log_level";
+
+/// The choice on the log level page.
+const LOG_LEVEL_FIELD: &str = "uc.log_level";
+
+/// Value of the log level page: debug for the targets of the driver.
+const DRIVER_DEBUG: &str = "driver:debug";
+
+/// Target of the lines of `ucr-integration`. The driver names it as one of its targets.
+const UCR_TARGET: &str = "ucr_integration";
 
 /// Number of debug lines of all targets in `log`.
 fn debug_lines(log: &LogText) -> usize {
     log.entries().filter(|l| l.level == "DEBUG").count()
 }
 
-/// Number of debug lines of the driver and of the library in `log`.
-fn debug_counts(log: &LogText) -> (usize, usize) {
+/// Number of debug lines of the driver, of the library and of `ucr-integration` in `log`.
+fn debug_counts(log: &LogText) -> (usize, usize, usize) {
     log.entries()
         .filter(|l| l.level == "DEBUG")
-        .fold((0, 0), |(driver, library), l| {
+        .fold((0, 0, 0), |(driver, library, ucr), l| {
+            let is_ucr = l.target == UCR_TARGET
+                || l.target
+                    .strip_prefix(UCR_TARGET)
+                    .is_some_and(|rest| rest.starts_with("::"));
             (
                 driver + usize::from(l.is_driver()),
                 library + usize::from(l.is_library()),
+                ucr + usize::from(is_ucr),
             )
         })
-}
-
-/// The settings of the file text `before` with the debug log option set to `on`. The other values
-/// stay. A missing file or one that is not a JSON object gives only the option.
-fn settings_with_debug_log(before: Option<&[u8]>, on: bool) -> Value {
-    let mut settings: Value = before
-        .and_then(|s| serde_json::from_slice(s).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
-    settings["debug_log"] = on.into();
-    settings
 }
 
 /// Make the driver talk to the receiver: the Remote goes to standby and wakes up, so the driver
@@ -5834,16 +5838,15 @@ async fn standby_and_wake(ctx: &mut Ctx) -> Result<(), Fail> {
     first_error(asleep, wake_again(ctx).await)
 }
 
-/// The note about the library debug lines after the option was turned on: `library` lines in the
-/// time in which the driver had to connect again, with the result `traffic` of that connect.
-/// Error if the driver connected again and the library logged no debug line. If it did not
-/// connect again, the library had no reason to log: the note says that this is not tested. If
+/// The note about the library debug lines after debug was chosen for the driver: `library` lines
+/// in the time in which the driver had to connect again, with the result `traffic` of that
+/// connect. Error if the driver connected again and the library logged no debug line. If it did
+/// not connect again, the library had no reason to log: the note says that this is not tested. If
 /// the library logged lines and `traffic` is an error, the note has the error.
 fn library_note(library: usize, traffic: Result<(), Fail>) -> Result<String, String> {
     match (library, traffic) {
         (0, Ok(())) => Err(
-            "no debug lines of the library after the option was turned on and the driver \
-             connected again"
+            "no debug lines of the library after debug was chosen and the driver connected again"
                 .to_owned(),
         ),
         (0, Err(e)) => Ok(format!(
@@ -5856,68 +5859,84 @@ fn library_note(library: usize, traffic: Result<(), Fail>) -> Result<String, Str
     }
 }
 
-/// Start the driver with the debug log option off in the settings file, then with it on. `before`
-/// is the settings file before the step: only its debug log option is changed. The driver starts
-/// without `RUST_LOG`, because `RUST_LOG` overrides the option. With the option off, no target may
-/// write debug lines. With it on, the driver must say so at the start, and the driver and the
-/// library must write debug lines. The library logs only when it talks to the receiver, so the
-/// driver is made to connect again with [`standby_and_wake`], see [`library_note`].
-async fn debug_log_checks(ctx: &mut Ctx, before: Option<&[u8]>) -> Check {
-    let settings = ctx.driver.dir.join(SETTINGS_FILE);
+/// Choose `level` on the log level page of the setup.
+async fn save_log_level(ctx: &mut Ctx, level: &str) -> Result<(), Fail> {
+    let page = menu_action(ctx, LOG_LEVEL_ACTION).await?;
+    ensure!(
+        field_ids(&page).iter().any(|f| f == LOG_LEVEL_FIELD),
+        "log level page without {LOG_LEVEL_FIELD}: {page}"
+    );
+    ctx.client.answer(json!({ LOG_LEVEL_FIELD: level })).await?;
+    ctx.client.setup_done(20).await
+}
+
+/// Write `before` back to the file at `path`. `None` removes the file, because there was none
+/// before.
+async fn restore_file(path: &std::path::Path, before: Option<&[u8]>) -> Result<(), Fail> {
+    match before {
+        Some(bytes) => tokio::fs::write(path, bytes).await,
+        None => match tokio::fs::remove_file(path).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    }
+    .map_err(|e| Fail::new(format!("{} not set back: {e}", path.display())))
+}
+
+/// Start the driver with no chosen log level, choose debug for the driver on the log level page,
+/// then start the driver again with that choice. The driver starts without `RUST_LOG` and
+/// `UC_LOG_LEVEL`, so its level is info without a chosen level: no target may write debug lines.
+/// With debug chosen, the driver, the library and `ucr-integration` must write debug lines, as
+/// the driver names them as its targets. The library logs only when it talks to the receiver, so
+/// the driver is made to connect again with [`standby_and_wake`], see [`library_note`]. After a
+/// new start, the kept choice must still apply: the driver must write debug lines.
+async fn debug_log_checks(ctx: &mut Ctx, level_file: &std::path::Path) -> Check {
     ctx.driver.stop().await;
-    let off = settings_with_debug_log(before, false);
-    tokio::fs::write(&settings, off.to_string()).await?;
+    restore_file(level_file, None).await?;
     let start = ctx.driver.log_size().await;
     restart_plain(ctx).await?;
     entity_ids(ctx).await?;
     let log = ctx.driver.log_from(start).await;
     let off = debug_lines(&log);
-    ensure!(off == 0, "{off} debug lines with the option off");
+    ensure!(off == 0, "{off} debug lines with no chosen level");
+
+    save_log_level(ctx, DRIVER_DEBUG).await?;
+    let mark = ctx.driver.log_size().await;
+    let traffic = standby_and_wake(ctx).await;
+    let (driver, library, ucr) = debug_counts(&ctx.driver.log_from(mark).await);
+    ensure!(
+        driver > 0 && ucr > 0,
+        "{driver} driver and {ucr} ucr-integration debug lines after debug was chosen"
+    );
+    let library = library_note(library, traffic).map_err(Fail::new)?;
 
     ctx.driver.stop().await;
-    let on = settings_with_debug_log(before, true);
-    tokio::fs::write(&settings, on.to_string()).await?;
     let start = ctx.driver.log_size().await;
     restart_plain(ctx).await?;
     entity_ids(ctx).await?;
-    let log = ctx.driver.log_from(start).await;
+    let (after_start, _, _) = debug_counts(&ctx.driver.log_from(start).await);
     ensure!(
-        log.driver_has(DEBUG_START_LINE),
-        "no '{DEBUG_START_LINE}' line after a start with the option on"
+        after_start > 0,
+        "no driver debug lines after a start with debug chosen"
     );
-    // Only lines after the start count.
-    let mark = ctx.driver.log_size().await;
-    let traffic = standby_and_wake(ctx).await;
-    let (driver, library) = debug_counts(&ctx.driver.log_from(mark).await);
-    ensure!(
-        driver > 0,
-        "no debug lines of the driver with the option on"
-    );
-    let library = library_note(library, traffic).map_err(Fail::new)?;
     Ok(format!(
-        "no debug lines with the option off; with it on: {driver} driver debug lines, {library}"
+        "no debug lines with no chosen level; with debug chosen: {driver} driver, {ucr} \
+         ucr-integration debug lines, {library}; {after_start} driver debug lines after a start"
     ))
 }
 
-/// The debug log option of the settings file. The driver of the other checks gets `RUST_LOG`, so
-/// the option has no effect there. At the end the settings file is set back and the driver is
-/// started again with `RUST_LOG`.
+/// The log level page of the setup. The driver of the other checks gets `RUST_LOG`. At the end,
+/// on all paths, the level file is set back and the driver is started again with `RUST_LOG`.
 pub async fn debug_log(ctx: &mut Ctx) -> Check {
-    let settings = ctx.driver.dir.join(SETTINGS_FILE);
-    let before = match tokio::fs::read(&settings).await {
+    let level_file = ctx.driver.dir.join(LEVEL_FILE);
+    let before = match tokio::fs::read(&level_file).await {
         Ok(bytes) => Some(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
-    let result = debug_log_checks(ctx, before.as_deref()).await;
+    let result = debug_log_checks(ctx, &level_file).await;
     ctx.driver.stop().await;
-    let file = match &before {
-        Some(bytes) => tokio::fs::write(&settings, bytes).await.map_err(Fail::from),
-        None => match tokio::fs::remove_file(&settings).await {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-            _ => Ok(()),
-        },
-    };
+    let file = restore_file(&level_file, before.as_deref()).await;
     let started = async {
         // Start once more, else all later steps fail without a driver. A failed first start is
         // still a failure.
@@ -6117,12 +6136,12 @@ pub async fn unused_receiver(ctx: &mut Ctx) -> Check {
         wait_available(ctx, 20).await?;
         ctx.client.listen(3).await?;
         // The name in brackets starts the lines of its actor. The entity list holds the name
-        // without brackets. The library lines have the address in their fields and spans, so
-        // the lines of all targets count.
+        // without brackets. The library lines have the address in their fields or spans, so the
+        // whole line of all targets counts.
         let name = format!("[{UNUSED_NAME}]");
         let tried = |log: &LogText| {
             log.entries()
-                .any(|l| l.message.contains(UNUSED_ADDRESS) || l.message.contains(&name))
+                .any(|l| l.line.contains(UNUSED_ADDRESS) || l.message.contains(&name))
         };
         ensure!(
             !tried(&ctx.driver.log_from(from).await),
@@ -9392,11 +9411,6 @@ mod tests {
                 ),
             ),
             (
-                "DEBUG_START_LINE",
-                format!("\"{DEBUG_START_LINE}\""),
-                ("src/main.rs", include_str!("../../../src/main.rs")),
-            ),
-            (
                 "DRIVER_STOPPED",
                 format!("info!(\"{DRIVER_STOPPED}\");"),
                 ("src/main.rs", include_str!("../../../src/main.rs")),
@@ -9419,14 +9433,6 @@ mod tests {
                 "CONFIGURE_ACTION",
                 format!("const CONFIGURE_DEVICE: &str = \"{CONFIGURE_ACTION}\";"),
                 setup,
-            ),
-            (
-                "SETTINGS_FILE",
-                format!("const SETTINGS_FILE: &str = \"{SETTINGS_FILE}\";"),
-                (
-                    "src/config_store.rs",
-                    include_str!("../../../src/config_store.rs"),
-                ),
             ),
             (
                 "EXPERT_FIELD",
@@ -10873,7 +10879,7 @@ mod tests {
     }
 
     #[test]
-    fn debug_counts_split_the_driver_and_the_library() {
+    fn debug_counts_split_the_driver_the_library_and_ucr_integration() {
         let actor = "uc_intg_denonmarantz::device::actor";
         let text = [
             test_line("DEBUG", actor, "[A] status Connecting -> Connected"),
@@ -10882,10 +10888,14 @@ mod tests {
             test_line("DEBUG", "denon_marantz_heos", "connected"),
             test_line("DEBUG", "actix_server", "other crate"),
             test_line("DEBUG", "uc_intg_denonmarantz", "[A] <- {}"),
+            test_line("DEBUG", "ucr_integration::msg", "{} direction=\"in\""),
+            test_line("DEBUG", "ucr_integration", "x"),
+            test_line("DEBUG", "ucr_integration_x", "other crate"),
+            test_line("INFO", "ucr_integration::transport", "info"),
         ]
         .concat();
-        assert_eq!((2, 2), debug_counts(&LogText::of(&text)));
-        assert_eq!((0, 0), debug_counts(&LogText::of("")));
+        assert_eq!((2, 2, 2), debug_counts(&LogText::of(&text)));
+        assert_eq!((0, 0, 0), debug_counts(&LogText::of("")));
     }
 
     #[test]
@@ -10908,23 +10918,25 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_debug_log_option_is_set_in_the_old_settings() {
-        let old = br#"{"debug_log":true,"other":5}"#;
-        assert_eq!(
-            json!({ "debug_log": false, "other": 5 }),
-            settings_with_debug_log(Some(old), false)
-        );
-        assert_eq!(
-            json!({ "debug_log": true, "other": 5 }),
-            settings_with_debug_log(Some(br#"{"other":5}"#), true)
-        );
-        for bad in [None, Some(&b"not JSON"[..]), Some(&b"[1]"[..])] {
-            assert_eq!(
-                json!({ "debug_log": false }),
-                settings_with_debug_log(bad, false)
-            );
+    #[tokio::test]
+    async fn the_level_file_is_set_back() {
+        let dir = std::env::temp_dir().join(format!("remote-sim-level-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join(LEVEL_FILE);
+        std::fs::write(&path, r#""debug""#).expect("write");
+        let before = br#""driver:debug""#;
+        assert!(restore_file(&path, Some(before)).await.is_ok());
+        assert_eq!(before.as_slice(), std::fs::read(&path).expect("read"));
+        assert!(restore_file(&path, None).await.is_ok());
+        assert!(!path.exists(), "a file that did not exist is removed");
+        assert!(restore_file(&path, None).await.is_ok(), "no file");
+        // A folder at the path cannot be written or removed as a file.
+        std::fs::create_dir(&path).expect("folder");
+        for before in [Some(before.as_slice()), None] {
+            let error = restore_file(&path, before).await.expect_err("folder");
+            assert!(error.msg.contains("not set back"), "{}", error.msg);
         }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -11019,10 +11031,10 @@ mod tests {
 
     #[test]
     fn debug_lines_count_only_the_level() {
-        let text = "[2026-11-26T10:00:00.123Z DEBUG uc_intg_denonmarantz] [A] <- {}\n\
-            [2026-11-26T10:00:00.124Z INFO  uc_intg_denonmarantz] title: A DEBUG song\n\
+        let text = "2026-11-26T10:00:00.123456Z DEBUG uc_intg_denonmarantz: [A] <- {}\n\
+            2026-11-26T10:00:00.124456Z  INFO uc_intg_denonmarantz: title: A DEBUG song\n\
             DEBUG at the start\n\
-            [2026-11-26T10:00:00.125Z DEBUG denon_marantz] connected\n";
+            2026-11-26T10:00:00.125456Z DEBUG denon_marantz: connected\n";
         let log = LogText::of(text);
         assert_eq!(2, debug_lines(&log));
         assert_eq!(0, debug_lines(&LogText::of("")));
@@ -11032,20 +11044,20 @@ mod tests {
     fn panic_line_finds_the_panic() {
         let panic_line = |text: &str| super::panic_line(&LogText::of(text));
         assert_eq!(None, panic_line(""));
-        assert_eq!(None, panic_line("[ts INFO x] [A] connected in 20 ms\n"));
+        assert_eq!(None, panic_line("ts  INFO x: [A] connected in 20 ms\n"));
         assert_eq!(
             None,
-            panic_line("[ts DEBUG x] [A] title: Everybody panicked at once\n"),
+            panic_line("ts DEBUG x: [A] title: Everybody panicked at once\n"),
             "receiver text"
         );
         assert_eq!(
             None,
-            panic_line("[ts DEBUG x] [A] title: 'Tom' panicked at noon\n"),
+            panic_line("ts DEBUG x: [A] title: 'Tom' panicked at noon\n"),
             "receiver text with a quote"
         );
         assert_eq!(
             None,
-            panic_line("[ts DEBUG x] [A] title: thread 'a' panicked at b\n"),
+            panic_line("ts DEBUG x: [A] title: thread 'a' panicked at b\n"),
             "receiver text with the whole panic text"
         );
         assert_eq!(
@@ -11058,7 +11070,7 @@ mod tests {
             panic_line("thread 'main' panicked at src/x.rs:1:2:"),
             "format without a thread id, no message line"
         );
-        let log = "[ts INFO x] start\n\
+        let log = "ts  INFO x: start\n\
                    \n\
                    thread 'actix-rt|system:0|arbiter:0' (15243207) panicked at src/x.rs:1:2:\n\
                    boom\n\
@@ -11281,13 +11293,13 @@ mod tests {
         ]);
         assert_eq!(Some("Connected"), last_status(&LogText::of(&text)));
         let text = format!(
-            "{text}[2026-11-26T10:00:00.000Z DEBUG {ACTOR}] [A] status \
+            "{text}2026-11-26T10:00:00.000000Z DEBUG {ACTOR}: [A] status \
              Connected -> Disconnected\r\n"
         );
         assert_eq!(Some("Disconnected"), last_status(&LogText::of(&text)));
-        let text = "[2026-11-26T10:00:00.000Z DEBUG uc_intg_denonmarantz::device::actor] \
+        let text = "2026-11-26T10:00:00.000000Z DEBUG uc_intg_denonmarantz::device::actor: \
                    [A] status Disconnected -> Connecting\n\
-                   [2026-11-26T10:00:00.050Z DEBUG denon_marantz::avr] status page not available\n";
+                   2026-11-26T10:00:00.050000Z DEBUG denon_marantz::avr: status page not available\n";
         assert_eq!(
             Some("Connecting"),
             last_status(&LogText::of(text)),
@@ -11419,7 +11431,7 @@ mod tests {
         );
         let open = format!(
             "{retry}{}",
-            test_line("DEBUG", TELNET, "telnet connected host=h avr{id=1 host=h}")
+            test_line("DEBUG", TELNET, "telnet connected host=h")
         );
         assert_eq!(Ok(1), after_wake(&open, 0, true));
         let driver = format!("{retry}{}", actor(&["[A] telnet connected"]));
@@ -11433,7 +11445,7 @@ mod tests {
             test_line(
                 "DEBUG",
                 TELNET,
-                "telnet connection lost host=h reason=closed by the receiver avr{id=1 host=h}"
+                "telnet connection lost host=h reason=closed by the receiver"
             )
         );
         assert_eq!(
@@ -11499,9 +11511,7 @@ mod tests {
         test_line(
             "DEBUG",
             "ucr_integration::msg",
-            &format!(
-                r#"{{"kind":"event","msg":"{msg}"}} direction="in" conn{{id=1 peer=127.0.0.1:5}}"#
-            ),
+            &format!(r#"{{"kind":"event","msg":"{msg}"}} direction="in""#),
         )
     }
 

@@ -20,9 +20,9 @@ sensitive-logs = ["denon-marantz/sensitive-logs"]
 [dependencies]
 uc_api = { git = "https://github.com/unfoldedcircle/api-model-rs", tag = "v0.24.0" }
 denon-marantz = { git = "https://github.com/henrikwidlund/rusty-denon-marantz", rev = "aad53f37e79ae35c9e235c9bb3b415f19f0fd527", features = ["mdns", "serde", "heos", "https"] }
-# The Integration API server, the setup flow and the device store. A commit of PR #150 (setup flow
-# redesign): no release has the crate yet.
-ucr-integration = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "b4295f0c479d89918156b121813476bee5e4d033", default-features = false }
+# The Integration API server, the setup flow, the device store and the log output. A commit of
+# PR #150 (setup flow redesign): no release has the crate yet.
+ucr-integration = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "b4295f0c479d89918156b121813476bee5e4d033", default-features = false, features = ["logging"] }
 
 futures = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { version = "1.54", features = ["macros", "net", "rt", "sync", "time"] }
@@ -39,11 +39,8 @@ strum = { version = "0.28", features = ["derive"] }
 thiserror = "2.0"
 jiff = { version = "1.0", default-features = false, features = ["serde", "std"] }
 
-# Logging. The library logs with tracing. The driver and other crates log with `log`: tracing-log
-# forwards these records to the tracing subscriber.
-tracing = { version = "0.1", default-features = false, features = ["std"] }
-tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "parking_lot", "smallvec", "tracing-log"] }
-tracing-log = { version = "0.2", default-features = false, features = ["log-tracer", "std"] }
+# Logging. The driver logs with `log`, the libraries with tracing. `ucr-integration` writes the
+# records of both.
 log = "0.4"
 
 [build-dependencies]

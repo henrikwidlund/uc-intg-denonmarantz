@@ -55,9 +55,14 @@ flowchart LR
   the receiver. The link connects the receiver then, and disconnects it when no Remote uses it.
 - A command for a receiver that is not connected starts a connect, except during the reconnect
   tries after a failed connect (see [Device connection](#device-connection)).
-- `config_store` reads `settings.json` at the start and checks each stored receiver.
-  `ucr-integration` writes `config.json`.
-- `logging` sets the debug log from `settings.json` at the start. `RUST_LOG` overrides it.
+- `config_store` checks each stored receiver. `ucr-integration` writes `config.json`.
+- The library writes the log (`ucr_integration::logging`). `main` starts it and names the log
+  targets of the driver: the driver itself, `denon_marantz` and `ucr_integration`. `main` sets
+  the max level of `log` to trace, so that a level change in the setup reaches the lines of the
+  driver. The log level page of the library setup flow sets the level, and the library keeps it
+  in `log_level.json`. `UC_LOG_LEVEL` and `RUST_LOG` set the default level. A level chosen on
+  the page replaces it. `logging` has only helpers that keep texts from the Remote short and on
+  one line.
 - `tools/remote-sim` runs the driver against a simulated Remote for tests.
 
 Stop: at SIGTERM or SIGINT (Ctrl-C), `ucr-integration` closes each Remote connection with the
@@ -95,8 +100,9 @@ connections to the receivers are not closed: they end with the process.
 
 The setup runs on `DeviceSetupFlow` of `ucr-integration` (`denon_flow` in `src/setup/mod.rs`).
 The library shows the menu, the advanced setup, the address page, the "not found" pages, the
-choice of the found receivers and of a configured receiver, the backup and the restore, and
-writes the receivers to the `DeviceStore`. `DenonSetup` adds what is special for the receivers:
+choice of the found receivers and of a configured receiver, the backup, the restore and the
+log level (`log_level`, in the advanced setup), and writes the receivers to the
+`DeviceStore`. `DenonSetup` adds what is special for the receivers:
 
 - `discover` searches the network, or asks the receiver at the address that the user entered.
 - `pair` asks for the options of the chosen receiver on the page after the choice, reads the

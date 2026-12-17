@@ -790,14 +790,15 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
     the next 2.5 s.
   - After a failure, a run that can still be open (its stop was not seen) gets such a new run before the dimmer
     is set back.
-- `debug_log` checks the debug log option of `settings.json` with a driver that is started without `RUST_LOG`.
-  It changes only the `debug_log` value of `settings.json` and sets the file back at the end.
-  - The driver is started with the option off: the log must have no debug lines.
-  - The driver is started with the option on: the log must have the line "Debug log is on". Then the Remote goes
-    to standby and wakes up, so that the driver connects to the receiver again. After that the log must have
-    debug lines of the driver and of the library.
+- `debug_log` checks the log level page of the advanced setup with a driver that is started without
+  `RUST_LOG` and `UC_LOG_LEVEL`. It sets `log_level.json` back at the end, also after a failure.
+  - The driver is started with no chosen level (no `log_level.json`): the log must have no debug lines.
+  - In the setup it chooses _Debug for this driver only_ (`driver:debug`). Then the Remote goes to standby
+    and wakes up, so that the driver connects to the receiver again. After that the log must have debug
+    lines of the driver and of `ucr-integration`, and of the library: the driver names these targets.
   - If the driver did not connect again, the library lines are not needed and the note says "library debug
     lines not tested".
+  - The driver is started again with debug chosen: the log must have debug lines of the driver.
 - `extra_entities` changes the tone control switch and the bass level and sets them back.
   - Tone control: it is switched off and on again only if it is on at the start. If it is off, nothing is sent
     for it and the note says "tone control is off, not toggled".
@@ -1033,18 +1034,22 @@ steps run in HTTP mode. `setup` fails if `config.json` still has telnet. Skipped
   name, for example `denon_marantz=trace,denon_marantz_heos=trace`.
 - The checks read debug lines of the driver, so do not set `uc_intg_denonmarantz` or `denon_marantz` below
   `debug`. The default filter also has `ucr_integration::msg=debug`, and the tool sets `UC_API_MSG_TRACING=in`:
-  `ucr-integration` then logs each message that the driver gets, with the secrets left out. `quick_wake` reads
-  the line of the wake-up event.
-- The checks read the driver log by lines: `[<time> <level> <target>] <message>`. A text only counts in the message
+  `ucr-integration` then logs each message that the driver gets at debug level, with the secrets left out.
+  `quick_wake` reads the line of the wake-up event.
+- A level chosen on the log level page of the setup is kept in `log_level.json` in the configuration folder
+  and is laid over `RUST_LOG`. `debug_log` removes the file while it runs and sets it back at the end.
+- The driver writes its log lines to standard output. The tool writes standard output and standard error
+  (for example a panic) to `driver.log` in the configuration folder.
+- The checks read the driver log by lines: `<time> <level> <spans>: <target>: <message>`, the layout of the log
+  output of `ucr-integration`. Only a line with spans has the `<spans>: ` part. A text only counts in the message
   of a line, and only for the targets that the check needs. Most checks read only the lines of the driver (target
   `uc_intg_denonmarantz`). The lines for an open or lost telnet link in `quick_wake` and `receiver_restart` come
   only from the library (target `denon_marantz`). The lines of the received messages come from `ucr-integration`
-  (target `ucr_integration::msg`). The `log` check, the count of debug lines in `debug_log` and the connect lines of the other receiver in `unused_receiver` read the lines of all targets. A line without this
-  start, for example the second line of a message, only counts for the panic in `log`.
-- Only the `debug_log` check starts the driver without `RUST_LOG` and without `UC_API_MSG_TRACING`, because
-  `RUST_LOG` overrides the debug log option of `settings.json`. With `UC_API_MSG_TRACING`, the driver logs the
-  traced messages also with the debug log option off, and they would count as debug lines. It sets
-  `settings.json` back at the end.
+  (target `ucr_integration::msg`). The `log` check, the count of debug lines in `debug_log` and the connect lines
+  of the other receiver in `unused_receiver` read the lines of all targets. A line without this start, for
+  example the second line of a message, only counts for the panic in `log`.
+- Only the `debug_log` check starts the driver without `RUST_LOG`, so that its level is info or the level
+  chosen in the setup. The tool always starts the driver without `UC_LOG_LEVEL`.
 - The trace shows the full telnet and HEOS lines only if the driver is built with
   `cargo build --release --features sensitive-logs`. Start the tool with `--no-build` then, else its own build
   replaces that binary. These lines can hold titles and account names: do not share such a log.

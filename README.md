@@ -205,8 +205,8 @@ ends by itself.
      to search again. If the setup fails, run it again. The receiver must send its description.
 
 Run the setup again to add, remove or configure a receiver. Tick _Advanced setup_ on the first page for more:
-enter the address of a receiver, back up, or restore. _Reset the configuration and set up again_ starts a new
-setup.
+enter the address of a receiver, back up, restore, or change the log level. _Reset the configuration and set up
+again_ starts a new setup.
 
 A first setup replaces the configured receivers when it adds a receiver or restores a backup, for example
 after the integration was removed from the Remote and added again. A setup that is canceled keeps them. The
@@ -343,21 +343,28 @@ After the driver starts, add it on the Remote:
 | `UC_DISABLE_MDNS_PUBLISH`  | `false`           | `true` or `1`: do not announce the driver with mDNS.            |
 | `UC_MDNS_LOCAL_HOSTNAME`   | `denonavr-rs`     | Host name that mDNS announces. `.local` is added if missing.    |
 | `UC_SETUP_TIMEOUT`         | no limit          | Setup timeout in seconds. `0`: no limit.                        |
-| `UC_API_MSG_TRACING`       | off               | Log text messages: `all`, `in` or `out`. No backup data.        |
-| `RUST_LOG`                 | `info`            | Log level, for example `info,denon_marantz=debug`.              |
+| `UC_API_MSG_TRACING`       | off               | Log text messages at debug level: `all`, `in` or `out`.         |
+| `UC_LOG_LEVEL`             | `info`            | Log level: `trace`, `debug`, `info`, `warn` or `error`.         |
+| `RUST_LOG`                 | none              | Level and levels per target: `info,denon_marantz=debug`.        |
 
 `ucr-integration` reads the `UC_` variables. An empty variable counts as not set. The driver does not start when
 `UC_INTEGRATION_INTERFACE`, `UC_INTEGRATION_HTTP_PORT` or `UC_SETUP_TIMEOUT` has a value that cannot be used.
 Ctrl-C or SIGTERM stops the driver.
 
-The lines of `UC_API_MSG_TRACING` are debug lines. They are in the log without the debug log too. A `RUST_LOG`
-needs `ucr_integration::msg=debug` for them.
+A level in `RUST_LOG` replaces the level of `UC_LOG_LEVEL`. A `RUST_LOG` with a part that is not valid is ignored
+with a warning in the log. A `UC_LOG_LEVEL` that is not a level gives `info`, with no warning. A log level that was
+chosen in the setup replaces the level of both variables, see [Debug log](#debug-log). mDNS lines below info level
+are logged only when `RUST_LOG` has a level for `mdns_sd`.
+
+The messages of `UC_API_MSG_TRACING` are debug lines with the target `ucr_integration::msg`. Backup data is not in
+them. They are logged when the log level has them: with a debug level from the setup or from `UC_LOG_LEVEL`, or
+with `RUST_LOG=info,ucr_integration::msg=debug`.
 
 Files in the configuration folder:
 
 - `config.json`: the receivers.
-- `settings.json`: the settings of the driver: the debug log. The driver reads it at the start. A
-  `settings.json` that cannot be read gives the default settings.
+- `log_level.json`: a log level that was chosen in the setup. A `log_level.json` that cannot be read is ignored
+  with a warning in the log.
 - `config.json.bad-<time>`: a `config.json` that could not be read is kept with this name (`<time>` is the Unix
   time in seconds).
 
@@ -408,17 +415,18 @@ docker run -d --network host -v uc-intg-denonmarantz:/data henrikwidlund/uc-intg
 
 ## Debug log
 
-For an error report, turn on the debug log. The setup of this version has no option for it. On the Remote, this
-version can neither turn the debug log on nor off: a `debug_log` value that an earlier version stored stays.
+For an error report, turn on the debug log: run the setup again, tick _Advanced setup_ on the first page, choose
+_Change the log level_ and then _Debug for this driver only_.
 
-On a computer:
+The driver, the `denon-marantz` library and `ucr-integration` then write more lines to the log. It takes effect at
+once and stays on after a restart. When you are done, choose the first item, _Default (info)_, the same way. Debug
+and trace levels make the driver slower.
 
-- Set `RUST_LOG`, for example
-  `RUST_LOG=info,uc_intg_denonmarantz=debug,denon_marantz=debug,ucr_integration=debug`.
-- Or set `"debug_log": true` in `settings.json` in the configuration folder and start the driver again.
-
-The driver, the `denon-marantz` library and `ucr-integration` then write more lines to the log. `RUST_LOG`
-overrides `settings.json`.
+The list also has the levels _error_, _warn_, _info_, _debug_ and _trace_ for the whole log, and _Trace for this
+driver only_. A chosen level replaces the level of `UC_LOG_LEVEL` and `RUST_LOG`. The levels per target in
+`RUST_LOG` stay, except for the targets that a _for this driver only_ item sets. A _for this driver only_ item sets
+the targets of the driver and keeps the level of the rest. A `debug_log` value in `settings.json` from an earlier
+version is not used: choose the level again. `settings.json` can be deleted.
 
 [Log format](#log-format) explains the log lines.
 
@@ -429,6 +437,7 @@ overrides `settings.json`.
 - Restore: tick _Advanced setup_ on the first page and choose _Restore a backup_, in the menu or on the next
   page of a new setup. Paste the text.
 - A restore replaces all configured receivers. An empty list removes all receivers.
+- The log level is not in the backup.
 - A backup of an earlier version cannot be restored: make a new backup after the update.
 - A restore refuses a backup with an empty id, an id twice, an id over 100 characters or with control
   characters, or an address or host name that is too long or has white space.
@@ -662,25 +671,27 @@ answer it saves the address: the receiver can be off.
 
 ### Log format
 
-Log line layout: `[<UTC time> <level> <target>] <message> <fields> <spans>`. The spans name the receiver connection
-of the library, for example `avr{id=1 host=192.168.1.20}` or `heos{id=1 host=192.168.1.20}`. These spans are on
-at every level. A `RUST_LOG` without a global level that turns on only some library modules, for example
-`denon_marantz::telnet=debug`, turns them off: add `denon_marantz=info,denon_marantz_heos=info` to it.
+The log goes to the standard output. Log line layout: `<UTC time> <level> <spans>: <target>: <message> <fields>`,
+for example `2026-11-26T22:04:31.442817Z DEBUG avr{id=1 host=192.168.1.20}: denon_marantz::telnet: telnet
+connected host=192.168.1.20` (one line). A line without spans has no `<spans>: ` part. In a terminal, the lines
+have colors. The spans name the receiver connection of the library, for example `avr{id=1 host=192.168.1.20}` or
+`heos{id=1 host=192.168.1.20}`. These spans are on at every level. A `RUST_LOG` that has levels only for some
+targets, for example `denon_marantz::telnet=debug`, keeps the other targets at the default level, so these spans
+stay.
 
 ### systemd journal
 
-On Linux, the output can go to the systemd journal (`JOURNAL_STREAM` names the stderr of the driver). Then each log
-entry starts with a priority prefix such as `<4>`:
+On Linux, the output can go to the systemd journal. systemd then sets `JOURNAL_STREAM` for the driver. When
+`JOURNAL_STREAM` is set and not empty, each log line starts with a priority prefix such as `<4>`:
 
 - The journal gets the level of each entry, and `journalctl -p warning` shows only warnings and errors.
 - The log export of the Remote leaves out the debug priority. So info lines get the notice priority, and debug and
   trace lines get the info priority. `journalctl -p info` shows debug lines too.
-- The text of the line has no level name: the priority is the level.
-- The time in the line is UTC and has no date, for example `22:04:31.442Z`: the journal has the date
-  (`journalctl --utc` shows it in UTC). The time in the line is when the driver wrote the entry. The time of the
-  journal can be some milliseconds later.
-- Each line break or NUL character in a message, its fields or its spans becomes a space, so that a message stays one
-  entry.
+- The text of the line has no time and no level name: the journal has the time of each entry, and the priority is
+  the level. Layout: `<N><spans>: <target>: <message> <fields>`, for example
+  `<6>avr{id=1 host=192.168.1.20}: denon_marantz::telnet: telnet connected host=192.168.1.20` (one line).
+- Each line break or NUL character in a message, its fields or its spans becomes a space, so that a message stays
+  one entry.
 - The output of a panic gets the default priority of the journal.
 
 ## Build
