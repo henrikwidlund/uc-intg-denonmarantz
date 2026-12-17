@@ -23,7 +23,7 @@
 //!   handled it. `do_send` does not wait.
 //! - A test message of [`test_hooks`] (for example [`Wants`]) or [`Run`] / [`RunCtx`] answers
 //!   with its result. `do_send` takes them too.
-//! - `rig.events` has each [`DeviceEvent`] that the actor sent, see [`collector`].
+//! - `rig.events` has each [`Event`] that the actor sent, see [`collector`].
 //! - `#[tokio::test(start_paused = true)]` only for tests without a fake receiver: the fakes use
 //!   real sockets.
 
@@ -36,6 +36,7 @@ use crate::device::{
     ConfigChanged, DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus, DeviceStopped, EventSink,
 };
 use crate::entities::EntityKind;
+use crate::entities::tests::json;
 pub(super) use crate::test_support::local;
 use crate::test_support::{
     Fake, FakeTelnet, FakeWeb, HEOS_VERSION, Hold, WAIT_LIMIT, quick_http, quick_http_with_timeout,
@@ -52,11 +53,47 @@ use test_hooks::{CommandLockFree, GetProbeStatus, HoldCommandLock, ProbeStatus, 
 pub(super) use test_hooks::{Nothing, Run, RunCtx};
 use tokio::sync::{mpsc, oneshot};
 
-/// A sink whose events go to `events`. Changes and statuses keep their order. A
-/// [`DeviceEvent::Config`] can come before events that the actor sent before it, but never after
+/// What the actor sent to the link or to the device manager, as [`collector`] keeps it.
+#[derive(Debug)]
+pub(super) enum Event {
+    /// A [`DeviceEvent::Changes`], with the attribute names of the API, see
+    /// `entities::tests::json`.
+    Changes {
+        changes: Changes,
+        start_pending: bool,
+    },
+    /// A [`DeviceEvent::Status`].
+    Status { status: DeviceStatus, wanted: bool },
+    /// The configuration of a [`ConfigChanged`] for the device manager, with its version.
+    Config {
+        cfg: Box<DeviceConfig>,
+        version: u64,
+    },
+}
+
+impl From<DeviceEvent> for Event {
+    fn from(event: DeviceEvent) -> Self {
+        match event {
+            DeviceEvent::Changes {
+                changes,
+                start_pending,
+            } => Self::Changes {
+                changes: changes
+                    .iter()
+                    .map(|change| (change.kind(), json(change)))
+                    .collect(),
+                start_pending,
+            },
+            DeviceEvent::Status { status, wanted } => Self::Status { status, wanted },
+        }
+    }
+}
+
+/// A sink whose events go to `events`. Changes and statuses keep their order. A configuration
+/// for the device manager can come before events that the actor sent before it, but never after
 /// an event that the actor sent after it. The task that fills `events` needs a
 /// [`tokio::task::LocalSet`], as the actor does. It ends when the actor drops the sink.
-pub(super) fn collector(events: &Arc<Mutex<Vec<DeviceEvent>>>) -> EventSink {
+pub(super) fn collector(events: &Arc<Mutex<Vec<Event>>>) -> EventSink {
     let (configs_tx, mut configs) = mpsc::unbounded_channel();
     let (sink, mut others) = EventSink::channel(configs_tx);
     let events = Arc::clone(events);
@@ -65,10 +102,10 @@ pub(super) fn collector(events: &Arc<Mutex<Vec<DeviceEvent>>>) -> EventSink {
             // A configuration first: it is queued before each event that was sent after it.
             let event = tokio::select! {
                 biased;
-                Some(ConfigChanged { key, version, cfg }) = configs.recv() => {
-                    DeviceEvent::Config { key, version, cfg }
+                Some(ConfigChanged { cfg, version, .. }) = configs.recv() => {
+                    Event::Config { cfg, version }
                 }
-                Some(event) = others.recv() => event,
+                Some(event) = others.recv() => Event::from(event),
                 else => break,
             };
             events.lock().expect("lock").push(event);
@@ -77,7 +114,8 @@ pub(super) fn collector(events: &Arc<Mutex<Vec<DeviceEvent>>>) -> EventSink {
     sink
 }
 
-/// The entities of one update of the actor, with their attributes.
+/// The entities of one update of the actor, with the attribute names of the API, see
+/// `entities::tests::json`.
 pub(super) type Changes = Vec<(EntityKind, Map<String, Value>)>;
 
 /// The MAC address and serial number of the fake receiver.
@@ -86,7 +124,7 @@ pub(super) const FAKE_SERIAL: &str = "XXX";
 
 pub(super) struct Rig {
     pub(super) actor: DeviceAddr,
-    pub(super) events: Arc<Mutex<Vec<DeviceEvent>>>,
+    pub(super) events: Arc<Mutex<Vec<Event>>>,
     pub(super) http: Fake,
     pub(super) telnet: FakeTelnet,
 }
@@ -235,17 +273,17 @@ pub(super) async fn held_start_rig(
 }
 
 /// The state of the media player that the actor sent last.
-pub(super) fn media_state(events: &Mutex<Vec<DeviceEvent>>) -> Option<Value> {
+pub(super) fn media_state(events: &Mutex<Vec<Event>>) -> Option<Value> {
     entity_state(events, EntityKind::MediaPlayer, "state")
 }
 
 /// How often the actor has sent this status.
-pub(super) fn status_count(events: &Mutex<Vec<DeviceEvent>>, wanted: DeviceStatus) -> usize {
+pub(super) fn status_count(events: &Mutex<Vec<Event>>, wanted: DeviceStatus) -> usize {
     events
         .lock()
         .expect("lock")
         .iter()
-        .filter(|event| matches!(event, DeviceEvent::Status { status, .. } if *status == wanted))
+        .filter(|event| matches!(event, Event::Status { status, .. } if *status == wanted))
         .count()
 }
 
@@ -310,13 +348,13 @@ pub(super) async fn older_receiver() -> Fake {
 }
 
 /// The last names that the actor stored.
-pub(super) fn stored(events: &Mutex<Vec<DeviceEvent>>) -> (Vec<String>, Vec<String>) {
+pub(super) fn stored(events: &Mutex<Vec<Event>>) -> (Vec<String>, Vec<String>) {
     let events = events.lock().expect("lock");
     events
         .iter()
         .rev()
         .find_map(|event| match event {
-            DeviceEvent::Config { cfg, .. } => Some((
+            Event::Config { cfg, .. } => Some((
                 cfg.tuner_preset_names.clone(),
                 cfg.network_favorite_names.clone(),
             )),
@@ -332,17 +370,17 @@ pub(super) async fn dynamic_eq_queries_after_the_start(rig: &Rig) -> usize {
 }
 
 /// The number of entity updates that the actor sent.
-pub(super) fn changes_count(events: &Mutex<Vec<DeviceEvent>>) -> usize {
+pub(super) fn changes_count(events: &Mutex<Vec<Event>>) -> usize {
     events
         .lock()
         .expect("lock")
         .iter()
-        .filter(|event| matches!(event, DeviceEvent::Changes { .. }))
+        .filter(|event| matches!(event, Event::Changes { .. }))
         .count()
 }
 
 /// Wait until the actor sent no entity update for 500 ms.
-pub(super) async fn until_quiet(events: &Mutex<Vec<DeviceEvent>>) {
+pub(super) async fn until_quiet(events: &Mutex<Vec<Event>>) {
     until_async(
         "the actor to stop sending",
         || async {
@@ -357,12 +395,12 @@ pub(super) async fn until_quiet(events: &Mutex<Vec<DeviceEvent>>) {
 }
 
 /// The attributes of the media player in the first states after the first `Connected` status.
-pub(super) fn first_states(events: &Mutex<Vec<DeviceEvent>>) -> Map<String, Value> {
+pub(super) fn first_states(events: &Mutex<Vec<Event>>) -> Map<String, Value> {
     let events = events.lock().expect("lock");
-    let connected = |event: &DeviceEvent| {
+    let connected = |event: &Event| {
         matches!(
             event,
-            DeviceEvent::Status {
+            Event::Status {
                 status: DeviceStatus::Connected,
                 ..
             }
@@ -372,7 +410,7 @@ pub(super) fn first_states(events: &Mutex<Vec<DeviceEvent>>) -> Map<String, Valu
     events[at + 1..]
         .iter()
         .find_map(|event| match event {
-            DeviceEvent::Changes { changes, .. } => changes
+            Event::Changes { changes, .. } => changes
                 .iter()
                 .find(|(kind, _)| *kind == EntityKind::MediaPlayer)
                 .map(|(_, attrs)| attrs.clone()),
@@ -385,18 +423,18 @@ pub(super) fn first_states(events: &Mutex<Vec<DeviceEvent>>) -> Map<String, Valu
 /// configuration not counted. `None` until that event came. `Err` with the event if it is not a
 /// change with the state of each of its entities.
 pub(super) fn states_after(
-    events: &Mutex<Vec<DeviceEvent>>,
+    events: &Mutex<Vec<Event>>,
     end: DeviceStatus,
 ) -> Option<Result<Vec<EntityKind>, String>> {
     let events = events.lock().expect("lock");
     let at = events
         .iter()
-        .position(|event| matches!(event, DeviceEvent::Status { status, .. } if *status == end))?;
+        .position(|event| matches!(event, Event::Status { status, .. } if *status == end))?;
     let next = events[at + 1..]
         .iter()
-        .find(|event| !matches!(event, DeviceEvent::Config { .. }))?;
+        .find(|event| !matches!(event, Event::Config { .. }))?;
     Some(match next {
-        DeviceEvent::Changes { changes, .. }
+        Event::Changes { changes, .. }
             if changes.iter().all(|(_, attrs)| attrs.contains_key("state")) =>
         {
             Ok(changes.iter().map(|(kind, _)| *kind).collect())
@@ -419,7 +457,7 @@ pub(super) fn assert_all_entities(kinds: &[EntityKind]) {
 /// 1, in order, each with its `start_pending` mark. Empty until that status and an update after
 /// it came.
 pub(super) fn marked_changes_after(
-    events: &Mutex<Vec<DeviceEvent>>,
+    events: &Mutex<Vec<Event>>,
     wanted: DeviceStatus,
     nth: usize,
 ) -> Vec<(bool, Changes)> {
@@ -427,8 +465,8 @@ pub(super) fn marked_changes_after(
     let mut out = Vec::new();
     for event in events.lock().expect("lock").iter() {
         match event {
-            DeviceEvent::Status { status, .. } if *status == wanted => seen += 1,
-            DeviceEvent::Changes {
+            Event::Status { status, .. } if *status == wanted => seen += 1,
+            Event::Changes {
                 changes,
                 start_pending,
                 ..
@@ -441,14 +479,14 @@ pub(super) fn marked_changes_after(
 
 /// As [`marked_changes_after`], for the status `Connected` number `nth`.
 pub(super) fn marked_changes_of_connection(
-    events: &Mutex<Vec<DeviceEvent>>,
+    events: &Mutex<Vec<Event>>,
     nth: usize,
 ) -> Vec<(bool, Changes)> {
     marked_changes_after(events, DeviceStatus::Connected, nth)
 }
 
 /// The entity updates of [`marked_changes_of_connection`], without their marks.
-pub(super) fn changes_of_connection(events: &Mutex<Vec<DeviceEvent>>, nth: usize) -> Vec<Changes> {
+pub(super) fn changes_of_connection(events: &Mutex<Vec<Event>>, nth: usize) -> Vec<Changes> {
     marked_changes_of_connection(events, nth)
         .into_iter()
         .map(|(_, changes)| changes)
@@ -470,13 +508,13 @@ pub(super) fn attrs_of(changes: &Changes, kind: EntityKind) -> Option<&Map<Strin
 
 /// The last state of an entity that the actor sent.
 pub(super) fn entity_state(
-    events: &Mutex<Vec<DeviceEvent>>,
+    events: &Mutex<Vec<Event>>,
     kind: EntityKind,
     attr: &str,
 ) -> Option<Value> {
     let events = events.lock().expect("lock");
     events.iter().rev().find_map(|event| match event {
-        DeviceEvent::Changes { changes, .. } => changes
+        Event::Changes { changes, .. } => changes
             .iter()
             .find(|(k, _)| *k == kind)
             .and_then(|(_, attrs)| attrs.get(attr).cloned()),
@@ -525,7 +563,7 @@ pub(super) async fn forward(mut socket: tokio::net::TcpStream, target: u16) {
 /// not answer. The search finds no receiver.
 pub(super) async fn connect_http_only(
     cfg: DeviceConfig,
-) -> (DeviceAddr, Arc<Mutex<Vec<DeviceEvent>>>, Fake) {
+) -> (DeviceAddr, Arc<Mutex<Vec<Event>>>, Fake) {
     let http = Fake::start(true).await;
     let http_port = http.port();
     let setup: TestBuilder = Rc::new(move |_, builder| test_builder(http_port, 1, builder));
@@ -536,7 +574,7 @@ pub(super) async fn connect_http_only_to(
     http: Fake,
     setup: TestBuilder,
     cfg: DeviceConfig,
-) -> (DeviceAddr, Arc<Mutex<Vec<DeviceEvent>>>, Fake) {
+) -> (DeviceAddr, Arc<Mutex<Vec<Event>>>, Fake) {
     TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
     TEST_DISCOVERY.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -552,14 +590,14 @@ pub(super) async fn connect_http_only_to(
 }
 
 /// The receiver values that the actor stored last.
-pub(super) fn stored_info(events: &Mutex<Vec<DeviceEvent>>) -> Option<Info> {
+pub(super) fn stored_info(events: &Mutex<Vec<Event>>) -> Option<Info> {
     events
         .lock()
         .expect("lock")
         .iter()
         .rev()
         .find_map(|event| match event {
-            DeviceEvent::Config { cfg, .. } => cfg.info().cloned(),
+            Event::Config { cfg, .. } => cfg.info().cloned(),
             _ => None,
         })
 }
@@ -622,7 +660,7 @@ pub(super) const PORT_PAGE: &str = denon_marantz::proto::SettingsGroup::General.
 pub(super) async fn http_actor_with_web(
     cfg: DeviceConfig,
     web: &FakeWeb,
-) -> (DeviceAddr, Arc<Mutex<Vec<DeviceEvent>>>, Fake) {
+) -> (DeviceAddr, Arc<Mutex<Vec<Event>>>, Fake) {
     http_actor_with_timeout(cfg, web, quick_http().request_timeout).await
 }
 
@@ -632,7 +670,7 @@ pub(super) async fn http_actor_with_timeout(
     cfg: DeviceConfig,
     web: &FakeWeb,
     timeout: Duration,
-) -> (DeviceAddr, Arc<Mutex<Vec<DeviceEvent>>>, Fake) {
+) -> (DeviceAddr, Arc<Mutex<Vec<Event>>>, Fake) {
     http_actor_with_signal(cfg, web, timeout, None).await
 }
 
@@ -643,7 +681,7 @@ pub(super) async fn http_actor_with_signal(
     web: &FakeWeb,
     timeout: Duration,
     signal_poll_secs: Option<u16>,
-) -> (DeviceAddr, Arc<Mutex<Vec<DeviceEvent>>>, Fake) {
+) -> (DeviceAddr, Arc<Mutex<Vec<Event>>>, Fake) {
     http_actor_with_poll(
         cfg,
         web,
@@ -662,7 +700,7 @@ pub(super) async fn http_actor_with_poll(
     timeout: Duration,
     signal_poll_secs: Option<u16>,
     poll: Duration,
-) -> (DeviceAddr, Arc<Mutex<Vec<DeviceEvent>>>, Fake) {
+) -> (DeviceAddr, Arc<Mutex<Vec<Event>>>, Fake) {
     let http = Fake::start(true).await;
     let (http_port, web_port) = (http.port(), web.port());
     let web_config = WEB_CONFIG.take();
@@ -691,13 +729,13 @@ pub(super) async fn http_actor_with_poll(
 }
 
 /// The configurations that the actor sent to the device manager.
-pub(super) fn configs(events: &Mutex<Vec<DeviceEvent>>) -> Vec<DeviceConfig> {
+pub(super) fn configs(events: &Mutex<Vec<Event>>) -> Vec<DeviceConfig> {
     events
         .lock()
         .expect("lock")
         .iter()
         .filter_map(|event| match event {
-            DeviceEvent::Config { cfg, .. } => Some(DeviceConfig::clone(cfg)),
+            Event::Config { cfg, .. } => Some(DeviceConfig::clone(cfg)),
             _ => None,
         })
         .collect()
@@ -795,8 +833,8 @@ fn channel_actor() -> (DeviceAddr, mpsc::UnboundedReceiver<DeviceEvent>) {
 fn statuses(events: &mut mpsc::UnboundedReceiver<DeviceEvent>) -> Vec<(DeviceStatus, bool)> {
     std::iter::from_fn(|| events.try_recv().ok())
         .filter_map(|event| match event {
-            DeviceEvent::Status { status, wanted, .. } => Some((status, wanted)),
-            _ => None,
+            DeviceEvent::Status { status, wanted } => Some((status, wanted)),
+            DeviceEvent::Changes { .. } => None,
         })
         .collect()
 }
@@ -871,7 +909,7 @@ async fn a_requested_disconnect_of_a_connection_is_not_wanted() {
             .expect("lock")
             .iter()
             .filter_map(|event| match event {
-                DeviceEvent::Status { status, wanted, .. } => Some((*status, *wanted)),
+                Event::Status { status, wanted } => Some((*status, *wanted)),
                 _ => None,
             })
             .collect();

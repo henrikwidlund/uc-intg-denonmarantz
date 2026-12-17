@@ -226,12 +226,12 @@ sequenceDiagram
   seconds (`StartSynced`, or the end of the page reads without telnet). Until they are in, the
   actor marks its sends (`start_pending`) while the entities are available and the main zone
   is on.
-  - For a marked send, the link keeps a value of its cache (`AttrCache`) when the send has
-    none for it (`entities::keep_known`): an empty select option or option list, an empty sensor value
-    with its unit, the switch state `UNKNOWN`, a number without a value, an empty sound mode
-    or sound mode list, and an empty title, artist, album or image of the media player while
-    the source is the same. So after a standby of the Remote, an entity keeps its value until
-    the receiver gives the new one.
+  - For a marked send, the link keeps a known value (`Known` in `src/driver/link.rs`) when the
+    send has none for it (`Attributes::keep_known` in `src/entities`): an empty select option or
+    option list, an empty sensor value with its unit, the switch state `UNKNOWN`, a number
+    without a value, an empty sound mode or sound mode list, and an empty title, artist, album
+    or image of the media player while the source is the same. So after a standby of the Remote,
+    an entity keeps its value until the receiver gives the new one.
   - While the main zone is on and plays network audio, and HEOS has given no play state yet,
     the media player send has no `state` (`View::play_state_pending` in `src/entities/mod.rs`):
     the link keeps its state. This needs the state of a main zone that is on in the link: the
@@ -255,10 +255,12 @@ sequenceDiagram
   `src/device/actor/heos_player.rs`).
   A change to network audio in this time makes the next sends wait too, unless a wait has
   ended before. The end of the wait sends all entities.
-- The link keeps the attributes in its cache and gives the library only the changed ones. The
-  library sends an `entity_change` to the Remotes. A `media_position` of the media player goes
-  out with its `media_position_updated_at`: the Remote counts on from this pair while playing, so
-  it can show another position than the cache has. Without a position, no time is sent, and the
+- The actor sends typed attributes (`entities::Change`). The link keeps the last value of each
+  attribute (`Known`), without the position pair of the media player, and gives the library only
+  the changed ones. A volume or mute that is not known is left out. The library sends an
+  `entity_change` to the Remotes. A `media_position` of the media player goes out with its
+  `media_position_updated_at`: the Remote counts on from this pair while playing, so it can show
+  another position than the actor sent last. Without a position, no time is sent, and the
   Remote keeps its pair, unless the state becomes `PLAYING` (see `restamp` below). Each send of
   the media player has the position at the time of the send, in whole seconds rounded down: while
   HEOS plays, it counts on from the last position that HEOS reported (`position_now` in
@@ -282,7 +284,7 @@ sequenceDiagram
   (`wall_clock_moved`), the actor takes the position again and sends it. A refresh
   (`RefreshPosition`) checks it too. The actor sends on its own only for a position that moved
   (see `position_moved` there); between them, the Remote counts. At the start,
-  `entities::keep_known` can take the position out with an unknown title: then the Remote keeps
+  `Attributes::keep_known` can take the position out with an unknown title: then the Remote keeps
   its pair, unless the state becomes `PLAYING`.
 - When HEOS gives no position, the media player send has this position (`attributes` in
   `src/entities/media_player.rs`):
@@ -315,5 +317,5 @@ sequenceDiagram
   address, the receiver kind and ids, receiver values, probe results, missing sources, the form
   of the tuner presets and the names of tuner presets and network favorites. The manager stores
   it in `config.json` (see [Device manager and link](#device-manager-and-link)).
-- If the receiver can have other entities, the link forgets the cached attributes of the kinds
+- If the receiver can have other entities, the link forgets the known attributes of the kinds
   that are gone.

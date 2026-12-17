@@ -8,7 +8,7 @@
 use crate::config_store::DeviceConfig;
 use crate::entities::media_player::{self, Action};
 use crate::entities::simple_commands;
-use crate::entities::{EntityKind, View, entity_name};
+use crate::entities::{Attributes, EntityKind, View, drop_same, entity_name, store};
 use crate::errors::ServiceError;
 use crate::logging::RemoteText;
 use denon_marantz::Zone;
@@ -74,12 +74,41 @@ fn pages_for(pages: &Value, cfg: &DeviceConfig) -> Value {
 }
 
 /// Entity state of the remote. `UNKNOWN` while the power of the main zone is not known.
-pub const fn state(v: &View<'_>) -> &'static str {
+pub const fn state(v: &View<'_>) -> lib::RemoteState {
+    use lib::RemoteState as S;
     match v.state.zone(Zone::Main).power {
-        _ if !v.connected => "UNAVAILABLE",
-        Some(Power::On) => "ON",
-        Some(_) => "OFF",
-        None => "UNKNOWN",
+        _ if !v.connected => S::Unavailable,
+        Some(Power::On) => S::On,
+        Some(_) => S::Off,
+        None => S::Unknown,
+    }
+}
+
+/// The attributes of the remote. `None`: not in the send.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteAttrs {
+    pub state: Option<lib::RemoteState>,
+}
+
+impl Attributes for RemoteAttrs {
+    type Update = lib::RemoteUpdate;
+
+    /// Each value is known.
+    fn keep_known(&mut self, _known: &Self) {}
+
+    fn drop_same(&mut self, known: &Self) {
+        let Self { state } = self;
+        drop_same(state, known.state.as_ref());
+    }
+
+    fn update(&self) -> lib::RemoteUpdate {
+        let Self { state } = *self;
+        state.map_or_else(lib::RemoteUpdate::new, lib::RemoteUpdate::from)
+    }
+
+    fn store(self, known: &mut Self) {
+        let Self { state } = self;
+        store(state, &mut known.state);
     }
 }
 

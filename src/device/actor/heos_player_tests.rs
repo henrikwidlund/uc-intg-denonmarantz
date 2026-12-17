@@ -3,6 +3,7 @@
 
 //! Tests of the HEOS link against a fake receiver and a fake HEOS port.
 
+use super::tests::Event;
 use super::tests::test_hooks::{FailPollRead, LoseConnection, ShiftHeosWallTime};
 use super::tests::{
     QUICK, Rig, answers_all, assert_all_entities, attrs_of, cfg, changes_of_connection, configs,
@@ -12,7 +13,7 @@ use super::tests::{
 };
 use crate::config_store::DeviceConfig;
 use crate::device::heos::{TEST_HEOS, TEST_HEOS_WAIT, TEST_HEOS_WAITS};
-use crate::device::{Command, DeviceEvent, DeviceMsg, DeviceStatus};
+use crate::device::{Command, DeviceMsg, DeviceStatus};
 use crate::entities::EntityKind;
 use crate::errors::ServiceError;
 use crate::test_support::{
@@ -251,7 +252,7 @@ async fn the_first_states_of_a_connection_come_at_the_time_limit_without_heos() 
 /// The first send of the connection has all entities, and HEOS has given no title. The media player
 /// has the state `ON`: the actor is new, so the link has no state of a main zone that is on (see
 /// `View::play_state_pending`).
-fn assert_first_states_without_heos(events: &Mutex<Vec<DeviceEvent>>) {
+fn assert_first_states_without_heos(events: &Mutex<Vec<Event>>) {
     let (_, first) = marked_changes_of_connection(events, 1).remove(0);
     assert_all_entities(&kinds_of(&first));
     let player = attrs_of(&first, EntityKind::MediaPlayer).expect("media player");
@@ -896,7 +897,7 @@ fn player_sends(rig: &Rig) -> Vec<serde_json::Map<String, Value>> {
     events
         .iter()
         .filter_map(|event| match event {
-            DeviceEvent::Changes { changes, .. } => changes
+            Event::Changes { changes, .. } => changes
                 .iter()
                 .find(|(kind, _)| *kind == EntityKind::MediaPlayer)
                 .map(|(_, attrs)| attrs.clone()),
@@ -1031,7 +1032,7 @@ fn sends_with_title(rig: &Rig, title: &str) -> Vec<serde_json::Map<String, Value
     events
         .iter()
         .filter_map(|event| match event {
-            DeviceEvent::Changes { changes, .. } => changes
+            Event::Changes { changes, .. } => changes
                 .iter()
                 .find(|(kind, attrs)| {
                     *kind == EntityKind::MediaPlayer
@@ -1187,7 +1188,7 @@ async fn a_new_heos_item_gets_the_position_0_and_keeps_it_until_heos_reports_one
         let first = sends_with_title(&rig, "A Stream").remove(0);
         assert_eq!(Some(&Value::from(0)), first.get("media_position"));
         assert_eq!(Some(&Value::from(0)), first.get("media_duration"));
-        assert!(first["media_position_updated_at"].is_null(), "{first:?}");
+        assert_eq!(None, first.get("media_position_updated_at"), "{first:?}");
         // The next send of the same item has no position: the fake reports none.
         rig.telnet.send("PSTONE CTRL ON");
         until("the next send", || {
@@ -1251,7 +1252,7 @@ async fn heos_is_not_asked_below_comm_api_version_0301() {
         let rig = rig_on(http, |_| cfg(), answers_all, QUICK).await;
         until("connected", || {
             rig.events.lock().expect("lock").iter().any(|event| {
-                matches!(event, DeviceEvent::Status { status, .. } if *status == DeviceStatus::Connected)
+                matches!(event, Event::Status { status, .. } if *status == DeviceStatus::Connected)
             })
         })
         .await;

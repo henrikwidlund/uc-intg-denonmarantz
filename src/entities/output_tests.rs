@@ -99,10 +99,9 @@ fn view<'a>(state: &'a State, cfg: &'a DeviceConfig) -> View<'a> {
     }
 }
 
+/// The attributes of the entity `kind` with the names of the API, as the library sends them.
 fn attrs(v: &View<'_>, kind: EntityKind) -> Map<String, Value> {
-    let mut out = Map::new();
-    attributes(v, kind, &mut out);
-    out
+    super::tests::json(&attributes(v, kind))
 }
 
 fn sensor(v: &View<'_>, kind: SensorKind) -> Map<String, Value> {
@@ -126,9 +125,20 @@ fn volume_sensors_show_db_and_the_remote_scale() {
     assert_eq!(json!("ON"), db["state"]);
     assert_eq!(json!(45.0), sensor(&v, SensorKind::VolumeAbsolute)["value"]);
     let player = attrs(&v, EntityKind::MediaPlayer);
-    assert_eq!(json!(45.0), player["volume"]);
+    assert_eq!(json!(45), player["volume"]);
     assert_eq!(json!(true), player["muted"]);
     assert_eq!(json!("on"), sensor(&v, SensorKind::Mute)["value"]);
+}
+
+/// A volume and a mute that the receiver did not report are left out: the library cannot send
+/// them as null.
+#[test]
+fn an_unknown_volume_or_mute_is_left_out() {
+    let (cfg, state) = (cfg(), state(&["PWON"]));
+    let player = attrs(&view(&state, &cfg), EntityKind::MediaPlayer);
+    assert_eq!(None, player.get("volume"));
+    assert_eq!(None, player.get("muted"));
+    assert_eq!(Some(&json!("ON")), player.get("state"));
 }
 
 #[test]
@@ -213,10 +223,10 @@ fn select_options_have_the_order_of_the_python_integration() {
         json!(["Slot 1", "Slot 2", "Slot 3", "Off"]),
         dirac["options"]
     );
-    // The speaker preset has numbers.
+    // The speaker preset has numbers as text.
     let preset = select(&v, SelectKind::SpeakerPreset);
-    assert_eq!(json!([1, 2]), preset["options"]);
-    assert_eq!(json!(2), preset["current_option"]);
+    assert_eq!(json!(["1", "2"]), preset["options"]);
+    assert_eq!(json!("2"), preset["current_option"]);
 }
 
 #[test]
@@ -233,7 +243,7 @@ fn sleep_timer_shows_minutes_with_a_unit() {
     let cfg = cfg();
     let on = state(&["PWON", "SLP010"]);
     let sleep = sensor(&view(&on, &cfg), SensorKind::SleepTimer);
-    assert_eq!(json!(10), sleep["value"]);
+    assert_eq!(json!(10.0), sleep["value"]);
     assert_eq!(json!("min"), sleep["unit"]);
     let off = state(&["PWON", "SLPOFF"]);
     let sleep = sensor(&view(&off, &cfg), SensorKind::SleepTimer);
@@ -261,10 +271,10 @@ fn bluetooth_level_is_shown_in_db() {
     let cfg = cfg();
     let level = |lines: &[&str]| sensor(&view(&state(lines), &cfg), SensorKind::BluetoothLevel);
     let zero = level(&["PWON", "BTLEV 80"]);
-    assert_eq!(json!(0), zero["value"]);
+    assert_eq!(json!(0.0), zero["value"]);
     assert_eq!(json!("dB"), zero["unit"]);
-    assert_eq!(json!(-50), level(&["PWON", "BTLEV 30"])["value"]);
-    assert_eq!(json!(10), level(&["PWON", "BTLEV 90"])["value"]);
+    assert_eq!(json!(-50.0), level(&["PWON", "BTLEV 30"])["value"]);
+    assert_eq!(json!(10.0), level(&["PWON", "BTLEV 90"])["value"]);
     assert_eq!(json!(sensor::EMPTY), level(&["PWON"])["value"]);
 }
 
@@ -422,7 +432,7 @@ async fn heos_shows_a_station_as_radio_with_the_station_as_album() {
     assert_eq!(json!(65), player_attrs["media_position"]);
     assert_eq!(json!(0), player_attrs["media_duration"]);
     assert_eq!(
-        json!("2026-12-10T13:46:50.250000+00:00"),
+        json!("2026-12-10T13:46:50.250Z"),
         player_attrs["media_position_updated_at"]
     );
     assert_eq!(json!("OFF"), player_attrs["repeat"]);
@@ -437,10 +447,13 @@ async fn heos_shows_a_station_as_radio_with_the_station_as_album() {
     };
     let unknown = attrs(&no_position, EntityKind::MediaPlayer);
     assert_eq!(json!("A Stream"), unknown["media_title"]);
-    for name in ["media_position", "media_duration"] {
+    for name in [
+        "media_position",
+        "media_duration",
+        "media_position_updated_at",
+    ] {
         assert!(unknown.get(name).is_none(), "{name}");
     }
-    assert_eq!(Value::Null, unknown["media_position_updated_at"]);
     // A new item: the position is 0 until HEOS reports it.
     let new_item = View {
         heos: Some(&player),
@@ -449,7 +462,8 @@ async fn heos_shows_a_station_as_radio_with_the_station_as_album() {
     let new_item = attrs(&new_item, EntityKind::MediaPlayer);
     assert_eq!(json!(0), new_item["media_position"]);
     assert_eq!(json!(0), new_item["media_duration"]);
-    assert_eq!(Value::Null, new_item["media_position_updated_at"]);
+    // Without a time: the position pre-filter of the link uses the time of now.
+    assert_eq!(None, new_item.get("media_position_updated_at"));
 
     // A renamed network source still shows HEOS.
     let mut renamed = self::state(&["PWON"]);
@@ -548,10 +562,13 @@ async fn heos_that_plays_an_item_without_text_gives_only_a_known_position() {
             attrs(&v, EntityKind::MediaPlayer)
         };
         let unknown = shown(None);
-        for name in ["media_position", "media_duration"] {
+        for name in [
+            "media_position",
+            "media_duration",
+            "media_position_updated_at",
+        ] {
             assert!(unknown.get(name).is_none(), "{item} {play_state:?} {name}");
         }
-        assert_eq!(Value::Null, unknown["media_position_updated_at"]);
         let known = shown(Some(position));
         assert_eq!(json!(65), known["media_position"], "{item} {play_state:?}");
         assert_eq!(json!(200), known["media_duration"], "{item} {play_state:?}");
@@ -1100,9 +1117,9 @@ fn the_tone_numbers_show_db() {
     let state = state(&["PWON", "PSBAS 52"]);
     let v = view(&state, &cfg);
     let bass = attrs(&v, EntityKind::Number(NumberKind::Bass));
-    assert_eq!(json!(2), bass["value"]);
+    assert_eq!(json!(2.0), bass["value"]);
     let treble = attrs(&v, EntityKind::Number(NumberKind::Treble));
-    assert_eq!(Value::Null, treble["value"]);
+    assert_eq!(Some(&Value::Null), treble.get("value"));
 }
 
 #[test]

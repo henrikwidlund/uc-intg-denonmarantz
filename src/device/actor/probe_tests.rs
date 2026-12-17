@@ -3,6 +3,7 @@
 
 //! Tests of the probe against a fake receiver.
 
+use super::tests::Event;
 use super::tests::test_hooks::{
     CurrentAvr, HoldCommandLock, LoseProbe, RelinkSyncedNow, SkipLinkEvents,
 };
@@ -14,7 +15,7 @@ use super::tests::{
 use crate::config_store::{self, DeviceConfig};
 use crate::device::discovery::{self, GatedAvr, TEST_BUILDER, TestBuilder};
 use crate::device::heos::TEST_HEOS;
-use crate::device::{DeviceEvent, DeviceMsg, DeviceStatus};
+use crate::device::{DeviceMsg, DeviceStatus};
 use crate::test_support::{
     Fake, FakeHeos, FakeTelnet, HEOS_VERSION, HeosItem, Hold, quick_http, test_builder, until,
     until_async,
@@ -935,14 +936,14 @@ async fn another_heos_version_probes_the_receiver_again() {
 }
 
 /// The probe that the actor sent last to the device manager.
-fn stored_probe(events: &Mutex<Vec<DeviceEvent>>) -> Option<config_store::ProbeResult> {
+fn stored_probe(events: &Mutex<Vec<Event>>) -> Option<config_store::ProbeResult> {
     events
         .lock()
         .expect("lock")
         .iter()
         .rev()
         .find_map(|event| match event {
-            DeviceEvent::Config { cfg, .. } => cfg.probe().cloned(),
+            Event::Config { cfg, .. } => cfg.probe().cloned(),
             _ => None,
         })
 }

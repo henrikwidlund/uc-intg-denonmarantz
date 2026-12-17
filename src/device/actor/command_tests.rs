@@ -7,6 +7,7 @@ use super::DenonActor;
 use super::command::{Resend, send_again, send_command};
 use super::ctx::Ctx;
 use super::ctx::tests::ready_rx;
+use super::tests::Event;
 use super::tests::test_hooks::{
     CommandLockFree, CurrentAvr, HoldCommandLock, LoseConnection, Wants,
 };
@@ -18,7 +19,7 @@ use super::tests::{
 };
 use crate::config_store::{DeviceConfig, VolumeStep};
 use crate::device::discovery::{self, GatedAvr};
-use crate::device::{Command, DeviceEvent, DeviceMsg, DeviceStatus, commands};
+use crate::device::{Command, DeviceMsg, DeviceStatus, commands};
 use crate::entities::{EntityKind, SelectKind, SwitchKind};
 use crate::errors::ServiceError;
 use crate::test_support::{Fake, WAIT_LIMIT, quick_http, until, until_async};
@@ -77,7 +78,7 @@ async fn a_command_sends_only_the_media_player_and_only_when_the_pause_changes()
         })
         .await;
         let events = rig.events.lock().expect("lock");
-        let Some(DeviceEvent::Changes { changes, .. }) = events.last() else {
+        let Some(Event::Changes { changes, .. }) = events.last() else {
             panic!("no entity update");
         };
         let kinds: Vec<EntityKind> = changes.iter().map(|(kind, _)| *kind).collect();

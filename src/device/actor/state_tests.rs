@@ -5,6 +5,7 @@
 
 use super::DenonActor;
 use super::state::RELOAD_DELAY;
+use super::tests::Event;
 use super::tests::test_hooks::FailPollRead;
 use super::tests::{
     ANSWER_QUIET, QUICK, Rig, VIDEO_PAGE, after_the_extra_values, answers_all, cfg, collector,
@@ -15,7 +16,7 @@ use super::tests::{
 };
 use crate::config_store::DeviceConfig;
 use crate::device::discovery::{TEST_BUILDER, TestBuilder};
-use crate::device::{Command, DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus};
+use crate::device::{Command, DeviceAddr, DeviceMsg, DeviceStatus};
 use crate::entities::sensor::EMPTY;
 use crate::entities::{EntityKind, SelectKind, SensorKind, SwitchKind};
 use crate::test_support::{
@@ -444,7 +445,7 @@ async fn a_pause_shows_paused_until_the_source_changes() {
         }
         let sleep = EntityKind::Sensor(SensorKind::SleepTimer);
         until("the sleep timer", || {
-            entity_state(&rig.events, sleep, "value") == Some(10.into())
+            entity_state(&rig.events, sleep, "value") == Some(10.0.into())
         })
         .await;
         assert_eq!(Some("PAUSED".into()), media_state(&rig.events));
@@ -458,15 +459,13 @@ async fn a_pause_shows_paused_until_the_source_changes() {
 }
 
 /// The last entity update that the actor sent.
-fn last_changes(
-    events: &Mutex<Vec<DeviceEvent>>,
-) -> Vec<(EntityKind, serde_json::Map<String, Value>)> {
+fn last_changes(events: &Mutex<Vec<Event>>) -> Vec<(EntityKind, serde_json::Map<String, Value>)> {
     let events = events.lock().expect("lock");
     events
         .iter()
         .rev()
         .find_map(|event| match event {
-            DeviceEvent::Changes { changes, .. } => Some(changes.clone()),
+            Event::Changes { changes, .. } => Some(changes.clone()),
             _ => None,
         })
         .expect("an entity update")
@@ -482,7 +481,7 @@ async fn a_volume_or_mute_change_sends_only_these_attributes_of_the_media_player
         }
         let player = EntityKind::MediaPlayer;
         until("the volume", || {
-            entity_state(&rig.events, player, "volume") == Some(serde_json::json!(45.0))
+            entity_state(&rig.events, player, "volume") == Some(serde_json::json!(45))
         })
         .await;
         // The source of the start reads the codec again, after a wait. Its answer sends all
@@ -490,7 +489,7 @@ async fn a_volume_or_mute_change_sends_only_these_attributes_of_the_media_player
         stable_count(&rig, "DC?", RELOAD_DELAY + Duration::from_millis(300)).await;
         until_quiet(&rig.events).await;
         for (line, attr, value) in [
-            ("MV46", "volume", serde_json::json!(46.0)),
+            ("MV46", "volume", serde_json::json!(46)),
             ("MUON", "muted", Value::Bool(true)),
         ] {
             rig.telnet.send(line);
@@ -598,7 +597,7 @@ async fn the_sound_mode_select_keeps_the_last_mode_that_is_in_the_list() {
         let shown = || {
             let events = rig.events.lock().expect("lock");
             events[before..].iter().find_map(|event| match event {
-                DeviceEvent::Changes { changes, .. } => {
+                Event::Changes { changes, .. } => {
                     let attr = |kind, name| {
                         changes
                             .iter()

@@ -669,7 +669,6 @@ mod tests {
         Choices {
             options: vec!["a".into(), "b".into(), "c".into()],
             current: current.map(Into::into),
-            numeric: false,
         }
     }
 

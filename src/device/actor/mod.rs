@@ -443,7 +443,7 @@ impl DenonActor {
         }
         if changed || (status == DeviceStatus::Disconnected && self.shown_want != self.want) {
             self.shown_want = self.want;
-            self.events.do_send(DeviceEvent::Status {
+            self.events.send_event(DeviceEvent::Status {
                 status,
                 wanted: self.want,
             });

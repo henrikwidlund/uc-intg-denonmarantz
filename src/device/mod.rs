@@ -16,9 +16,10 @@ pub(crate) use actor::FIRST_EMIT_LIMIT;
 pub(crate) use actor::tests::test_hooks::TestFn;
 
 use crate::config_store::{DeviceConfig, ProbeResult};
-use crate::entities::EntityKind;
 use crate::entities::command::{DeviceOp, EntityCommand};
+use crate::entities::{Change, EntityKind};
 use crate::errors::ServiceError;
+#[cfg(test)]
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -38,22 +39,15 @@ pub enum DeviceStatus {
     Connected,
 }
 
-/// Event from a device actor, see [`EventSink`].
+/// Event from a device actor for the link of the device, see [`EventSink`].
 #[derive(Debug)]
 pub enum DeviceEvent {
     /// Attributes that might have changed, per entity.
     Changes {
-        changes: Vec<(EntityKind, Map<String, Value>)>,
+        changes: Vec<Change>,
         /// The receiver has not answered all queries of the start: a value that is not known
-        /// does not replace a known one, see `entities::keep_known`.
+        /// does not replace a known one, see `entities::Attributes::keep_known`.
         start_pending: bool,
-    },
-    /// The configuration changed and must be saved. `version` counts the `UpdateConfig`
-    /// messages that the actor got before it sent this.
-    Config {
-        key: Arc<str>,
-        version: u64,
-        cfg: Box<DeviceConfig>,
     },
     /// The connection status changed. Also sent when the status stays
     /// [`DeviceStatus::Disconnected`] and `wanted` changes: a disconnect was asked for after the
@@ -67,8 +61,8 @@ pub enum DeviceEvent {
     },
 }
 
-/// The receiver found new values: the configuration changed and must be saved. The
-/// [`DeviceEvent::Config`] of an [`EventSink`], for the device manager.
+/// The receiver found new values: the configuration changed and must be saved. For the device
+/// manager, see [`EventSink::send_config`].
 #[derive(Debug)]
 pub struct ConfigChanged {
     /// The key of the actor that sent it.
@@ -78,15 +72,15 @@ pub struct ConfigChanged {
     pub cfg: Box<DeviceConfig>,
 }
 
-/// Where a device actor sends its events: [`DeviceEvent::Config`] goes to the device manager as
-/// [`ConfigChanged`]. The other events go to the link of the device.
+/// Where a device actor sends its events: each [`DeviceEvent`] goes to the link of the device, each
+/// [`ConfigChanged`] to the device manager.
 pub struct EventSink {
     events: mpsc::UnboundedSender<DeviceEvent>,
     configs: mpsc::UnboundedSender<ConfigChanged>,
 }
 
 impl EventSink {
-    /// A sink that sends configurations to `configs`, and the receiver of the other events.
+    /// A sink that sends configurations to `configs`, and the receiver of its [`DeviceEvent`]s.
     pub fn channel(
         configs: mpsc::UnboundedSender<ConfigChanged>,
     ) -> (Self, mpsc::UnboundedReceiver<DeviceEvent>) {
@@ -94,16 +88,14 @@ impl EventSink {
         (Self { events, configs }, rx)
     }
 
-    /// Queue `event`. It is dropped if its receiver is gone.
-    pub fn do_send(&self, event: DeviceEvent) {
-        match event {
-            DeviceEvent::Config { key, version, cfg } => {
-                let _ = self.configs.send(ConfigChanged { key, version, cfg });
-            }
-            event => {
-                let _ = self.events.send(event);
-            }
-        }
+    /// Queue `event` for the link. It is dropped if the link is gone.
+    pub fn send_event(&self, event: DeviceEvent) {
+        let _ = self.events.send(event);
+    }
+
+    /// Queue `changed` for the device manager. It is dropped if the device manager is gone.
+    pub fn send_config(&self, changed: ConfigChanged) {
+        let _ = self.configs.send(changed);
     }
 }
 
@@ -286,17 +278,17 @@ mod tests {
         let (configs, mut configs_rx) = mpsc::unbounded_channel();
         let (sink, mut events) = EventSink::channel(configs);
         let key: Arc<str> = "A".into();
-        sink.do_send(DeviceEvent::Status {
+        sink.send_event(DeviceEvent::Status {
             status: DeviceStatus::Connected,
             wanted: true,
         });
-        sink.do_send(DeviceEvent::Config {
+        sink.send_config(ConfigChanged {
             key: key.clone(),
             version: 3,
             cfg: Box::new(test_cfg()),
         });
-        sink.do_send(DeviceEvent::Changes {
-            changes: vec![(EntityKind::MediaPlayer, Map::new())],
+        sink.send_event(DeviceEvent::Changes {
+            changes: Vec::new(),
             start_pending: false,
         });
 
@@ -309,7 +301,6 @@ mod tests {
             Ok(DeviceEvent::Status {
                 status: DeviceStatus::Connected,
                 wanted: true,
-                ..
             })
         ));
         assert!(matches!(events.try_recv(), Ok(DeviceEvent::Changes { .. })));
@@ -317,12 +308,12 @@ mod tests {
 
         // A sink whose receivers are gone drops the events.
         drop((configs_rx, events));
-        sink.do_send(DeviceEvent::Config {
+        sink.send_config(ConfigChanged {
             key,
             version: 4,
             cfg: Box::new(test_cfg()),
         });
-        sink.do_send(DeviceEvent::Status {
+        sink.send_event(DeviceEvent::Status {
             status: DeviceStatus::Disconnected,
             wanted: false,
         });

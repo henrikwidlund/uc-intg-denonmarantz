@@ -4,11 +4,10 @@
 //! Switch entities: settings that are on or off.
 
 use crate::config_store::{BeforeRead, DeviceConfig};
-use crate::entities::{EntityKind, SwitchKind, View, availability, entity_name};
+use crate::entities::{Attributes, EntityKind, SwitchKind, View, drop_same, entity_name, store};
 use crate::errors::ServiceError;
 use denon_marantz::proto::Trigger;
 use denon_marantz::{Avr, Query, State};
-use serde_json::{Map, Value};
 use ucr_integration::entity as lib;
 
 pub const fn name(kind: SwitchKind) -> &'static str {
@@ -52,14 +51,49 @@ pub const fn value(state: &State, kind: SwitchKind) -> Option<bool> {
     }
 }
 
-pub fn attributes(v: &View<'_>, kind: SwitchKind, out: &mut Map<String, Value>) {
+/// The attributes of a switch. `None`: not in the send.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SwitchAttrs {
+    pub state: Option<lib::SwitchState>,
+}
+
+impl Attributes for SwitchAttrs {
+    type Update = lib::SwitchUpdate;
+
+    /// The state `UNKNOWN` is taken out when the known state is `ON` or `OFF`.
+    fn keep_known(&mut self, known: &Self) {
+        use lib::SwitchState as S;
+        if self.state == Some(S::Unknown) && matches!(known.state, Some(S::On | S::Off)) {
+            self.state = None;
+        }
+    }
+
+    fn drop_same(&mut self, known: &Self) {
+        let Self { state } = self;
+        drop_same(state, known.state.as_ref());
+    }
+
+    fn update(&self) -> lib::SwitchUpdate {
+        let Self { state } = *self;
+        state.map_or_else(lib::SwitchUpdate::new, lib::SwitchUpdate::from)
+    }
+
+    fn store(self, known: &mut Self) {
+        let Self { state } = self;
+        store(state, &mut known.state);
+    }
+}
+
+/// The attributes of a switch.
+pub const fn attributes(v: &View<'_>, kind: SwitchKind) -> SwitchAttrs {
+    use lib::SwitchState as S;
     let state = match value(v.state, kind) {
-        _ if availability(v) != "ON" => "UNAVAILABLE",
-        Some(true) => "ON",
-        Some(false) => "OFF",
-        None => "UNKNOWN",
+        _ if !v.connected => S::Unavailable,
+        Some(true) => S::On,
+        Some(false) => S::Off,
+        None => S::Unknown,
     };
-    out.insert("state".into(), state.into());
+    SwitchAttrs { state: Some(state) }
 }
 
 /// The new state for an operation. A toggle of an unknown state is `Blocked`: nothing is sent.

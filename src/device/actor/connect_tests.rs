@@ -4,6 +4,7 @@
 //! Tests of connect, reconnect, look up and close against a fake receiver.
 
 use super::DenonActor;
+use super::tests::Event;
 use super::tests::test_hooks::{
     CurrentAvr, FailPollRead, HoldCommandLock, LoseConnection, Refreshing, Wants,
 };
@@ -21,7 +22,7 @@ use crate::config_store::{self, DeviceConfig};
 use crate::device::discovery::{
     self, Known, TEST_BUILDER, TEST_DISCOVERY, TEST_SIGNAL_CHECKS, TestBuilder,
 };
-use crate::device::{Command, DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus};
+use crate::device::{Command, DeviceAddr, DeviceMsg, DeviceStatus};
 use crate::entities::sensor::EMPTY;
 use crate::entities::{EntityKind, SelectKind, SensorKind};
 use crate::test_support::{
@@ -170,19 +171,20 @@ async fn a_receiver_with_a_new_address_is_found_by_its_serial_number() {
         old_http.leave();
         old_telnet.leave();
         // Three failed reads over HTTP, the old address again, then the search.
-        let found =
-            || {
-                events.lock().expect("lock").iter().any(
-                    |event| matches!(event, DeviceEvent::Config { cfg, .. } if cfg.address == NEW),
-                )
-            };
+        let found = || {
+            events
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|event| matches!(event, Event::Config { cfg, .. } if cfg.address == NEW))
+        };
         let detail = || {
             let statuses: Vec<_> = events
                 .lock()
                 .expect("lock")
                 .iter()
                 .filter_map(|event| match event {
-                    DeviceEvent::Status { status, .. } => Some(*status),
+                    Event::Status { status, .. } => Some(*status),
                     _ => None,
                 })
                 .collect();
@@ -788,7 +790,7 @@ async fn a_type_that_is_not_proven_is_not_saved() {
         let configs: Vec<_> = events
             .iter()
             .filter_map(|event| match event {
-                DeviceEvent::Config { cfg, .. } => Some(cfg),
+                Event::Config { cfg, .. } => Some(cfg),
                 _ => None,
             })
             .collect();
@@ -818,7 +820,7 @@ async fn another_receiver_at_the_stored_address_is_not_used() {
                 .expect("lock")
                 .iter()
                 .filter_map(|event| match event {
-                    DeviceEvent::Status { status, .. } => Some(*status),
+                    Event::Status { status, .. } => Some(*status),
                     _ => None,
                 })
                 .collect()
@@ -888,7 +890,7 @@ async fn connect_again_after_a_disconnect(rig: &Rig) {
 const SOUND_SELECT: EntityKind = EntityKind::Select(SelectKind::SoundMode);
 
 /// The known sound modes of the media player in the changes of the connection `nth`, in order.
-fn sound_modes_of_connection(events: &Mutex<Vec<DeviceEvent>>, nth: usize) -> Vec<Value> {
+fn sound_modes_of_connection(events: &Mutex<Vec<Event>>, nth: usize) -> Vec<Value> {
     changes_of_connection(events, nth)
         .iter()
         .filter_map(|changes| attrs_of(changes, EntityKind::MediaPlayer))
@@ -900,7 +902,7 @@ fn sound_modes_of_connection(events: &Mutex<Vec<DeviceEvent>>, nth: usize) -> Ve
 /// The first change of the connection `nth` that has the entities `all` and no `start_pending`
 /// mark.
 fn unmarked_full_send(
-    events: &Mutex<Vec<DeviceEvent>>,
+    events: &Mutex<Vec<Event>>,
     nth: usize,
     all: &[EntityKind],
 ) -> Option<Changes> {
@@ -1423,7 +1425,7 @@ const OWN_HOST: &str = "127.0.0.1";
 /// The actor and the fakes of [`other_at_the_stored_address`].
 struct OtherAtStored {
     _actor: DeviceAddr,
-    events: Arc<Mutex<Vec<DeviceEvent>>>,
+    events: Arc<Mutex<Vec<Event>>>,
     other: (Fake, FakeTelnet),
     own: (Fake, FakeTelnet),
 }
@@ -1914,7 +1916,7 @@ async fn a_disconnect_ends_the_retries_of_a_receiver_that_only_a_command_connect
                 .iter()
                 .rev()
                 .find_map(|event| match event {
-                    DeviceEvent::Status { status, wanted, .. } => Some((*status, *wanted)),
+                    Event::Status { status, wanted } => Some((*status, *wanted)),
                     _ => None,
                 })
         };

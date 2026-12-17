@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::config_store::{ProbeResult, open_devices};
-use crate::device::DeviceEvent;
 use crate::entities::{EntityKind, entity_name};
 use crate::setup::host::{ManagerHost, host};
 use crate::test_support::{TestDriver, WAIT_LIMIT, local, test_cfg, until, until_async};
@@ -103,7 +102,7 @@ impl Started {
 
     /// As [`Self::found`], from an actor that got `version` `UpdateConfig` messages.
     fn found_at(&self, version: u64, cfg: DeviceConfig) {
-        self.sink.do_send(DeviceEvent::Config {
+        self.sink.send_config(ConfigChanged {
             key: self.key.clone(),
             version,
             cfg: Box::new(cfg),

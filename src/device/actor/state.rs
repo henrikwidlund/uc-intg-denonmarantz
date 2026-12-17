@@ -17,7 +17,6 @@ use denon_marantz::proto::Power;
 use denon_marantz::proto::telnet::query_for_text;
 use denon_marantz::{Ask, Change, Error as AvrError, Query, Setting, State, TelnetStatus};
 use log::{debug, info};
-use serde_json::Map;
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
@@ -242,16 +241,14 @@ impl DenonActor {
         }
         let others = |kind| !player(kind) && keep(kind);
         self.build(None, others, labels, levels, &mut changes);
-        if let Some((EntityKind::MediaPlayer, attrs)) = changes.first()
-            && let Some(state) = attrs.get("state")
+        if let Some(entities::Change::MediaPlayer(attrs)) = changes.first()
+            && let Some(state) = attrs.state
         {
+            use ucr_integration::entity::MediaPlayerState as S;
             self.hold_play_state = false;
-            self.player_state_sent = matches!(
-                state.as_str(),
-                Some("ON" | "PLAYING" | "PAUSED" | "BUFFERING")
-            );
+            self.player_state_sent = matches!(state, S::On | S::Playing | S::Paused | S::Buffering);
         }
-        self.events.do_send(DeviceEvent::Changes {
+        self.events.send_event(DeviceEvent::Changes {
             changes,
             start_pending: self.start_pending(),
         });
@@ -264,9 +261,9 @@ impl DenonActor {
 
     /// The values of a send are not complete: the answers of the start are not in, the entities are
     /// available and the main zone is on. The link then keeps a value that it has when the send has
-    /// none, see [`entities::keep_known`]. While the entities are not available or the main zone is
-    /// not on, most values are empty by rule and must go out. A switch or a number that is not
-    /// known then goes out too.
+    /// none, see [`entities::Attributes::keep_known`]. While the entities are not available or the
+    /// main zone is not on, most values are empty by rule and must go out. A switch or a number
+    /// that is not known then goes out too.
     fn start_pending(&self) -> bool {
         let main_on =
             |state: &State| state.zone(denon_marantz::Zone::Main).power == Some(Power::On);
@@ -285,7 +282,7 @@ impl DenonActor {
         keep: impl Fn(EntityKind) -> bool,
         labels: bool,
         levels: bool,
-        out: &mut Vec<(EntityKind, Map<String, serde_json::Value>)>,
+        out: &mut Vec<entities::Change>,
     ) {
         let connected = self.available();
         let artwork = self.last_artwork.as_deref();
@@ -662,7 +659,7 @@ pub(super) const PART_PLAYER: u8 = 1;
 const PART_VOLUME_DB: u8 = 2;
 const PART_VOLUME_ABSOLUTE: u8 = 4;
 const PART_MUTE: u8 = 8;
-/// The media player with its volume and mute only, see `media_player::level_attributes`.
+/// The media player with its volume and mute only, see [`media_player::level_attributes`].
 /// `PART_PLAYER` includes them.
 const PART_LEVELS: u8 = 16;
 
@@ -694,19 +691,17 @@ fn build_changes(
     keep: impl Fn(EntityKind) -> bool,
     labels: bool,
     levels: bool,
-    out: &mut Vec<(EntityKind, Map<String, serde_json::Value>)>,
+    out: &mut Vec<entities::Change>,
 ) {
     let kinds = EntityKind::all(view.cfg).filter(|kind| keep(*kind));
     out.extend(kinds.map(|kind| {
-        let mut attrs = Map::new();
         if levels && kind == EntityKind::MediaPlayer {
-            media_player::level_attributes(view, &mut attrs);
+            entities::Change::MediaPlayer(Box::new(media_player::level_attributes(view)))
         } else if labels || !has_many_options(kind) {
-            entities::attributes(view, kind, &mut attrs);
+            entities::attributes(view, kind)
         } else {
-            entities::current_attributes(view, kind, &mut attrs);
+            entities::current_attributes(view, kind)
         }
-        (kind, attrs)
     }));
 }
 
@@ -897,8 +892,8 @@ mod tests {
         all(before)
             .into_iter()
             .zip(all(after))
-            .filter(|((_, a), (_, b))| a != b)
-            .map(|((kind, _), _)| kind)
+            .filter(|(a, b)| a != b)
+            .map(|(a, _)| a.kind())
             .collect()
     }
 
@@ -962,9 +957,9 @@ mod tests {
             let keep = |kind| kind == EntityKind::MediaPlayer;
             build_changes(&view, keep, false, levels, &mut changes);
             assert_eq!(1, changes.len());
-            let (kind, attrs) = changes.pop().expect("the media player");
-            assert_eq!(EntityKind::MediaPlayer, kind);
-            attrs
+            let change = changes.pop().expect("the media player");
+            assert_eq!(EntityKind::MediaPlayer, change.kind());
+            entities::tests::json(&change)
         };
         let base = ["PWON", "MV45", "MUOFF", "SINET"];
         for (setting, change) in [(Setting::Volume, "MV46"), (Setting::Muted, "MUON")] {

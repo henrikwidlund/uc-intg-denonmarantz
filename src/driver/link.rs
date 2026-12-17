@@ -9,33 +9,34 @@
 //! - The device is not wanted after a [`DeviceMsg::Connect`] of the link ([`Wanted::wait_for`]
 //!   `false`): the actor gets [`DeviceMsg::Disconnect`]. The link waits for the value, not for a
 //!   change, so a short wake that ends while the link handles an event is not missed.
-//! - [`DeviceEvent::Changes`]: [`AttrCache::apply`] keeps the attributes and gives the update of
+//! - [`DeviceEvent::Changes`]: [`apply`] keeps the attributes in [`Known`] and gives the update of
 //!   the values that changed. Each update goes to [`EntityHandle::update`], the one of the media
 //!   player through the position pre-filter, which gets each position pair of the actor. While
-//!   the start of a connection runs, a value that is not known does not replace a cached one, see
-//!   [`keep_known`].
+//!   the start of a connection runs, a value that is not known does not replace a known one, see
+//!   [`Attributes::keep_known`].
 //! - [`DeviceEvent::Status`]: [`DeviceHandle::set_connection`], see [`connection`]. A new
 //!   connection is shown after the next changes of the device, see [`CONNECTED_HOLD`]. Each
 //!   [`DeviceStatus::Connected`] also makes the pre-filter send the next pair.
-//! - New entities (see `entity_set::sync`) get the cached attributes of their kind. Each time the
-//!   entities change, every select, sensor, switch and number gets its cached attributes: the
-//!   library sends nothing for values that an entity has already. The cache forgets the
+//! - New entities (see `entity_set::sync`) get the known attributes of their kind. Each time the
+//!   entities change, every select, sensor, switch and number gets its known attributes: the
+//!   library sends nothing for values that an entity has already. [`Known`] forgets the
 //!   attributes of the kinds that the receiver does not have anymore, so that a kind that comes
 //!   back gets no old values.
-//!
-//! [`EntityHandle::update`]: ucr_integration::entity::EntityHandle::update
-//! [`keep_known`]: crate::entities::keep_known
 
 use crate::device::{DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus, FIRST_EMIT_LIMIT};
-use crate::driver::attrs::{self, AttrCache, KindUpdate};
-use crate::driver::entity_set::Entities;
+use crate::driver::entity_set::{Entities, NUMBERS, SELECTS, SENSORS, SWITCHES};
 use crate::driver::position::PositionFilter;
-use crate::entities::{EntityKind, NumberKind, SelectKind, SensorKind, SwitchKind};
+use crate::entities::media_player::PlayerAttrs;
+use crate::entities::number::NumberAttrs;
+use crate::entities::remote::RemoteAttrs;
+use crate::entities::select::SelectAttrs;
+use crate::entities::sensor::SensorAttrs;
+use crate::entities::switch::SwitchAttrs;
+use crate::entities::{Attributes, Change};
 use futures::FutureExt;
 use log::debug;
 use std::pin::Pin;
 use std::time::Duration;
-use strum::VariantArray;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, Sleep};
 use ucr_integration::entity::{EntityHandle, EntityKind as LibKind};
@@ -63,6 +64,50 @@ pub const fn connection(status: DeviceStatus, wanted: bool) -> Option<DeviceConn
     }
 }
 
+/// The update of the library for the new attributes `new` of an entity, and store them in
+/// `known`. `None` if nothing changed. In this order:
+/// 1. With `start_pending`, a value that is not known does not replace a known one, see
+///    [`Attributes::keep_known`].
+/// 2. A value equal to the known one is left out. The position pair of the media player is never
+///    stored, so it always stays: the position pre-filter of the link decides on each pair.
+/// 3. The update is built from what is left, and `known` stores it.
+pub fn apply<A: Attributes>(known: &mut A, mut new: A, start_pending: bool) -> Option<A::Update> {
+    if start_pending {
+        new.keep_known(known);
+    }
+    new.drop_same(known);
+    if new.is_empty() {
+        return None;
+    }
+    let update = new.update();
+    new.store(known);
+    Some(update)
+}
+
+/// The last value of each attribute that the actor sent, per entity, without the position pair of
+/// the media player. The arrays are indexed by `kind as usize`.
+pub struct Known {
+    player: PlayerAttrs,
+    remote: RemoteAttrs,
+    selects: [SelectAttrs; SELECTS],
+    sensors: [SensorAttrs; SENSORS],
+    switches: [SwitchAttrs; SWITCHES],
+    numbers: [NumberAttrs; NUMBERS],
+}
+
+impl Default for Known {
+    fn default() -> Self {
+        Self {
+            player: PlayerAttrs::default(),
+            remote: RemoteAttrs::default(),
+            selects: std::array::from_fn(|_| SelectAttrs::default()),
+            sensors: std::array::from_fn(|_| SensorAttrs::default()),
+            switches: std::array::from_fn(|_| SwitchAttrs::default()),
+            numbers: std::array::from_fn(|_| NumberAttrs::default()),
+        }
+    }
+}
+
 /// A held [`DeviceStatus::Connected`], see [`CONNECTED_HOLD`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hold {
@@ -86,7 +131,7 @@ pub struct DeviceLink {
     actor: DeviceAddr,
     /// The events of the actor, without its configurations.
     events: mpsc::UnboundedReceiver<DeviceEvent>,
-    cache: AttrCache,
+    known: Known,
     position: PositionFilter,
     /// The last status of the actor is [`DeviceStatus::Connected`].
     connected: bool,
@@ -113,7 +158,7 @@ impl DeviceLink {
             current,
             actor,
             events,
-            cache: AttrCache::default(),
+            known: Known::default(),
             position: PositionFilter::default(),
             connected: false,
             holding: Hold::Off,
@@ -208,18 +253,15 @@ impl DeviceLink {
             DeviceEvent::Changes {
                 changes,
                 start_pending,
-                ..
             } => {
-                for (kind, attrs) in changes {
-                    if let Some(update) = self.cache.apply(kind, attrs, start_pending) {
-                        self.update(update).await?;
-                    }
+                for change in changes {
+                    self.update(change, start_pending).await?;
                 }
                 if self.holding == Hold::Waiting {
                     self.holding = Hold::Changed;
                 }
             }
-            DeviceEvent::Status { status, wanted, .. } => {
+            DeviceEvent::Status { status, wanted } => {
                 self.connected = status == DeviceStatus::Connected;
                 self.holding = Hold::Off;
                 if self.connected {
@@ -230,67 +272,91 @@ impl DeviceLink {
                     self.device.set_connection(connection).await?;
                 }
             }
-            // The event sink sends configurations to the device manager.
-            DeviceEvent::Config { .. } => {}
         }
         Ok(())
     }
 
-    /// Give each select, sensor, switch and number of [`Self::current`] its cached attributes.
-    /// The cache forgets the attributes of the kinds that are not in [`Self::current`]. The media
-    /// player and the remote are left out: they stay while the device exists.
+    /// Give each select, sensor, switch and number of [`Self::current`] its known attributes.
+    /// [`Self::known`] forgets the attributes of the kinds that are not in [`Self::current`]. The
+    /// media player and the remote are left out: they stay while the device exists.
     async fn replay(&mut self) -> Result<(), Error> {
-        let kinds = SelectKind::VARIANTS
-            .iter()
-            .map(|&k| EntityKind::Select(k))
-            .chain(SensorKind::VARIANTS.iter().map(|&k| EntityKind::Sensor(k)))
-            .chain(SwitchKind::VARIANTS.iter().map(|&k| EntityKind::Switch(k)))
-            .chain(NumberKind::VARIANTS.iter().map(|&k| EntityKind::Number(k)));
-        for kind in kinds {
-            if !self.current.has(kind) {
-                self.cache.remove(kind);
-            } else if let Some(cached) = self.cache.get(kind) {
-                let update = attrs::update(kind, cached);
-                self.update(update).await?;
-            }
+        let (e, known) = (&self.current, &mut self.known);
+        for (slot, known) in e.selects.iter().zip(&mut known.selects) {
+            replay_slot(slot.as_ref(), known).await?;
+        }
+        for (slot, known) in e.sensors.iter().zip(&mut known.sensors) {
+            replay_slot(slot.as_ref(), known).await?;
+        }
+        for (slot, known) in e.switches.iter().zip(&mut known.switches) {
+            replay_slot(slot.as_ref(), known).await?;
+        }
+        for (slot, known) in e.numbers.iter().zip(&mut known.numbers) {
+            replay_slot(slot.as_ref(), known).await?;
         }
         Ok(())
     }
 
-    /// Report the update of one entity to the library. An update of an entity that the receiver
-    /// does not have is dropped.
-    async fn update(&mut self, update: KindUpdate) -> Result<(), Error> {
-        let e = &self.current;
-        match update {
-            KindUpdate::MediaPlayer(change) => match self.position.apply(change) {
-                Some(update) => e.media_player.update(update).await,
+    /// Report what changed in `change` to the library, see [`apply`]. The values of an entity that
+    /// the receiver does not have are kept, but not reported.
+    async fn update(&mut self, change: Change, start_pending: bool) -> Result<(), Error> {
+        let (e, known) = (&self.current, &mut self.known);
+        match change {
+            Change::MediaPlayer(attrs) => {
+                let update = apply(&mut known.player, *attrs, start_pending)
+                    .and_then(|change| self.position.apply(change));
+                match update {
+                    Some(update) => e.media_player.update(update).await,
+                    None => Ok(()),
+                }
+            }
+            Change::Remote(attrs) => match apply(&mut known.remote, attrs, start_pending) {
+                Some(update) => e.remote.update(update).await,
                 None => Ok(()),
             },
-            KindUpdate::Remote(update) => e.remote.update(update).await,
-            KindUpdate::Select(k, update) => {
+            Change::Select(k, attrs) => {
+                let update = apply(&mut known.selects[k as usize], attrs, start_pending);
                 update_slot(e.selects[k as usize].as_ref(), update).await
             }
-            KindUpdate::Sensor(k, update) => {
+            Change::Sensor(k, attrs) => {
+                let update = apply(&mut known.sensors[k as usize], attrs, start_pending);
                 update_slot(e.sensors[k as usize].as_ref(), update).await
             }
-            KindUpdate::Switch(k, update) => {
+            Change::Switch(k, attrs) => {
+                let update = apply(&mut known.switches[k as usize], attrs, start_pending);
                 update_slot(e.switches[k as usize].as_ref(), update).await
             }
-            KindUpdate::Number(k, update) => {
+            Change::Number(k, attrs) => {
+                let update = apply(&mut known.numbers[k as usize], attrs, start_pending);
                 update_slot(e.numbers[k as usize].as_ref(), update).await
             }
         }
     }
 }
 
-/// Report `update` to the entity in `slot`, if there is one.
+/// Report `update` to the entity in `slot`, if there is one and there is an update.
 async fn update_slot<K: LibKind>(
     slot: Option<&EntityHandle<K>>,
-    update: K::Update,
+    update: Option<K::Update>,
 ) -> Result<(), Error> {
+    match (slot, update) {
+        (Some(entity), Some(update)) => entity.update(update).await,
+        _ => Ok(()),
+    }
+}
+
+/// Give the entity in `slot` the attributes in `known`. Without an entity, `known` forgets them.
+async fn replay_slot<K, A>(slot: Option<&EntityHandle<K>>, known: &mut A) -> Result<(), Error>
+where
+    K: LibKind,
+    A: Attributes<Update = K::Update>,
+{
     match slot {
-        Some(entity) => entity.update(update).await,
-        None => Ok(()),
+        None => {
+            *known = A::default();
+            Ok(())
+        }
+        Some(entity) if !known.is_empty() => entity.update(known.update()).await,
+        Some(_) => Ok(()),
     }
 }
 
@@ -299,12 +365,18 @@ mod tests {
     use super::*;
     use crate::config_store::DeviceConfig;
     use crate::driver::entity_set::{self, add_entities};
-    use crate::entities::media_player::position_text;
+    use crate::driver::position::{PlayerChange, Position};
     use crate::entities::tests::cfg;
-    use crate::test_support::{TestDriver, WAIT_LIMIT, local, until};
-    use serde_json::{Map, Value, json};
+    use crate::entities::{EntityKind, SensorKind};
+    use crate::test_support::{ALLOC_RUNS, TestDriver, WAIT_LIMIT, alloc_count, local, until};
+    use jiff::Timestamp;
+    use serde_json::{Value, json};
     use std::cell::Cell;
     use std::rc::Rc;
+    use ucr_integration::entity::{
+        MediaPlayer, MediaPlayerState as S, MediaPlayerUpdate, NumberState, RemoteState,
+        SensorState, SensorUpdate, SensorValue, SwitchState,
+    };
     use ucr_integration_testing::RemoteSimulator;
 
     /// Time for a message of the link that must not come.
@@ -320,10 +392,34 @@ mod tests {
         );
     }
 
-    fn map(value: Value) -> Map<String, Value> {
-        match value {
-            Value::Object(map) => map,
-            other => panic!("not a map: {other}"),
+    /// The media player with the state `state`.
+    fn with_state(state: S) -> PlayerAttrs {
+        PlayerAttrs {
+            state: Some(state),
+            ..PlayerAttrs::default()
+        }
+    }
+
+    /// The media player with the title `title`.
+    fn with_title(title: &str) -> PlayerAttrs {
+        PlayerAttrs {
+            title: Some(title.to_owned()),
+            ..PlayerAttrs::default()
+        }
+    }
+
+    /// A position pair at `seconds`, at the time `at`.
+    #[expect(clippy::unnecessary_wraps, reason = "the type of the position field")]
+    const fn pair(seconds: u32, at: Option<Timestamp>) -> Option<Position> {
+        Some(Position { seconds, at })
+    }
+
+    /// A sensor with `state` and the text `value`.
+    fn sensor_text(state: Option<SensorState>, value: &str) -> SensorAttrs {
+        SensorAttrs {
+            state,
+            value: Some(value.into()),
+            unit: None,
         }
     }
 
@@ -332,9 +428,22 @@ mod tests {
         cfg(true, true)
     }
 
+    /// The sensor of `kind`.
+    fn sensor_kind(kind: EntityKind) -> SensorKind {
+        match kind {
+            EntityKind::Sensor(sensor) => sensor,
+            other => panic!("not a sensor: {other:?}"),
+        }
+    }
+
     /// The first kind of `cfg` that `pick` takes.
     fn first(cfg: &DeviceConfig, pick: impl Fn(EntityKind) -> bool) -> EntityKind {
         EntityKind::all(cfg).find(|&k| pick(k)).expect("a kind")
+    }
+
+    /// What `pick` gives for the first kind of `cfg` that it gives a value for.
+    fn first_of<T>(cfg: &DeviceConfig, pick: impl FnMut(EntityKind) -> Option<T>) -> T {
+        EntityKind::all(cfg).find_map(pick).expect("a kind")
     }
 
     /// Plays the device actor: reads the messages that the link sends.
@@ -444,18 +553,17 @@ mod tests {
             self.send(DeviceEvent::Status { status, wanted });
         }
 
-        /// The attributes `attrs` of the entity `kind`. With `start_pending`, the start of the
-        /// connection runs.
-        fn changes(&self, kind: EntityKind, attrs: Value, start_pending: bool) {
+        /// The change `change`. With `start_pending`, the start of the connection runs.
+        fn changes(&self, change: Change, start_pending: bool) {
             self.send(DeviceEvent::Changes {
-                changes: vec![(kind, map(attrs))],
+                changes: vec![change],
                 start_pending,
             });
         }
 
         /// Attributes of the media player.
-        fn player(&self, attrs: Value) {
-            self.changes(EntityKind::MediaPlayer, attrs, false);
+        fn player(&self, attrs: PlayerAttrs) {
+            self.changes(Change::MediaPlayer(Box::new(attrs)), false);
         }
 
         /// Waits until the link has ended.
@@ -516,13 +624,11 @@ mod tests {
         driver.stop().await.expect("a clean stop");
     }
 
-    /// The text of a time `secs` seconds after `start`.
-    fn after(start: jiff::Timestamp, secs: i64) -> String {
-        position_text(
-            start
-                .checked_add(jiff::SignedDuration::from_secs(secs))
-                .expect("time"),
-        )
+    /// The time `secs` seconds after `start`.
+    fn after(start: Timestamp, secs: i64) -> Timestamp {
+        start
+            .checked_add(jiff::SignedDuration::from_secs(secs))
+            .expect("time")
     }
 
     #[test]
@@ -604,12 +710,12 @@ mod tests {
             let player = EntityKind::MediaPlayer.entity_id(cfg.key());
             subscribe(&mut remote, &[&player]).await;
             link.status(DeviceStatus::Connected, true);
-            link.player(json!({ "state": "PLAYING" }));
+            link.player(with_state(S::Playing));
             assert_eq!("PLAYING", state(&mut remote, &player).await);
             link.status(DeviceStatus::Connecting, true);
             link.status(DeviceStatus::Disconnected, false);
             // The next change of the player is this title: no state came before it.
-            link.player(json!({ "media_title": "Song" }));
+            link.player(with_title("Song"));
             assert_eq!(
                 json!({ "media_title": "Song" }),
                 change(&mut remote, &player).await
@@ -631,7 +737,7 @@ mod tests {
             let mut remote = driver.remote().await;
             let player = EntityKind::MediaPlayer.entity_id(cfg.key());
             subscribe(&mut remote, &[&player]).await;
-            link.player(json!({ "state": "ON" }));
+            link.player(with_state(S::On));
             assert_eq!("ON", state(&mut remote, &player).await);
             link.status(DeviceStatus::Connecting, true);
             link.status(DeviceStatus::Disconnected, true);
@@ -652,16 +758,16 @@ mod tests {
             let mut remote = driver.remote().await;
             let player = EntityKind::MediaPlayer.entity_id(cfg.key());
             subscribe(&mut remote, &[&player]).await;
-            link.player(json!({ "state": "PAUSED" }));
+            link.player(with_state(S::Paused));
             assert_eq!("PAUSED", state(&mut remote, &player).await);
             link.status(DeviceStatus::Disconnected, true);
             assert_eq!("UNAVAILABLE", state(&mut remote, &player).await);
 
             link.status(DeviceStatus::Connected, true);
-            link.player(json!({ "state": "PLAYING" }));
+            link.player(with_state(S::Playing));
             assert_eq!("PLAYING", state(&mut remote, &player).await);
             // The next change of the player is this title: the state came once.
-            link.player(json!({ "media_title": "Song" }));
+            link.player(with_title("Song"));
             assert_eq!(
                 json!({ "media_title": "Song" }),
                 change(&mut remote, &player).await
@@ -669,16 +775,19 @@ mod tests {
 
             // Changes that are queued together are all applied before the connection is shown.
             // The test sends them before the link runs: the link runs on the thread of the test.
-            link.player(json!({ "state": "PAUSED" }));
+            link.player(with_state(S::Paused));
             assert_eq!("PAUSED", state(&mut remote, &player).await);
             link.status(DeviceStatus::Disconnected, true);
             assert_eq!("UNAVAILABLE", state(&mut remote, &player).await);
             link.status(DeviceStatus::Connected, true);
-            link.player(json!({ "media_artist": "Band" }));
-            link.player(json!({ "state": "PLAYING" }));
+            link.player(PlayerAttrs {
+                artist: Some("Band".into()),
+                ..PlayerAttrs::default()
+            });
+            link.player(with_state(S::Playing));
             assert_eq!("PLAYING", state(&mut remote, &player).await);
             // The next change of the player is this title: the state came once.
-            link.player(json!({ "media_title": "Other song" }));
+            link.player(with_title("Other song"));
             assert_eq!(
                 json!({ "media_title": "Other song" }),
                 change(&mut remote, &player).await
@@ -691,7 +800,7 @@ mod tests {
             link.status(DeviceStatus::Disconnected, true);
             // Time for a connected state that must not come after the hold.
             tokio::time::sleep(CONNECTED_HOLD + QUIET).await;
-            link.player(json!({ "media_title": "Other" }));
+            link.player(with_title("Other"));
             assert_eq!(
                 json!({ "media_title": "Other" }),
                 change(&mut remote, &player).await
@@ -764,38 +873,35 @@ mod tests {
             let mut remote = driver.remote().await;
             let player = EntityKind::MediaPlayer.entity_id(cfg.key());
             subscribe(&mut remote, &[&player]).await;
-            link.player(json!({
-                "state": "PLAYING",
-                "media_duration": 300,
-                "media_position": 10,
-                "media_position_updated_at": null,
-            }));
+            link.player(PlayerAttrs {
+                duration: Some(300),
+                position: pair(10, None),
+                ..with_state(S::Playing)
+            });
             let first = change(&mut remote, &player).await;
             assert_eq!(json!(10), first["media_position"], "{first}");
-            let time: jiff::Timestamp = first["media_position_updated_at"]
+            let time: Timestamp = first["media_position_updated_at"]
                 .as_str()
                 .expect("a time")
                 .parse()
                 .expect("a valid time");
-            let age = jiff::Timestamp::now().duration_since(time);
+            let age = Timestamp::now().duration_since(time);
             assert!(age.as_secs_f64().abs() < 5.0, "{age:?}");
             // The Remote gets the time in milliseconds: the test sends its own start.
-            let start: jiff::Timestamp = "2026-12-11T10:00:00Z".parse().expect("time");
-            let pair = |seconds: i64| {
-                json!({
-                    "media_position": seconds,
-                    "media_position_updated_at": after(start, seconds),
-                })
+            let start: Timestamp = "2026-12-11T10:00:00Z".parse().expect("time");
+            let moved = |seconds: u32| PlayerAttrs {
+                position: pair(seconds, Some(after(start, seconds.into()))),
+                ..PlayerAttrs::default()
             };
-            link.player(pair(20));
+            link.player(moved(20));
             assert_eq!(
                 json!(20),
                 change(&mut remote, &player).await["media_position"]
             );
-            link.player(pair(21));
+            link.player(moved(21));
             // The next change of the player is this title: the pair with the same start was
             // taken out.
-            link.player(json!({ "media_title": "Song" }));
+            link.player(with_title("Song"));
             assert_eq!(
                 json!({ "media_title": "Song" }),
                 change(&mut remote, &player).await
@@ -816,20 +922,17 @@ mod tests {
             let player = EntityKind::MediaPlayer.entity_id(cfg.key());
             subscribe(&mut remote, &[&player]).await;
             assert_eq!("Connect", link.actor.next().await);
-            let start: jiff::Timestamp = "2026-12-11T10:00:00Z".parse().expect("time");
+            let start: Timestamp = "2026-12-11T10:00:00Z".parse().expect("time");
             // A pair at `seconds` with the start of the first pair.
-            let playing = |seconds: i64| {
-                json!({
-                    "state": "PLAYING",
-                    "media_duration": 300,
-                    "media_position": seconds,
-                    "media_position_updated_at": after(start, seconds),
-                })
+            let playing = |seconds: u32| PlayerAttrs {
+                duration: Some(300),
+                position: pair(seconds, Some(after(start, seconds.into()))),
+                ..with_state(S::Playing)
             };
             // The pair at `seconds` is filtered: the next change of the player is the title.
             let filtered = async |link: &Link, remote: &mut RemoteSimulator, seconds| {
                 link.player(playing(seconds));
-                link.player(json!({ "media_title": format!("Song {seconds}") }));
+                link.player(with_title(&format!("Song {seconds}")));
                 let left = change(remote, &player).await;
                 assert_eq!(json!({ "media_title": format!("Song {seconds}") }), left);
             };
@@ -879,26 +982,58 @@ mod tests {
             let cfg = device();
             let (driver, mut link) = linked(&cfg).await;
             let mut remote = driver.remote().await;
-            let sensor = first(&cfg, |k| matches!(k, EntityKind::Sensor(_)));
-            let select = first(&cfg, |k| matches!(k, EntityKind::Select(_)));
-            let switch = first(&cfg, |k| matches!(k, EntityKind::Switch(_)));
-            let number = first(&cfg, |k| matches!(k, EntityKind::Number(_)));
-            let ids = [sensor, select, switch, number, EntityKind::Remote]
-                .map(|kind| kind.entity_id(cfg.key()));
+            let sensor = first_of(&cfg, |k| match k {
+                EntityKind::Sensor(sensor) => Some(sensor),
+                _ => None,
+            });
+            let select = first_of(&cfg, |k| match k {
+                EntityKind::Select(select) => Some(select),
+                _ => None,
+            });
+            let switch = first_of(&cfg, |k| match k {
+                EntityKind::Switch(switch) => Some(switch),
+                _ => None,
+            });
+            let number = first_of(&cfg, |k| match k {
+                EntityKind::Number(number) => Some(number),
+                _ => None,
+            });
+            let ids = [
+                EntityKind::Sensor(sensor),
+                EntityKind::Select(select),
+                EntityKind::Switch(switch),
+                EntityKind::Number(number),
+                EntityKind::Remote,
+            ]
+            .map(|kind| kind.entity_id(cfg.key()));
             let [sensor_id, select_id, switch_id, number_id, remote_id] = &ids;
             subscribe(&mut remote, &ids.each_ref().map(String::as_str)).await;
             assert_eq!("Connect", link.actor.next().await);
-            link.changes(sensor, json!({ "value": "Jazz" }), false);
+            link.changes(Change::Sensor(sensor, sensor_text(None, "Jazz")), false);
             assert_eq!("Jazz", change(&mut remote, sensor_id).await["value"]);
-            let options = json!({ "options": ["A", "B"], "current_option": "B" });
-            link.changes(select, options, false);
+            let options = SelectAttrs {
+                state: None,
+                current_option: Some("B".into()),
+                options: Some(vec!["A".into(), "B".into()]),
+            };
+            link.changes(Change::Select(select, options), false);
             assert_eq!("B", change(&mut remote, select_id).await["current_option"]);
-            link.changes(switch, json!({ "state": "ON" }), false);
+            let on = SwitchAttrs {
+                state: Some(SwitchState::On),
+            };
+            link.changes(Change::Switch(switch, on), false);
             assert_eq!("ON", state(&mut remote, switch_id).await);
-            link.changes(number, json!({ "value": 1 }), false);
+            let one = NumberAttrs {
+                state: Some(NumberState::On),
+                value: Some(Some(1.0)),
+            };
+            link.changes(Change::Number(number, one), false);
             let value = change(&mut remote, number_id).await["value"].as_f64();
             assert_eq!(Some(1.0), value);
-            link.changes(EntityKind::Remote, json!({ "state": "ON" }), false);
+            let on = RemoteAttrs {
+                state: Some(RemoteState::On),
+            };
+            link.changes(Change::Remote(on), false);
             assert_eq!("ON", state(&mut remote, remote_id).await);
             assert!(link.actor.idle());
             stop(driver, [remote]).await;
@@ -909,13 +1044,14 @@ mod tests {
     /// An entity that the device manager adds later gets the attributes that the actor sent
     /// before it existed.
     #[tokio::test]
-    async fn an_entity_added_later_gets_the_cached_attributes() {
+    async fn an_entity_added_later_gets_the_known_attributes() {
         local(async {
             let http = cfg(false, true);
             let telnet = device();
             let kind = first(&telnet, |k| {
                 matches!(k, EntityKind::Sensor(_)) && !EntityKind::all(&http).any(|h| h == k)
             });
+            let sensor = sensor_kind(kind);
             let driver = TestDriver::start().await;
             let mut link = Link::start(add_device(&driver, &http).await);
             let mut remote = driver.remote().await;
@@ -924,9 +1060,10 @@ mod tests {
             // The library keeps the subscription of an entity that it does not have yet.
             subscribe(&mut remote, &[&player, &id]).await;
             assert_eq!("Connect", link.actor.next().await);
-            link.changes(kind, json!({ "state": "ON", "value": "Cached" }), false);
+            let cached = sensor_text(Some(SensorState::On), "Cached");
+            link.changes(Change::Sensor(sensor, cached), false);
             // The title comes after the value: the link has handled the value.
-            link.player(json!({ "media_title": "Song" }));
+            link.player(with_title("Song"));
             assert_eq!(
                 json!({ "media_title": "Song" }),
                 change(&mut remote, &player).await
@@ -953,13 +1090,15 @@ mod tests {
             let kind = first(&telnet, |k| {
                 matches!(k, EntityKind::Sensor(_)) && !EntityKind::all(&http).any(|h| h == k)
             });
+            let sensor = sensor_kind(kind);
             let (driver, mut link) = linked(&telnet).await;
             let mut remote = driver.remote().await;
             let player = EntityKind::MediaPlayer.entity_id(telnet.key());
             let id = kind.entity_id(telnet.key());
             subscribe(&mut remote, &[&player, &id]).await;
             assert_eq!("Connect", link.actor.next().await);
-            link.changes(kind, json!({ "state": "ON", "value": "Old" }), false);
+            let old = sensor_text(Some(SensorState::On), "Old");
+            link.changes(Change::Sensor(sensor, old), false);
             assert_eq!("Old", change(&mut remote, &id).await["value"]);
 
             // Each sync is handled before the title of the player that follows it.
@@ -969,7 +1108,7 @@ mod tests {
                     .await
                     .expect("sync");
                 link.entities.send(entities).expect("the link watches");
-                link.player(json!({ "media_title": title }));
+                link.player(with_title(title));
                 assert_eq!(
                     json!({ "media_title": title }),
                     change(&mut remote, &player).await
@@ -977,7 +1116,8 @@ mod tests {
             };
             synced(&telnet, &http, "Removed").await;
             synced(&http, &telnet, "Added").await;
-            link.changes(kind, json!({ "state": "ON", "value": "New" }), false);
+            let new = sensor_text(Some(SensorState::On), "New");
+            link.changes(Change::Sensor(sensor, new), false);
             // The first value of the entity after the sync is the new one.
             let value = loop {
                 if let Some(value) = change(&mut remote, &id).await.get("value") {
@@ -991,30 +1131,32 @@ mod tests {
     }
 
     /// While the start of a connection runs, a value that is not known does not replace a known
-    /// one, also when it comes twice: the cache keeps the known value.
+    /// one, also when it comes twice: the link keeps the known value.
     #[tokio::test]
     async fn a_marked_change_keeps_the_known_values() {
         local(async {
             let cfg = device();
             let (driver, link) = linked(&cfg).await;
             let mut remote = driver.remote().await;
-            let sensor = first(&cfg, |k| matches!(k, EntityKind::Sensor(_)));
-            let id = sensor.entity_id(cfg.key());
+            let kind = first(&cfg, |k| matches!(k, EntityKind::Sensor(_)));
+            let sensor = sensor_kind(kind);
+            let id = kind.entity_id(cfg.key());
             subscribe(&mut remote, &[&id]).await;
-            link.changes(sensor, json!({ "state": "ON", "value": "55" }), false);
+            let on = Some(SensorState::On);
+            link.changes(Change::Sensor(sensor, sensor_text(on, "55")), false);
             assert_eq!("55", change(&mut remote, &id).await["value"]);
-            let unknown = || json!({ "state": "ON", "value": "--", "unit": null });
-            link.changes(sensor, unknown(), true);
-            link.changes(sensor, unknown(), true);
+            let unknown = || Change::Sensor(sensor, sensor_text(on, "--"));
+            link.changes(unknown(), true);
+            link.changes(unknown(), true);
             // The next change of the sensor is this value: the unknown ones were taken out.
-            link.changes(sensor, json!({ "value": "60" }), false);
+            link.changes(Change::Sensor(sensor, sensor_text(None, "60")), false);
             assert_eq!(json!({ "value": "60" }), change(&mut remote, &id).await);
             stop(driver, [remote]).await;
         })
         .await;
     }
 
-    /// A wake from standby: the cache has the position 2 from 21 s ago while playing. The first
+    /// A wake from standby: the Remote has the position 2 from 21 s ago while playing. The first
     /// send of the new connection comes before HEOS is ready, with an empty title and the
     /// position 0 without a time: the Remote gets nothing of it.
     #[tokio::test]
@@ -1026,14 +1168,13 @@ mod tests {
             let player = EntityKind::MediaPlayer.entity_id(cfg.key());
             subscribe(&mut remote, &[&player]).await;
             assert_eq!("Connect", link.actor.next().await);
-            link.player(json!({
-                "state": "PLAYING",
-                "source": "Online Music",
-                "media_title": "Song",
-                "media_position": 2,
-                "media_duration": 300,
-                "media_position_updated_at": after(jiff::Timestamp::now(), -21),
-            }));
+            link.player(PlayerAttrs {
+                source: Some("Online Music".into()),
+                title: Some("Song".into()),
+                duration: Some(300),
+                position: pair(2, Some(after(Timestamp::now(), -21))),
+                ..with_state(S::Playing)
+            });
             assert_eq!(
                 json!(2),
                 change(&mut remote, &player).await["media_position"]
@@ -1042,16 +1183,16 @@ mod tests {
             assert_eq!("Disconnect", link.actor.next().await);
             event(&mut remote, "exit_standby").await;
             assert_eq!("Connect", link.actor.next().await);
-            let first_send = json!({
-                "source": "Online Music",
-                "media_title": "",
-                "media_position": 0,
-                "media_duration": 0,
-                "media_position_updated_at": null,
-            });
-            link.changes(EntityKind::MediaPlayer, first_send, true);
+            let first_send = PlayerAttrs {
+                source: Some("Online Music".into()),
+                title: Some(String::new()),
+                duration: Some(0),
+                position: pair(0, None),
+                ..PlayerAttrs::default()
+            };
+            link.changes(Change::MediaPlayer(Box::new(first_send)), true);
             // The next change of the player is this title: the first send gave nothing.
-            link.player(json!({ "media_title": "Other" }));
+            link.player(with_title("Other"));
             assert_eq!(
                 json!({ "media_title": "Other" }),
                 change(&mut remote, &player).await
@@ -1074,7 +1215,7 @@ mod tests {
             assert_eq!("Connect", link.actor.next().await);
             let (other, _) = watch::channel(link.entities.borrow().clone());
             drop(std::mem::replace(&mut link.entities, other));
-            link.player(json!({ "state": "ON" }));
+            link.player(with_state(S::On));
             assert_eq!("ON", state(&mut remote, &player).await);
             // Time for polls that must not come: a link that spins polls again and again.
             let before = link.polls.get();
@@ -1082,7 +1223,7 @@ mod tests {
             let polls = link.polls.get() - before;
             assert!(polls < 10, "{polls}");
             assert!(!link.run.is_finished());
-            link.player(json!({ "media_title": "Song" }));
+            link.player(with_title("Song"));
             assert_eq!(
                 json!({ "media_title": "Song" }),
                 change(&mut remote, &player).await
@@ -1118,5 +1259,310 @@ mod tests {
             link.ended().await;
         })
         .await;
+    }
+
+    /// The sensor attributes with the known value "55".
+    fn known_value() -> SensorAttrs {
+        SensorAttrs {
+            state: Some(SensorState::On),
+            value: Some("55".into()),
+            unit: Some("%"),
+        }
+    }
+
+    /// A sensor that is on and has no value yet.
+    fn unknown_value() -> SensorAttrs {
+        sensor_text(Some(SensorState::On), "--")
+    }
+
+    #[test]
+    fn a_marked_change_without_a_value_keeps_the_known_value() {
+        let mut known = SensorAttrs::default();
+        apply(&mut known, known_value(), false);
+        // Only the state is left, and it is the known one.
+        assert_eq!(None, apply(&mut known, unknown_value(), true));
+        assert_eq!(known_value(), known);
+        // The same change without the mark replaces the value.
+        let update = apply(&mut known, unknown_value(), false);
+        assert_eq!(Some(SensorUpdate::new().value("--")), update);
+        let expected = SensorAttrs {
+            value: Some("--".into()),
+            ..known_value()
+        };
+        assert_eq!(expected, known);
+    }
+
+    #[test]
+    fn a_marked_change_of_an_entity_without_known_values_is_stored_as_it_is() {
+        let mut known = SensorAttrs::default();
+        let update = apply(&mut known, unknown_value(), true);
+        let expected = SensorUpdate::new().state(SensorState::On).value("--");
+        assert_eq!(Some(expected), update);
+        assert_eq!(unknown_value(), known);
+    }
+
+    #[test]
+    fn a_marked_change_to_unavailable_replaces_the_value() {
+        let mut known = SensorAttrs::default();
+        apply(&mut known, known_value(), false);
+        let unavailable = sensor_text(Some(SensorState::Unavailable), "--");
+        let update = apply(&mut known, unavailable, true);
+        let expected = SensorUpdate::new()
+            .state(SensorState::Unavailable)
+            .value("--");
+        assert_eq!(Some(expected), update);
+        let stored = SensorAttrs {
+            state: Some(SensorState::Unavailable),
+            value: Some("--".into()),
+            unit: Some("%"),
+        };
+        assert_eq!(stored, known);
+    }
+
+    #[test]
+    fn a_marked_change_to_available_changes_the_state_and_keeps_the_value() {
+        let mut known = SensorAttrs::default();
+        let lost = SensorAttrs {
+            state: Some(SensorState::Unavailable),
+            ..known_value()
+        };
+        apply(&mut known, lost, false);
+        let update = apply(&mut known, unknown_value(), true);
+        assert_eq!(Some(SensorState::On.into()), update);
+        assert_eq!(known_value(), known);
+    }
+
+    #[test]
+    fn a_marked_change_keeps_a_media_text_until_a_change_without_the_mark() {
+        let player = |title: &str| PlayerAttrs {
+            state: Some(S::On),
+            source: Some("Tuner".into()),
+            ..with_title(title)
+        };
+        let mut known = PlayerAttrs::default();
+        apply(&mut known, player("Song"), false);
+        // The title is kept, and the rest is the known values.
+        assert_eq!(None, apply(&mut known, player(""), true));
+        assert_eq!(player("Song"), known);
+
+        let update = apply(&mut known, player(""), false);
+        let expected = PlayerChange {
+            update: Some(MediaPlayerUpdate::new().title("")),
+            ..PlayerChange::default()
+        };
+        assert_eq!(Some(expected), update);
+        assert_eq!(player(""), known);
+    }
+
+    #[test]
+    fn a_value_equal_to_the_known_one_is_left_out() {
+        let mut known = SensorAttrs::default();
+        let update = apply(&mut known, known_value(), false);
+        let expected = SensorUpdate::new()
+            .state(SensorState::On)
+            .value("55")
+            .unit("%");
+        assert_eq!(Some(expected), update);
+        assert_eq!(None, apply(&mut known, known_value(), false));
+        let changed = SensorAttrs {
+            value: Some(SensorValue::Number(60.0)),
+            ..known_value()
+        };
+        let update = apply(&mut known, changed.clone(), false);
+        assert_eq!(Some(SensorUpdate::new().value(60.0)), update);
+        assert_eq!(changed, known);
+        // A value without a unit leaves the known unit as it is: the library cannot send a unit of
+        // null.
+        let no_unit = SensorAttrs {
+            unit: None,
+            ..known_value()
+        };
+        let update = apply(&mut known, no_unit, false);
+        assert_eq!(Some(SensorUpdate::new().value("55")), update);
+        assert_eq!(known_value(), known);
+    }
+
+    /// A send without volume and mute keeps the known ones.
+    #[test]
+    fn attributes_without_volume_keep_the_known_volume() {
+        let mut known = PlayerAttrs::default();
+        let levels = PlayerAttrs {
+            volume: Some(40),
+            muted: Some(true),
+            ..PlayerAttrs::default()
+        };
+        apply(&mut known, levels.clone(), false);
+        assert_eq!(None, apply(&mut known, PlayerAttrs::default(), false));
+        assert_eq!(levels, known);
+    }
+
+    /// Each position pair goes to the position pre-filter, also one equal to the last one, and
+    /// is not stored.
+    #[test]
+    fn a_position_pair_always_goes_out_and_is_not_stored() {
+        let start: Timestamp = "2026-12-10T13:46:50.25Z".parse().expect("time");
+        let playing = |position: u32, at: Option<Timestamp>| PlayerAttrs {
+            position: pair(position, at),
+            ..with_state(S::Playing)
+        };
+        let mut known = PlayerAttrs::default();
+        for (position, at) in [(10, Some(start)), (10, Some(start)), (11, None), (11, None)] {
+            let left = apply(&mut known, playing(position, at), false);
+            assert_eq!(
+                pair(position, at),
+                left.and_then(|change| change.position),
+                "{position} {at:?}"
+            );
+        }
+        assert_eq!(with_state(S::Playing), known);
+        // A title that is not known takes its position out.
+        let mut known = PlayerAttrs::default();
+        let song = PlayerAttrs {
+            source: Some("Online Music".into()),
+            ..with_title("Song")
+        };
+        apply(&mut known, song, false);
+        let first_send = PlayerAttrs {
+            source: Some("Online Music".into()),
+            position: pair(0, None),
+            ..with_title("")
+        };
+        assert_eq!(None, apply(&mut known, first_send, true));
+    }
+
+    /// A pause sends 75 with a time, a send while paused with a new time is filtered, and a wake
+    /// forgets the pair. Then the change to `PLAYING` with 75 and the time of the pause gets the
+    /// time of now: the Remote did not count on while paused.
+    #[test]
+    fn a_change_to_playing_with_the_sent_position_gets_a_new_time() {
+        let start: Timestamp = "2026-12-10T13:46:50.25Z".parse().expect("time");
+        let later = start + jiff::SignedDuration::from_secs(5);
+        let send = |state: S, time: Timestamp| PlayerAttrs {
+            duration: Some(300),
+            position: pair(75, Some(time)),
+            ..with_state(state)
+        };
+        let mut known = PlayerAttrs::default();
+        let mut filter = PositionFilter::default();
+        let mut change = |attrs| apply(&mut known, attrs, false).expect("a change");
+        filter.apply(change(send(S::Paused, start)));
+        let paused = filter.apply(change(send(S::Paused, later)));
+        assert_eq!(None, paused);
+        filter.forget_pair();
+        let playing = change(send(S::Playing, later));
+        assert_eq!(
+            (pair(75, Some(later)), None),
+            (playing.position, playing.duration)
+        );
+        let left = filter
+            .apply(playing)
+            .map_or_default(MediaPlayer::attributes);
+        assert_eq!(json!(75), left["media_position"]);
+        let restamped: Timestamp = left["media_position_updated_at"]
+            .as_str()
+            .and_then(|time| time.parse().ok())
+            .expect("a time");
+        assert!(restamped > later, "{restamped}");
+    }
+
+    /// After all attributes of the media player, attributes with only a new position, or with
+    /// the same values and a new position, allocate nothing. Each second of play sends them.
+    #[test]
+    fn alloc_apply_of_a_position_change() {
+        let start: Timestamp = "2026-12-10T13:46:50.25Z".parse().expect("time");
+        let next = start + jiff::SignedDuration::from_secs(1);
+        let full = PlayerAttrs {
+            volume: Some(45),
+            muted: Some(false),
+            source: Some("Online Music".into()),
+            source_list: Some(vec!["Online Music".into(), "CD".into()]),
+            title: Some("Song".into()),
+            artist: Some("Band".into()),
+            duration: Some(300),
+            position: pair(10, Some(start)),
+            ..with_state(S::Playing)
+        };
+        let moved = PlayerAttrs {
+            position: pair(11, Some(next)),
+            ..full.clone()
+        };
+        let position_only = PlayerAttrs {
+            position: pair(11, Some(next)),
+            ..PlayerAttrs::default()
+        };
+        for second in [moved, position_only] {
+            let mut known = PlayerAttrs::default();
+            apply(&mut known, full.clone(), false);
+            // The attributes are made before the count: only `apply` counts.
+            let mut sends: Vec<_> = (0..ALLOC_RUNS).map(|_| second.clone()).collect();
+            let mut left = None;
+            let (allocs, _) = alloc_count(
+                || {},
+                || left = apply(&mut known, sends.pop().expect("a send"), false),
+            );
+            let left = left.expect("a change");
+            assert_eq!(pair(11, Some(next)), left.position, "{second:?}");
+            assert_eq!(None, left.update, "{second:?}");
+            assert_eq!(0, allocs, "{second:?}");
+        }
+    }
+
+    /// The apply of one volume step: the volume and mute of the media player and the two volume
+    /// sensors, after all attributes of the media player. Each volume step sends them.
+    #[test]
+    fn alloc_apply_of_a_volume_step() {
+        let full = PlayerAttrs {
+            volume: Some(45),
+            muted: Some(false),
+            source: Some("Online Music".into()),
+            source_list: Some(vec!["Online Music".into(), "CD".into()]),
+            title: Some("Song".into()),
+            ..with_state(S::Playing)
+        };
+        let sensor = |value: f64, unit| SensorAttrs {
+            state: Some(SensorState::On),
+            value: Some(SensorValue::Number(value)),
+            unit,
+        };
+        // Steps between 45 and 46, so that each one changes the values.
+        let step = |run: u64| {
+            let volume = if run.is_multiple_of(2) { 46 } else { 45 };
+            let player = PlayerAttrs {
+                volume: Some(volume),
+                muted: Some(false),
+                ..PlayerAttrs::default()
+            };
+            let absolute = f64::from(volume);
+            (
+                player,
+                sensor(absolute - 80.0, Some("dB")),
+                sensor(absolute, None),
+            )
+        };
+        let mut player = PlayerAttrs::default();
+        let mut db = SensorAttrs::default();
+        let mut absolute = SensorAttrs::default();
+        apply(&mut player, full, false);
+        apply(&mut db, sensor(-35.0, Some("dB")), false);
+        apply(&mut absolute, sensor(45.0, None), false);
+        // The attributes are made before the count: only `apply` counts.
+        let mut sends: Vec<_> = (0..ALLOC_RUNS).rev().map(step).collect();
+        let mut changed = true;
+        let (allocs, bytes) = alloc_count(
+            || {},
+            || {
+                let (new_player, new_db, new_absolute) = sends.pop().expect("a send");
+                changed &= std::hint::black_box(apply(&mut player, new_player, false)).is_some();
+                changed &= std::hint::black_box(apply(&mut db, new_db, false)).is_some();
+                changed &=
+                    std::hint::black_box(apply(&mut absolute, new_absolute, false)).is_some();
+            },
+        );
+        println!("apply of a volume step: {allocs} allocations, {bytes} bytes");
+        assert!(changed, "each step changes all three entities");
+        assert!(
+            allocs <= 3 && bytes <= 670,
+            "{allocs} allocations, {bytes} bytes"
+        );
     }
 }

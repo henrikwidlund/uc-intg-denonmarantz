@@ -4,16 +4,16 @@
 //! Allocations of the entity update path. Every burst of events of the receiver builds the
 //! attributes of all entities. The counter counts only the allocations of the current thread, so
 //! these tests run with the other tests. The measured code runs on the test thread.
+//! The link part of a send (`apply`) is measured in `src/driver/link.rs`.
 //! Run `cargo test --locked alloc_ -- --nocapture` to see the measured values.
 //! The limits are a little above the measured counts, and about 5 % above the measured bytes. The
 //! margin covers changes in std or in the libraries, other targets and Rust versions.
 
-use super::{EntityKind, SensorKind, View, attributes};
+use super::{Change, EntityKind, SensorKind, View, attributes, media_player};
 use crate::config_store::DeviceConfig;
 use crate::test_support::alloc_count;
 use denon_marantz::State;
 use denon_marantz::proto::telnet::Message;
-use serde_json::Map;
 
 fn cfg() -> DeviceConfig {
     DeviceConfig {
@@ -68,14 +68,20 @@ fn state() -> State {
     state
 }
 
-/// The attributes of all entities. Returns the number of attributes.
+/// The attributes of all entities. Returns the number of entities.
 fn build(state: &State, cfg: &DeviceConfig) -> usize {
-    build_some(state, cfg, |_| true)
+    build_some(state, cfg, |_| true, false)
 }
 
-/// The attributes of the entities that `keep` takes, as `emit` builds them. Returns the number of
-/// attributes.
-fn build_some(state: &State, cfg: &DeviceConfig, keep: impl Fn(EntityKind) -> bool) -> usize {
+/// The attributes of the entities that `keep` takes, as `emit` builds them. With `levels`, the
+/// media player gives only its volume and mute, as in a volume step. Returns the number of
+/// entities.
+fn build_some(
+    state: &State,
+    cfg: &DeviceConfig,
+    keep: impl Fn(EntityKind) -> bool,
+    levels: bool,
+) -> usize {
     let view = View {
         state,
         cfg,
@@ -89,34 +95,38 @@ fn build_some(state: &State, cfg: &DeviceConfig, keep: impl Fn(EntityKind) -> bo
         play_state_pending: false,
         keep_position: false,
     };
-    let mut keys = 0;
-    for kind in EntityKind::all(cfg).filter(|k| keep(*k)) {
-        let mut attrs = Map::new();
-        attributes(&view, kind, &mut attrs);
-        keys += attrs.len();
-    }
-    keys
+    let changes: Vec<_> = EntityKind::all(cfg)
+        .filter(|k| keep(*k))
+        .map(|kind| {
+            if levels && kind == EntityKind::MediaPlayer {
+                Change::MediaPlayer(Box::new(media_player::level_attributes(&view)))
+            } else {
+                attributes(&view, kind)
+            }
+        })
+        .collect();
+    std::hint::black_box(&changes);
+    changes.len()
 }
 
 #[test]
 fn alloc_update_path() {
     let (state, cfg) = (state(), cfg());
-    let mut keys = 0;
     // The warm-up builds the tables that are built once.
     let (blocks, bytes) = alloc_count(
         || {
-            keys = build(&state, &cfg);
+            build(&state, &cfg);
         },
         || {
             std::hint::black_box(build(&state, &cfg));
         },
     );
     println!(
-        "entities {}, attributes {keys}, per update: {blocks} allocations, {bytes} bytes",
+        "entities {}, per update: {blocks} allocations, {bytes} bytes",
         EntityKind::all(&cfg).count(),
     );
     assert!(
-        blocks <= 760 && bytes <= 71_300,
+        blocks <= 360 && bytes <= 31_400,
         "{blocks} allocations, {bytes} bytes"
     );
 }
@@ -149,15 +159,15 @@ fn alloc_volume_update() {
     };
     let (blocks, bytes) = alloc_count(
         || {
-            build_some(&state, &cfg, keep);
+            build_some(&state, &cfg, keep, true);
         },
         || {
-            std::hint::black_box(build_some(&state, &cfg, keep));
+            std::hint::black_box(build_some(&state, &cfg, keep, true));
         },
     );
     println!("per volume update: {blocks} allocations, {bytes} bytes");
     assert!(
-        blocks <= 66 && bytes <= 6_210,
+        blocks <= 3 && bytes <= 540,
         "{blocks} allocations, {bytes} bytes"
     );
 }

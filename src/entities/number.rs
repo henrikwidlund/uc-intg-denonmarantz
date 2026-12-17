@@ -4,10 +4,11 @@
 //! Number entities: the bass and treble levels of the main zone.
 
 use crate::config_store::{BeforeRead, DeviceConfig};
-use crate::entities::{EntityKind, NumberKind, View, availability, entity_name};
+use crate::entities::{
+    Attributes, EntityKind, NumberKind, View, drop_same, entity_name, store, take_unknown,
+};
 use crate::errors::ServiceError;
 use denon_marantz::{Avr, Query, State, ToneLevel, Zone};
-use serde_json::{Map, Value};
 use ucr_integration::entity as lib;
 
 /// Range of the main zone in dB.
@@ -46,10 +47,63 @@ pub fn value(state: &State, kind: NumberKind) -> Option<i8> {
     .map(|level| level.db())
 }
 
-pub fn attributes(v: &View<'_>, kind: NumberKind, out: &mut Map<String, Value>) {
-    out.insert("state".into(), availability(v).into());
-    let value = value(v.state, kind).map_or(Value::Null, Value::from);
-    out.insert("value".into(), value);
+/// The attributes of a number. `None`: not in the send.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NumberAttrs {
+    pub state: Option<lib::NumberState>,
+    /// `Some(None)`: the number has no value.
+    #[expect(clippy::option_option, reason = "not in the send and no value differ")]
+    pub value: Option<Option<f64>>,
+}
+
+impl Attributes for NumberAttrs {
+    type Update = lib::NumberUpdate;
+
+    /// A number without a value is taken out.
+    fn keep_known(&mut self, known: &Self) {
+        if self.state == Some(lib::NumberState::Unavailable) {
+            return;
+        }
+        take_unknown(&mut self.value, known.value.as_ref(), Option::is_none);
+    }
+
+    fn drop_same(&mut self, known: &Self) {
+        let Self { state, value } = self;
+        drop_same(state, known.state.as_ref());
+        drop_same(value, known.value.as_ref());
+    }
+
+    fn update(&self) -> lib::NumberUpdate {
+        let Self { state, value } = *self;
+        let mut update = lib::NumberUpdate::new();
+        if let Some(state) = state {
+            update = update.state(state);
+        }
+        match value {
+            Some(Some(value)) => update.value(value),
+            Some(None) => update.no_value(),
+            None => update,
+        }
+    }
+
+    fn store(self, known: &mut Self) {
+        let Self { state, value } = self;
+        store(state, &mut known.state);
+        store(value, &mut known.value);
+    }
+}
+
+/// The attributes of a number.
+pub fn attributes(v: &View<'_>, kind: NumberKind) -> NumberAttrs {
+    let state = if v.connected {
+        lib::NumberState::On
+    } else {
+        lib::NumberState::Unavailable
+    };
+    NumberAttrs {
+        state: Some(state),
+        value: Some(value(v.state, kind).map(f64::from)),
+    }
 }
 
 /// What a number command does to the level.

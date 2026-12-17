@@ -5,6 +5,7 @@
 
 use super::config::read_differently;
 use super::connect::FailedPages;
+use super::tests::Event;
 use super::tests::test_hooks::TakeReceiverInfo;
 use super::tests::{
     CHANNELS_PAGE, FAKE_MAC, FAKE_SERIAL, QUICK, VIDEO_PAGE, WEB_CONFIG, after_the_extra_values,
@@ -13,7 +14,7 @@ use super::tests::{
     stored, stored_info,
 };
 use crate::config_store::{self, CommApiVersion, DEFAULT_SIGNAL_SECS, DeviceConfig};
-use crate::device::{Command, DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus};
+use crate::device::{Command, DeviceAddr, DeviceMsg, DeviceStatus};
 use crate::entities::sensor::EMPTY;
 use crate::entities::{EntityKind, SelectKind, SensorKind};
 use crate::test_support::{Fake, FakeWeb, plain_listener, refused_web_http, until};
@@ -94,7 +95,7 @@ async fn names_are_asked_only_while_they_are_used_and_then_stored() {
         let options_of = |from: usize| {
             let events = rig.events.lock().expect("lock");
             events[from..].iter().any(|event| {
-                matches!(event, DeviceEvent::Changes { changes, .. }
+                matches!(event, Event::Changes { changes, .. }
                     if changes.iter().any(|(k, attrs)| *k == preset && attrs.contains_key("options")))
             })
         };
@@ -106,7 +107,7 @@ async fn names_are_asked_only_while_they_are_used_and_then_stored() {
         }
         let sleep = EntityKind::Sensor(SensorKind::SleepTimer);
         until("the sleep timer", || {
-            entity_state(&rig.events, sleep, "value") == Some(20.into())
+            entity_state(&rig.events, sleep, "value") == Some(20.0.into())
         })
         .await;
         assert!(!options_of(before));
@@ -153,12 +154,12 @@ async fn names_are_asked_only_while_they_are_used_and_then_stored() {
         let before = rig.events.lock().expect("lock").len();
         rig.telnet.send("SLP010");
         until("the sleep timer", || {
-            entity_state(&rig.events, sleep, "value") == Some(10.into())
+            entity_state(&rig.events, sleep, "value") == Some(10.0.into())
         })
         .await;
         let events = rig.events.lock().expect("lock");
         let built = events[before..].iter().any(|event| {
-            matches!(event, DeviceEvent::Changes { changes, .. }
+            matches!(event, Event::Changes { changes, .. }
                 if changes.iter().any(|(k, attrs)| *k == favorite && attrs.contains_key("options")))
         });
         assert!(!built);
@@ -168,7 +169,7 @@ async fn names_are_asked_only_while_they_are_used_and_then_stored() {
 
 /// Wait until the start is done. The receiver must have no sound mode list and its main zone must
 /// stay on: the select shows no options while the start runs and the groups when it is done.
-async fn until_synced(events: &Mutex<Vec<DeviceEvent>>) {
+async fn until_synced(events: &Mutex<Vec<Event>>) {
     let select = EntityKind::Select(SelectKind::SoundMode);
     until("the end of the start", || {
         let events = events.lock().expect("lock");
@@ -176,7 +177,7 @@ async fn until_synced(events: &Mutex<Vec<DeviceEvent>>) {
         events
             .iter()
             .filter_map(|event| match event {
-                DeviceEvent::Changes { changes, .. } => changes
+                Event::Changes { changes, .. } => changes
                     .iter()
                     .find(|(kind, _)| *kind == select)
                     .and_then(|(_, attrs)| attrs.get("options")),
@@ -248,6 +249,40 @@ async fn a_new_configuration_keeps_the_names_that_the_actor_learned() {
 }
 
 #[tokio::test]
+async fn a_saved_configuration_has_the_count_of_the_new_configurations() {
+    local(async {
+        let rig = rig(answers_all, QUICK).await;
+        until("the stored values", || stored_info(&rig.events).is_some()).await;
+        let versions = || -> Vec<u64> {
+            rig.events
+                .lock()
+                .expect("lock")
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Config { version, .. } => Some(*version),
+                    _ => None,
+                })
+                .collect()
+        };
+        // Another poll time connects again, and the connect saves the receiver values.
+        let setup = DeviceConfig {
+            signal_poll_secs: Some(5),
+            ..cfg()
+        };
+        rig.actor
+            .send(DeviceMsg::UpdateConfig(Box::new(setup)))
+            .await
+            .expect("update");
+        until("saved again", || versions().last() != Some(&0)).await;
+        let versions = versions();
+        assert_eq!(Some(&0), versions.first(), "{versions:?}");
+        assert!(versions.is_sorted(), "{versions:?}");
+        assert_eq!(Some(&1), versions.last(), "{versions:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn the_same_signal_time_in_another_form_does_not_connect_again() {
     local(async {
         let first = DeviceConfig {
@@ -282,7 +317,7 @@ async fn the_connect_adds_the_receiver_kind_to_the_configuration() {
         let rig = rig(answers_all, QUICK).await;
         let reported = || {
             rig.events.lock().expect("lock").iter().any(|event| {
-                matches!(event, DeviceEvent::Config { cfg, .. }
+                matches!(event, Event::Config { cfg, .. }
                     if cfg.receiver_type == Some(config_store::ReceiverGeneration::AvrX)
                         && cfg.update_method == Some(config_store::HttpReadMethod::AppCommand))
             })
@@ -304,7 +339,7 @@ async fn the_connect_adds_the_mac_address_to_a_configuration_with_a_serial_numbe
         let (_actor, events, _http) = connect_http_only(cfg).await;
         let added = || {
             events.lock().expect("lock").iter().any(|event| {
-                matches!(event, DeviceEvent::Config { cfg, .. }
+                matches!(event, Event::Config { cfg, .. }
                     if cfg.id == FAKE_SERIAL
                         && cfg.id_kind == config_store::IdKind::Serial
                         && cfg.mac.as_deref() == Some(FAKE_MAC)
@@ -322,7 +357,7 @@ async fn the_comm_api_version_is_saved() {
         let rig = rig(answers_all, QUICK).await;
         let saved = || {
             rig.events.lock().expect("lock").iter().any(|event| {
-                matches!(event, DeviceEvent::Config { cfg, .. }
+                matches!(event, Event::Config { cfg, .. }
                     if cfg.comm_api_version == CommApiVersion::parse("0301"))
             })
         };
@@ -339,7 +374,7 @@ async fn the_form_of_the_tuner_presets_is_saved() {
         rig.telnet.send("TPANA1");
         let saved = || {
             rig.events.lock().expect("lock").iter().any(|event| {
-                matches!(event, DeviceEvent::Config { cfg, .. } if cfg.tuner_presets_lettered == Some(true))
+                matches!(event, Event::Config { cfg, .. } if cfg.tuner_presets_lettered == Some(true))
             })
         };
         until("the form saved", saved).await;
@@ -355,7 +390,7 @@ async fn a_higher_reported_quick_select_is_saved() {
         rig.telnet.send("SSQS6QSN Party");
         let saved = || {
             rig.events.lock().expect("lock").iter().any(|event| {
-                matches!(event, DeviceEvent::Config { cfg, .. }
+                matches!(event, Event::Config { cfg, .. }
                     if cfg.info().is_some_and(|info| info.reported_quick_selects == 6))
             })
         };
@@ -367,7 +402,7 @@ async fn a_higher_reported_quick_select_is_saved() {
         rig.telnet.send("TPANA1");
         let form = || {
             rig.events.lock().expect("lock").iter().any(|event| {
-                matches!(event, DeviceEvent::Config { cfg, .. } if cfg.tuner_presets_lettered == Some(true))
+                matches!(event, Event::Config { cfg, .. } if cfg.tuner_presets_lettered == Some(true))
             })
         };
         until("the form saved", form).await;
@@ -375,7 +410,7 @@ async fn a_higher_reported_quick_select_is_saved() {
         let after = events
             .iter()
             .filter_map(|event| match event {
-                DeviceEvent::Config { cfg, .. } => Some(cfg.tuner_presets_lettered),
+                Event::Config { cfg, .. } => Some(cfg.tuner_presets_lettered),
                 _ => None,
             })
             .skip(before);
@@ -477,7 +512,7 @@ async fn a_connect_stores_the_receiver_values_and_the_next_one_uses_them() {
             .iter()
             .rev()
             .find_map(|event| match event {
-                DeviceEvent::Config { cfg, .. } if cfg.info().is_some() => Some(cfg.clone()),
+                Event::Config { cfg, .. } if cfg.info().is_some() => Some(cfg.clone()),
                 _ => None,
             });
         let stored = stored.expect("config");
@@ -599,7 +634,7 @@ async fn changed_values_update_the_receiver_kind_without_a_new_connect() {
         let rig = rig_with(cfg, answers_all, QUICK).await;
         let updated = || {
             rig.events.lock().expect("lock").iter().any(|event| {
-                matches!(event, DeviceEvent::Config { cfg, .. }
+                matches!(event, Event::Config { cfg, .. }
                     if cfg.info().is_some_and(|i| i.quick_select_count == count))
             })
         };
@@ -633,7 +668,7 @@ fn pages_missing(cfg: &DeviceConfig) -> bool {
 /// Connect until the actor saved the missing pages. Gives the saved configuration.
 async fn learn_missing_pages(
     web: &FakeWeb,
-) -> (DeviceAddr, Arc<Mutex<Vec<DeviceEvent>>>, Fake, DeviceConfig) {
+) -> (DeviceAddr, Arc<Mutex<Vec<Event>>>, Fake, DeviceConfig) {
     let (actor, events, http) = http_actor_with_web(cfg(), web).await;
     until("the missing pages", || {
         configs(&events).iter().any(pages_missing)
@@ -651,7 +686,7 @@ async fn the_web_interface_port_is_saved() {
     local(async {
         let web = FakeWeb::start(404).await;
         let port = web.port();
-        let saved_port = |events: &Mutex<Vec<DeviceEvent>>| {
+        let saved_port = |events: &Mutex<Vec<Event>>| {
             configs(events)
                 .into_iter()
                 .find(|c| c.info().is_some_and(|i| i.web_interface_port == Some(port)))
@@ -838,7 +873,7 @@ fn a_failed_page_counts_from_the_second_connect_until_it_is_cleared() {
 async fn a_page_that_fails_is_stored_as_missing_on_the_second_connect() {
     local(async {
         let web = FakeWeb::start(500).await;
-        let failed = |events: &Mutex<Vec<DeviceEvent>>| {
+        let failed = |events: &Mutex<Vec<Event>>| {
             configs(events)
                 .iter()
                 .any(|c| c.missing.web_pages_failed.contains(VIDEO_PAGE))

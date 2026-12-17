@@ -492,12 +492,12 @@ async fn the_media_player_source_list_has_no_main_source() {
         play_state_pending: false,
         keep_position: false,
     };
-    let mut attrs = Map::new();
-    media_player::attributes(&view, &mut attrs);
-    let list = attrs["source_list"].as_array().expect("source list");
-    assert!(list.contains(&json!("CD")), "{list:?}");
-    assert!(!list.contains(&json!("Source")), "{list:?}");
-    assert!(!list.contains(&json!("SOURCE")), "{list:?}");
+    let list = media_player::attributes(&view)
+        .source_list
+        .expect("source list");
+    assert!(list.iter().any(|s| s == "CD"), "{list:?}");
+    assert!(!list.iter().any(|s| s == "Source"), "{list:?}");
+    assert!(!list.iter().any(|s| s == "SOURCE"), "{list:?}");
 }
 
 /// The fake receiver does not report the new mute: the second toggle uses the value that the

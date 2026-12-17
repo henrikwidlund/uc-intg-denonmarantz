@@ -4,21 +4,22 @@
 //! Media player entity.
 
 use crate::config_store::{DeviceConfig, Feature};
+use crate::driver::position::{PlayerChange, Position as Pair};
 use crate::entities::sensor::{self, absolute_volume};
-use crate::entities::{EntityKind, View, entity_name, is_off, select, simple_commands};
+use crate::entities::{
+    Attributes, EntityKind, View, drop_same, entity_name, is_off, select, simple_commands, store,
+    take_unknown,
+};
 use crate::errors::ServiceError;
 use crate::logging::RemoteText;
 use denon_marantz::heos::{MediaType, NowPlaying, PlayState, PlayerState, RepeatMode};
 use denon_marantz::proto::PlayingKind;
 use denon_marantz::proto::Power;
 use denon_marantz::{ValueRange, Volume, Zone};
-use serde_json::{Map, Value};
+use serde_json::Map;
 use std::borrow::Cow;
 use std::str::FromStr;
-use uc_api::{
-    MediaContentType, MediaPlayerAttribute as Attr, MediaPlayerCommand as Cmd,
-    MediaPlayerRepeatMode,
-};
+use uc_api::{MediaContentType, MediaPlayerCommand as Cmd};
 use ucr_integration::entity as lib;
 
 /// Highest volume that the Remote can set: the volume in dB plus 80.
@@ -50,76 +51,285 @@ pub const BASE_COMMANDS: &[&str] = &[
 ];
 
 /// Entity state of the media player.
-pub fn state(v: &View<'_>) -> &'static str {
+pub fn state(v: &View<'_>) -> lib::MediaPlayerState {
+    use lib::MediaPlayerState as S;
     if !v.connected {
-        return "UNAVAILABLE";
+        return S::Unavailable;
     }
     match v.state.zone(Zone::Main).power {
         Some(Power::On) => {
             if let Some(play_state) = heos_player(v).and_then(|p| p.play_state) {
                 return match play_state {
-                    PlayState::Play => "PLAYING",
-                    PlayState::Pause => "PAUSED",
-                    PlayState::Stop => "ON",
+                    PlayState::Play => S::Playing,
+                    PlayState::Pause => S::Paused,
+                    PlayState::Stop => S::On,
                 };
             }
             if v.paused {
-                "PAUSED"
+                S::Paused
             } else if v.state.device().now_playing.is_playing() == Some(true) {
-                "PLAYING"
+                S::Playing
             } else {
-                "ON"
+                S::On
             }
         }
-        Some(_) => "OFF",
-        None => "UNKNOWN",
+        Some(_) => S::Off,
+        None => S::Unknown,
     }
 }
 
-/// Insert the volume and mute attributes only. They need no list and no text.
-pub fn level_attributes(v: &View<'_>, out: &mut Map<String, Value>) {
-    let zone = v.state.zone(Zone::Main);
-    // An unknown value is sent as null, so the Remote does not keep an old one.
-    set(out, Attr::Volume, zone.volume.map(absolute_volume).into());
-    set(out, Attr::Muted, zone.muted.into());
+/// The attributes of the media player. `None`: not in the send.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlayerAttrs {
+    pub state: Option<lib::MediaPlayerState>,
+    /// From 0 to 100, see [`level`].
+    pub volume: Option<u8>,
+    pub muted: Option<bool>,
+    pub source: Option<String>,
+    pub source_list: Option<Vec<String>>,
+    pub sound_mode: Option<String>,
+    pub sound_mode_list: Option<Vec<String>>,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub image_url: Option<String>,
+    pub media_type: Option<&'static str>,
+    pub repeat: Option<lib::RepeatMode>,
+    pub shuffle: Option<bool>,
+    /// Length in whole seconds. 0 for no length.
+    pub duration: Option<u32>,
+    /// Never stored and never dropped as the same: each pair goes to the position pre-filter of
+    /// the link.
+    pub position: Option<Pair>,
 }
 
-/// Insert all attributes.
-pub fn attributes(v: &View<'_>, out: &mut Map<String, Value>) {
+impl Attributes for PlayerAttrs {
+    type Update = PlayerChange;
+
+    /// An empty sound mode and an empty sound mode list are taken out. An empty title, artist,
+    /// album or picture is taken out only when the source is the one of `known`: the texts of
+    /// another source are not kept. When the title is taken out, the position and the length go
+    /// too: the position of a title that is not known yet would show 0 for a short time.
+    fn keep_known(&mut self, known: &Self) {
+        if self.state == Some(lib::MediaPlayerState::Unavailable) {
+            return;
+        }
+        take_unknown(
+            &mut self.sound_mode,
+            known.sound_mode.as_ref(),
+            String::is_empty,
+        );
+        take_unknown(
+            &mut self.sound_mode_list,
+            known.sound_mode_list.as_ref(),
+            Vec::is_empty,
+        );
+        if self.source != known.source {
+            return;
+        }
+        if take_unknown(&mut self.title, known.title.as_ref(), String::is_empty) {
+            self.position = None;
+            self.duration = None;
+        }
+        take_unknown(&mut self.artist, known.artist.as_ref(), String::is_empty);
+        take_unknown(&mut self.album, known.album.as_ref(), String::is_empty);
+        take_unknown(
+            &mut self.image_url,
+            known.image_url.as_ref(),
+            String::is_empty,
+        );
+    }
+
+    fn drop_same(&mut self, known: &Self) {
+        let Self {
+            state,
+            volume,
+            muted,
+            source,
+            source_list,
+            sound_mode,
+            sound_mode_list,
+            title,
+            artist,
+            album,
+            image_url,
+            media_type,
+            repeat,
+            shuffle,
+            duration,
+            position: _,
+        } = self;
+        drop_same(state, known.state.as_ref());
+        drop_same(volume, known.volume.as_ref());
+        drop_same(muted, known.muted.as_ref());
+        drop_same(source, known.source.as_ref());
+        drop_same(source_list, known.source_list.as_ref());
+        drop_same(sound_mode, known.sound_mode.as_ref());
+        drop_same(sound_mode_list, known.sound_mode_list.as_ref());
+        drop_same(title, known.title.as_ref());
+        drop_same(artist, known.artist.as_ref());
+        drop_same(album, known.album.as_ref());
+        drop_same(image_url, known.image_url.as_ref());
+        drop_same(media_type, known.media_type.as_ref());
+        drop_same(repeat, known.repeat.as_ref());
+        drop_same(shuffle, known.shuffle.as_ref());
+        drop_same(duration, known.duration.as_ref());
+    }
+
+    /// The change for the position pre-filter of the link: the state, the length and the position
+    /// stay out of [`PlayerChange::update`].
+    fn update(&self) -> PlayerChange {
+        let Self {
+            state,
+            volume,
+            muted,
+            source,
+            source_list,
+            sound_mode,
+            sound_mode_list,
+            title,
+            artist,
+            album,
+            image_url,
+            media_type,
+            repeat,
+            shuffle,
+            duration,
+            position,
+        } = self;
+        let mut u = lib::MediaPlayerUpdate::new();
+        if let Some(volume) = *volume {
+            u = u.volume(volume);
+        }
+        if let Some(muted) = *muted {
+            u = u.muted(muted);
+        }
+        if let Some(source) = source {
+            u = u.source(source.as_str());
+        }
+        if let Some(list) = source_list {
+            u = u.source_list(list.iter().map(String::as_str));
+        }
+        if let Some(mode) = sound_mode {
+            u = u.sound_mode(mode.as_str());
+        }
+        if let Some(list) = sound_mode_list {
+            u = u.sound_mode_list(list.iter().map(String::as_str));
+        }
+        if let Some(title) = title {
+            u = u.title(title.as_str());
+        }
+        if let Some(artist) = artist {
+            u = u.artist(artist.as_str());
+        }
+        if let Some(album) = album {
+            u = u.album(album.as_str());
+        }
+        if let Some(url) = image_url {
+            u = u.image_url(url.as_str());
+        }
+        if let Some(media_type) = *media_type {
+            u = u.media_type(media_type);
+        }
+        if let Some(mode) = *repeat {
+            u = u.repeat(mode);
+        }
+        if let Some(shuffle) = *shuffle {
+            u = u.shuffle(shuffle);
+        }
+        PlayerChange {
+            update: (u != lib::MediaPlayerUpdate::new()).then_some(u),
+            clear_media: false,
+            state: *state,
+            duration: *duration,
+            position: *position,
+        }
+    }
+
+    fn store(self, known: &mut Self) {
+        let Self {
+            state,
+            volume,
+            muted,
+            source,
+            source_list,
+            sound_mode,
+            sound_mode_list,
+            title,
+            artist,
+            album,
+            image_url,
+            media_type,
+            repeat,
+            shuffle,
+            duration,
+            position: _,
+        } = self;
+        store(state, &mut known.state);
+        store(volume, &mut known.volume);
+        store(muted, &mut known.muted);
+        store(source, &mut known.source);
+        store(source_list, &mut known.source_list);
+        store(sound_mode, &mut known.sound_mode);
+        store(sound_mode_list, &mut known.sound_mode_list);
+        store(title, &mut known.title);
+        store(artist, &mut known.artist);
+        store(album, &mut known.album);
+        store(image_url, &mut known.image_url);
+        store(media_type, &mut known.media_type);
+        store(repeat, &mut known.repeat);
+        store(shuffle, &mut known.shuffle);
+        store(duration, &mut known.duration);
+    }
+}
+
+/// The volume of the Remote from 0 to 100, rounded down to a whole number: the Remote never
+/// shows a higher volume than the receiver has.
+const fn level(volume: f64) -> u8 {
+    volume.floor().clamp(0.0, 100.0) as u8
+}
+
+/// The volume and the mute only. They need no list and no text. A value that is not known is left
+/// out: the library cannot send a volume or a mute of null.
+pub fn level_attributes(v: &View<'_>) -> PlayerAttrs {
+    let zone = v.state.zone(Zone::Main);
+    PlayerAttrs {
+        volume: zone.volume.map(|volume| level(absolute_volume(volume))),
+        muted: zone.muted,
+        ..PlayerAttrs::default()
+    }
+}
+
+/// All attributes.
+pub fn attributes(v: &View<'_>) -> PlayerAttrs {
     let device = v.state.device();
     let off = is_off(v);
+    let mut out = level_attributes(v);
     // See `View::play_state_pending`. A HEOS player that is not in use still gives its play state.
     if !v.play_state_pending || v.heos.is_some_and(|player| player.play_state.is_some()) {
-        set(out, Attr::State, state(v).into());
+        out.state = Some(state(v));
     }
-    level_attributes(v, out);
 
     let choices = select::choices(v, crate::entities::SelectKind::InputSource);
-    set(out, Attr::SourceList, Value::from(choices.options));
+    out.source_list = Some(choices.options);
     // The source and the media are empty while the receiver is off.
     let source = if off {
         String::new()
     } else {
         choices.current.unwrap_or_default()
     };
-    set(out, Attr::Source, source.clone().into());
     if v.cfg.support_sound_mode {
         let choices = select::choices(v, crate::entities::SelectKind::SoundMode);
-        set(out, Attr::SoundModeList, Value::from(choices.options));
-        set(
-            out,
-            Attr::SoundMode,
-            choices.current.unwrap_or_default().into(),
-        );
+        out.sound_mode_list = Some(choices.options);
+        out.sound_mode = Some(choices.current.unwrap_or_default());
     }
 
-    let text = |value: Option<String>| -> Value {
-        if off {
+    let text = |value: Option<String>| -> Option<String> {
+        Some(if off {
             String::new()
         } else {
             value.unwrap_or_default()
-        }
-        .into()
+        })
     };
     let heos = if off { None } else { heos_media(v) };
     if v.cfg.has_heos() {
@@ -134,18 +344,19 @@ pub fn attributes(v: &View<'_>, out: &mut Map<String, Value>) {
             _ => Some(Position::default()),
         };
         if let Some(position) = position {
-            set(out, Attr::MediaPosition, position.position.into());
-            set(out, Attr::MediaDuration, position.duration.into());
+            out.position = Some(Pair {
+                seconds: whole_seconds(position.position),
+                at: position.updated_at,
+            });
+            out.duration = Some(whole_seconds(position.duration));
         }
-        set(out, Attr::MediaPositionUpdatedAt, position_time(position));
         let mode = if off {
             None
         } else {
             heos_player(v).and_then(PlayerState::play_mode)
         };
-        let repeat = mode.map_or(MediaPlayerRepeatMode::Off, |m| remote_repeat(m.repeat));
-        set(out, Attr::Repeat, repeat.as_ref().into());
-        set(out, Attr::Shuffle, mode.is_some_and(|m| m.shuffle).into());
+        out.repeat = Some(mode.map_or(lib::RepeatMode::Off, |m| remote_repeat(m.repeat)));
+        out.shuffle = Some(mode.is_some_and(|m| m.shuffle));
     }
     if let Some(media) = heos {
         let station = media.station.as_deref().filter(|t| !is_blank(t));
@@ -154,16 +365,13 @@ pub fn attributes(v: &View<'_>, out: &mut Map<String, Value>) {
         } else {
             (Some(&*media.song), non_blank(&media.album).or(station))
         };
-        set(out, Attr::MediaTitle, title.unwrap_or_default().into());
-        set(out, Attr::MediaArtist, media.artist.as_ref().into());
-        set(out, Attr::MediaAlbum, album.unwrap_or_default().into());
-        set(out, Attr::MediaImageUrl, media.image_url.as_ref().into());
-        set(
-            out,
-            Attr::MediaType,
-            content_type(media.media_type).as_str().into(),
-        );
-        return;
+        out.title = Some(title.unwrap_or_default().to_owned());
+        out.artist = Some(media.artist.to_string());
+        out.album = Some(album.unwrap_or_default().to_owned());
+        out.image_url = Some(media.image_url.to_string());
+        out.media_type = Some(content_type(media.media_type));
+        out.source = Some(source);
+        return out;
     }
 
     // As in the Python integration: a source that does not play media shows its name as the title.
@@ -175,7 +383,7 @@ pub fn attributes(v: &View<'_>, out: &mut Map<String, Value>) {
     let title = match kind {
         Some(PlayingKind::Tuner) => now.title.clone().or_else(|| sensor::tuner_text(device)),
         Some(_) => now.title.clone(),
-        None => Some(source),
+        None => Some(source.clone()),
     };
     let artist = now.artist.clone().or_else(|| {
         device
@@ -185,24 +393,27 @@ pub fn attributes(v: &View<'_>, out: &mut Map<String, Value>) {
             .map(|b| b.label().to_owned())
     });
     let album = now.album.clone().or_else(|| now.station.clone());
-    set(out, Attr::MediaTitle, text(title));
-    set(out, Attr::MediaArtist, text(artist));
-    set(out, Attr::MediaAlbum, text(album));
+    out.source = Some(source);
+    out.title = text(title);
+    out.artist = text(artist);
+    out.album = text(album);
     let artwork = if off { None } else { v.artwork_url };
-    set(out, Attr::MediaImageUrl, artwork.unwrap_or("").into());
-    set(
-        out,
-        Attr::MediaType,
-        if off { "" } else { media_type(v) }.into(),
-    );
+    out.image_url = Some(artwork.unwrap_or("").to_owned());
+    out.media_type = Some(if off { "" } else { media_type(v) });
+    out
+}
+
+/// Whole seconds for the Remote. A value above `u32::MAX` is `u32::MAX`.
+fn whole_seconds(seconds: u64) -> u32 {
+    u32::try_from(seconds).unwrap_or(u32::MAX)
 }
 
 /// The media type of a HEOS item as the Remote shows it.
-const fn content_type(media_type: MediaType) -> MediaContentType {
+fn content_type(media_type: MediaType) -> &'static str {
     if is_radio(media_type) {
-        MediaContentType::Radio
+        MediaContentType::Radio.as_str()
     } else {
-        MediaContentType::Music
+        MediaContentType::Music.as_str()
     }
 }
 
@@ -235,12 +446,12 @@ pub fn has_text(item: &NowPlaying<'_>) -> bool {
         || !is_blank(&item.artist)
 }
 
-/// The repeat mode of HEOS as the Remote names it.
-const fn remote_repeat(mode: RepeatMode) -> MediaPlayerRepeatMode {
+/// The repeat mode of HEOS for the Remote.
+const fn remote_repeat(mode: RepeatMode) -> lib::RepeatMode {
     match mode {
-        RepeatMode::Off => MediaPlayerRepeatMode::Off,
-        RepeatMode::OnAll => MediaPlayerRepeatMode::All,
-        RepeatMode::OnOne => MediaPlayerRepeatMode::One,
+        RepeatMode::Off => lib::RepeatMode::Off,
+        RepeatMode::OnAll => lib::RepeatMode::All,
+        RepeatMode::OnOne => lib::RepeatMode::One,
     }
 }
 
@@ -254,22 +465,8 @@ pub struct Position {
     pub position: u64,
     /// 0 for a live station.
     pub duration: u64,
-    /// The time of `position`, for `media_position_updated_at`. `None`: the position pre-filter
-    /// of the link uses the time of now.
+    /// The time of `position`. `None`: the position pre-filter of the link uses the time of now.
     pub updated_at: Option<jiff::Timestamp>,
-}
-
-/// The `media_position_updated_at` of `position`. `None`: the position pre-filter of the link
-/// uses the time of now.
-fn position_time(position: Option<Position>) -> Value {
-    position
-        .and_then(|position| position.updated_at)
-        .map_or(Value::Null, |time| position_text(time).into())
-}
-
-/// Time for `media_position_updated_at`, like `2026-11-04T15:37:27.106292+00:00`.
-pub fn position_text(time: jiff::Timestamp) -> String {
-    time.strftime("%Y-%m-%dT%H:%M:%S%.6f+00:00").to_string()
 }
 
 /// The HEOS player, while HEOS plays in the main zone ([`denon_marantz::heos_in_use`]). A stopped
@@ -300,10 +497,6 @@ fn media_type(v: &View<'_>) -> &'static str {
     } else {
         ""
     }
-}
-
-fn set(out: &mut Map<String, Value>, a: Attr, v: Value) {
-    out.insert(a.as_ref().into(), v);
 }
 
 /// Action to run on the receiver.
@@ -602,6 +795,15 @@ mod tests {
         assert!((receiver_volume(100, scale(-10)).db() - -80.0).abs() < f32::EPSILON);
         // A partial step rounds down to the step below the highest value.
         assert!((receiver_volume(81, scale(803)).db() - 0.0).abs() < f32::EPSILON);
+    }
+
+    /// The Remote never shows a higher volume than the receiver: a half step is rounded down.
+    #[test]
+    fn the_volume_is_rounded_down() {
+        for (volume, expected) in [(39.5, 39), (40.0, 40), (0.5, 0), (98.0, 98), (-1.0, 0)] {
+            assert_eq!(expected, level(volume), "{volume}");
+        }
+        assert_eq!(100, level(120.0));
     }
 
     /// Empty text is not sent: the receiver would get an empty line.

@@ -255,7 +255,7 @@ mod tests {
     }
 
     /// A change with the source only, as the link gives it after it took the values that are
-    /// not known yet out (see `entities::keep_known`).
+    /// not known yet out (see `entities::Attributes::keep_known`).
     fn source_only() -> PlayerChange {
         PlayerChange {
             update: Some(MediaPlayerUpdate::new().source("Online Music")),

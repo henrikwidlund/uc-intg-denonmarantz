@@ -27,7 +27,6 @@ use crate::config_store::DeviceConfig;
 use crate::errors::ServiceError;
 use denon_marantz::State;
 use denon_marantz::heos::PlayerState;
-use serde_json::{Map, Value};
 use uc_api::EntityType;
 
 /// What the entities show: the receiver state and the driver configuration.
@@ -53,8 +52,7 @@ pub struct View<'a> {
     /// The HEOS player, while HEOS is connected.
     pub heos: Option<&'a PlayerState>,
     /// Position in what plays on HEOS, at the time of the send: while HEOS plays, it counts on
-    /// from the last position that HEOS reported. Its time goes out in
-    /// `media_position_updated_at`.
+    /// from the last position that HEOS reported. Its time goes out with it.
     pub position: Option<media_player::Position>,
     /// The connection is in its start and has sent no media player state yet, no media command has
     /// worked, HEOS can give the play state (the main zone is on and plays network audio), and the
@@ -66,7 +64,8 @@ pub struct View<'a> {
     pub play_state_pending: bool,
     /// The item on HEOS has the text of the last item with text that a send of the media player
     /// read from HEOS (see `media_player::same_shown_item`): the picture and the ids can differ. A
-    /// position and a length that are not known are then left out: the link keeps what it has.
+    /// position and a length that are not known are then left out: the link keeps its length, and
+    /// the Remote keeps its position pair.
     pub keep_position: bool,
 }
 
@@ -263,123 +262,104 @@ impl EntityKind {
     }
 }
 
-/// Insert all attributes of an entity.
-pub fn attributes(v: &View<'_>, kind: EntityKind, out: &mut Map<String, Value>) {
-    match kind {
-        EntityKind::MediaPlayer => media_player::attributes(v, out),
-        EntityKind::Remote => {
-            out.insert("state".into(), remote::state(v).into());
-        }
-        EntityKind::Select(k) => select::attributes(v, k, out),
-        EntityKind::Sensor(k) => sensor::attributes(v, k, out),
-        EntityKind::Switch(k) => switch::attributes(v, k, out),
-        EntityKind::Number(k) => number::attributes(v, k, out),
-    }
+/// The attributes of one entity, as the actor sends them. Each field of the attributes is `None`
+/// when it is not in the send.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Change {
+    MediaPlayer(Box<media_player::PlayerAttrs>),
+    Remote(remote::RemoteAttrs),
+    Select(SelectKind, select::SelectAttrs),
+    Sensor(SensorKind, sensor::SensorAttrs),
+    Switch(SwitchKind, switch::SwitchAttrs),
+    Number(NumberKind, number::NumberAttrs),
 }
 
-/// The media player attributes for what plays. The receiver gives the tuner and network audio
-/// values for them late in its start.
-const MEDIA_TEXTS: [&str; 4] = [
-    "media_title",
-    "media_artist",
-    "media_album",
-    "media_image_url",
-];
-
-/// The media player attributes of the position. They belong to the title: they are kept when
-/// the title is kept. `media_position_updated_at` stays in the send, but the position pre-filter
-/// of the link sends a time only with a position (see `driver::position`): the Remote then counts
-/// on from the position and time that it has, unless the state becomes `PLAYING`.
-const MEDIA_POSITION_ATTRS: [&str; 2] = ["media_position", "media_duration"];
-
-/// Take the values that are not known out of the new attributes `attrs` of an entity, where
-/// `cache` has a known value: an empty select option or option list, an empty sensor value
-/// with its unit, the switch state `UNKNOWN`, a number without a value, and an empty sound
-/// mode or sound mode list of the media player. An empty text of [`MEDIA_TEXTS`] of the media
-/// player is taken out only if `attrs` and `cache` have the same `source`; when the title is
-/// taken out, the attributes of [`MEDIA_POSITION_ATTRS`] are taken out too. For attributes that
-/// come while the receiver has not answered all queries of its start. The other attributes
-/// stay, also the `state` of an entity that is not a switch. Attributes with the state
-/// `UNAVAILABLE` stay as they are.
-pub fn keep_known(kind: EntityKind, cache: &Map<String, Value>, attrs: &mut Map<String, Value>) {
-    let text = |map: &Map<String, Value>, name: &str, unknown: &str| {
-        map.get(name).and_then(Value::as_str) == Some(unknown)
-    };
-    if text(attrs, "state", "UNAVAILABLE") {
-        return;
-    }
-    // `name` of `attrs` is the text `unknown`, and `cache` has another value for it.
-    let lost = |attrs: &Map<String, Value>, name: &str, unknown: &str| {
-        text(attrs, name, unknown) && cache.contains_key(name) && !text(cache, name, unknown)
-    };
-    let empty_list = |map: &Map<String, Value>, name: &str| {
-        map.get(name)
-            .and_then(Value::as_array)
-            .is_some_and(Vec::is_empty)
-    };
-    // `name` of `attrs` is an empty list, and `cache` has a list with entries for it.
-    let lost_list = |attrs: &Map<String, Value>, name: &str| {
-        empty_list(attrs, name) && cache.contains_key(name) && !empty_list(cache, name)
-    };
-    match kind {
-        EntityKind::MediaPlayer => {
-            if lost(attrs, "sound_mode", "") {
-                attrs.remove("sound_mode");
-            }
-            if lost_list(attrs, "sound_mode_list") {
-                attrs.remove("sound_mode_list");
-            }
-            // The texts of another source are not kept.
-            if attrs.get("source") == cache.get("source") {
-                // The position of a title that is not known yet would show 0 for a short time.
-                if lost(attrs, "media_title", "") {
-                    for name in MEDIA_POSITION_ATTRS {
-                        attrs.remove(name);
-                    }
-                }
-                for name in MEDIA_TEXTS {
-                    if lost(attrs, name, "") {
-                        attrs.remove(name);
-                    }
-                }
-            }
-        }
-        EntityKind::Remote => {}
-        EntityKind::Select(_) => {
-            if lost(attrs, "current_option", sensor::EMPTY) {
-                attrs.remove("current_option");
-            }
-            if lost_list(attrs, "options") {
-                attrs.remove("options");
-            }
-        }
-        EntityKind::Sensor(_) => {
-            if lost(attrs, "value", sensor::EMPTY) {
-                attrs.remove("value");
-                attrs.remove("unit");
-            }
-        }
-        EntityKind::Switch(_) => {
-            let known = ["ON", "OFF"].iter().any(|on| text(cache, "state", on));
-            if known && text(attrs, "state", "UNKNOWN") {
-                attrs.remove("state");
-            }
-        }
-        EntityKind::Number(_) => {
-            let null = |map: &Map<String, Value>| map.get("value").is_some_and(Value::is_null);
-            if null(attrs) && cache.contains_key("value") && !null(cache) {
-                attrs.remove("value");
-            }
+#[cfg(test)]
+impl Change {
+    /// The entity of the change.
+    pub const fn kind(&self) -> EntityKind {
+        match self {
+            Self::MediaPlayer(_) => EntityKind::MediaPlayer,
+            Self::Remote(_) => EntityKind::Remote,
+            Self::Select(k, _) => EntityKind::Select(*k),
+            Self::Sensor(k, _) => EntityKind::Sensor(*k),
+            Self::Switch(k, _) => EntityKind::Switch(*k),
+            Self::Number(k, _) => EntityKind::Number(*k),
         }
     }
 }
 
-/// Insert the attributes of an entity, but only the current option of a select with many
-/// options. See [`select::current_attributes`].
-pub fn current_attributes(v: &View<'_>, kind: EntityKind, out: &mut Map<String, Value>) {
+/// The attributes of one entity kind. Each field is `None` when it is not in the send. The link
+/// keeps the last value of each field, see `driver::link`.
+pub trait Attributes: Default + PartialEq {
+    /// The update of the library.
+    type Update;
+
+    /// Take the values that are not known out, where `known` has a known value. For attributes
+    /// that come while the receiver has not answered all queries of its start. The state stays,
+    /// except the state `UNKNOWN` of a switch. Attributes with the state `UNAVAILABLE` stay as
+    /// they are.
+    fn keep_known(&mut self, known: &Self);
+
+    /// Take each value out that is the same as in `known`.
+    fn drop_same(&mut self, known: &Self);
+
+    /// No field has a value.
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The update of the library with the values of the fields.
+    fn update(&self) -> Self::Update;
+
+    /// Store each value in `known`.
+    fn store(self, known: &mut Self);
+}
+
+/// Take `new` out if `known` has the same value.
+fn drop_same<T: PartialEq>(new: &mut Option<T>, known: Option<&T>) {
+    if new.is_some() && new.as_ref() == known {
+        *new = None;
+    }
+}
+
+/// Put the value of `new` in `known`, if it has one.
+fn store<T>(new: Option<T>, known: &mut Option<T>) {
+    if new.is_some() {
+        *known = new;
+    }
+}
+
+/// Take `new` out if `unknown` is true for its value and false for the value of `known`. Returns
+/// whether it was taken out.
+fn take_unknown<T>(new: &mut Option<T>, known: Option<&T>, unknown: impl Fn(&T) -> bool) -> bool {
+    let lost = new.as_ref().is_some_and(&unknown) && known.is_some_and(|k| !unknown(k));
+    if lost {
+        *new = None;
+    }
+    lost
+}
+
+/// All attributes of an entity.
+pub fn attributes(v: &View<'_>, kind: EntityKind) -> Change {
     match kind {
-        EntityKind::Select(k) => select::current_attributes(v, k, out),
-        _ => attributes(v, kind, out),
+        EntityKind::MediaPlayer => Change::MediaPlayer(Box::new(media_player::attributes(v))),
+        EntityKind::Remote => Change::Remote(remote::RemoteAttrs {
+            state: Some(remote::state(v)),
+        }),
+        EntityKind::Select(k) => Change::Select(k, select::attributes(v, k)),
+        EntityKind::Sensor(k) => Change::Sensor(k, sensor::attributes(v, k)),
+        EntityKind::Switch(k) => Change::Switch(k, switch::attributes(v, k)),
+        EntityKind::Number(k) => Change::Number(k, number::attributes(v, k)),
+    }
+}
+
+/// The attributes of an entity, but only the current option of a select with many options. See
+/// [`select::current_attributes`].
+pub fn current_attributes(v: &View<'_>, kind: EntityKind) -> Change {
+    match kind {
+        EntityKind::Select(k) => Change::Select(k, select::current_attributes(v, k)),
+        _ => attributes(v, kind),
     }
 }
 
@@ -419,16 +399,12 @@ pub const fn is_off(v: &View<'_>) -> bool {
     )
 }
 
-/// Entity state of an entity that shows values.
-pub const fn availability(v: &View<'_>) -> &'static str {
-    if v.connected { "ON" } else { "UNAVAILABLE" }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use proptest::prelude::*;
-    use serde_json::json;
+    use serde_json::{Map, Value};
+    use ucr_integration::entity as lib;
 
     /// `EntityKind::every` has each kind once.
     #[test]
@@ -848,415 +824,484 @@ pub(crate) mod tests {
         }
     }
 
-    /// The object of a JSON value.
-    fn map(v: Value) -> Map<String, Value> {
-        v.as_object().cloned().expect("object")
+    /// The attributes of `change` with the names of the API, as the library sends them. A
+    /// position goes out with or without its time.
+    pub(crate) fn json(change: &Change) -> Map<String, Value> {
+        use lib::EntityKind as _;
+        match change {
+            Change::MediaPlayer(attrs) => {
+                let change = attrs.update();
+                let mut update = change.update.unwrap_or_default();
+                if let Some(state) = change.state {
+                    update = update.state(state);
+                }
+                if let Some(duration) = change.duration {
+                    update = update.duration(duration);
+                }
+                if let Some(position) = change.position {
+                    update = match position.at {
+                        Some(at) => update.position_at(
+                            position.seconds,
+                            std::time::SystemTime::try_from(at).expect("time"),
+                        ),
+                        None => update.position(position.seconds),
+                    };
+                }
+                lib::MediaPlayer::attributes(update)
+            }
+            Change::Remote(attrs) => lib::Remote::attributes(attrs.update()),
+            Change::Select(_, attrs) => lib::Select::attributes(attrs.update()),
+            Change::Sensor(_, attrs) => lib::Sensor::attributes(attrs.update()),
+            Change::Switch(_, attrs) => lib::Switch::attributes(attrs.update()),
+            Change::Number(_, attrs) => lib::Number::attributes(attrs.update()),
+        }
     }
 
-    /// The attributes `attrs` of an entity after [`keep_known`] with the cache `cache`.
-    fn kept(kind: EntityKind, cache: Value, attrs: Value) -> Value {
-        let mut attrs = map(attrs);
-        keep_known(kind, &map(cache), &mut attrs);
-        Value::Object(attrs)
+    /// `new` after [`Attributes::keep_known`] with `known`.
+    fn kept<A: Attributes>(known: &A, mut new: A) -> A {
+        new.keep_known(known);
+        new
+    }
+
+    fn texts(list: &[&str]) -> Vec<String> {
+        list.iter().map(|&text| text.to_owned()).collect()
+    }
+
+    /// A select with `state`, the current option `current` and the options `options`.
+    fn select_attrs(
+        state: Option<lib::SelectState>,
+        current: Option<&str>,
+        options: Option<&[&str]>,
+    ) -> select::SelectAttrs {
+        select::SelectAttrs {
+            state,
+            current_option: current.map(str::to_owned),
+            options: options.map(texts),
+        }
     }
 
     #[test]
     fn keep_known_keeps_the_option_of_a_select() {
-        let select = EntityKind::Select(SelectKind::SoundMode);
-        let unknown = json!({ "state": "ON", "current_option": "--", "options": ["--"] });
+        let on = Some(lib::SelectState::On);
+        let unknown = || select_attrs(on, Some("--"), Some(&["--"]));
         // The options stay: they are not a value of the receiver that comes later.
+        let known = select_attrs(on, Some("Stereo"), Some(&["Stereo"]));
         assert_eq!(
-            json!({ "state": "ON", "options": ["--"] }),
-            kept(
-                select,
-                json!({ "state": "ON", "current_option": "Stereo", "options": ["Stereo"] }),
-                unknown.clone()
-            )
+            select_attrs(on, None, Some(&["--"])),
+            kept(&known, unknown())
         );
+        // The known option of a speaker preset is a digit.
+        let numbers = select_attrs(None, Some("1"), None);
         assert_eq!(
-            json!({ "state": "ON", "options": ["--"] }),
-            kept(select, json!({ "current_option": 1 }), unknown.clone())
+            select_attrs(on, None, Some(&["--"])),
+            kept(&numbers, unknown())
         );
-        // The cache has no known option.
-        for cache in [json!({ "current_option": "--" }), json!({ "state": "ON" })] {
-            assert_eq!(unknown, kept(select, cache, unknown.clone()));
+        // No known option.
+        for known in [
+            select_attrs(None, Some("--"), None),
+            select_attrs(on, None, None),
+        ] {
+            assert_eq!(unknown(), kept(&known, unknown()));
         }
         // An empty option list does not replace a list with entries.
+        let known = select_attrs(None, Some("Stereo"), Some(&["Stereo"]));
         assert_eq!(
-            json!({ "state": "ON" }),
-            kept(
-                select,
-                json!({ "current_option": "Stereo", "options": ["Stereo"] }),
-                json!({ "state": "ON", "current_option": "--", "options": [] })
-            )
+            select_attrs(on, None, None),
+            kept(&known, select_attrs(on, Some("--"), Some(&[])))
         );
-        let empty = json!({ "state": "ON", "options": [] });
-        for cache in [json!({ "options": [] }), json!({ "state": "ON" })] {
-            assert_eq!(empty, kept(select, cache, empty.clone()));
+        let empty = || select_attrs(on, None, Some(&[]));
+        for known in [
+            select_attrs(None, None, Some(&[])),
+            select_attrs(on, None, None),
+        ] {
+            assert_eq!(empty(), kept(&known, empty()));
         }
-        // A known option, also a number.
-        for option in [json!("Movie"), json!(2)] {
-            let known = json!({ "state": "ON", "current_option": option, "options": [option] });
-            let cache = json!({ "current_option": "Stereo", "options": ["Stereo"] });
-            assert_eq!(known, kept(select, cache, known.clone()));
+        // A known option.
+        for option in ["Movie", "2"] {
+            let new = || select_attrs(on, Some(option), Some(&[option]));
+            let known = select_attrs(None, Some("Stereo"), Some(&["Stereo"]));
+            assert_eq!(new(), kept(&known, new()));
         }
         // The state `UNAVAILABLE` takes all values.
-        assert_eq!(
-            json!({ "state": "UNAVAILABLE", "current_option": "--" }),
-            kept(
-                select,
-                json!({ "state": "ON", "current_option": "Stereo" }),
-                json!({ "state": "UNAVAILABLE", "current_option": "--" })
-            )
-        );
+        let unavailable = || select_attrs(Some(lib::SelectState::Unavailable), Some("--"), None);
+        let known = select_attrs(on, Some("Stereo"), None);
+        assert_eq!(unavailable(), kept(&known, unavailable()));
+    }
+
+    /// A sensor with `state`, the value `value` and `unit`.
+    fn sensor_attrs(
+        state: Option<lib::SensorState>,
+        value: Option<lib::SensorValue>,
+        unit: Option<&'static str>,
+    ) -> sensor::SensorAttrs {
+        sensor::SensorAttrs { state, value, unit }
     }
 
     #[test]
     fn keep_known_keeps_the_value_and_the_unit_of_a_sensor() {
-        let sensor = EntityKind::Sensor(SensorKind::AudioDelay);
-        let unknown = json!({ "state": "ON", "value": "--", "unit": null });
-        for cache in [
-            json!({ "state": "ON", "value": "55", "unit": "ms" }),
-            json!({ "value": 55 }),
-        ] {
-            assert_eq!(
-                json!({ "state": "ON" }),
-                kept(sensor, cache, unknown.clone())
-            );
+        let on = Some(lib::SensorState::On);
+        let empty = || Some(lib::SensorValue::from(sensor::EMPTY));
+        let text = |text: &str| Some(lib::SensorValue::from(text));
+        let number = |n: f64| Some(lib::SensorValue::Number(n));
+        for unit in [None, Some(""), Some("ms")] {
+            let unknown = sensor_attrs(on, empty(), unit);
+            for known in [
+                sensor_attrs(on, text("55"), Some("ms")),
+                sensor_attrs(None, number(55.0), None),
+            ] {
+                assert_eq!(
+                    sensor_attrs(on, None, None),
+                    kept(&known, unknown.clone()),
+                    "{unit:?}"
+                );
+            }
         }
-        // The cache has no known value.
-        for cache in [
-            json!({ "value": "--", "unit": "ms" }),
-            json!({ "state": "ON", "unit": "ms" }),
+        // No known value.
+        let unknown = || sensor_attrs(on, empty(), None);
+        for known in [
+            sensor_attrs(None, empty(), Some("ms")),
+            sensor_attrs(on, None, Some("ms")),
         ] {
-            assert_eq!(unknown, kept(sensor, cache, unknown.clone()));
+            assert_eq!(unknown(), kept(&known, unknown()));
         }
         // A known value, also a number.
-        for value in [json!("Dolby"), json!(20)] {
-            let known = json!({ "state": "ON", "value": value, "unit": null });
-            let cache = json!({ "value": "55", "unit": "ms" });
-            assert_eq!(known, kept(sensor, cache, known.clone()));
+        for value in [text("Dolby"), number(20.0)] {
+            let new = sensor_attrs(on, value, None);
+            let known = sensor_attrs(None, text("55"), Some("ms"));
+            assert_eq!(new, kept(&known, new.clone()));
         }
         // The state `UNAVAILABLE` takes all values.
-        assert_eq!(
-            json!({ "state": "UNAVAILABLE", "value": "--", "unit": null }),
-            kept(
-                sensor,
-                json!({ "state": "ON", "value": "55", "unit": "ms" }),
-                json!({ "state": "UNAVAILABLE", "value": "--", "unit": null })
-            )
-        );
+        let unavailable = || sensor_attrs(Some(lib::SensorState::Unavailable), empty(), None);
+        let known = sensor_attrs(on, text("55"), Some("ms"));
+        assert_eq!(unavailable(), kept(&known, unavailable()));
     }
 
     #[test]
     fn keep_known_keeps_the_state_of_a_switch() {
-        use strum::VariantArray;
-        let switch = EntityKind::Switch(SwitchKind::VARIANTS[0]);
-        let unknown = json!({ "state": "UNKNOWN" });
-        for state in ["ON", "OFF"] {
+        use lib::SwitchState as S;
+        let switch = |state| switch::SwitchAttrs { state };
+        for state in [S::On, S::Off] {
             assert_eq!(
-                json!({}),
-                kept(switch, json!({ "state": state }), unknown.clone())
+                switch(None),
+                kept(&switch(Some(state)), switch(Some(S::Unknown)))
             );
         }
-        // The cache has no known state.
-        for cache in [
-            json!({ "state": "UNAVAILABLE" }),
-            json!({ "state": "UNKNOWN" }),
-            json!({}),
-        ] {
-            assert_eq!(unknown, kept(switch, cache, unknown.clone()));
+        // No known state.
+        for known in [Some(S::Unavailable), Some(S::Unknown), None] {
+            let unknown = switch(Some(S::Unknown));
+            assert_eq!(unknown, kept(&switch(known), unknown.clone()));
         }
         // A known state, and the state of a receiver that is not available.
-        for state in ["ON", "OFF", "UNAVAILABLE"] {
-            let known = json!({ "state": state });
-            for cache in ["ON", "OFF"] {
-                let cache = json!({ "state": cache });
-                assert_eq!(known, kept(switch, cache, known.clone()));
+        for state in [S::On, S::Off, S::Unavailable] {
+            for known in [S::On, S::Off] {
+                let new = switch(Some(state));
+                assert_eq!(new, kept(&switch(Some(known)), new.clone()));
             }
         }
     }
 
     #[test]
     fn keep_known_keeps_the_value_of_a_number() {
-        use strum::VariantArray;
-        let number = EntityKind::Number(NumberKind::VARIANTS[0]);
-        let unknown = json!({ "state": "ON", "value": null });
+        let number = |state, value| number::NumberAttrs { state, value };
+        let on = Some(lib::NumberState::On);
+        let unknown = || number(on, Some(None));
         assert_eq!(
-            json!({ "state": "ON" }),
-            kept(
-                number,
-                json!({ "state": "ON", "value": 5 }),
-                unknown.clone()
-            )
+            number(on, None),
+            kept(&number(on, Some(Some(5.0))), unknown())
         );
-        // The cache has no known value.
-        for cache in [json!({ "value": null }), json!({ "state": "ON" })] {
-            assert_eq!(unknown, kept(number, cache, unknown.clone()));
+        // No known value.
+        for known in [number(None, Some(None)), number(on, None)] {
+            assert_eq!(unknown(), kept(&known, unknown()));
         }
-        let known = json!({ "state": "ON", "value": 3 });
-        assert_eq!(known, kept(number, json!({ "value": 5 }), known.clone()));
+        let new = number(on, Some(Some(3.0)));
+        assert_eq!(new, kept(&number(None, Some(Some(5.0))), new.clone()));
         // The state `UNAVAILABLE` takes all values.
+        let unavailable = number(Some(lib::NumberState::Unavailable), Some(None));
         assert_eq!(
-            json!({ "state": "UNAVAILABLE", "value": null }),
-            kept(
-                number,
-                json!({ "state": "ON", "value": 5 }),
-                json!({ "state": "UNAVAILABLE", "value": null })
-            )
+            unavailable,
+            kept(&number(on, Some(Some(5.0))), unavailable.clone())
         );
     }
 
     #[test]
     fn keep_known_keeps_the_sound_mode_and_its_list_of_the_media_player() {
-        let player = EntityKind::MediaPlayer;
+        use media_player::PlayerAttrs;
         // The other attributes stay, also an empty media type and the state.
-        let unknown = json!({
-            "state": "ON",
-            "sound_mode": "",
-            "sound_mode_list": [],
-            "volume": 0,
-            "media_type": "",
-        });
-        let cache = json!({
-            "state": "PLAYING",
-            "sound_mode": "Stereo",
-            "sound_mode_list": ["Stereo"],
-            "volume": 40,
-            "media_type": "MUSIC",
-        });
-        assert_eq!(
-            json!({ "state": "ON", "volume": 0, "media_type": "" }),
-            kept(player, cache.clone(), unknown.clone())
-        );
-        // The cache has no known sound mode and no known list.
+        let unknown = PlayerAttrs {
+            state: Some(lib::MediaPlayerState::On),
+            sound_mode: Some(String::new()),
+            sound_mode_list: Some(Vec::new()),
+            volume: Some(0),
+            media_type: Some(""),
+            ..PlayerAttrs::default()
+        };
+        let known = PlayerAttrs {
+            state: Some(lib::MediaPlayerState::Playing),
+            sound_mode: Some("Stereo".into()),
+            sound_mode_list: Some(texts(&["Stereo"])),
+            volume: Some(40),
+            media_type: Some("MUSIC"),
+            ..PlayerAttrs::default()
+        };
+        let expected = PlayerAttrs {
+            state: Some(lib::MediaPlayerState::On),
+            volume: Some(0),
+            media_type: Some(""),
+            ..PlayerAttrs::default()
+        };
+        assert_eq!(expected, kept(&known, unknown.clone()));
+        // No known sound mode and no known list.
         for empty in [
-            json!({ "sound_mode": "", "sound_mode_list": [] }),
-            json!({ "state": "ON" }),
+            PlayerAttrs {
+                sound_mode: Some(String::new()),
+                sound_mode_list: Some(Vec::new()),
+                ..PlayerAttrs::default()
+            },
+            PlayerAttrs::default(),
         ] {
-            assert_eq!(unknown, kept(player, empty, unknown.clone()));
+            assert_eq!(unknown, kept(&empty, unknown.clone()));
         }
         // Each of the two attributes is checked alone.
-        assert_eq!(
-            json!({ "sound_mode": "" }),
-            kept(
-                player,
-                json!({ "sound_mode": "", "sound_mode_list": ["Stereo"] }),
-                json!({ "sound_mode": "", "sound_mode_list": [] })
-            )
-        );
-        assert_eq!(
-            json!({ "sound_mode_list": [] }),
-            kept(
-                player,
-                json!({ "sound_mode": "Stereo", "sound_mode_list": [] }),
-                json!({ "sound_mode": "", "sound_mode_list": [] })
-            )
-        );
-        let known = json!({ "sound_mode": "Movie", "sound_mode_list": ["Movie"] });
-        assert_eq!(known, kept(player, cache, known.clone()));
-    }
-
-    #[test]
-    fn media_attribute_names_are_the_ones_of_the_api() {
-        use uc_api::MediaPlayerAttribute as Attr;
-        let names = |attrs: &[Attr]| {
-            attrs
-                .iter()
-                .map(|a| a.as_ref().to_owned())
-                .collect::<Vec<_>>()
+        let both_empty = || PlayerAttrs {
+            sound_mode: Some(String::new()),
+            sound_mode_list: Some(Vec::new()),
+            ..PlayerAttrs::default()
+        };
+        let list_known = PlayerAttrs {
+            sound_mode: Some(String::new()),
+            sound_mode_list: Some(texts(&["Stereo"])),
+            ..PlayerAttrs::default()
         };
         assert_eq!(
-            names(&[
-                Attr::MediaTitle,
-                Attr::MediaArtist,
-                Attr::MediaAlbum,
-                Attr::MediaImageUrl
-            ]),
-            MEDIA_TEXTS
+            PlayerAttrs {
+                sound_mode: Some(String::new()),
+                ..PlayerAttrs::default()
+            },
+            kept(&list_known, both_empty())
         );
+        let mode_known = PlayerAttrs {
+            sound_mode: Some("Stereo".into()),
+            sound_mode_list: Some(Vec::new()),
+            ..PlayerAttrs::default()
+        };
         assert_eq!(
-            names(&[Attr::MediaPosition, Attr::MediaDuration]),
-            MEDIA_POSITION_ATTRS
+            PlayerAttrs {
+                sound_mode_list: Some(Vec::new()),
+                ..PlayerAttrs::default()
+            },
+            kept(&mode_known, both_empty())
         );
+        let new = PlayerAttrs {
+            sound_mode: Some("Movie".into()),
+            sound_mode_list: Some(texts(&["Movie"])),
+            ..PlayerAttrs::default()
+        };
+        assert_eq!(new, kept(&known, new.clone()));
+    }
+
+    /// A position pair at `seconds` without a time.
+    #[expect(clippy::unnecessary_wraps, reason = "the type of the position field")]
+    const fn pair(seconds: u32) -> Option<crate::driver::position::Position> {
+        Some(crate::driver::position::Position { seconds, at: None })
     }
 
     #[test]
     fn keep_known_keeps_the_position_with_the_title() {
-        let player = EntityKind::MediaPlayer;
-        let cache = json!({
-            "source": "Online Music",
-            "media_title": "Song",
-            "media_position": 75,
-            "media_duration": 200,
-            "media_position_updated_at": "2026-12-10T13:46:50.000000+00:00",
-        });
+        use media_player::PlayerAttrs;
+        let known = PlayerAttrs {
+            source: Some("Online Music".into()),
+            title: Some("Song".into()),
+            duration: Some(200),
+            ..PlayerAttrs::default()
+        };
         // A wake: the title is not known yet, and the position is 0 without a time.
-        let wake = json!({
-            "source": "Online Music",
-            "media_title": "",
-            "media_position": 0,
-            "media_duration": 0,
-            "media_position_updated_at": null,
-        });
+        let wake = PlayerAttrs {
+            source: Some("Online Music".into()),
+            title: Some(String::new()),
+            duration: Some(0),
+            position: pair(0),
+            ..PlayerAttrs::default()
+        };
         assert_eq!(
-            json!({ "source": "Online Music", "media_position_updated_at": null }),
-            kept(player, cache.clone(), wake.clone())
+            PlayerAttrs {
+                source: Some("Online Music".into()),
+                ..PlayerAttrs::default()
+            },
+            kept(&known, wake.clone())
         );
         // A known title: its position goes out, also 0 of a new item.
-        let mut new_item = wake.clone();
-        new_item["media_title"] = json!("Other song");
-        assert_eq!(new_item, kept(player, cache.clone(), new_item.clone()));
+        let new_item = PlayerAttrs {
+            title: Some("Other song".into()),
+            ..wake.clone()
+        };
+        assert_eq!(new_item, kept(&known, new_item.clone()));
         // Another source: the position goes out with the empty title.
-        let mut other = wake.clone();
-        other["source"] = json!("CD");
-        assert_eq!(other, kept(player, cache.clone(), other.clone()));
-        // The cache has no title: nothing is kept.
-        let mut no_title = cache;
-        no_title["media_title"] = json!("");
-        assert_eq!(wake, kept(player, no_title, wake.clone()));
+        let other = PlayerAttrs {
+            source: Some("CD".into()),
+            ..wake.clone()
+        };
+        assert_eq!(other, kept(&known, other.clone()));
+        // No known title: nothing is kept.
+        let no_title = PlayerAttrs {
+            title: Some(String::new()),
+            ..known
+        };
+        assert_eq!(wake, kept(&no_title, wake.clone()));
     }
 
     #[test]
     fn keep_known_keeps_the_media_texts_of_the_same_source() {
-        let player = EntityKind::MediaPlayer;
-        let empty = json!({
-            "source": "Tuner",
-            "media_title": "",
-            "media_artist": "",
-            "media_album": "",
-            "media_image_url": "",
-        });
-        let cache = json!({
-            "source": "Tuner",
-            "media_title": "Song",
-            "media_artist": "Band",
-            "media_album": "Station",
-            "media_image_url": "http://host/image",
-        });
-        assert_eq!(
-            json!({ "source": "Tuner" }),
-            kept(player, cache.clone(), empty.clone())
-        );
-        // Each text is checked alone: the other texts of the cache do not change the result.
-        for name in MEDIA_TEXTS {
-            let mut one = empty.clone();
-            one[name] = cache[name].clone();
-            assert_eq!(
-                json!({ "source": "Tuner" }),
-                kept(player, one, json!({ "source": "Tuner", name: "" })),
-                "{name}"
-            );
-            let mut other = cache.clone();
-            other[name] = json!("");
-            assert_eq!(
-                json!({ "source": "Tuner", name: "" }),
-                kept(player, other, json!({ "source": "Tuner", name: "" })),
-                "{name}"
-            );
-            // A new text goes out.
+        use media_player::PlayerAttrs;
+        type Field = fn(&mut PlayerAttrs) -> &mut Option<String>;
+        let fields: [Field; 4] = [
+            |a| &mut a.title,
+            |a| &mut a.artist,
+            |a| &mut a.album,
+            |a| &mut a.image_url,
+        ];
+        let with = |source: Option<&str>, text: &str| {
+            let mut attrs = PlayerAttrs {
+                source: source.map(str::to_owned),
+                ..PlayerAttrs::default()
+            };
+            for field in fields {
+                *field(&mut attrs) = Some(text.to_owned());
+            }
+            attrs
+        };
+        let tuner = Some("Tuner");
+        let tuner_only = || PlayerAttrs {
+            source: tuner.map(str::to_owned),
+            ..PlayerAttrs::default()
+        };
+        let empty = with(tuner, "");
+        let known = with(tuner, "Known");
+        assert_eq!(tuner_only(), kept(&known, empty.clone()));
+        // Each text is checked alone: the other texts of `known` do not change the result.
+        for field in fields {
+            let one_empty = || {
+                let mut attrs = tuner_only();
+                *field(&mut attrs) = Some(String::new());
+                attrs
+            };
+            let mut one = with(tuner, "");
+            *field(&mut one) = Some("Known".into());
+            assert_eq!(tuner_only(), kept(&one, one_empty()));
+            let mut other = known.clone();
+            *field(&mut other) = Some(String::new());
+            assert_eq!(one_empty(), kept(&other, one_empty()));
+            // A new text goes out, and the empty texts are taken out.
             let mut new = empty.clone();
-            new[name] = json!("New");
-            assert_eq!(
-                json!({ "source": "Tuner", name: "New" }),
-                kept(player, cache.clone(), new),
-                "{name}"
-            );
+            *field(&mut new) = Some("New".into());
+            let mut expected = tuner_only();
+            *field(&mut expected) = Some("New".into());
+            assert_eq!(expected, kept(&known, new));
         }
         // Another source, or a source on one side only: the empty texts go out.
-        let mut other = empty.clone();
-        other["source"] = json!("CD");
-        assert_eq!(other, kept(player, cache.clone(), other.clone()));
-        let no_source = json!({ "media_title": "" });
-        assert_eq!(no_source, kept(player, cache.clone(), no_source.clone()));
-        let mut cache_only = cache.clone();
-        cache_only.as_object_mut().expect("object").remove("source");
-        assert_eq!(empty, kept(player, cache_only, empty.clone()));
+        let other = with(Some("CD"), "");
+        assert_eq!(other, kept(&known, other.clone()));
+        let no_source = PlayerAttrs {
+            title: Some(String::new()),
+            ..PlayerAttrs::default()
+        };
+        assert_eq!(no_source, kept(&known, no_source.clone()));
+        assert_eq!(empty, kept(&with(None, "Known"), empty.clone()));
         // No source on both sides counts as the same source.
-        assert_eq!(
-            json!({}),
-            kept(
-                player,
-                json!({ "media_title": "Song" }),
-                json!({ "media_title": "" })
-            )
-        );
+        let song = PlayerAttrs {
+            title: Some("Song".into()),
+            ..PlayerAttrs::default()
+        };
+        assert_eq!(PlayerAttrs::default(), kept(&song, no_source));
         // A media player that is not available takes all values.
-        let mut unavailable = empty.clone();
-        unavailable["state"] = json!("UNAVAILABLE");
-        assert_eq!(unavailable, kept(player, cache, unavailable.clone()));
-        // The cache has no text.
-        assert_eq!(
-            empty,
-            kept(player, json!({ "source": "Tuner" }), empty.clone())
-        );
+        let unavailable = PlayerAttrs {
+            state: Some(lib::MediaPlayerState::Unavailable),
+            ..empty.clone()
+        };
+        assert_eq!(unavailable, kept(&known, unavailable.clone()));
+        // No known text.
+        assert_eq!(empty, kept(&tuner_only(), empty.clone()));
     }
 
-    #[test]
-    fn keep_known_keeps_the_attributes_of_the_remote() {
-        let attrs = json!({ "state": "UNKNOWN", "value": "--" });
-        assert_eq!(
-            attrs,
-            kept(EntityKind::Remote, json!({ "state": "ON" }), attrs.clone())
-        );
-    }
-
-    /// True if `attrs` has a value that [`keep_known`] takes as not known.
-    fn has_unknown(kind: EntityKind, attrs: &Map<String, Value>) -> bool {
-        let is = |name: &str, unknown: &Value| attrs.get(name) == Some(unknown);
-        match kind {
-            EntityKind::MediaPlayer => {
-                is("sound_mode", &json!(""))
-                    || is("sound_mode_list", &json!([]))
-                    || MEDIA_TEXTS.iter().any(|name| is(name, &json!("")))
+    /// True if `change` has a value that [`Attributes::keep_known`] takes as not known.
+    fn has_unknown(change: &Change) -> bool {
+        let empty = |text: &Option<String>| text.as_deref() == Some("");
+        match change {
+            Change::MediaPlayer(a) => {
+                empty(&a.sound_mode)
+                    || a.sound_mode_list.as_ref().is_some_and(Vec::is_empty)
+                    || [&a.title, &a.artist, &a.album, &a.image_url]
+                        .into_iter()
+                        .any(empty)
             }
-            EntityKind::Remote => false,
-            EntityKind::Select(_) => {
-                is("current_option", &json!(sensor::EMPTY)) || is("options", &json!([]))
+            Change::Remote(_) => false,
+            Change::Select(_, a) => {
+                a.current_option.as_deref() == Some(sensor::EMPTY)
+                    || a.options.as_ref().is_some_and(Vec::is_empty)
             }
-            EntityKind::Sensor(_) => is("value", &json!(sensor::EMPTY)),
-            EntityKind::Switch(_) => is("state", &json!("UNKNOWN")),
-            EntityKind::Number(_) => is("value", &Value::Null),
+            Change::Sensor(_, a) => a.value == Some(lib::SensorValue::from(sensor::EMPTY)),
+            Change::Switch(_, a) => a.state == Some(lib::SwitchState::Unknown),
+            Change::Number(_, a) => a.value == Some(None),
         }
     }
 
-    /// `attrs` with a known value in place of each value that is not known.
-    fn with_known_values(kind: EntityKind, attrs: &Map<String, Value>) -> Map<String, Value> {
-        let mut cache = attrs.clone();
-        let mut set = |name: &str, known: Value| {
-            if let Some(value) = cache.get_mut(name) {
-                *value = known;
+    /// `change` with a known value in place of each value that is not known.
+    fn with_known_values(change: &Change) -> Change {
+        let mut known = change.clone();
+        let set = |text: &mut Option<String>, known: &str| {
+            if text.is_some() {
+                *text = Some(known.to_owned());
             }
         };
-        match kind {
-            EntityKind::MediaPlayer => {
-                set("sound_mode", json!("Stereo"));
-                set("sound_mode_list", json!(["Stereo"]));
-                for name in MEDIA_TEXTS {
-                    set(name, json!("Known"));
+        match &mut known {
+            Change::MediaPlayer(a) => {
+                set(&mut a.sound_mode, "Stereo");
+                if a.sound_mode_list.is_some() {
+                    a.sound_mode_list = Some(texts(&["Stereo"]));
+                }
+                for text in [&mut a.title, &mut a.artist, &mut a.album, &mut a.image_url] {
+                    set(text, "Known");
                 }
             }
-            EntityKind::Remote => {}
-            EntityKind::Select(_) => {
-                set("current_option", json!("Known"));
+            Change::Remote(_) => {}
+            Change::Select(_, a) => {
+                set(&mut a.current_option, "Known");
                 // Only an empty list is not known.
-                if attrs.get("options") == Some(&json!([])) {
-                    set("options", json!(["Known"]));
+                if a.options.as_ref().is_some_and(Vec::is_empty) {
+                    a.options = Some(texts(&["Known"]));
                 }
             }
-            EntityKind::Sensor(_) => {
-                set("value", json!("55"));
-                set("unit", json!("%"));
+            Change::Sensor(_, a) => {
+                a.value = Some("55".into());
+                a.unit = Some("%");
             }
-            EntityKind::Switch(_) => set("state", json!("ON")),
-            EntityKind::Number(_) => set("value", json!(1)),
+            Change::Switch(_, a) => a.state = Some(lib::SwitchState::On),
+            Change::Number(_, a) => a.value = Some(Some(1.0)),
         }
-        cache
+        known
     }
 
-    /// The names of the builders and of [`keep_known`] must be the same ones: the attributes of
-    /// a receiver that gave only its power have values that are not known, and none of them is
-    /// left after [`keep_known`].
+    /// `change` after [`Attributes::keep_known`] with `known`, which has the same kind.
+    fn kept_change(known: &Change, change: Change) -> Change {
+        match (known, change) {
+            (Change::MediaPlayer(k), Change::MediaPlayer(a)) => {
+                Change::MediaPlayer(Box::new(kept(&**k, *a)))
+            }
+            (Change::Remote(k), Change::Remote(a)) => Change::Remote(kept(k, a)),
+            (Change::Select(_, k), Change::Select(kind, a)) => Change::Select(kind, kept(k, a)),
+            (Change::Sensor(_, k), Change::Sensor(kind, a)) => Change::Sensor(kind, kept(k, a)),
+            (Change::Switch(_, k), Change::Switch(kind, a)) => Change::Switch(kind, kept(k, a)),
+            (Change::Number(_, k), Change::Number(kind, a)) => Change::Number(kind, kept(k, a)),
+            (known, change) => panic!("not the same kind: {known:?} {change:?}"),
+        }
+    }
+
+    /// The number of values in `change`.
+    fn values(change: &Change) -> usize {
+        json(change).len()
+    }
+
+    /// [`Attributes::keep_known`] takes each value that is not known out of the attributes that
+    /// the entities build for a receiver that gave only its power.
     #[test]
     fn keep_known_takes_each_unknown_value_that_the_entities_build() {
         use denon_marantz::proto::telnet::Message;
@@ -1282,20 +1327,20 @@ pub(crate) mod tests {
             EntityKind::Sensor(SensorKind::Mute),
             EntityKind::Sensor(SensorKind::SleepTimer),
         ];
-        // The number of entities that lost an attribute: selects, sensors, switches, numbers.
+        // The number of entities that lost a value: selects, sensors, switches, numbers.
         let mut lost = [0; 4];
         for kind in EntityKind::all(&cfg) {
-            let mut attrs = Map::new();
-            attributes(&view, kind, &mut attrs);
-            let before = attrs.len();
-            let cache = with_known_values(kind, &attrs);
-            assert!(!has_unknown(kind, &cache), "{kind:?}: {cache:?}");
-            keep_known(kind, &cache, &mut attrs);
-            assert!(!has_unknown(kind, &attrs), "{kind:?}: {attrs:?}");
+            let change = attributes(&view, kind);
+            let before = values(&change);
+            let cache = with_known_values(&change);
+            assert!(!has_unknown(&cache), "{kind:?}: {cache:?}");
+            let left = kept_change(&cache, change);
+            assert!(!has_unknown(&left), "{kind:?}: {left:?}");
+            let after = values(&left);
             let at = match kind {
                 EntityKind::MediaPlayer => {
-                    // The sound mode, its list and the media texts are not known.
-                    assert_eq!(before - 2 - MEDIA_TEXTS.len(), attrs.len(), "{attrs:?}");
+                    // The sound mode, its list and the four media texts are not known.
+                    assert_eq!(before - 6, after, "{left:?}");
                     continue;
                 }
                 EntityKind::Remote => continue,
@@ -1304,13 +1349,9 @@ pub(crate) mod tests {
                 EntityKind::Switch(_) => 2,
                 EntityKind::Number(_) => 3,
             };
-            // Each other entity has no value: `keep_known` must take an attribute of it.
-            assert_eq!(
-                known.contains(&kind),
-                attrs.len() == before,
-                "{kind:?}: {attrs:?}"
-            );
-            lost[at] += usize::from(attrs.len() < before);
+            // Each other entity has no value: `keep_known` must take a value of it.
+            assert_eq!(known.contains(&kind), after == before, "{kind:?}: {left:?}");
+            lost[at] += usize::from(after < before);
         }
         assert!(lost.iter().all(|count| *count > 0), "{lost:?}");
     }

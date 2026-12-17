@@ -4,7 +4,6 @@
 //! The driver on `ucr-integration`: the device manager, the link of each receiver, its entities
 //! and their command handlers.
 
-pub mod attrs;
 pub mod entity_set;
 pub mod handlers;
 pub mod link;

@@ -8,7 +8,7 @@ use super::connect::{FailedPages, other_receiver};
 use super::ctx::Ctx;
 use super::probe::ProbeEvent;
 use crate::config_store::{DeviceConfig, InfoTaken, PortChange, with_signal_marks};
-use crate::device::DeviceEvent;
+use crate::device::ConfigChanged;
 use crate::device::discovery;
 use denon_marantz::{Info, MissingSources};
 use log::{debug, info};
@@ -74,7 +74,7 @@ impl DenonActor {
     /// Send the configuration to the device manager, which saves it. The version lets the device
     /// manager see a configuration that was sent before the actor got its newest `UpdateConfig`.
     pub(super) fn send_config(&self) {
-        self.events.do_send(DeviceEvent::Config {
+        self.events.send_config(ConfigChanged {
             key: self.key.clone(),
             version: self.cfg_version,
             cfg: Box::new(DeviceConfig::clone(&self.cfg)),
