@@ -3,14 +3,9 @@
 
 //! Configured receivers and driver settings.
 //!
-//! Files are written to a temporary file first and then renamed, so a crash never leaves a broken
-//! file. The configuration file is only readable by the owner.
-//!
-//! The data is serialized on the caller thread. One background thread writes the files in order,
-//! so the actor thread does not wait for the disk.
-//!
-//! [`open_devices`] opens the same `config.json` in a [`DeviceStore`] of `ucr-integration`, for
-//! the setup flow of the library.
+//! [`open_devices`] opens `config.json` in a [`DeviceStore`] of `ucr-integration`: the store
+//! writes the file, and the setup flow and the device manager change it. [`load_settings`] reads
+//! `settings.json`.
 
 use crate::logging::breaks_line;
 use denon_marantz::proto::PresetForm;
@@ -18,18 +13,15 @@ use denon_marantz::{
     Brand, FirmwareIds, HttpReads, MacAddress, MissingSources, Probe, Query, QuerySet, ReceiverIds,
     ReceiverType, SpecFeature, SpecGeneration, Toggle,
 };
-use log::{error, info, warn};
+use log::{error, warn};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::borrow::Cow;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::net::{IpAddr, Ipv6Addr};
-use std::path::{Path, PathBuf};
-use std::sync::mpsc;
-use std::thread;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::oneshot;
 use ucr_integration::config::{ConfigError, ConfigStore as JsonFile, DeviceStore};
 
 const CONFIG_FILE: &str = "config.json";
@@ -421,13 +413,6 @@ impl ReceiverValues {
     /// Returns true if the receiver values of `self` and `other` differ in more than what a
     /// probe sets in them: the absent values and the reported quick selects. `self` changes only
     /// during the compare, so that nothing is cloned.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the setup flow on ucr-integration is not used yet"
-        )
-    )]
     fn differ_beyond_probe(&mut self, other: &Self) -> bool {
         match (&mut self.info, &other.info) {
             (None, None) => false,
@@ -449,13 +434,6 @@ impl ReceiverValues {
     /// Replace the receiver values with the ones of `other`, in the stored form for the probe of
     /// `self` (see [`Self::set_info`]). The probe stays. When `other` has receiver values, the
     /// higher reported quick select of both stays.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the setup flow on ucr-integration is not used yet"
-        )
-    )]
     fn set_info_of(&mut self, other: &Self) {
         let reported = self.info.take().map_or(0, |i| i.reported_quick_selects);
         if let Some(info) = &other.info {
@@ -650,8 +628,8 @@ impl Serialize for VolumeStep {
     }
 }
 
-/// What the driver found on the receiver. A change makes the controller check the entities again.
-/// Which entities come follows `DeviceConfig::info`.
+/// What the driver found on the receiver. A change makes the device manager check the entities
+/// again. Which entities come follows `DeviceConfig::info`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ReceiverKind {
     pub receiver_type: Option<ReceiverGeneration>,
@@ -766,15 +744,6 @@ impl DeviceConfig {
     /// Key for the entity ids.
     pub fn key(&self) -> &str {
         &self.id
-    }
-
-    /// The order of the receivers in lists and in the configuration file: by name, ignoring upper
-    /// and lower case, then by the exact name, then by key.
-    pub fn cmp_list_order(&self, other: &Self) -> std::cmp::Ordering {
-        lowercase(&self.name)
-            .cmp(lowercase(&other.name))
-            .then_with(|| self.name.cmp(&other.name))
-            .then_with(|| self.key().cmp(other.key()))
     }
 
     /// The serial number: the stored one, or the id if it is the serial number.
@@ -1209,8 +1178,8 @@ impl DeviceConfig {
     }
 
     /// Store a new result of a probe, with the next [`ProbeResult::number`]. See
-    /// [`Self::set_probe`]. The device actor calls it, and the setup for a probe on its own
-    /// connection.
+    /// [`Self::set_probe`]. The device actor calls it, and the setup for each probe result it keeps
+    /// (on its own connection or from the actor).
     pub fn add_probe(&mut self, mut probe: ProbeResult) -> bool {
         probe.number = self.probe().map_or(0, |p| p.number).saturating_add(1);
         self.set_probe(probe)
@@ -1230,6 +1199,13 @@ impl DeviceConfig {
     /// result (see [`Self::keep_newer_probe`]) and a higher `Info::reported_quick_selects`. The
     /// higher value needs receiver values: set them first. Returns true if the absent values or
     /// the number of quick selects changed.
+    ///
+    /// The setup numbers a probe of its own connection from its stored copy. If the actor raised
+    /// its number once in the meantime, the two probes have the same number, and neither is
+    /// newer: `self` keeps its own probe. The actor and the store both keep the probe of the
+    /// setup, so what the actor stored with that number (its probe, the HEOS version, the signal
+    /// marks) is lost until its next probe or raise. After more raises, the probe of the actor
+    /// wins and the probe of the setup is lost. This is rare and accepted.
     pub fn keep_learned(&mut self, old: &Self) -> bool {
         let slots = self.quick_select_slots(0);
         let new_absent = self.keep_newer_probe(old);
@@ -1508,13 +1484,6 @@ impl DeviceConfig {
 
     /// Sets the address and the host name from a setup page or a search, see [`AddressField`].
     /// Each change of the address or the host name by a setup page or a search goes through it.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the setup flow on ucr-integration is not used yet"
-        )
-    )]
     pub fn apply_address(&mut self, field: AddressField) {
         match field {
             AddressField::Missing => {}
@@ -1641,13 +1610,6 @@ impl ucr_integration::config::DeviceConfig for DeviceConfig {
 
 /// The address field of a setup page, or the address of a search, for
 /// [`DeviceConfig::apply_address`].
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the setup flow on ucr-integration is not used yet"
-    )
-)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AddressField {
     /// The page has no address field, or the field has the address that it showed: both stay.
@@ -1683,13 +1645,6 @@ pub enum AddressField {
 /// - The receiver values (`info`) compare without what a probe sets in them. The newer probe
 ///   result and the higher reported quick select of both are kept, see
 ///   [`DeviceConfig::keep_learned`].
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the setup flow on ucr-integration is not used yet"
-    )
-)]
 pub fn merge(
     before: Option<&DeviceConfig>,
     stored: &DeviceConfig,
@@ -1767,13 +1722,6 @@ pub fn merge(
 
 /// The value of `edited` if the setup changed it (it differs from `before`, or there is no
 /// `before`), else the value of `stored`. `stored` is cloned only if its value differs.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the setup flow on ucr-integration is not used yet"
-    )
-)]
 fn kept<T: PartialEq + Clone>(before: Option<&T>, stored: &T, edited: T) -> T {
     if before.is_none_or(|before| *before != edited) || *stored == edited {
         edited
@@ -1784,13 +1732,6 @@ fn kept<T: PartialEq + Clone>(before: Option<&T>, stored: &T, edited: T) -> T {
 
 /// [`kept`] for the serial number or the MAC address, which `field` reads: if the chosen one is
 /// missing, the other one.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the setup flow on ucr-integration is not used yet"
-    )
-)]
 fn kept_id(
     before: Option<&DeviceConfig>,
     stored: &DeviceConfig,
@@ -1818,13 +1759,6 @@ fn kept_id(
 /// # Errors
 ///
 /// The error of the second open.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the setup flow on ucr-integration is not used yet"
-    )
-)]
 pub async fn open_devices(dir: &Path) -> Result<DeviceStore<DeviceConfig>, ConfigError> {
     let path = dir.join(CONFIG_FILE);
     // The text names the position of an error, not the values.
@@ -1939,35 +1873,6 @@ fn is_default(v: &MissingSources) -> bool {
     *v == MissingSources::default()
 }
 
-/// The characters of `text` in lower case.
-fn lowercase(text: &str) -> impl Iterator<Item = char> + '_ {
-    text.chars().flat_map(char::to_lowercase)
-}
-
-/// Version of the backup format.
-const BACKUP_VERSION: u8 = 1;
-
-#[derive(Serialize)]
-struct BackupRef<'a> {
-    version: u8,
-    devices: &'a [&'a DeviceConfig],
-}
-
-#[derive(Deserialize)]
-struct Backup {
-    version: u8,
-    devices: Vec<DeviceConfig>,
-}
-
-/// Serialize the devices for a backup.
-pub fn backup_json(devices: &[&DeviceConfig]) -> Option<String> {
-    serde_json::to_string(&BackupRef {
-        version: BACKUP_VERSION,
-        devices,
-    })
-    .ok()
-}
-
 /// Longest address or host name in bytes: the longest host name.
 pub const MAX_ADDRESS_LEN: usize = 253;
 
@@ -1980,36 +1885,6 @@ pub fn is_address_text(text: &str) -> bool {
 /// Longest `name`, `id` and `serial` of a receiver, in characters: in `config.json` and in a
 /// backup.
 const MAX_TEXT_CHARS: usize = 100;
-
-/// Read the devices of a backup. Returns `None` if the text is not a valid backup.
-///
-/// The backup comes from the Remote, and its texts go to log lines. The reader of each receiver
-/// (see [`DeviceConfig`]) cleans the texts that the driver learned from the receiver, as for
-/// `config.json`, and refuses a receiver with a bad field of the setup. Then the whole backup is
-/// refused. A refusal is not logged.
-///
-/// The backup must be a JSON object with `devices`. The form of an array, which the reader of
-/// `Backup` also takes, is refused. A receiver with an empty id, or with the id of a receiver
-/// before it, refuses the backup.
-pub fn parse_backup(text: &str) -> Option<Vec<DeviceConfig>> {
-    let text = text.trim();
-    // The reader of `Backup` also takes the form of an array.
-    if !text.starts_with('{') {
-        return None;
-    }
-    let backup: Backup = serde_json::from_str(text).ok()?;
-    if backup.version != BACKUP_VERSION || backup.devices.is_empty() {
-        return None;
-    }
-    let mut keys: Vec<&str> = Vec::with_capacity(backup.devices.len());
-    for device in &backup.devices {
-        if device.id.is_empty() || keys.contains(&device.id.as_str()) {
-            return None;
-        }
-        keys.push(&device.id);
-    }
-    Some(backup.devices)
-}
 
 /// True if a text or a field name in `value` has a character that breaks a log line.
 fn breaks_a_line(value: &serde_json::Value) -> bool {
@@ -2025,7 +1900,8 @@ fn breaks_a_line(value: &serde_json::Value) -> bool {
 }
 
 /// Driver settings that are not part of a device.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 pub struct DriverSettings {
     /// Log debug messages of the driver and the library.
     #[serde(default)]
@@ -2035,8 +1911,7 @@ pub struct DriverSettings {
 /// Load the driver settings. A missing file gives the defaults.
 ///
 /// It is a free function, because the logger needs the settings before the store exists. So the
-/// caller logs the error of a file that cannot be read or parsed, and uses the defaults. The next
-/// save writes a new file over it, if it can.
+/// caller logs the error of a file that cannot be read or parsed, and uses the defaults.
 pub fn load_settings(dir: &Path) -> io::Result<DriverSettings> {
     let path = dir.join(SETTINGS_FILE);
     let e = match read_json(&path) {
@@ -2044,232 +1919,6 @@ pub fn load_settings(dir: &Path) -> io::Result<DriverSettings> {
         Err(e) => e,
     };
     Err(io::Error::new(e.kind(), read_error_text(&path, &e)))
-}
-
-/// Reads and writes the configuration files.
-#[derive(Debug)]
-pub struct ConfigStore {
-    dir: PathBuf,
-    writer: Writer,
-    /// See [`Self::device_writes`].
-    device_writes: u64,
-}
-
-impl ConfigStore {
-    pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self {
-            dir: dir.into(),
-            writer: Writer::new(),
-            device_writes: 0,
-        }
-    }
-
-    /// The number of queued writes of `config.json`. It wraps around at the end of its range. A
-    /// caller compares it to find writes that were queued after its own.
-    pub const fn device_writes(&self) -> u64 {
-        self.device_writes
-    }
-
-    /// Wait until all queued writes are done. For tests.
-    #[cfg(test)]
-    pub(crate) fn flush(&self) {
-        self.writer.flush();
-    }
-
-    /// Load the configured devices. A missing file gives an empty list.
-    ///
-    /// A file that cannot be read or parsed, or that has a receiver that is not read, is moved to
-    /// `config.json.bad-<unix time>`, so the next save does not overwrite it. A receiver is read
-    /// only if its id, address and host name pass their rules, and it passes
-    /// [`DeviceConfig::check`] after [`DeviceConfig::clean_learned`]. A device with an empty id,
-    /// or with the id of a device before it in the file, is skipped: the next save writes the
-    /// file without it.
-    pub fn load_devices(&self) -> Vec<DeviceConfig> {
-        self.writer.flush();
-        let path = self.dir.join(CONFIG_FILE);
-        let e = match read_json(&path) {
-            Ok(devices) => {
-                let mut devices: Vec<DeviceConfig> = devices.unwrap_or_default();
-                skip_bad_ids(&mut devices, &path);
-                return devices;
-            }
-            Err(e) => e,
-        };
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let bad = self.dir.join(format!("{CONFIG_FILE}.bad-{secs}"));
-        let msg = read_error_text(&path, &e);
-        match fs::rename(&path, &bad) {
-            Ok(()) => error!("{msg}. The file was moved to {}", bad.display()),
-            Err(re) => error!("{msg}. Could not move the file to {}: {re}", bad.display()),
-        }
-        Vec::new()
-    }
-
-    /// Queue the save of the configured devices. The write runs on the writer thread: the caller
-    /// does not wait for the disk, and gets the result from the returned [`SaveWait`]. Counts the
-    /// write in [`Self::device_writes`].
-    pub fn save_devices(&mut self, devices: &[&DeviceConfig]) -> io::Result<SaveWait> {
-        let data = serde_json::to_vec_pretty(&devices).map_err(io::Error::other)?;
-        let (tx, rx) = oneshot::channel();
-        self.writer.send(Job::Write {
-            path: self.dir.join(CONFIG_FILE),
-            data,
-            private: true,
-            done: Some(tx),
-        });
-        self.device_writes = self.device_writes.wrapping_add(1);
-        info!("Saving the configuration with {} device(s)", devices.len());
-        Ok(SaveWait(rx))
-    }
-
-    /// Queue the save of the configured devices and return at once. A write error is only
-    /// logged. Use it where no caller waits for the result. Counts the write in
-    /// [`Self::device_writes`].
-    pub fn queue_devices(&mut self, devices: &[&DeviceConfig]) -> io::Result<()> {
-        self.write_json(self.dir.join(CONFIG_FILE), devices, true)?;
-        self.device_writes = self.device_writes.wrapping_add(1);
-        Ok(())
-    }
-
-    /// Queue the save of the driver settings. A write error is only logged.
-    pub fn save_settings(&self, settings: DriverSettings) -> io::Result<()> {
-        self.write_json(self.dir.join(SETTINGS_FILE), &settings, false)
-    }
-
-    /// Serialize the value and queue the write. Returns only serialization errors.
-    fn write_json<T: Serialize + ?Sized>(
-        &self,
-        path: PathBuf,
-        value: &T,
-        private: bool,
-    ) -> io::Result<()> {
-        let data = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
-        self.writer.send(Job::Write {
-            path,
-            data,
-            private,
-            done: None,
-        });
-        Ok(())
-    }
-}
-
-/// The result of a write that the writer thread does.
-#[derive(Debug)]
-pub struct SaveWait(oneshot::Receiver<io::Result<()>>);
-
-impl SaveWait {
-    /// Wait for the end of the write, without blocking the thread.
-    pub async fn wait(self) -> io::Result<()> {
-        self.0.await.map_err(io::Error::other)?
-    }
-
-    /// Wait for the end of the write on this thread. For tests.
-    #[cfg(test)]
-    pub fn wait_blocking(self) -> io::Result<()> {
-        self.0.blocking_recv().map_err(io::Error::other)?
-    }
-}
-
-/// File changes for the background thread.
-#[derive(Debug)]
-enum Job {
-    Write {
-        path: PathBuf,
-        data: Vec<u8>,
-        private: bool,
-        /// Gets the result. Without it, errors are only logged.
-        done: Option<oneshot::Sender<io::Result<()>>>,
-    },
-    /// Answer when all earlier jobs are done.
-    Flush(mpsc::SyncSender<()>),
-}
-
-impl Job {
-    fn run(self) {
-        match self {
-            Self::Write {
-                path,
-                data,
-                private,
-                done,
-            } => {
-                let result = write_file(&path, &data, private);
-                if let Err(e) = &result {
-                    error!("Error writing {}: {e}", path.display());
-                }
-                if let Some(done) = done {
-                    let _ = done.send(result);
-                }
-            }
-            Self::Flush(done) => {
-                let _ = done.send(());
-            }
-        }
-    }
-}
-
-/// Runs the jobs in order on one thread. When the last [`ConfigStore`] is dropped, the queued
-/// jobs are done before the thread ends.
-#[derive(Debug)]
-struct Writer {
-    tx: Option<mpsc::Sender<Job>>,
-    thread: Option<thread::JoinHandle<()>>,
-}
-
-impl Writer {
-    fn new() -> Self {
-        let (tx, rx) = mpsc::channel::<Job>();
-        match thread::Builder::new()
-            .name("config-writer".into())
-            .spawn(move || rx.into_iter().for_each(Job::run))
-        {
-            Ok(thread) => Self {
-                tx: Some(tx),
-                thread: Some(thread),
-            },
-            Err(e) => {
-                error!("Could not start the config writer thread, writing directly: {e}");
-                Self {
-                    tx: None,
-                    thread: None,
-                }
-            }
-        }
-    }
-
-    /// Queue the job. Without the thread, the job runs on the caller thread.
-    fn send(&self, job: Job) {
-        let job = match &self.tx {
-            Some(tx) => match tx.send(job) {
-                Ok(()) => return,
-                Err(mpsc::SendError(job)) => job,
-            },
-            None => job,
-        };
-        job.run();
-    }
-
-    /// Wait until all queued jobs are done.
-    fn flush(&self) {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.send(Job::Flush(tx));
-        let _ = rx.recv();
-    }
-}
-
-impl Drop for Writer {
-    fn drop(&mut self) {
-        // Closing the channel ends the thread after the queued jobs.
-        self.tx = None;
-        if let Some(thread) = self.thread.take()
-            && thread.join().is_err()
-        {
-            error!("The config writer thread failed");
-        }
-    }
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
@@ -2280,32 +1929,6 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
-}
-
-/// Remove each device with an empty id, or with the id of a device before it. The order of the
-/// other devices stays. `path` is for the log.
-fn skip_bad_ids(devices: &mut Vec<DeviceConfig>, path: &Path) {
-    let mut kept = 0;
-    for i in 0..devices.len() {
-        let id = devices[i].id.as_str();
-        if id.is_empty() {
-            warn!(
-                "{}: device {} skipped: its id is empty",
-                path.display(),
-                i + 1
-            );
-        } else if devices[..kept].iter().any(|d| d.id == id) {
-            warn!(
-                "{}: device {} skipped: the id {id} is in the file twice",
-                path.display(),
-                i + 1
-            );
-        } else {
-            devices.swap(kept, i);
-            kept += 1;
-        }
-    }
-    devices.truncate(kept);
 }
 
 /// Text of a failed read. A parse error gives only its class and position, because serde
@@ -2325,47 +1948,6 @@ fn read_error_text(path: &Path, e: &io::Error) -> String {
                 )
             },
         )
-}
-
-fn write_file(
-    path: &Path,
-    data: &[u8],
-    // Only Unix has file modes.
-    #[cfg_attr(not(unix), expect(unused_variables))] private: bool,
-) -> io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    // A file left from a failed write keeps its old mode, so always create a new file.
-    if let Err(e) = fs::remove_file(&tmp)
-        && e.kind() != io::ErrorKind::NotFound
-    {
-        return Err(e);
-    }
-    {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        if private {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&tmp)?;
-        file.write_all(data)?;
-        file.sync_all()?;
-    }
-    fs::rename(&tmp, path)?;
-    // Make the rename durable. The file has the new data, so the write is good also when this
-    // fails.
-    #[cfg(unix)]
-    {
-        let dir = path
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        if let Err(e) = fs::File::open(dir).and_then(|d| d.sync_all()) {
-            warn!("Could not sync the folder {}: {e}", dir.display());
-        }
-    }
-    Ok(())
 }
 
 /// The configuration as after a read of a current receiver that lists this many quick selects.
@@ -2400,6 +1982,7 @@ mod tests {
         AUDIO_CHANNELS_PATH as CHANNELS_PAGE, VIDEO_SIGNAL_PATH as VIDEO_PAGE,
     };
     use proptest::prelude::*;
+    use std::path::PathBuf;
 
     fn device() -> DeviceConfig {
         DeviceConfig {
@@ -2622,16 +2205,8 @@ mod tests {
         let mut device = serde_json::to_value(&cfg).expect("json");
         device["info"]["absent"] = serde_json::json!([]);
         assert_ne!(device["info"]["absent"], device["probe"]["absent"]);
-        let dir = std::env::temp_dir().join(format!("probe-sync-{}", std::process::id()));
-        fs::create_dir_all(&dir).expect("dir");
-        let text = serde_json::json!([device]).to_string();
-        fs::write(dir.join(CONFIG_FILE), &text).expect("write");
-        let loaded = ConfigStore::new(&dir).load_devices();
-        fs::remove_dir_all(&dir).expect("remove");
-        assert!(!loaded[0].offers_query(Query::VerticalStretch));
-        let backup = serde_json::json!({ "version": BACKUP_VERSION, "devices": [device] });
-        let restored = parse_backup(&backup.to_string()).expect("restore");
-        assert!(!restored[0].offers_query(Query::VerticalStretch));
+        let loaded: DeviceConfig = serde_json::from_value(device).expect("read");
+        assert!(!loaded.offers_query(Query::VerticalStretch));
     }
 
     #[test]
@@ -2874,6 +2449,20 @@ mod tests {
         assert!(!cfg.lacks_learned(&lower));
         assert!(!cfg.keep_learned(&lower));
         assert!(cfg.has_quick_select(6));
+    }
+
+    /// Two probes with the same number: neither is newer, so the configuration keeps its own.
+    #[test]
+    fn a_probe_with_the_same_number_is_not_kept() {
+        let mut old = read_with_quick_selects(device(), Some(4));
+        old.add_probe(stretch_probe("1.0"));
+        let mut cfg = read_with_quick_selects(device(), Some(4));
+        cfg.add_probe(stretch_probe("2.0"));
+        assert_eq!(old.probe().map(|p| p.number), cfg.probe().map(|p| p.number));
+        let own = cfg.probe().cloned();
+        assert!(!cfg.lacks_learned(&old));
+        assert!(!cfg.keep_learned(&old));
+        assert_eq!(own.as_ref(), cfg.probe());
     }
 
     #[test]
@@ -3766,10 +3355,9 @@ mod tests {
             load_settings(&dir).expect("missing")
         );
 
-        let store = ConfigStore::new(&dir);
         let settings = DriverSettings { debug_log: true };
-        store.save_settings(settings).expect("save");
-        store.writer.flush();
+        let text = serde_json::to_vec(&settings).expect("json");
+        fs::write(dir.join(SETTINGS_FILE), text).expect("write");
         assert_eq!(settings, load_settings(&dir).expect("load"));
 
         // A broken file gives an error with the file name.
@@ -3780,130 +3368,26 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn config_round_trip() {
-        let dir =
-            std::env::temp_dir().join(format!("uc-intg-denonmarantz-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).expect("dir");
-        let mut store = ConfigStore::new(&dir);
-        assert_eq!(Vec::<DeviceConfig>::new(), store.load_devices());
-
-        // A file left from a failed write must not keep its mode.
-        fs::write(dir.join("config.json.tmp"), b"x").expect("tmp");
-        let devices = vec![device()];
-        store
-            .save_devices(&[&devices[0]])
-            .expect("save")
-            .wait_blocking()
-            .expect("written");
-        assert_eq!(devices, store.load_devices());
-
-        store.queue_devices(&[]).expect("queue");
-        store.writer.flush();
-        assert_eq!(Vec::<DeviceConfig>::new(), store.load_devices());
-        store.queue_devices(&[&devices[0]]).expect("queue");
-        store.writer.flush();
-        assert_eq!(devices, store.load_devices());
-        assert_eq!(3, store.device_writes());
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(dir.join(CONFIG_FILE))
-                .expect("meta")
-                .permissions()
-                .mode();
-            assert_eq!(0o600, mode & 0o777);
-        }
-
-        fs::remove_dir_all(&dir).expect("cleanup");
-    }
-
-    #[test]
-    fn backup_round_trip() {
-        let devices = vec![device()];
-        let text = backup_json(&[&devices[0]]).expect("backup");
-        assert_eq!(Some(devices), parse_backup(&format!("  {text}\n")));
-    }
-
-    #[test]
-    fn the_list_order_ignores_the_case_of_the_name() {
-        let named = |name: &str, id: &str| DeviceConfig {
-            name: name.into(),
-            id: id.into(),
-            ..device()
-        };
-        let mut devices = [
-            named("living room", "B"),
-            named("ärm", "A"),
-            named("Kitchen", "A"),
-            named("Living Room", "C"),
-            named("living room", "A"),
-            named("Äpple", "A"),
-        ];
-        devices.sort_unstable_by(DeviceConfig::cmp_list_order);
-        let order: Vec<(&str, &str)> = devices.iter().map(|d| (d.name.as_str(), d.key())).collect();
-        assert_eq!(
-            vec![
-                ("Kitchen", "A"),
-                // The same name without case: the exact name, then the key.
-                ("Living Room", "C"),
-                ("living room", "A"),
-                ("living room", "B"),
-                ("Äpple", "A"),
-                ("ärm", "A"),
-            ],
-            order
-        );
-    }
-
-    #[test]
-    fn invalid_backups_are_rejected() {
-        let valid = backup_json(&[&device()]).expect("backup");
-        assert_eq!(None, parse_backup(""));
-        assert_eq!(None, parse_backup("{broken"));
-        assert_eq!(None, parse_backup(&valid[..valid.len() - 2]));
-        assert_eq!(
-            None,
-            parse_backup(&valid.replace("\"version\":1", "\"version\":2"))
-        );
-        assert_eq!(None, parse_backup(r#"{"version":1,"devices":[]}"#));
-
-        // Two devices with the same key.
-        let one = serde_json::to_string(&device()).expect("device");
-        let twice = format!(r#"{{"version":1,"devices":[{one},{one}]}}"#);
-        assert_eq!(None, parse_backup(&twice));
-
-        // The form of an array is refused, with and without a control character.
-        assert_eq!(None, parse_backup(&format!("[1,[{one}]]")));
-        let hostile = r#"[1,[{"id":"a","name":"A\nB","address":"192.0.2.1"}]]"#;
-        assert_eq!(None, parse_backup(hostile));
-        let object = r#"{"version":1,"devices":[{"id":"a","name":"AB","address":"192.0.2.1"}]}"#;
-        assert!(parse_backup(object).is_some());
-    }
-
-    /// The backup of `device()` with the JSON fields of `change` set.
-    fn changed_backup(change: &serde_json::Value) -> String {
+    /// `device()` with the JSON fields of `change` set.
+    fn changed_device(change: &serde_json::Value) -> serde_json::Value {
         let mut device = serde_json::to_value(device()).expect("device");
         for (field, value) in change.as_object().expect("object") {
             device[field] = value.clone();
         }
-        serde_json::json!({ "version": BACKUP_VERSION, "devices": [device] }).to_string()
+        device
     }
 
-    /// A bad field of the setup refuses a backup. A learned text with a character that breaks a
-    /// log line is cleaned, as on the load of `config.json`.
+    /// A bad field of the setup refuses a receiver, in `config.json` and in a restored backup. A
+    /// learned text with a character that breaks a log line is cleaned.
     #[test]
-    fn a_backup_with_a_bad_setup_field_is_rejected_and_learned_texts_are_cleaned() {
+    fn a_receiver_with_a_bad_setup_field_is_rejected_and_learned_texts_are_cleaned() {
         use serde_json::json;
-        let read = |change| parse_backup(&changed_backup(&change));
+        let read = |change| serde_json::from_value::<DeviceConfig>(changed_device(&change)).ok();
         // Other letters than ASCII and a text at the limit are valid.
         let name = "Wohnzimmer \u{e5}";
         assert_eq!(
             Some(name),
-            read(json!({ "name": name }))
-                .map(|d| d[0].name.clone())
-                .as_deref()
+            read(json!({ "name": name })).map(|d| d.name).as_deref()
         );
         let limit = "\u{e5}".repeat(MAX_TEXT_CHARS);
         assert!(read(json!({ "name": limit, "id": limit, "serial": limit })).is_some());
@@ -3924,9 +3408,9 @@ mod tests {
         }
 
         let cleaned = |change: serde_json::Value| {
-            let devices = read(change.clone()).unwrap_or_else(|| panic!("refused: {change}"));
-            assert_eq!(Ok(()), devices[0].check(), "{change}");
-            devices.into_iter().next().expect("one")
+            let device = read(change.clone()).unwrap_or_else(|| panic!("refused: {change}"));
+            assert_eq!(Ok(()), device.check(), "{change}");
+            device
         };
         assert_eq!("AB", cleaned(json!({ "name": "A\nB" })).name);
         // A long name or serial number is cut.
@@ -3965,102 +3449,6 @@ mod tests {
         let firmware = &probed.probe().expect("probe").firmware;
         assert_eq!(Some("1.02"), firmware.description.as_deref());
         cleaned(json!({ "other\n": 1 }));
-    }
-
-    /// A later receiver refuses the backup for a bad field of the setup, and its learned texts are
-    /// cleaned.
-    #[test]
-    fn a_backup_is_rejected_for_a_setup_field_of_a_later_receiver() {
-        use serde_json::json;
-        // A valid first receiver, and a second one with the fields of `change`.
-        let read = |change: serde_json::Value| {
-            let first = serde_json::to_value(device()).expect("device");
-            let mut second = first.clone();
-            second["id"] = json!("OTHER0000002");
-            for (field, value) in change.as_object().expect("object") {
-                second[field] = value.clone();
-            }
-            let backup = json!({ "version": BACKUP_VERSION, "devices": [first, second] });
-            parse_backup(&backup.to_string())
-        };
-        assert_eq!(Some(2), read(json!({})).map(|d| d.len()));
-        assert_eq!(
-            Some(2),
-            read(json!({ "name": "Wohnzimmer \u{e5}" })).map(|d| d.len())
-        );
-        let long = "x".repeat(MAX_TEXT_CHARS + 1);
-        for change in [json!({ "id": long }), json!({ "address": "192.0.2.1 x" })] {
-            assert_eq!(None, read(change.clone()), "{change}");
-        }
-        // A long name is cut.
-        let devices = read(json!({ "name": long })).expect("cut");
-        assert_eq!(&long[..MAX_TEXT_CHARS], devices[1].name);
-        // A learned text is cleaned.
-        let devices = read(json!({ "name": "A\nB", "network_favorite_names": ["Radio\u{2028}"] }))
-            .expect("cleaned");
-        assert_eq!("AB", devices[1].name);
-        assert_eq!(vec!["Radio"], devices[1].network_favorite_names);
-    }
-
-    #[test]
-    fn the_load_skips_an_empty_id_and_an_id_that_is_there_twice() {
-        let dir = std::env::temp_dir().join(format!(
-            "uc-intg-denonmarantz-test-ids-{}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("dir");
-        let device_with = |id: &str, name: &str| DeviceConfig {
-            id: id.into(),
-            name: name.into(),
-            ..device()
-        };
-        let devices = [
-            device_with("", "empty"),
-            device_with("A", "first A"),
-            device_with("B", "first B"),
-            device_with("A", "second A"),
-            device_with("", "empty too"),
-            device_with("C", "first C"),
-            device_with("B", "second B"),
-        ];
-        let text = serde_json::to_vec(&devices).expect("json");
-        fs::write(dir.join(CONFIG_FILE), text).expect("write");
-        let loaded = ConfigStore::new(&dir).load_devices();
-        let names: Vec<&str> = loaded.iter().map(|d| d.name.as_str()).collect();
-        assert_eq!(vec!["first A", "first B", "first C"], names);
-        // The file is not moved.
-        assert!(dir.join(CONFIG_FILE).exists());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn broken_config_is_moved() {
-        let dir = std::env::temp_dir().join(format!(
-            "uc-intg-denonmarantz-test-bad-{}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("dir");
-        fs::write(dir.join(CONFIG_FILE), b"{broken").expect("write");
-        let store = ConfigStore::new(&dir);
-        assert_eq!(Vec::<DeviceConfig>::new(), store.load_devices());
-        assert!(!dir.join(CONFIG_FILE).exists());
-
-        let bad: Vec<_> = fs::read_dir(&dir)
-            .expect("read dir")
-            .filter_map(Result::ok)
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("config.json.bad-")
-            })
-            .collect();
-        assert_eq!(1, bad.len());
-        assert_eq!(
-            b"{broken".as_slice(),
-            fs::read(bad[0].path()).expect("read")
-        );
-
-        fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     /// A new empty directory for a test of [`open_devices`].
@@ -4124,6 +3512,21 @@ mod tests {
         fs::remove_dir_all(&dir).expect("cleanup");
     }
 
+    /// A `config.json` that cannot be read (here a directory) is moved aside, and the list starts
+    /// empty.
+    #[tokio::test]
+    async fn open_devices_moves_an_unreadable_file_aside() {
+        let dir = open_dir("unreadable");
+        fs::create_dir_all(dir.join(CONFIG_FILE)).expect("dir");
+        let store = open_devices(&dir).await.expect("open");
+        assert!(store.is_empty());
+        assert!(!dir.join(CONFIG_FILE).exists());
+        let bad = bad_files(&dir);
+        assert_eq!(1, bad.len());
+        assert!(bad[0].is_dir());
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
     /// A file with a receiver that fails the check is moved aside, and the list starts empty. A
     /// missing file is an empty list and is not created.
     #[tokio::test]
@@ -4145,27 +3548,7 @@ mod tests {
         fs::remove_dir_all(&dir).expect("cleanup");
     }
 
-    /// The reader of `ConfigStore::load_devices` also moves a file with a receiver that fails the
-    /// check aside.
-    #[test]
-    fn load_devices_moves_a_file_with_a_bad_address_aside() {
-        let dir = open_dir("bad-old");
-        let mut device = serde_json::to_value(device()).expect("json");
-        device["address"] = serde_json::json!("192.0.2.1 x");
-        let text = serde_json::json!([device]).to_string();
-        fs::write(dir.join(CONFIG_FILE), &text).expect("write");
-        assert_eq!(
-            Vec::<DeviceConfig>::new(),
-            ConfigStore::new(&dir).load_devices()
-        );
-        assert!(!dir.join(CONFIG_FILE).exists());
-        let bad = bad_files(&dir);
-        assert_eq!(1, bad.len());
-        assert_eq!(text.as_bytes(), fs::read(&bad[0]).expect("read"));
-        fs::remove_dir_all(&dir).expect("cleanup");
-    }
-
-    /// A learned text with a control character does not refuse a file: both readers load the
+    /// A learned text with a control character does not refuse a file: the reader loads the
     /// receiver with the text cleaned, and the file stays. A name and a serial number over the
     /// longest length are cut.
     #[tokio::test]
@@ -4195,8 +3578,7 @@ mod tests {
         let text = serde_json::to_vec(&[&written]).expect("json");
         fs::write(dir.join(CONFIG_FILE), &text).expect("write");
         let store = open_devices(&dir).await.expect("open");
-        assert_eq!(vec![expected.clone()], store.all());
-        assert_eq!(vec![expected], ConfigStore::new(&dir).load_devices());
+        assert_eq!(vec![expected], store.all());
         assert!(dir.join(CONFIG_FILE).exists());
         assert_eq!(Vec::<PathBuf>::new(), bad_files(&dir));
         fs::remove_dir_all(&dir).expect("cleanup");
@@ -4219,7 +3601,6 @@ mod tests {
             for cfg in &devices {
                 assert_eq!(Ok(()), cfg.check(), "{text}");
             }
-            assert_eq!(ConfigStore::new(&dir).load_devices(), devices, "{text}");
             assert!(bad_files(&dir).is_empty(), "{text}");
         }
         fs::remove_dir_all(&dir).expect("cleanup");
@@ -4910,56 +4291,29 @@ mod tests {
         assert_eq!(blank, serde_json::from_str(&json).expect("read"));
     }
 
-    /// A read error other than a missing file also moves the file, here a directory.
+    /// A parse error of the settings does not quote the values of the file.
     #[test]
-    fn unreadable_config_is_moved() {
-        let dir = std::env::temp_dir().join(format!(
-            "uc-intg-denonmarantz-test-unreadable-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join(CONFIG_FILE)).expect("dir");
-        let store = ConfigStore::new(&dir);
-        assert_eq!(Vec::<DeviceConfig>::new(), store.load_devices());
-        assert!(!dir.join(CONFIG_FILE).exists());
-
-        let bad: Vec<_> = fs::read_dir(&dir)
-            .expect("read dir")
-            .filter_map(Result::ok)
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("config.json.bad-")
-            })
-            .collect();
-        assert_eq!(1, bad.len());
-        assert!(bad[0].path().is_dir());
-
-        fs::remove_dir_all(&dir).expect("cleanup");
-    }
-
-    /// A parse error of the configuration does not quote the values of the file.
-    #[test]
-    fn config_error_text_has_no_values() {
+    fn settings_error_text_has_no_values() {
         let dir = std::env::temp_dir().join(format!(
             "uc-intg-denonmarantz-test-quoted-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("dir");
-        let path = dir.join(CONFIG_FILE);
-        let text = br#"[{"id":"x","name":"x","address":"x","use_telnet":"secret-marker"}]"#;
-        fs::write(&path, text).expect("write");
+        let text = r#"{"debug_log":"secret-marker"}"#;
+        fs::write(dir.join(SETTINGS_FILE), text).expect("write");
 
-        let e = read_json::<Vec<DeviceConfig>>(&path).expect_err("wrong type");
-        assert!(e.to_string().contains("secret-marker"), "serde quotes it");
-        let msg = read_error_text(&path, &e);
+        let serde = serde_json::from_str::<DriverSettings>(text).expect_err("wrong type");
+        assert!(
+            serde.to_string().contains("secret-marker"),
+            "serde quotes it"
+        );
+        let msg = load_settings(&dir).expect_err("wrong type").to_string();
         assert!(!msg.contains("secret-marker"), "{msg}");
-        assert!(msg.contains(CONFIG_FILE) && msg.contains("line 1"), "{msg}");
-
-        let store = ConfigStore::new(&dir);
-        assert_eq!(Vec::<DeviceConfig>::new(), store.load_devices());
-        assert!(!path.exists());
+        assert!(
+            msg.contains(SETTINGS_FILE) && msg.contains("line 1"),
+            "{msg}"
+        );
 
         fs::remove_dir_all(&dir).expect("cleanup");
     }
@@ -5063,7 +4417,7 @@ mod tests {
         )
     }
 
-    /// The fields that `a_backup_with_one_hostile_text_is_refused_by_the_rule` changes. `info`
+    /// The fields that `a_receiver_with_one_hostile_text_is_refused_by_the_rule` changes. `info`
     /// gets a `friendly_name`, `unknown` is a field with the text in its name.
     const HOSTILE_FIELDS: &[&str] = &[
         "name",
@@ -5077,7 +4431,7 @@ mod tests {
         "unknown",
     ];
 
-    /// A text that a backup must not have in some or all fields, or a valid text.
+    /// A text that a receiver must not have in some or all fields, or a valid text.
     fn hostile_text() -> impl Strategy<Value = String> {
         let breaks = proptest::sample::select(
             &[
@@ -5137,47 +4491,35 @@ mod tests {
         #![proptest_config(ProptestConfig::with_cases(64))]
 
         #[test]
-        fn any_valid_backup_round_trips(devices in device_configs()) {
-            let refs: Vec<&DeviceConfig> = devices.iter().collect();
-            let text = backup_json(&refs).expect("backup");
-            prop_assert_eq!(Some(devices), parse_backup(&text));
+        fn any_valid_receiver_list_round_trips(devices in device_configs()) {
+            let text = serde_json::to_string(&devices).expect("json");
+            let read: Vec<DeviceConfig> = serde_json::from_str(&text).expect("read");
+            prop_assert_eq!(devices, read);
         }
 
         #[test]
-        fn parse_backup_of_any_device_fields_never_panics(
-            devices in proptest::collection::vec(
-                crate::entities::tests::json_params(DEVICE_FIELDS),
-                0..3,
-            ),
+        fn a_receiver_of_any_device_fields_that_is_read_passes_the_check(
+            fields in crate::entities::tests::json_params(DEVICE_FIELDS),
         ) {
-            let devices: Vec<serde_json::Value> = devices
-                .into_iter()
-                .map(|d| serde_json::Value::Object(d.unwrap_or_default()))
-                .collect();
-            let text = serde_json::json!({ "version": BACKUP_VERSION, "devices": devices });
-            if let Some(read) = parse_backup(&text.to_string()) {
-                prop_assert_eq!(devices.len(), read.len());
+            let device = serde_json::Value::Object(fields.unwrap_or_default());
+            if let Ok(cfg) = serde_json::from_value::<DeviceConfig>(device) {
+                prop_assert_eq!(Ok(()), cfg.check());
             }
         }
     }
 
     proptest! {
         #[test]
-        fn parse_backup_never_panics(text in "\\PC{0,80}") {
-            let _ = parse_backup(&text);
-        }
-
-        #[test]
-        fn parse_backup_of_any_json_never_panics(value in crate::entities::tests::json_value()) {
-            if let Some(devices) = parse_backup(&value.to_string()) {
-                prop_assert!(!devices.is_empty());
-                prop_assert!(devices.iter().all(|d| !d.id.is_empty()));
-                prop_assert!(devices.iter().all(|d| d.check().is_ok()));
+        fn a_receiver_of_any_json_that_is_read_passes_the_check(
+            value in crate::entities::tests::json_value(),
+        ) {
+            if let Ok(cfg) = serde_json::from_value::<DeviceConfig>(value) {
+                prop_assert_eq!(Ok(()), cfg.check());
             }
         }
 
         #[test]
-        fn a_backup_with_one_hostile_text_is_refused_by_the_rule(
+        fn a_receiver_with_one_hostile_text_is_refused_by_the_rule(
             device in device_config("ID".into()),
             field in proptest::sample::select(HOSTILE_FIELDS),
             text in hostile_text(),
@@ -5213,15 +4555,11 @@ mod tests {
                 }
                 _ => false,
             };
-            let object = serde_json::json!({ "version": BACKUP_VERSION, "devices": [json] });
-            let read = parse_backup(&object.to_string());
+            let read = serde_json::from_value::<DeviceConfig>(json).ok();
             prop_assert_eq!(refused, read.is_none(), "{} {:?}", field, text);
-            for cfg in read.iter().flatten() {
+            if let Some(cfg) = read {
                 prop_assert_eq!(Ok(()), cfg.check());
             }
-            // The form of an array is always refused.
-            let array = serde_json::json!([BACKUP_VERSION, [json]]);
-            prop_assert_eq!(None, parse_backup(&array.to_string()));
         }
 
         /// Hostile learned texts with valid setup fields: after the clean the receiver passes the

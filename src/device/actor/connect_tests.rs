@@ -8,14 +8,14 @@ use super::tests::test_hooks::{
     CurrentAvr, FailPollRead, HoldCommandLock, LoseConnection, Refreshing, Wants,
 };
 use super::tests::{
-    Changes, Collector, FAKE_MAC, FAKE_SERIAL, PORT_PAGE, QUICK, Rig, VIDEO_PAGE, answers_all,
-    assert_all_entities, attrs_of, avr_on, cfg, changes_count, changes_of_connection, configs,
-    connect_http_only, connect_http_only_to, dynamic_eq_queries_after_the_start, entity_state,
-    failed_connect_rig, fake_info, first_states, forward, held_start_rig, http_actor_with_timeout,
-    kinds_of, leaves_out_the_dynamic_eq, local, lock_free, marked_changes_after,
-    marked_changes_of_connection, media_state, on_port, probe_status, rig, rig_on_timeout,
-    rig_with, setup_change_during_the_disconnect_wait, states_after, status_count, stored_info,
-    until_probe_idle, until_quiet, wants,
+    Changes, FAKE_MAC, FAKE_SERIAL, PORT_PAGE, QUICK, Rig, VIDEO_PAGE, answers_all,
+    assert_all_entities, attrs_of, avr_on, cfg, changes_count, changes_of_connection, closed_port,
+    collector, configs, connect_http_only, connect_http_only_to,
+    dynamic_eq_queries_after_the_start, entity_state, failed_connect_rig, fake_info, first_states,
+    forward, held_start_rig, http_actor_with_timeout, kinds_of, leaves_out_the_dynamic_eq, local,
+    lock_free, marked_changes_after, marked_changes_of_connection, media_state, on_port,
+    probe_status, rig, rig_on_timeout, rig_with, setup_change_during_the_disconnect_wait,
+    states_after, status_count, stored_info, until_probe_idle, until_quiet, wants,
 };
 use crate::config_store::{self, DeviceConfig};
 use crate::device::discovery::{
@@ -28,7 +28,6 @@ use crate::test_support::{
     Fake, FakeTelnet, FakeWeb, plain_listener, quick_http_with_timeout, test_builder, until,
     until_async, until_with,
 };
-use actix::Actor;
 use denon_marantz::{Brand, DiscoveredReceiver, Info, ReceiverType, TypeProof};
 use serde_json::Value;
 use std::rc::Rc;
@@ -157,12 +156,11 @@ async fn a_receiver_with_a_new_address_is_found_by_its_serial_number() {
         found.type_proof = TypeProof::Read;
         TEST_DISCOVERY.with(|slot| *slot.borrow_mut() = Some(vec![found]));
         let events = Arc::new(Mutex::new(Vec::new()));
-        let collector = Collector(events.clone()).start();
         let cfg = DeviceConfig {
             address: OLD.into(),
             ..cfg()
         };
-        let actor = DenonActor::new("SERIAL0000001".into(), cfg, collector.recipient())
+        let actor = DenonActor::new("SERIAL0000001".into(), cfg, collector(&events))
             .with_retry_delay(QUICK)
             .with_poll_interval(QUICK)
             .start();
@@ -229,13 +227,12 @@ async fn the_host_name_is_resolved_when_the_stored_address_fails() {
         TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
         TEST_DISCOVERY.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
         let events = Arc::new(Mutex::new(Vec::new()));
-        let collector = Collector(events.clone()).start();
         let cfg = DeviceConfig {
             address: STORED.into(),
             host: Some("localhost".into()),
             ..cfg()
         };
-        let actor = DenonActor::new("SERIAL0000001".into(), cfg, collector.recipient())
+        let actor = DenonActor::new("SERIAL0000001".into(), cfg, collector(&events))
             .with_retry_delay(QUICK)
             .start();
         actor.send(DeviceMsg::Connect).await.expect("connect");
@@ -267,8 +264,7 @@ async fn connected_without_telnet() -> (DeviceAddr, Fake, u16) {
         Rc::new(move |_, builder| test_builder(http_port, telnet_port, builder));
     TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
     let events = Arc::new(Mutex::new(Vec::new()));
-    let collector = Collector(events.clone()).start();
-    let actor = DenonActor::new("SERIAL0000001".into(), cfg(), collector.recipient())
+    let actor = DenonActor::new("SERIAL0000001".into(), cfg(), collector(&events))
         .with_retry_delay(Duration::from_secs(60))
         .start();
     actor.send(DeviceMsg::Connect).await.expect("connect");
@@ -315,12 +311,11 @@ async fn a_connect_during_the_disconnect_wait_keeps_the_connection_like_a_new_on
         let setup: TestBuilder = Rc::new(move |_, builder| test_builder(http_port, 1, builder));
         TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
         let events = Arc::new(Mutex::new(Vec::new()));
-        let collector = Collector(events.clone()).start();
         let cfg = DeviceConfig {
             use_telnet: false,
             ..cfg()
         };
-        let actor = DenonActor::new("SERIAL0000001".into(), cfg, collector.recipient())
+        let actor = DenonActor::new("SERIAL0000001".into(), cfg, collector(&events))
             .with_poll_interval(QUICK)
             .start();
         actor.send(DeviceMsg::Connect).await.expect("connect");
@@ -945,7 +940,7 @@ async fn the_first_states_of_a_connection_do_not_wait_for_the_answers_of_the_sta
             .expect("event")
             .expect("states");
         assert_all_entities(&kinds);
-        // The unknown values are sent, and the send is marked: the controller can keep its values.
+        // The unknown values are sent, and the send is marked: the link can keep its values.
         let (pending, first) = marked_changes_of_connection(&rig.events, 1).remove(0);
         assert!(pending);
         assert_unknown_values(&first);
@@ -1012,7 +1007,7 @@ async fn a_lost_connection_sends_its_unavailable_states_without_the_mark() {
             media_state(&rig.events) == Some(Value::from("UNAVAILABLE"))
         })
         .await;
-        // Not marked: the controller takes the unknown values.
+        // Not marked: the link takes the unknown values.
         let (pending, _) = marked_changes_of_connection(&rig.events, 1)
             .into_iter()
             .rfind(|(_, changes)| unavailable(changes))
@@ -1058,7 +1053,7 @@ async fn a_connection_after_a_disconnect_does_not_mark_its_states_while_the_main
         assert_eq!(Some(&Value::from("")), player.get("sound_mode"));
         let select = attrs_of(&first, SOUND_SELECT).expect("the sound mode select");
         assert_eq!(Some(&Value::from(EMPTY)), select.get("current_option"));
-        // No send of the two connections is marked: the controller takes the empty values.
+        // No send of the two connections is marked: the link takes the empty values.
         let marks: Vec<bool> = marked_changes_of_connection(&rig.events, 1)
             .iter()
             .map(|(pending, _)| *pending)
@@ -1093,7 +1088,7 @@ async fn the_states_are_not_marked_while_the_main_zone_is_off_during_the_start()
         assert!(pending);
         let all = kinds_of(&first);
 
-        // The main zone goes off: most values are empty by rule, and the controller takes them.
+        // The main zone goes off: most values are empty by rule, and the link takes them.
         rig.telnet.send("PWSTANDBY");
         rig.telnet.send("ZMOFF");
         until("the off state", || send_with(&rig, "OFF", 0).is_some()).await;
@@ -1148,13 +1143,13 @@ async fn the_states_at_the_end_of_the_start_are_not_marked_and_have_the_unknown_
         );
         connect_again_after_a_disconnect(&rig).await;
         assert!(!probe_status(&rig).await.synced, "the start has ended");
-        // The first states are marked: the controller keeps a value that it has.
+        // The first states are marked: the link keeps a value that it has.
         let (pending, first) = marked_changes_of_connection(&rig.events, 2).remove(0);
         assert!(pending);
         assert_eq!(Some(Value::from(EMPTY)), delay_of(&first));
         let all = kinds_of(&first);
-        // The send at the end of the start is not marked: the controller takes the value that is
-        // still unknown.
+        // The send at the end of the start is not marked: the link takes the value that is still
+        // unknown.
         until("the states at the end of the start", || {
             unmarked_full_send(&rig.events, 2, &all).is_some()
         })
@@ -1228,7 +1223,7 @@ async fn a_link_that_is_lost_before_the_start_answers_makes_all_entities_unavail
             .skip(before)
             .find(|(_, changes)| unavailable(changes))
             .expect("the unavailable states");
-        // All entities, without the mark: the controller must not keep a value of them.
+        // All entities, without the mark: the link must not keep a value of them.
         assert!(!pending);
         assert_eq!(all, kinds_of(&sent));
         for (kind, attrs) in &sent {
@@ -1256,12 +1251,11 @@ async fn the_states_without_telnet_are_marked_until_the_pages_of_the_start_are_i
         TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
         TEST_DISCOVERY.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
         let events = Arc::new(Mutex::new(Vec::new()));
-        let collector = Collector(events.clone()).start();
         let cfg = DeviceConfig {
             use_telnet: false,
             ..cfg()
         };
-        let actor = DenonActor::new(cfg.id.as_str().into(), cfg, collector.recipient())
+        let actor = DenonActor::new(cfg.id.as_str().into(), cfg, collector(&events))
             // Own limit: the time limit of the start answers does not end in the test. Only the end
             // of the pages of the start takes the mark away.
             .with_start_answer_limit(Duration::from_secs(3600))
@@ -1462,13 +1456,12 @@ async fn other_at_the_stored_address(
     TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
     TEST_DISCOVERY.with(|slot| *slot.borrow_mut() = Some(discovered));
     let events = Arc::new(Mutex::new(Vec::new()));
-    let collector = Collector(events.clone()).start();
     let cfg = DeviceConfig {
         address: OTHER_HOST.into(),
         host: host.map(Into::into),
         ..cfg()
     };
-    let actor = DenonActor::new("SERIAL0000001".into(), cfg, collector.recipient())
+    let actor = DenonActor::new("SERIAL0000001".into(), cfg, collector(&events))
         .with_retry_delay(QUICK)
         .start();
     actor.send(DeviceMsg::Connect).await.expect("connect");
@@ -1884,6 +1877,51 @@ async fn a_connect_after_a_lost_connection_in_the_disconnect_wait_keeps_the_stat
         .await;
         let state = wants(&rig).await;
         assert!(state.want && !state.keep_state, "{state:?}");
+    })
+    .await;
+}
+
+/// A command connects a receiver that cannot be reached, and a retry is planned. A `Disconnect`
+/// ends the retries of a receiver that only a command connected.
+#[tokio::test]
+async fn a_disconnect_ends_the_retries_of_a_receiver_that_only_a_command_connected() {
+    local(async {
+        let (_socket, port) = closed_port();
+        let setup: TestBuilder = Rc::new(move |_, builder| test_builder(port, port, builder));
+        TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
+        TEST_DISCOVERY.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let actor = DenonActor::new("SERIAL0000001".into(), cfg(), collector(&events))
+            .with_retry_delay(QUICK)
+            .start();
+        actor.do_send(Command::api(EntityKind::MediaPlayer, "on", None));
+        let state = until_async(
+            "a planned reconnect",
+            || async { actor.send(Wants).await.expect("send") },
+            |state| state.reconnect,
+        )
+        .await;
+        assert!(state.want, "{state:?}");
+        assert_eq!(DeviceStatus::Disconnected, state.status);
+        actor.send(DeviceMsg::Disconnect).await.expect("disconnect");
+        let state = actor.send(Wants).await.expect("send");
+        assert!(!state.want && !state.reconnect, "{state:?}");
+        // The link learns that the connection is not wanted.
+        let last_status = || {
+            events
+                .lock()
+                .expect("lock")
+                .iter()
+                .rev()
+                .find_map(|event| match event {
+                    DeviceEvent::Status { status, wanted, .. } => Some((*status, *wanted)),
+                    _ => None,
+                })
+        };
+        until("the last status", || {
+            last_status() == Some((DeviceStatus::Disconnected, false))
+        })
+        .await;
     })
     .await;
 }

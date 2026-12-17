@@ -5,7 +5,8 @@
 //! integration.
 
 use super::{
-    EntityKind, NumberKind, SelectKind, SensorKind, SwitchKind, View, attributes, definition,
+    EntityKind, NumberKind, SelectKind, SensorKind, SwitchKind, View, attributes, media_player,
+    number, remote, select, sensor, switch,
 };
 use crate::config_store::{
     CommApiVersion, DeviceConfig, ReceiverGeneration, read_with_quick_selects,
@@ -15,6 +16,28 @@ use denon_marantz::proto::telnet::Message;
 use denon_marantz::{State, Zone};
 use serde_json::json;
 use serde_json::{Map, Value};
+
+/// The definition of the entity `kind` of `cfg`, as the Remote gets it.
+fn definition(cfg: &DeviceConfig, kind: EntityKind) -> Value {
+    match kind {
+        EntityKind::MediaPlayer => media_player::entity(cfg).definition(),
+        EntityKind::Remote => remote::entity(cfg).definition(),
+        EntityKind::Select(k) => select::entity(cfg, k).definition(),
+        EntityKind::Sensor(k) => sensor::entity(cfg, k).definition(),
+        EntityKind::Switch(k) => switch::entity(cfg, k).definition(),
+        EntityKind::Number(k) => number::entity(cfg, k).definition(),
+    }
+}
+
+/// The features of the definition `def`.
+fn feature_names(def: &Value) -> Vec<String> {
+    def["features"]
+        .as_array()
+        .expect("features")
+        .iter()
+        .map(|f| f.as_str().expect("a feature").to_owned())
+        .collect()
+}
 
 fn cfg() -> DeviceConfig {
     DeviceConfig {
@@ -67,7 +90,7 @@ fn view<'a>(state: &'a State, cfg: &'a DeviceConfig) -> View<'a> {
         connected: true,
         artwork_url: None,
         paused: false,
-        sound_mode: super::select::active_sound_mode(state, true).option(),
+        sound_mode: select::active_sound_mode(state, true).option(),
         sound_groups: true,
         heos: None,
         position: None,
@@ -242,7 +265,7 @@ fn bluetooth_level_is_shown_in_db() {
     assert_eq!(json!("dB"), zero["unit"]);
     assert_eq!(json!(-50), level(&["PWON", "BTLEV 30"])["value"]);
     assert_eq!(json!(10), level(&["PWON", "BTLEV 90"])["value"]);
-    assert_eq!(json!(super::sensor::EMPTY), level(&["PWON"])["value"]);
+    assert_eq!(json!(sensor::EMPTY), level(&["PWON"])["value"]);
 }
 
 #[test]
@@ -255,7 +278,7 @@ fn sound_mode_category_is_shown_with_its_name() {
         json!("Game"),
         category(&["PWON", "SSSMG MUS", "SSSMG GAM"])["value"]
     );
-    assert_eq!(json!(super::sensor::EMPTY), category(&["PWON"])["value"]);
+    assert_eq!(json!(sensor::EMPTY), category(&["PWON"])["value"]);
 }
 
 #[test]
@@ -378,7 +401,7 @@ async fn heos_shows_a_station_as_radio_with_the_station_as_album() {
     let player = heos_player(crate::test_support::HeosItem::station()).await;
     let state = state(&["PWON", "SINET"]);
     let time: jiff::Timestamp = "2026-12-10T13:46:50.25Z".parse().expect("time");
-    let position = super::media_player::Position {
+    let position = media_player::Position {
         position: 65,
         duration: 0,
         updated_at: Some(time),
@@ -443,8 +466,8 @@ async fn heos_shows_a_station_as_radio_with_the_station_as_album() {
 
 #[tokio::test]
 async fn heos_items_with_the_same_text_are_the_same_item_on_the_remote() {
-    use super::media_player::same_shown_item;
     use denon_marantz::heos::{MediaType, QueueId};
+    use media_player::same_shown_item;
     let player = heos_player(crate::test_support::HeosItem::song()).await;
     let song = player.now_playing.as_deref().expect("item").clone();
     // Another picture and other ids: the Remote shows the same text.
@@ -495,7 +518,7 @@ async fn heos_that_plays_an_item_without_text_gives_only_a_known_position() {
     };
     let state = state(&["PWON", "SINET"]);
     let mut player = heos_player(crate::test_support::HeosItem::song()).await;
-    let position = super::media_player::Position {
+    let position = media_player::Position {
         position: 65,
         duration: 200,
         updated_at: None,
@@ -563,10 +586,7 @@ fn the_media_player_has_the_python_features() {
         comm_api_version: CommApiVersion::parse("0300"),
         ..cfg()
     };
-    let features = |c: &DeviceConfig| -> Vec<String> {
-        let entity = definition(c, EntityKind::MediaPlayer);
-        entity.features.expect("features")
-    };
+    let features = |c: &DeviceConfig| feature_names(&definition(c, EntityKind::MediaPlayer));
     let has = |f: &[String], name: &str| f.iter().any(|x| x == name);
     let denon = features(&c);
     assert!(has(&denon, "select_sound_mode") && has(&denon, "stop"));
@@ -591,34 +611,116 @@ fn the_media_player_has_the_python_features() {
     assert_eq!(marantz, features(&c));
 }
 
+/// The entities of `cfg` whose definition differs from the one in `golden`, and the entity ids
+/// that only one of them has. `golden` has the definitions the Remote gets, by entity id.
+fn golden_differences(cfg: &DeviceConfig, golden: &str) -> Vec<String> {
+    let mut golden: Map<String, Value> = serde_json::from_str(golden).expect("golden JSON");
+    let mut differ = Vec::new();
+    for kind in EntityKind::all(cfg) {
+        let def = definition(cfg, kind);
+        let id = def["entity_id"].as_str().expect("an entity id");
+        match golden.remove(id) {
+            Some(expected) if expected == def => {}
+            Some(expected) => {
+                differ.push(format!("{id}:\n  expected {expected}\n  got      {def}"));
+            }
+            None => differ.push(format!("{id}: not in the golden definitions")),
+        }
+    }
+    differ.extend(golden.keys().map(|id| format!("{id}: missing")));
+    differ
+}
+
+/// Each entity has the definition the Remote gets: the ids, names, device classes, features
+/// and options, the order of the simple commands, and the buttons and pages of the remote. The
+/// library adds the feature `value` of each number entity. Together, the three configurations
+/// have each entity kind. With `UPDATE_GOLDEN=1`, the test writes the definitions to the golden
+/// files and then fails, so that an update run is never green.
+#[test]
+fn definitions_match_the_golden_definitions() {
+    use crate::config_store::read_with_version;
+    use crate::entities::tests::cfg as entity_cfg;
+    let marantz = DeviceConfig {
+        is_denon: false,
+        ..entity_cfg(true, false)
+    };
+    let cases = [
+        (
+            "telnet_denon",
+            entity_cfg(true, true),
+            include_str!("golden/telnet_denon.json"),
+        ),
+        (
+            "http_heos",
+            read_with_version(entity_cfg(false, false), "0301"),
+            include_str!("golden/http_heos.json"),
+        ),
+        (
+            "telnet_marantz",
+            marantz,
+            include_str!("golden/telnet_marantz.json"),
+        ),
+    ];
+    let covered: std::collections::HashSet<EntityKind> = cases
+        .iter()
+        .flat_map(|(_, cfg, _)| EntityKind::all(cfg).collect::<Vec<_>>())
+        .collect();
+    for kind in EntityKind::every() {
+        assert!(covered.contains(&kind), "no configuration has {kind:?}");
+    }
+    if std::env::var_os("UPDATE_GOLDEN").is_some_and(|v| v == "1") {
+        for (name, cfg, _) in &cases {
+            let defs: Map<String, Value> = EntityKind::all(cfg)
+                .map(|kind| {
+                    let def = definition(cfg, kind);
+                    let id = def["entity_id"].as_str().expect("an entity id").to_owned();
+                    (id, def)
+                })
+                .collect();
+            let mut text = serde_json::to_string_pretty(&defs).expect("JSON");
+            text.push('\n');
+            let path = format!(
+                "{}/src/entities/golden/{name}.json",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            std::fs::write(&path, text).unwrap_or_else(|e| panic!("{path}: {e}"));
+        }
+        panic!("golden files written: run again without UPDATE_GOLDEN");
+    }
+    let differ: Vec<String> = cases
+        .iter()
+        .flat_map(|(name, cfg, golden)| {
+            golden_differences(cfg, golden)
+                .into_iter()
+                .map(move |d| format!("{name} {d}"))
+        })
+        .collect();
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+}
+
 #[test]
 fn sensor_definitions_have_the_python_options() {
     let c = cfg();
-    let options = |kind| {
-        definition(&c, EntityKind::Sensor(kind))
-            .options
-            .expect("options")
-    };
+    let options = |kind| definition(&c, EntityKind::Sensor(kind))["options"].take();
     assert_eq!(json!("dB"), options(SensorKind::VolumeDb)["custom_unit"]);
-    assert_eq!(json!(1), options(SensorKind::VolumeDb)["decimals"]);
+    assert_eq!(
+        Some(1.0),
+        options(SensorKind::VolumeDb)["decimals"].as_f64()
+    );
     assert_eq!(json!("ms"), options(SensorKind::AudioDelay)["custom_unit"]);
     assert_eq!(
         json!("kHz"),
         options(SensorKind::AudioSamplingRate)["custom_unit"]
     );
-    let class = |kind| {
-        definition(&c, EntityKind::Sensor(kind))
-            .device_class
-            .expect("class")
-    };
-    assert_eq!("binary", class(SensorKind::Mute));
-    assert_eq!("custom", class(SensorKind::Dimmer));
+    let class = |kind| definition(&c, EntityKind::Sensor(kind))["device_class"].take();
+    assert_eq!(json!("binary"), class(SensorKind::Mute));
+    assert_eq!(json!("custom"), class(SensorKind::Dimmer));
 }
 
 #[test]
 fn entity_names_are_the_ones_of_the_python_integration() {
     let c = cfg();
-    let name = |kind| definition(&c, kind).name["en"].clone();
+    let name = |kind| definition(&c, kind)["name"]["en"].take();
     assert_eq!("AVR", name(EntityKind::MediaPlayer));
     assert_eq!("AVR Remote", name(EntityKind::Remote));
     assert_eq!(
@@ -891,8 +993,8 @@ fn the_sound_mode_select_marks_the_list_entry_of_the_reported_mode() {
     lines.extend(SOUND_MODE_LIST);
     lines.push("MSDOLBY ATMOS");
     assert_eq!(
-        super::select::ActiveSoundMode::Unknown,
-        super::select::active_sound_mode(&state(&lines), true)
+        select::ActiveSoundMode::Unknown,
+        select::active_sound_mode(&state(&lines), true)
     );
 }
 
@@ -901,7 +1003,7 @@ fn before_the_receiver_list_can_come_no_sound_mode_is_shown() {
     let cfg = cfg();
     let state = state(&["PWON", "MSSTEREO"]);
     let v = View {
-        sound_mode: super::select::active_sound_mode(&state, false).option(),
+        sound_mode: select::active_sound_mode(&state, false).option(),
         sound_groups: false,
         ..view(&state, &cfg)
     };
@@ -938,14 +1040,14 @@ fn without_a_receiver_list_the_sound_mode_select_marks_the_group() {
         state.zone(Zone::Main).sound_mode.as_deref()
     );
     assert_eq!(
-        super::select::ActiveSoundMode::NoOption,
-        super::select::active_sound_mode(&state, true)
+        select::ActiveSoundMode::NoOption,
+        select::active_sound_mode(&state, true)
     );
     // A mode without a group.
     let no_group = self::state(&["PWON", "MSFOO"]);
     assert_eq!(
-        super::select::ActiveSoundMode::NoOption,
-        super::select::active_sound_mode(&no_group, true)
+        select::ActiveSoundMode::NoOption,
+        select::active_sound_mode(&no_group, true)
     );
 }
 
@@ -1119,17 +1221,13 @@ fn a_receiver_without_a_tuner_has_no_tuner_parts() {
             .count()
     };
     let channels = |c: &DeviceConfig| {
-        let entity = definition(c, EntityKind::MediaPlayer);
-        entity
-            .features
-            .expect("features")
+        feature_names(&definition(c, EntityKind::MediaPlayer))
             .iter()
             .any(|f| f == "channel_switcher")
     };
     // The commands and the UI pages of the remote.
     let remote = |c: &DeviceConfig| {
-        let options = definition(c, EntityKind::Remote).options.expect("options");
-        let text = Value::Object(options).to_string();
+        let text = definition(c, EntityKind::Remote)["options"].to_string();
         (
             text.matches("TUNER_").count(),
             // The analog input named `TUNER` is there without a tuner too.

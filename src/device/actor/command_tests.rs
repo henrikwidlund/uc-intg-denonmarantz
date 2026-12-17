@@ -11,9 +11,9 @@ use super::tests::test_hooks::{
     CommandLockFree, CurrentAvr, HoldCommandLock, LoseConnection, Wants,
 };
 use super::tests::{
-    Collector, QUICK, Rig, RunCtx, after_the_extra_values, answers_all, avr_on, cfg, changes_count,
-    closed_port, entity_state, local, lock_free, media_state, open, own_addr, rig, rig_on,
-    rig_on_timeout, setup_change_during_the_disconnect_wait, status_count, stored_info,
+    QUICK, Rig, RunCtx, after_the_extra_values, answers_all, avr_on, cfg, changes_count,
+    closed_port, collector, entity_state, local, lock_free, media_state, open, own_addr, rig,
+    rig_on, rig_on_timeout, setup_change_during_the_disconnect_wait, status_count, stored_info,
     until_quiet,
 };
 use crate::config_store::{DeviceConfig, VolumeStep};
@@ -22,7 +22,6 @@ use crate::device::{Command, DeviceEvent, DeviceMsg, DeviceStatus, commands};
 use crate::entities::{EntityKind, SelectKind, SwitchKind};
 use crate::errors::ServiceError;
 use crate::test_support::{Fake, WAIT_LIMIT, quick_http, until, until_async};
-use actix::Actor;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -295,8 +294,7 @@ async fn a_late_command_does_not_stop_the_run() {
 async fn an_operation_of_another_entity_does_not_connect() {
     local(async {
         let events = Arc::new(Mutex::new(Vec::new()));
-        let collector = Collector(events).start();
-        let actor = DenonActor::new("SERIAL0000001".into(), cfg(), collector.recipient()).start();
+        let actor = DenonActor::new("SERIAL0000001".into(), cfg(), collector(&events)).start();
         let switch = Command::api(EntityKind::Switch(SwitchKind::ToneControl), "on", None);
         for kind in [EntityKind::MediaPlayer, EntityKind::Remote] {
             let command = Command {
@@ -412,7 +410,7 @@ async fn a_command_that_the_state_of_the_receiver_does_not_allow_is_blocked() {
         })
         .await;
         let command = Command::api(EntityKind::Switch(SwitchKind::ToneControl), "on", None);
-        // The library refuses it and sends nothing. The controller answers OK to the Remote.
+        // The library refuses it and sends nothing. The command handler answers OK to the Remote.
         let answer = rig.actor.send(command).await.expect("send");
         assert!(
             matches!(answer, Err(ServiceError::Blocked(_))),

@@ -10,57 +10,12 @@ use crate::entities::{
 use denon_marantz::proto::{InOut, SamplingRate, Sleep};
 use denon_marantz::{Query, Volume, Zone};
 use serde_json::{Map, Value, json};
-use uc_api::SensorDeviceClass;
-use uc_api::intg::AvailableIntgEntity;
 use ucr_integration::entity as lib;
 
 /// Shown for a value that is not known, and while the receiver is off.
 pub const EMPTY: &str = "--";
 
-pub fn definition(mut entity: AvailableIntgEntity, kind: SensorKind) -> AvailableIntgEntity {
-    let class = if kind == SensorKind::Mute {
-        SensorDeviceClass::Binary
-    } else {
-        SensorDeviceClass::Custom
-    };
-    entity.device_class = Some(class.as_ref().into());
-    let mut options = Map::new();
-    match kind {
-        SensorKind::VolumeDb => {
-            options.insert("custom_unit".into(), "dB".into());
-            options.insert("decimals".into(), 1.into());
-        }
-        SensorKind::VolumeAbsolute => {
-            options.insert("decimals".into(), 1.into());
-        }
-        SensorKind::AudioDelay => {
-            options.insert("custom_unit".into(), "ms".into());
-            options.insert("decimals".into(), 0.into());
-        }
-        SensorKind::AudioSamplingRate => {
-            options.insert("custom_unit".into(), "kHz".into());
-        }
-        SensorKind::DialogLevel
-        | SensorKind::StageWidth
-        | SensorKind::StageHeight
-        | SensorKind::BluetoothLevel => {
-            options.insert("custom_unit".into(), "dB".into());
-            options.insert("decimals".into(), 0.into());
-        }
-        _ => {}
-    }
-    entity.options = Some(options);
-    entity
-}
-
 /// The sensor entity `kind` of a receiver. Mute is binary, the others are custom sensors.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the typed entities are used once main.rs runs on ucr-integration"
-    )
-)]
 pub fn entity(cfg: &DeviceConfig, kind: SensorKind) -> lib::Entity<lib::Sensor> {
     let class = if kind == SensorKind::Mute {
         lib::SensorDeviceClass::Binary

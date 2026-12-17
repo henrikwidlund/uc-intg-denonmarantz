@@ -14,9 +14,8 @@ use crate::entities::{
 use crate::errors::ServiceError;
 use crate::logging::{REMOTE_TEXT_CHARS, RemoteError, RemoteText, cut};
 use log::{debug, info, warn};
-use serde_json::{Map, Value};
 use std::borrow::Cow;
-use ucr_integration::entity::{self as lib, EntityKind as _};
+use ucr_integration::entity as lib;
 
 /// A library command of an entity whose commands go to the device actor. Sensors have no
 /// commands.
@@ -50,12 +49,15 @@ pub enum DeviceOp {
 
 impl EntityCommand {
     /// The command `cmd_id` of the Integration API with `params` for the entity `kind`, as the
-    /// library reads it. A sensor has no commands: its commands are not supported.
+    /// library reads it. A sensor has no commands: its commands are not supported. For tests:
+    /// the live path is the library.
+    #[cfg(test)]
     pub fn from_api(
         kind: EntityKind,
         cmd_id: &str,
-        params: Map<String, Value>,
+        params: serde_json::Map<String, serde_json::Value>,
     ) -> Result<Self, ServiceError> {
+        use ucr_integration::entity::EntityKind as _;
         let command = match kind {
             EntityKind::MediaPlayer => {
                 lib::MediaPlayer::parse_command(cmd_id, params).map(Self::MediaPlayer)

@@ -37,7 +37,8 @@ use denon_marantz::heos::NowPlaying;
 use denon_marantz::{Avr, Change, Info, Query, StartStopper, Started, State};
 use log::debug;
 use probe::{PROBE_LINK_WAIT, SetupAsk};
-use state::{FIRST_EMIT_LIMIT, HTTP_POLL_INTERVAL, START_ANSWER_LIMIT};
+pub(crate) use state::FIRST_EMIT_LIMIT;
+use state::{HTTP_POLL_INTERVAL, START_ANSWER_LIMIT};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -199,7 +200,7 @@ pub struct DenonActor {
     /// Incremented on each `UpdateConfig`.
     cfg_version: u64,
     key: Arc<str>,
-    /// The events go to the controller, or to the link and the device manager, see [`EventSink`].
+    /// The events go to the link and the device manager, see [`EventSink`].
     events: EventSink,
     avr: Option<Arc<Avr>>,
     /// The web interface port of `avr` at the connect, see `forget_web_interface_port`.
@@ -220,7 +221,7 @@ pub struct DenonActor {
     /// it. It stays after the connection is closed. See `View::keep_position`.
     sent_item: Option<Arc<NowPlaying<'static>>>,
     /// The last media player send with a state had the state of a main zone that is on (`ON`,
-    /// `PLAYING`, `PAUSED` or `BUFFERING`): the controller has such a state. It stays after the
+    /// `PLAYING`, `PAUSED` or `BUFFERING`): the link has such a state. It stays after the
     /// connection is closed. See `hold_play_state`.
     player_state_sent: bool,
     /// The media player sends of this connection may leave out the state, see
@@ -246,8 +247,8 @@ pub struct DenonActor {
     /// The receiver of a running connect, before its start ends. Commands that do not read the
     /// state use it and wait on it.
     early_tx: watch::Sender<Option<Arc<Avr>>>,
-    /// The controller, the link or a command wants a connection. While connected, it is false only
-    /// in the wait of a [`DeviceMsg::Disconnect`].
+    /// The link or a command wants a connection. While connected, it is false only in the wait of a
+    /// [`DeviceMsg::Disconnect`].
     want: bool,
     /// The `wanted` value of the last [`DeviceEvent::Status`].
     shown_want: bool,
@@ -352,16 +353,16 @@ pub struct DenonActor {
 }
 
 impl DenonActor {
-    /// `key` is shared with the controller or the device manager, which uses it to tell this
-    /// actor from an older one. The events go to `events`, see [`EventSink`].
-    pub fn new(key: Arc<str>, cfg: DeviceConfig, events: impl Into<EventSink>) -> Self {
+    /// `key` is shared with the device manager, which uses it to tell this actor from an older one.
+    /// The events go to `events`, see [`EventSink`].
+    pub fn new(key: Arc<str>, cfg: DeviceConfig, events: EventSink) -> Self {
         let gate = discovery::ReadGate::new();
         gate.set_absent(cfg.absent());
         Self {
             key,
             cfg: Arc::new(cfg),
             cfg_version: 0,
-            events: events.into(),
+            events,
             avr: None,
             connect_web_port: None,
             failed_pages: FailedPages::default(),
@@ -443,7 +444,6 @@ impl DenonActor {
         if changed || (status == DeviceStatus::Disconnected && self.shown_want != self.want) {
             self.shown_want = self.want;
             self.events.do_send(DeviceEvent::Status {
-                key: self.key.clone(),
                 status,
                 wanted: self.want,
             });
@@ -452,7 +452,7 @@ impl DenonActor {
 }
 
 /// Messages that the actor loop handles in a row before it polls the futures, also when more
-/// messages are queued. The same limit as in actix.
+/// messages are queued. The same limit as in actix 0.13.
 const MAX_MESSAGES_IN_A_ROW: usize = 256;
 
 /// Receive a message without the coop budget of the task, as the actix mailbox does. The actor
@@ -465,8 +465,8 @@ fn recv(
 }
 
 impl DenonActor {
-    /// Start the actor as a task on the current thread. Needs a [`tokio::task::LocalSet`]: the
-    /// actix runtime has one.
+    /// Start the actor as a task on the current thread. Needs a [`tokio::task::LocalSet`]: `main`
+    /// runs the driver on one.
     pub fn start(mut self) -> DeviceAddr {
         let (tx, rx) = mpsc::unbounded_channel();
         self.me = OwnAddr(tx.downgrade());
@@ -474,7 +474,7 @@ impl DenonActor {
         DeviceAddr::new(tx)
     }
 
-    /// The actor loop. It schedules as actix does, see the table in the `ctx` module. It
+    /// The actor loop. It schedules as actix 0.13 does, see the table in the `ctx` module. It
     /// handles one message or one callback at a time, with `&mut self`. No future runs while
     /// it does. It handles up to [`MAX_MESSAGES_IN_A_ROW`] queued messages, then polls each
     /// future and stream once and runs the callbacks of the ended futures and of each ready
@@ -543,7 +543,6 @@ impl DenonActor {
             }
             DeviceMsg::UpdateConfig(cfg) => self.update_config(*cfg, ctx),
             DeviceMsg::ProbeNow(reply) => self.on_probe(probe::ProbeEvent::Asked(reply), ctx),
-            DeviceMsg::StoreProbe(probe) => self.store_setup_probe(*probe, ctx),
             DeviceMsg::Command(msg, reply) => self.command(msg, reply, ctx),
             DeviceMsg::Internal(Internal(msg)) => self.internal(msg, ctx),
             #[cfg(test)]

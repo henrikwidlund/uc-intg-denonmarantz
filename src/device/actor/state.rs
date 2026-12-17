@@ -40,10 +40,9 @@ const POLL_FAILURES_BEFORE_RECONNECT: u32 = 3;
 pub(super) const HTTP_POLL_INTERVAL: Duration = Duration::from_secs(10);
 
 /// The longest wait of the first send of a connection for HEOS, see
-/// [`DenonActor::start_first_emit`]. The connect and this wait together must end in `STATES_WAIT`
-/// of the controller: after it, a held `get_entity_states` request is answered without the
-/// values of the connection.
-pub(super) const FIRST_EMIT_LIMIT: Duration = Duration::from_secs(1);
+/// [`DenonActor::start_first_emit`]. The hold of the link ([`crate::driver::link::CONNECTED_HOLD`])
+/// must outlast this wait, so that the Remote never sees the old state as connected.
+pub(crate) const FIRST_EMIT_LIMIT: Duration = Duration::from_secs(1);
 /// The longest time that the sends of a connection are marked as not complete, see
 /// [`DenonActor::start_first_emit`]. It is longer than the longest wait for the telnet
 /// answers of the start. A probe can make the start wait longer.
@@ -56,7 +55,7 @@ pub(super) const START_PENDING: u8 = 1;
 pub(super) const HEOS_PENDING: u8 = 2;
 
 impl DenonActor {
-    /// Send the attributes of all entities to the controller. It sends only the changed ones on.
+    /// Send the attributes of all entities to the link. It sends only the changed ones on.
     /// Nothing is sent while the first send of a connection waits for HEOS: that send has all
     /// entities.
     pub(super) fn emit(&mut self) {
@@ -74,7 +73,7 @@ impl DenonActor {
     /// Start the wait for HEOS and the mark of a new connection, and send the first values.
     ///
     /// The answers of the start take some seconds. Until they are in, the sends are marked, see
-    /// [`Self::start_pending`]: the controller keeps a value that it has when the send has none,
+    /// [`Self::start_pending`]: the link keeps a value that it has when the send has none,
     /// and the value follows when the receiver gives it. All entities are sent at once. After
     /// [`START_ANSWER_LIMIT`], the sends are not marked.
     ///
@@ -253,7 +252,6 @@ impl DenonActor {
             );
         }
         self.events.do_send(DeviceEvent::Changes {
-            key: self.key.clone(),
             changes,
             start_pending: self.start_pending(),
         });
@@ -264,11 +262,11 @@ impl DenonActor {
         self.linked() || self.keep_state
     }
 
-    /// The values of a send are not complete: the answers of the start are not in, the entities
-    /// are available and the main zone is on. The controller then keeps a value that it has
-    /// when the send has none, see [`entities::keep_known`]. While the entities are not
-    /// available or the main zone is not on, most values are empty by rule and must go out. A
-    /// switch or a number that is not known then goes out too.
+    /// The values of a send are not complete: the answers of the start are not in, the entities are
+    /// available and the main zone is on. The link then keeps a value that it has when the send has
+    /// none, see [`entities::keep_known`]. While the entities are not available or the main zone is
+    /// not on, most values are empty by rule and must go out. A switch or a number that is not
+    /// known then goes out too.
     fn start_pending(&self) -> bool {
         let main_on =
             |state: &State| state.zone(denon_marantz::Zone::Main).power == Some(Power::On);
@@ -690,7 +688,7 @@ const fn has_many_options(kind: EntityKind) -> bool {
 
 /// Add the attributes of the entities that `keep` takes to `out`. Without `labels`, the selects
 /// with many options give only their current option. With `levels`, the media player gives only
-/// its volume and mute: the controller keeps its other attributes.
+/// its volume and mute: the link keeps its other attributes.
 fn build_changes(
     view: &View<'_>,
     keep: impl Fn(EntityKind) -> bool,
@@ -939,7 +937,7 @@ mod tests {
     }
 
     /// The media player of a volume or mute change has only the volume and the mute. They must be
-    /// all the attributes that such a change changes: the controller keeps the other ones.
+    /// all the attributes that such a change changes: the link keeps the other ones.
     #[test]
     fn a_volume_or_mute_change_changes_only_the_attributes_that_are_sent() {
         let cfg = DeviceConfig {

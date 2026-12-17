@@ -2,16 +2,13 @@
 // Copyright (c) 2026 Henrik Widlund
 // SPDX-License-Identifier: MPL-2.0
 
-//! Service error with conversions from common errors.
+//! Errors of a command. A command handler answers the Remote with them through [`CommandError`].
+//! An error that comes after the answer is only logged.
 
-use crate::device::DeviceStopped;
 use crate::logging::{RemoteError, error_text};
-use actix::MailboxError;
-use log::error;
-use std::io::ErrorKind;
 use ucr_integration::entity::CommandError;
 
-/// Errors returned to the Remote as WebSocket error responses.
+/// Errors of a command. Before the answer, a command handler sends them as [`CommandError`].
 ///
 /// The `Display` text is safe for a log line: each variant writes its text through
 /// [`RemoteError`], which cuts it and escapes control characters. A new variant with a text must
@@ -21,8 +18,6 @@ use ucr_integration::entity::CommandError;
 pub enum ServiceError {
     #[error("Internal server error: {}", RemoteError(.0))]
     InternalServerError(String),
-    #[error("Serialization error: {}", RemoteError(.0))]
-    SerializationError(String),
     #[error("Bad request: {}", RemoteError(.0))]
     BadRequest(String),
     #[error("Not found: {}", RemoteError(.0))]
@@ -46,38 +41,6 @@ pub enum ServiceError {
     Blocked(String),
 }
 
-impl From<std::io::Error> for ServiceError {
-    fn from(error: std::io::Error) -> Self {
-        match error.kind() {
-            ErrorKind::NotFound => Self::NotFound(error.to_string()),
-            ErrorKind::AlreadyExists | ErrorKind::InvalidInput | ErrorKind::InvalidData => {
-                Self::BadRequest(error.to_string())
-            }
-            ErrorKind::ConnectionRefused
-            | ErrorKind::ConnectionReset
-            | ErrorKind::ConnectionAborted
-            | ErrorKind::NotConnected
-            | ErrorKind::AddrInUse
-            | ErrorKind::AddrNotAvailable => Self::ServiceUnavailable(error.to_string()),
-            ErrorKind::TimedOut => Self::Timeout,
-            _ => {
-                error!("Internal error: {error:?}");
-                Self::InternalServerError(error.to_string())
-            }
-        }
-    }
-}
-
-/// For a message to a receiver actor, see [`DeviceStopped`].
-impl From<MailboxError> for ServiceError {
-    fn from(e: MailboxError) -> Self {
-        match e {
-            MailboxError::Closed => Self::InternalServerError("Internal message error".into()),
-            MailboxError::Timeout => Self::Timeout,
-        }
-    }
-}
-
 impl ServiceError {
     /// True if the request or the receiver state does not allow it. This is not a fault of the
     /// driver, so it is logged at info.
@@ -88,7 +51,6 @@ impl ServiceError {
                 true
             }
             Self::InternalServerError(_)
-            | Self::SerializationError(_)
             | Self::NotConnected
             | Self::ServiceUnavailable(_)
             | Self::Timeout => false,
@@ -109,8 +71,7 @@ impl ServiceError {
             Self::NotSupported(_)
             | Self::BadRequest(_)
             | Self::NotFound(_)
-            | Self::InternalServerError(_)
-            | Self::SerializationError(_) => false,
+            | Self::InternalServerError(_) => false,
         }
     }
 }
@@ -124,9 +85,7 @@ impl From<ServiceError> for CommandError {
         // No `_` arm: a new variant must be added here.
         match e {
             ServiceError::InternalServerError(text) => Self::Failed(error_text(text)),
-            ServiceError::SerializationError(text) | ServiceError::BadRequest(text) => {
-                Self::BadRequest(error_text(text))
-            }
+            ServiceError::BadRequest(text) => Self::BadRequest(error_text(text)),
             ServiceError::NotFound(text) => Self::NotFound(error_text(text)),
             ServiceError::NotConnected => Self::ServiceUnavailable(e.to_string()),
             ServiceError::ServiceUnavailable(text) => Self::ServiceUnavailable(error_text(text)),
@@ -151,21 +110,6 @@ impl From<CommandError> for ServiceError {
             CommandError::Failed(text) => Self::InternalServerError(text),
             e => Self::InternalServerError(e.to_string()),
         }
-    }
-}
-
-/// Error for a message to a receiver actor that was not handled.
-impl From<DeviceStopped> for ServiceError {
-    fn from(_: DeviceStopped) -> Self {
-        // The receiver actor was stopped, for example because the receiver was removed.
-        Self::NotFound("The receiver is not configured".into())
-    }
-}
-
-impl From<serde_json::Error> for ServiceError {
-    fn from(e: serde_json::Error) -> Self {
-        // The text can hold text from the Remote.
-        Self::SerializationError(RemoteError(&e).to_string())
     }
 }
 
@@ -225,6 +169,7 @@ mod tests {
     use super::*;
     use crate::logging::{ERROR_TEXT_CHARS, breaks_line};
     use denon_marantz::Error;
+    use std::io::ErrorKind;
     use std::time::Duration;
 
     #[test]
@@ -310,33 +255,12 @@ mod tests {
         }
         for e in [
             ServiceError::InternalServerError(text()),
-            ServiceError::SerializationError(text()),
             ServiceError::NotConnected,
             ServiceError::ServiceUnavailable(text()),
             ServiceError::Timeout,
         ] {
             assert!(!e.is_refusal(), "{e:?}");
         }
-    }
-
-    #[test]
-    fn a_stopped_receiver_is_not_found() {
-        assert_eq!(
-            ServiceError::NotFound("The receiver is not configured".into()),
-            ServiceError::from(DeviceStopped)
-        );
-    }
-
-    #[test]
-    fn a_stopped_controller_is_an_internal_error() {
-        assert!(matches!(
-            ServiceError::from(MailboxError::Closed),
-            ServiceError::InternalServerError(_)
-        ));
-        assert_eq!(
-            ServiceError::Timeout,
-            ServiceError::from(MailboxError::Timeout)
-        );
     }
 
     fn network(kind: ErrorKind, sent: bool) -> Error {
@@ -463,10 +387,6 @@ mod tests {
                     ServiceError::InternalServerError(long.clone()),
                     CommandError::Failed(cut.clone()),
                 ),
-                ServiceError::SerializationError(_) => (
-                    ServiceError::SerializationError(long.clone()),
-                    CommandError::BadRequest(cut.clone()),
-                ),
                 ServiceError::BadRequest(_) => (
                     ServiceError::BadRequest(long.clone()),
                     CommandError::BadRequest(cut.clone()),
@@ -508,9 +428,6 @@ mod tests {
                 ServiceError::InternalServerError(_) => {
                     Some(("Internal server error: ", ServiceError::InternalServerError))
                 }
-                ServiceError::SerializationError(_) => {
-                    Some(("Serialization error: ", ServiceError::SerializationError))
-                }
                 ServiceError::BadRequest(_) => Some(("Bad request: ", ServiceError::BadRequest)),
                 ServiceError::NotFound(_) => Some(("Not found: ", ServiceError::NotFound)),
                 ServiceError::ServiceUnavailable(_) => {
@@ -525,7 +442,7 @@ mod tests {
         };
         // `iter` gives each variant once.
         let variants: Vec<(&str, Variant)> = ServiceError::iter().filter_map(with_text).collect();
-        assert_eq!(7, variants.len());
+        assert_eq!(6, variants.len());
         let long = format!("a\nb\r\u{2028}{}", "x".repeat(60_000));
         // The first characters of `long` up to the limit, with three escapes, and `...`.
         let short = format!(r"a\nb\r\u{{2028}}{}...", "x".repeat(ERROR_TEXT_CHARS - 5));

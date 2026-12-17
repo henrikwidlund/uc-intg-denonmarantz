@@ -7,7 +7,7 @@ use super::DenonActor;
 use super::state::RELOAD_DELAY;
 use super::tests::test_hooks::FailPollRead;
 use super::tests::{
-    ANSWER_QUIET, Collector, QUICK, Rig, VIDEO_PAGE, after_the_extra_values, answers_all, cfg,
+    ANSWER_QUIET, QUICK, Rig, VIDEO_PAGE, after_the_extra_values, answers_all, cfg, collector,
     dynamic_eq_queries_after_the_start, entity_state, fake_info, http_actor_with_poll,
     http_actor_with_signal, http_actor_with_timeout, http_actor_with_web,
     leaves_out_the_dynamic_eq, local, media_state, older_receiver, rig, rig_of, rig_on,
@@ -21,7 +21,6 @@ use crate::entities::{EntityKind, SelectKind, SensorKind, SwitchKind};
 use crate::test_support::{
     Fake, FakeTelnet, FakeWeb, Hold, quick_http, test_builder, until, until_async,
 };
-use actix::Actor;
 use denon_marantz::ReceiverType;
 use serde_json::Value;
 use std::rc::Rc;
@@ -662,9 +661,8 @@ async fn audyssey_values_stay_known_after_a_blank_http_answer() {
         });
         TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
         let events = Arc::new(Mutex::new(Vec::new()));
-        let collector = Collector(events.clone()).start();
         // No second query during the test.
-        let actor = DenonActor::new("SERIAL0000001".into(), cfg(), collector.recipient())
+        let actor = DenonActor::new("SERIAL0000001".into(), cfg(), collector(&events))
             .with_retry_delay(Duration::from_secs(60))
             .start();
         actor.send(DeviceMsg::Connect).await.expect("connect");
@@ -694,12 +692,11 @@ async fn http_mode_reads_audyssey_and_the_signal() {
         let setup: TestBuilder = Rc::new(move |_, builder| test_builder(http_port, 1, builder));
         TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
         let events = Arc::new(Mutex::new(Vec::new()));
-        let collector = Collector(events.clone()).start();
         let cfg = DeviceConfig {
             use_telnet: false,
             ..cfg()
         };
-        let actor = DenonActor::new("SERIAL0000001".into(), cfg, collector.recipient())
+        let actor = DenonActor::new("SERIAL0000001".into(), cfg, collector(&events))
             .with_poll_interval(QUICK)
             .start();
         actor.send(DeviceMsg::Connect).await.expect("connect");
@@ -787,12 +784,11 @@ async fn telnet_actor_with_signal_timer() -> (DeviceAddr, Fake, FakeTelnet) {
     let setup: TestBuilder =
         Rc::new(move |_, builder| test_builder(http_port, telnet_port, builder));
     TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
-    let collector = Collector(Arc::new(Mutex::new(Vec::new()))).start();
     let cfg = DeviceConfig {
         signal_poll_secs: None,
         ..cfg()
     };
-    let actor = DenonActor::new("SERIAL0000001".into(), cfg, collector.recipient())
+    let actor = DenonActor::new("SERIAL0000001".into(), cfg, collector(&Arc::default()))
         .with_poll_interval(Duration::from_millis(100))
         .with_signal_interval(Duration::from_millis(100))
         .start();

@@ -442,6 +442,39 @@ async fn a_setup_probe_ends_a_probe_of_the_actor() {
     .await;
 }
 
+/// The setup stores a probe of its own connection in the configuration: the running probe of
+/// the actor ends.
+#[tokio::test]
+async fn a_probe_of_the_own_connection_of_the_setup_ends_a_running_probe_of_the_actor() {
+    local(async {
+        let info = fake_info().await;
+        let (rig, held) = held_probe_rig(discovery::PROBE_LIMIT).await;
+        until("the held answer", || held.load(Ordering::SeqCst) > 0).await;
+        // A complete probe of the firmware of the receiver, numbered as the setup does.
+        let probe = config_store::ProbeResult {
+            firmware: denon_marantz::FirmwareIds {
+                heos: None,
+                description: info.firmware.clone(),
+            },
+            complete: true,
+            number: 1,
+            ..Default::default()
+        };
+        let stored = configs(&rig.events)
+            .pop()
+            .unwrap_or_else(|| unprobed_cfg(&info, rig.http.port()))
+            .with_probe(Some(probe));
+        rig.actor
+            .send(DeviceMsg::UpdateConfig(Box::new(stored)))
+            .await
+            .expect("send");
+        let status = probe_status(&rig).await;
+        assert!(!status.due && !status.running, "{status:?}");
+        assert_eq!(1, status.started);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn the_probe_of_a_setup_that_is_gone_is_stored() {
     local(async {
@@ -495,8 +528,8 @@ async fn a_configuration_without_the_probe_of_the_actor_keeps_it() {
         .await;
         until("the probe", || stored_probe(&rig.events).is_some()).await;
         until_probe_idle(&rig).await;
-        // An option change of a controller that did not get the probe yet. The other values are the
-        // ones of the actor: no reconnect.
+        // An option change of a device manager that did not get the probe yet. The other values
+        // are the ones of the actor: no reconnect.
         let current = configs(&rig.events).pop().expect("configuration");
         let changed = DeviceConfig {
             show_all_inputs: !current.show_all_inputs,
@@ -647,36 +680,6 @@ async fn a_setup_probe_waits_for_the_telnet_connection_of_the_actor() {
     .await;
 }
 
-#[tokio::test]
-async fn a_probe_of_the_own_connection_of_the_setup_ends_a_running_probe_of_the_actor() {
-    local(async {
-        let info = fake_info().await;
-        let (rig, held) = held_probe_rig(discovery::PROBE_LIMIT).await;
-        until("the held answer", || held.load(Ordering::SeqCst) > 0).await;
-        let configs_before = configs(&rig.events).len();
-        // A complete probe of the firmware of the receiver.
-        let probe = config_store::ProbeResult {
-            firmware: denon_marantz::FirmwareIds {
-                heos: None,
-                description: info.firmware.clone(),
-            },
-            complete: true,
-            ..Default::default()
-        };
-        rig.actor
-            .send(DeviceMsg::StoreProbe(Box::new(probe)))
-            .await
-            .expect("send");
-        let status = probe_status(&rig).await;
-        assert!(!status.due && !status.running, "{status:?}");
-        assert_eq!(1, status.started);
-        // The actor numbers the result and sends it to the controller.
-        assert!(configs(&rig.events).len() > configs_before);
-        assert_eq!(Some(1), stored_probe(&rig.events).map(|p| p.number));
-    })
-    .await;
-}
-
 /// Send a new `MultEQ` and wait for the read of the dynamic EQ that comes after a pause.
 async fn multeq(rig: &Rig, value: &str) {
     let before = rig.telnet.count("PSDYNEQ ?");
@@ -756,56 +759,6 @@ async fn a_stored_probe_without_the_heos_version_gets_it_without_a_probe() {
 }
 
 #[tokio::test]
-async fn a_stored_probe_and_its_heos_version_go_out_in_one_configuration() {
-    local(async {
-        let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
-        TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
-        let info = fake_info().await;
-        let rig = rig_with(
-            |port| probed_cfg(&info, port, "1.0", "1.0"),
-            without_stretch_and_level,
-            QUICK,
-        )
-        .await;
-        until("the HEOS version", || {
-            stored_probe(&rig.events)
-                .is_some_and(|p| p.firmware.heos.as_deref() == Some(HEOS_VERSION))
-        })
-        .await;
-        until_probe_idle(&rig).await;
-        let before = stored_probe(&rig.events).expect("probe").number;
-        let configs_before = configs(&rig.events).len();
-        // A probe of the setup, without the HEOS version.
-        let probe = config_store::ProbeResult {
-            firmware: denon_marantz::FirmwareIds {
-                heos: None,
-                description: Some("1.0".into()),
-            },
-            complete: true,
-            ..Default::default()
-        };
-        rig.actor
-            .send(DeviceMsg::StoreProbe(Box::new(probe)))
-            .await
-            .expect("send");
-        // One number for the result and one for the version.
-        until("the stored probe", || {
-            stored_probe(&rig.events).is_some_and(|p| p.number == before + 2)
-        })
-        .await;
-        let stored = stored_probe(&rig.events).expect("probe");
-        assert_eq!(Some(HEOS_VERSION), stored.firmware.heos.as_deref());
-        // No configuration has the result without the version.
-        let sent = configs(&rig.events);
-        let numbers = sent[configs_before..]
-            .iter()
-            .filter_map(|cfg| cfg.probe().map(|p| p.number));
-        assert!(numbers.eq([before + 2]), "{:?}", &sent[configs_before..]);
-    })
-    .await;
-}
-
-#[tokio::test]
 async fn the_connection_of_a_probe_adds_the_heos_version_later() {
     local(async {
         let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
@@ -837,95 +790,7 @@ async fn the_connection_of_a_probe_adds_the_heos_version_later() {
     .await;
 }
 
-#[tokio::test]
-async fn a_probe_of_the_setup_gets_the_heos_version_of_the_connection() {
-    local(async {
-        let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
-        TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
-        // HEOS is ready only after the probes.
-        heos.players().hold();
-        let info = fake_info().await;
-        let rig = rig_with(
-            |port| unprobed_cfg(&info, port),
-            without_stretch_and_level,
-            QUICK,
-        )
-        .await;
-        until("the probe", || stored_probe(&rig.events).is_some()).await;
-        // The setup probed on its own connection.
-        let probe = config_store::ProbeResult {
-            firmware: denon_marantz::FirmwareIds {
-                heos: None,
-                description: info.firmware.clone(),
-            },
-            complete: true,
-            ..Default::default()
-        };
-        rig.actor
-            .send(DeviceMsg::StoreProbe(Box::new(probe)))
-            .await
-            .expect("send");
-        let stored = stored_probe(&rig.events).expect("probe");
-        heos.players().release();
-        // HEOS is ready: the version goes to the probe of the setup, as a new result.
-        until("the HEOS version", || {
-            stored_probe(&rig.events).is_some_and(|p| {
-                p.firmware.heos.as_deref() == Some(HEOS_VERSION) && p.number == stored.number + 1
-            })
-        })
-        .await;
-        let status = until_probe_idle(&rig).await;
-        assert!(!status.due, "{status:?}");
-        assert_eq!(1, status.started);
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn a_probe_of_the_setup_first_in_a_connection_ends_the_probes_of_the_actor_in_it() {
-    local(async {
-        let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
-        TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
-        heos.players().hold();
-        let info = fake_info().await;
-        let http = Fake::start(true).await;
-        // The start waits: no probe of the actor before the probe of the setup.
-        http.audyssey().hold();
-        let rig = rig_on(
-            http,
-            |port| unprobed_cfg(&info, port),
-            without_stretch_and_level,
-            QUICK,
-        )
-        .await;
-        rig.http.audyssey().until_waiting().await;
-        let probe = config_store::ProbeResult {
-            firmware: denon_marantz::FirmwareIds {
-                heos: None,
-                description: info.firmware.clone(),
-            },
-            complete: true,
-            ..Default::default()
-        };
-        rig.actor
-            .send(DeviceMsg::StoreProbe(Box::new(probe)))
-            .await
-            .expect("send");
-        rig.http.audyssey().release();
-        heos.players().release();
-        // HEOS is ready: its version goes to the stored probe, without a probe.
-        until("the HEOS version", || {
-            stored_probe(&rig.events)
-                .is_some_and(|p| p.firmware.heos.as_deref() == Some(HEOS_VERSION))
-        })
-        .await;
-        let status = until_probe_idle(&rig).await;
-        assert!(!status.due, "{status:?}");
-        assert_eq!(0, status.started);
-    })
-    .await;
-}
-
+/// A probe that the setup stores while the actor connects goes to the new connection.
 #[tokio::test]
 async fn a_probe_stored_during_the_connect_goes_to_the_new_connection() {
     local(async {
@@ -949,14 +814,18 @@ async fn a_probe_stored_during_the_connect_goes_to_the_new_connection() {
             },
             absent: denon_marantz::QuerySet::EMPTY.with(Query::VerticalStretch),
             complete: true,
+            number: 1,
             ..Default::default()
         };
+        let stored = unprobed_cfg(&info, rig.http.port()).with_probe(Some(probe));
         rig.actor
-            .send(DeviceMsg::StoreProbe(Box::new(probe)))
+            .send(DeviceMsg::UpdateConfig(Box::new(stored)))
             .await
             .expect("send");
         rig.http.reads().release();
-        until_probe_idle(&rig).await;
+        // The stored probe is complete: the actor does not probe again.
+        let status = until_probe_idle(&rig).await;
+        assert_eq!(0, status.started, "{status:?}");
         let avr = rig
             .actor
             .send(CurrentAvr)
@@ -1065,7 +934,7 @@ async fn another_heos_version_probes_the_receiver_again() {
     .await;
 }
 
-/// The probe that the actor sent last to the controller.
+/// The probe that the actor sent last to the device manager.
 fn stored_probe(events: &Mutex<Vec<DeviceEvent>>) -> Option<config_store::ProbeResult> {
     events
         .lock()
@@ -1218,7 +1087,7 @@ async fn an_older_configuration_keeps_the_stored_mark_of_the_connection() {
         use denon_marantz::Query;
         let eci = Query::ExtendedColorimetry;
         let (rig, avr) = rig_with_stored_mark().await;
-        // An option change of a controller that did not get the mark yet.
+        // An option change of a device manager that did not get the mark yet.
         let current = configs(&rig.events).pop().expect("configuration");
         let mut probe = current.probe().cloned().expect("probe");
         probe.number = 0;

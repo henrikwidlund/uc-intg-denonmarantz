@@ -314,35 +314,20 @@ impl DenonActor {
         true
     }
 
-    /// Store the result of a probe and send it to the controller or the device manager. If a probe
-    /// is still due after it (see `DeviceConfig::probe_due`), the actor probes again at the next
-    /// connect.
+    /// Store the result of a probe and send it to the device manager. If a probe is still due after
+    /// it (see `DeviceConfig::probe_due`), the actor probes again at the next connect.
     fn store_probe(&mut self, probe: ProbeResult) {
         self.probe.finished = true;
         self.add_probe(probe);
     }
 
     /// Store `probe` as a new result (see `DeviceConfig::add_probe`), set why a probe is due, and
-    /// send the result to the controller or the device manager, with a new HEOS version (see
-    /// [`Self::refresh_probe_due`]). The only place that numbers probe results.
+    /// send the result to the device manager, with a new HEOS version (see
+    /// [`Self::refresh_probe_due`]). The only place in the actor that stores a new probe result.
     fn add_probe(&mut self, probe: ProbeResult) {
         Arc::make_mut(&mut self.cfg).add_probe(probe);
         self.refresh_probe_due();
         self.absent_changed();
         self.send_config();
-    }
-}
-
-impl DenonActor {
-    /// Store the result of a probe that the setup made on its own connection, see
-    /// [`DeviceMsg::StoreProbe`].
-    ///
-    /// [`DeviceMsg::StoreProbe`]: crate::device::DeviceMsg::StoreProbe
-    pub(super) fn store_setup_probe(&mut self, probe: ProbeResult, ctx: &mut Ctx<Self>) {
-        info!("[{}] storing the probe of the setup", self.cfg.name);
-        // A stored result ends the probes of the actor in this connection.
-        self.probe.finished = true;
-        self.add_probe(probe);
-        self.on_probe(ProbeEvent::Config, ctx);
     }
 }

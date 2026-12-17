@@ -8,23 +8,11 @@ use crate::entities::{EntityKind, NumberKind, View, availability, entity_name};
 use crate::errors::ServiceError;
 use denon_marantz::{Avr, Query, State, ToneLevel, Zone};
 use serde_json::{Map, Value};
-use uc_api::intg::AvailableIntgEntity;
 use ucr_integration::entity as lib;
 
 /// Range of the main zone in dB.
 const MIN: i8 = ToneLevel::MAIN_MIN.db();
 const MAX: i8 = ToneLevel::MAIN_MAX.db();
-
-pub fn definition(mut entity: AvailableIntgEntity, _kind: NumberKind) -> AvailableIntgEntity {
-    let mut options = Map::new();
-    options.insert("min".into(), MIN.into());
-    options.insert("max".into(), MAX.into());
-    options.insert("step".into(), 1.into());
-    options.insert("decimals".into(), 0.into());
-    options.insert("unit".into(), "dB".into());
-    entity.options = Some(options);
-    entity
-}
 
 pub const fn name(kind: NumberKind) -> &'static str {
     match kind {
@@ -119,13 +107,6 @@ pub async fn command(avr: &Avr, kind: NumberKind, op: NumberOp) -> Result<(), Se
 }
 
 /// The number entity `kind` of a receiver: a level in dB in the range of the main zone.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the typed entities are used once main.rs runs on ucr-integration"
-    )
-)]
 pub fn entity(cfg: &DeviceConfig, kind: NumberKind) -> lib::Entity<lib::Number> {
     let kind = EntityKind::Number(kind);
     lib::Number::entity(kind.entity_id(cfg.key()), entity_name(&cfg.name, kind))
@@ -169,24 +150,12 @@ mod tests {
 
     #[test]
     fn definition_has_the_range_of_the_main_zone() {
-        let entity = AvailableIntgEntity {
-            entity_id: String::new(),
-            device_id: None,
-            entity_type: uc_api::EntityType::Number,
-            device_class: None,
-            name: std::collections::HashMap::default(),
-            icon: None,
-            description: None,
-            features: None,
-            area: None,
-            options: None,
-            attributes: None,
-        };
-        let options = definition(entity, NumberKind::Bass)
-            .options
-            .expect("options");
-        assert_eq!(serde_json::json!(-6), options["min"]);
-        assert_eq!(serde_json::json!(6), options["max"]);
+        let cfg = crate::entities::tests::cfg(true, true);
+        let options = entity(&cfg, NumberKind::Bass).definition()["options"].take();
+        assert_eq!(
+            serde_json::json!({ "min": -6.0, "max": 6.0, "step": 1.0, "decimals": 0, "unit": "dB" }),
+            options
+        );
     }
 
     #[test]

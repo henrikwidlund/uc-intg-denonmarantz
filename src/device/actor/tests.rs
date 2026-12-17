@@ -23,8 +23,7 @@
 //!   handled it. `do_send` does not wait.
 //! - A test message of [`test_hooks`] (for example [`Wants`]) or [`Run`] / [`RunCtx`] answers
 //!   with its result. `do_send` takes them too.
-//! - `rig.events` has each [`DeviceEvent`] that the actor sent to the controller, in order.
-//!   [`Collector`] is an actix actor: it runs on the same local task set.
+//! - `rig.events` has each [`DeviceEvent`] that the actor sent, see [`collector`].
 //! - `#[tokio::test(start_paused = true)]` only for tests without a fake receiver: the fakes use
 //!   real sockets.
 
@@ -33,14 +32,15 @@ use super::ctx::tests::ready_rx;
 use super::{DenonActor, MAX_MESSAGES_IN_A_ROW, OwnAddr};
 use crate::config_store::{self, DeviceConfig};
 use crate::device::discovery::{TEST_BUILDER, TEST_DISCOVERY, TestBuilder};
-use crate::device::{DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus, DeviceStopped, EventSink};
+use crate::device::{
+    ConfigChanged, DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus, DeviceStopped, EventSink,
+};
 use crate::entities::EntityKind;
 pub(super) use crate::test_support::local;
 use crate::test_support::{
     Fake, FakeTelnet, FakeWeb, HEOS_VERSION, Hold, WAIT_LIMIT, quick_http, quick_http_with_timeout,
     test_builder, test_builder_with, test_cfg, test_telnet_config, until, until_async,
 };
-use actix::{Actor, Context, Handler};
 use denon_marantz::Info;
 use denon_marantz::proto::telnet::answer_prefix;
 use serde_json::{Map, Value};
@@ -52,20 +52,29 @@ use test_hooks::{CommandLockFree, GetProbeStatus, HoldCommandLock, ProbeStatus, 
 pub(super) use test_hooks::{Nothing, Run, RunCtx};
 use tokio::sync::{mpsc, oneshot};
 
-/// Collects what the actor sends to the controller. It needs a [`tokio::task::LocalSet`], as the
-/// actor does.
-pub(super) struct Collector(pub(super) Arc<Mutex<Vec<DeviceEvent>>>);
-
-impl Actor for Collector {
-    type Context = Context<Self>;
-}
-
-impl Handler<DeviceEvent> for Collector {
-    type Result = ();
-
-    fn handle(&mut self, event: DeviceEvent, _: &mut Context<Self>) {
-        self.0.lock().expect("lock").push(event);
-    }
+/// A sink whose events go to `events`. Changes and statuses keep their order. A
+/// [`DeviceEvent::Config`] can come before events that the actor sent before it, but never after
+/// an event that the actor sent after it. The task that fills `events` needs a
+/// [`tokio::task::LocalSet`], as the actor does. It ends when the actor drops the sink.
+pub(super) fn collector(events: &Arc<Mutex<Vec<DeviceEvent>>>) -> EventSink {
+    let (configs_tx, mut configs) = mpsc::unbounded_channel();
+    let (sink, mut others) = EventSink::channel(configs_tx);
+    let events = Arc::clone(events);
+    tokio::task::spawn_local(async move {
+        loop {
+            // A configuration first: it is queued before each event that was sent after it.
+            let event = tokio::select! {
+                biased;
+                Some(ConfigChanged { key, version, cfg }) = configs.recv() => {
+                    DeviceEvent::Config { key, version, cfg }
+                }
+                Some(event) = others.recv() => event,
+                else => break,
+            };
+            events.lock().expect("lock").push(event);
+        }
+    });
+    sink
 }
 
 /// The entities of one update of the actor, with their attributes.
@@ -191,11 +200,10 @@ pub(super) async fn rig_with_telnet(
     });
     TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
     let events = Arc::new(Mutex::new(Vec::new()));
-    let collector = Collector(events.clone()).start();
     let actor = actor(DenonActor::new(
         "SERIAL0000001".into(),
         cfg(http_port),
-        collector.recipient(),
+        collector(&events),
     ))
     .start();
     actor.send(DeviceMsg::Connect).await.expect("connect");
@@ -397,8 +405,8 @@ pub(super) fn states_after(
     })
 }
 
-/// The controller answers a held `get_entity_states` request with the first change after the
-/// end status of a connect. This change must have all entities, see
+/// The link shows a new connection after the first change that follows the status `Connected`,
+/// see `driver::link::CONNECTED_HOLD`. This change must have all entities, see
 /// `DenonActor::start_first_emit`.
 pub(super) fn assert_all_entities(kinds: &[EntityKind]) {
     assert_eq!(Some(&EntityKind::MediaPlayer), kinds.first());
@@ -532,12 +540,11 @@ pub(super) async fn connect_http_only_to(
     TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
     TEST_DISCOVERY.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
     let events = Arc::new(Mutex::new(Vec::new()));
-    let collector = Collector(events.clone()).start();
     let cfg = DeviceConfig {
         use_telnet: false,
         ..cfg
     };
-    let actor = DenonActor::new(cfg.id.as_str().into(), cfg, collector.recipient())
+    let actor = DenonActor::new(cfg.id.as_str().into(), cfg, collector(&events))
         .with_retry_delay(Duration::from_secs(60))
         .start();
     actor.send(DeviceMsg::Connect).await.expect("connect");
@@ -669,13 +676,12 @@ pub(super) async fn http_actor_with_poll(
     TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
     TEST_DISCOVERY.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
     let events = Arc::new(Mutex::new(Vec::new()));
-    let collector = Collector(events.clone()).start();
     let cfg = DeviceConfig {
         use_telnet: false,
         signal_poll_secs,
         ..cfg
     };
-    let actor = DenonActor::new(cfg.id.as_str().into(), cfg, collector.recipient())
+    let actor = DenonActor::new(cfg.id.as_str().into(), cfg, collector(&events))
         .with_retry_delay(Duration::from_secs(60))
         .with_poll_interval(poll)
         .with_signal_interval(Duration::from_millis(100))
@@ -684,7 +690,7 @@ pub(super) async fn http_actor_with_poll(
     (actor, events, http)
 }
 
-/// The configurations that the actor sent to the controller.
+/// The configurations that the actor sent to the device manager.
 pub(super) fn configs(events: &Mutex<Vec<DeviceEvent>>) -> Vec<DeviceConfig> {
     events
         .lock()
@@ -767,10 +773,9 @@ pub(super) fn own_addr(actor: &DeviceAddr) -> OwnAddr {
     OwnAddr(actor.tx.downgrade())
 }
 
-/// An actor that is not started. Its events go to a [`Collector`] that no test reads.
+/// An actor that is not started. Its events go to a [`collector`] that no test reads.
 fn new_actor() -> DenonActor {
-    let collector = Collector(Arc::default()).start();
-    DenonActor::new("SERIAL0000001".into(), cfg(), collector.recipient())
+    DenonActor::new("SERIAL0000001".into(), cfg(), collector(&Arc::default()))
 }
 
 /// An actor that is not connected. It does not connect until it gets `Connect`.
@@ -1074,8 +1079,7 @@ async fn loop_runs_nothing_after_stop() {
 async fn a_started_actor_ends_after_its_entries_when_the_addresses_are_dropped() {
     local(async {
         let events = Arc::new(Mutex::new(Vec::new()));
-        let collector = Collector(Arc::clone(&events)).start();
-        let actor = DenonActor::new("SERIAL0000001".into(), cfg(), collector.recipient()).start();
+        let actor = DenonActor::new("SERIAL0000001".into(), cfg(), collector(&events)).start();
         let order = Order::default();
         let log = Arc::clone(&order);
         actor
@@ -1358,7 +1362,7 @@ pub(in crate::device) mod test_hooks {
     #[derive(Debug, Clone, Copy)]
     #[expect(clippy::struct_excessive_bools, reason = "test status flags")]
     pub struct WantState {
-        /// The controller wants a connection.
+        /// The link or a command wants a connection.
         pub want: bool,
         /// A reconnect is planned.
         pub reconnect: bool,

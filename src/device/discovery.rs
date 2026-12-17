@@ -9,8 +9,8 @@ use denon_marantz::proto::{NetworkAudioCommand, PlayingKind, Power};
 use denon_marantz::{
     Ask, AskWait, Avr, AvrBuilder, Brand, Command, DiscoveredReceiver, Error, HeosPlayerStatus,
     HttpConfig, Info, InfoCheck, MissingId, MissingSources, PageStatus, Probe, Query, QuerySet,
-    ReceiverIds, ReceiverType, SettingsAvailabilityDetails, SpecFeature, StableId, StartOptions,
-    StartReport, Started, State, TelnetConfig, TelnetSync, TunerInfo, UpdateMethod, Zone,
+    ReceiverType, SettingsAvailabilityDetails, SpecFeature, StableId, StartOptions, StartReport,
+    Started, State, TelnetConfig, TelnetSync, TunerInfo, UpdateMethod, Zone,
 };
 use log::{debug, info};
 use std::borrow::Cow;
@@ -1081,14 +1081,6 @@ pub struct Identified {
 }
 
 impl Identified {
-    /// The serial number and the MAC address.
-    pub fn ids(&self) -> ReceiverIds<'_> {
-        ReceiverIds {
-            serial_number: self.serial.as_deref(),
-            mac_address: self.mac.as_deref(),
-        }
-    }
-
     /// Fails with the reason if the answers do not prove the receiver type, if the description
     /// was not read, or if the receiver gives no MAC address and is not an old receiver with a
     /// serial number.

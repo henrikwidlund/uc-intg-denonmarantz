@@ -26,7 +26,7 @@
 //! [`EntityHandle::update`]: ucr_integration::entity::EntityHandle::update
 //! [`keep_known`]: crate::entities::keep_known
 
-use crate::device::{DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus};
+use crate::device::{DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus, FIRST_EMIT_LIMIT};
 use crate::driver::attrs::{self, AttrCache, KindUpdate};
 use crate::driver::entity_set::Entities;
 use crate::driver::position::PositionFilter;
@@ -44,7 +44,10 @@ use ucr_integration::{DeviceConnection, DeviceHandle, Error, Wanted};
 /// Longest wait after [`DeviceStatus::Connected`] for the next changes of the device. The
 /// changes, and all events that are queued with them, are applied first, so that the entities
 /// are shown again with the new state and not with the state from before the connection.
-pub const CONNECTED_HOLD: Duration = Duration::from_millis(500);
+///
+/// The hold must outlast the wait of the first send ([`FIRST_EMIT_LIMIT`]), so that the Remote
+/// never sees the old state as connected. It is 500 ms longer.
+pub const CONNECTED_HOLD: Duration = FIRST_EMIT_LIMIT.saturating_add(Duration::from_millis(500));
 
 /// The connection that the library shows for a status of the actor. `None`: keep the last one.
 ///
@@ -302,11 +305,20 @@ mod tests {
     use serde_json::{Map, Value, json};
     use std::cell::Cell;
     use std::rc::Rc;
-    use std::sync::Arc;
     use ucr_integration_testing::RemoteSimulator;
 
     /// Time for a message of the link that must not come.
     const QUIET: Duration = Duration::from_millis(300);
+
+    /// The hold outlasts the wait of the first send, so that the Remote never sees the old state
+    /// as connected.
+    #[test]
+    fn the_hold_outlasts_the_first_send_wait() {
+        assert!(
+            CONNECTED_HOLD > FIRST_EMIT_LIMIT,
+            "{CONNECTED_HOLD:?} {FIRST_EMIT_LIMIT:?}"
+        );
+    }
 
     fn map(value: Value) -> Map<String, Value> {
         match value {
@@ -384,7 +396,6 @@ mod tests {
     /// A running link.
     struct Link {
         actor: FakeActor,
-        key: Arc<str>,
         device: DeviceHandle,
         addr: DeviceAddr,
         events: mpsc::UnboundedSender<DeviceEvent>,
@@ -403,7 +414,6 @@ mod tests {
                 actor,
                 addr,
             } = added;
-            let key: Arc<str> = device.id().into();
             let (events, events_rx) = mpsc::unbounded_channel();
             let (entities, entities_rx) = watch::channel(entities);
             let link =
@@ -417,7 +427,6 @@ mod tests {
             }));
             Self {
                 actor,
-                key,
                 device,
                 addr,
                 events,
@@ -432,18 +441,13 @@ mod tests {
         }
 
         fn status(&self, status: DeviceStatus, wanted: bool) {
-            self.send(DeviceEvent::Status {
-                key: self.key.clone(),
-                status,
-                wanted,
-            });
+            self.send(DeviceEvent::Status { status, wanted });
         }
 
         /// The attributes `attrs` of the entity `kind`. With `start_pending`, the start of the
         /// connection runs.
         fn changes(&self, kind: EntityKind, attrs: Value, start_pending: bool) {
             self.send(DeviceEvent::Changes {
-                key: self.key.clone(),
                 changes: vec![(kind, map(attrs))],
                 start_pending,
             });

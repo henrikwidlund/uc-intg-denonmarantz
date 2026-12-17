@@ -43,10 +43,9 @@ impl DenonActor {
         }
     }
 
-    /// Store the signal marks of the connection (see `DeviceConfig::take_signal_marks`), send
-    /// them to the controller or the device manager and send the state, if they are not the
-    /// stored ones. Only with telnet: the telnet connection sets the marks. Nothing is stored
-    /// without a probe.
+    /// Store the signal marks of the connection (see `DeviceConfig::take_signal_marks`), send them
+    /// to the device manager and send the state, if they are not the stored ones. Only with telnet:
+    /// the telnet connection sets the marks. Nothing is stored without a probe.
     fn signal_marks_changed(&mut self) {
         let Some(avr) = self.avr.as_ref().filter(|_| self.cfg.use_telnet) else {
             return;
@@ -72,9 +71,8 @@ impl DenonActor {
         self.emit();
     }
 
-    /// Send the configuration to the controller or the device manager, which saves it. The
-    /// version lets the controller or the device manager see a configuration that was sent before
-    /// the actor got its newest `UpdateConfig`.
+    /// Send the configuration to the device manager, which saves it. The version lets the device
+    /// manager see a configuration that was sent before the actor got its newest `UpdateConfig`.
     pub(super) fn send_config(&self) {
         self.events.do_send(DeviceEvent::Config {
             key: self.key.clone(),
@@ -84,8 +82,7 @@ impl DenonActor {
     }
 
     /// Store the highest quick select that the receiver reported, if it is higher than the stored
-    /// one. The controller or the device manager saves it. A higher value can add quick select
-    /// commands.
+    /// one. The device manager saves it. A higher value can add quick select commands.
     pub(super) fn save_reported_quick_selects(&mut self) {
         let Some(avr) = &self.avr else { return };
         let reported = avr.info().reported_quick_selects;
@@ -102,9 +99,8 @@ impl DenonActor {
         }
     }
 
-    /// Store the form of the tuner presets when the receiver shows a new one. The controller or the
-    /// device manager saves it. A new connection does not know the form until the receiver reports
-    /// a preset.
+    /// Store the form of the tuner presets when the receiver shows a new one. The device manager
+    /// saves it. A new connection does not know the form until the receiver reports a preset.
     pub(super) fn save_preset_form(&mut self) {
         let Some(avr) = &self.avr else { return };
         let form = avr.with_state(|state| state.device().tuner.preset_form());
@@ -149,8 +145,8 @@ impl DenonActor {
         }));
     }
 
-    /// Store the new names that are pending. The controller or the device manager saves them. The
-    /// select shows the stored names.
+    /// Store the new names that are pending. The device manager saves them. The select shows the
+    /// stored names.
     pub(super) fn save_names(&mut self) {
         let pending = std::mem::take(&mut self.names_pending);
         let Some(avr) = &self.avr else { return };
@@ -188,7 +184,7 @@ impl DenonActor {
     ///
     /// The receiver kind is not taken if the answers do not prove the type: it can be wrong, and
     /// a new kind removes entities. Returns true if the configuration changed: the caller sends it
-    /// to the controller or the device manager, which saves it.
+    /// to the device manager, which saves it.
     pub(super) fn update_receiver_info(&mut self, info: &Info, version: u64) -> bool {
         if self.cfg_version != version {
             return false;
@@ -244,8 +240,7 @@ impl DenonActor {
 
     /// The start could not connect to the web interface on the stored port that the connect used:
     /// the receiver can use another port. Remove the stored port, so that the next connect looks
-    /// for it. The controller or the device manager saves the configuration. Returns true if the
-    /// port was removed.
+    /// for it. The device manager saves the configuration. Returns true if the port was removed.
     pub(super) fn forget_web_interface_port(&mut self) -> bool {
         let Some(port) = self.connect_web_port else {
             return false;
@@ -267,9 +262,9 @@ impl DenonActor {
     /// values counts a source as there until a read tried it. A page that answered 500 to both
     /// tries is stored only if it did so on an earlier connect too: a busy receiver sometimes
     /// answers 500. The two web interface flags are stored as the library gives them: it also
-    /// clears them, see `MissingSources::web_interface`. A connect without the stored values
-    /// starts with both flags off, so a stored flag is removed and the web interface is asked
-    /// again. The controller or the device manager saves them.
+    /// clears them, see `MissingSources::web_interface`. A connect without the stored values starts
+    /// with both flags off, so a stored flag is removed and the web interface is asked again. The
+    /// device manager saves them.
     pub(super) fn note_http_reads(&mut self) {
         let Some(avr) = &self.avr else { return };
         let port = avr.info().web_interface_port.filter(|&p| {
@@ -348,7 +343,7 @@ impl DenonActor {
 
     /// Take the address that was found by the host name or the search, see
     /// `DeviceConfig::set_address`. Returns true if the configuration changed: the caller sends it
-    /// to the controller or the device manager, which saves it.
+    /// to the device manager, which saves it.
     pub(super) fn update_address(&mut self, address: Option<String>, version: u64) -> bool {
         let Some(address) = address else { return false };
         if self.cfg_version != version || address == self.cfg.address {
@@ -398,12 +393,13 @@ impl DenonActor {
     /// [`DeviceMsg::UpdateConfig`]: crate::device::DeviceMsg::UpdateConfig
     pub(super) fn update_config(&mut self, mut cfg: DeviceConfig, ctx: &mut Ctx<Self>) {
         // A change of the connection that is not handled yet goes to the stored probe first, so
-        // that the new configuration does not undo it.
+        // that the new configuration does not undo it, unless the new configuration has a probe
+        // with the same number.
         self.signal_marks_changed();
         // A running command keeps its own copy of the configuration.
         let old = Arc::make_mut(&mut self.cfg);
-        // A setup copies the names and the form of the tuner presets from the controller. They
-        // come from this actor, and the controller can still have older ones.
+        // A setup copies the names and the form of the tuner presets from the device manager.
+        // They come from this actor, and the device manager can still have older ones.
         if !old.tuner_preset_names.is_empty() {
             cfg.tuner_preset_names = std::mem::take(&mut old.tuner_preset_names);
         }
@@ -414,7 +410,7 @@ impl DenonActor {
             cfg.tuner_presets_lettered = old.tuner_presets_lettered;
         }
         // The actor stores the probes and the reported quick selects of its connection: the
-        // controller can still have older ones.
+        // device manager can still have older ones.
         cfg.keep_learned(old);
         let new_address = cfg.address != old.address;
         // A configuration without missing sources, for example a new setup, clears them and the

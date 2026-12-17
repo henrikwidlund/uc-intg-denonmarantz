@@ -232,19 +232,17 @@ fn a_media_player_command_id_is_an_action_or_blocked() {
     }
 }
 
-/// The volume is an integer from 0 to 100. A missing or wrong parameter is refused.
+/// The volume is an integer from 0 to 100. The library refuses a missing or wrong parameter
+/// (400).
 #[test]
 fn media_player_parameters_are_checked() {
+    let refused = |cmd_id: &str, params: Value| {
+        let map = params.as_object().cloned().unwrap_or_default();
+        let e = lib::MediaPlayer::parse_command(cmd_id, map).expect_err("refused");
+        assert_eq!(400, e.status(), "{cmd_id} {params}: {e:?}");
+    };
     for value in [json!(101), json!(-1), json!(40.5), json!("40"), Value::Null] {
-        let result = parsed(
-            EntityKind::MediaPlayer,
-            "volume",
-            json!({ "volume": value }),
-        );
-        assert!(
-            matches!(result, Err(ServiceError::BadRequest(_))),
-            "{value}: {result:?}"
-        );
+        refused("volume", json!({ "volume": value }));
     }
     for (value, volume) in [(json!(0), 0), (json!(100), 100), (json!(100.0), 100)] {
         let result = action("volume", json!({ "volume": value }));
@@ -258,11 +256,7 @@ fn media_player_parameters_are_checked() {
         ("repeat", json!({})),
         ("shuffle", json!({ "shuffle": "true" })),
     ] {
-        let result = parsed(EntityKind::MediaPlayer, cmd_id, params);
-        assert!(
-            matches!(result, Err(ServiceError::BadRequest(_))),
-            "{cmd_id}: {result:?}"
-        );
+        refused(cmd_id, params);
     }
 }
 
@@ -450,9 +444,9 @@ fn the_remote_refuses_bad_commands() {
             "{name}: {result:?}"
         );
     }
-    // A media player command id is not a command of the remote entity.
-    let e = EntityCommand::from_api(EntityKind::Remote, "cursor_up", Map::new());
-    assert!(matches!(e, Err(ServiceError::NotSupported(_))), "{e:?}");
+    // A media player command id is not a command of the remote entity: the library answers 501.
+    let e = lib::Remote::parse_command("cursor_up", Map::new()).expect_err("cursor_up");
+    assert_eq!(501, e.status());
     let sequence = |names: Vec<&str>| {
         run(
             EntityKind::Remote,
@@ -481,11 +475,8 @@ fn the_library_refuses_bad_remote_parameters() {
         ("send_cmd", json!({})),
     ] {
         let map = params.as_object().cloned().unwrap_or_default();
-        let result = EntityCommand::from_api(EntityKind::Remote, cmd_id, map);
-        assert!(
-            matches!(result, Err(ServiceError::BadRequest(_))),
-            "{cmd_id} {params}: {result:?}"
-        );
+        let e = lib::Remote::parse_command(cmd_id, map).expect_err("refused");
+        assert_eq!(400, e.status(), "{cmd_id} {params}: {e:?}");
     }
 }
 
@@ -517,8 +508,6 @@ fn a_remote_command_without_a_receiver_command_is_blocked() {
 fn stop_send_is_not_implemented_by_the_library() {
     let e = lib::Remote::parse_command("stop_send", Map::new()).expect_err("stop_send");
     assert_eq!(501, e.status());
-    let e = EntityCommand::from_api(EntityKind::Remote, "stop_send", Map::new());
-    assert!(matches!(e, Err(ServiceError::NotSupported(_))), "{e:?}");
 }
 
 /// Text that is not a simple command and not valid text for the receiver is not supported, also
@@ -712,41 +701,6 @@ fn typed_definition(cfg: &DeviceConfig, kind: EntityKind) -> Value {
     }
 }
 
-/// Each number as a float, so that `-6` and `-6.0` are the same.
-fn floats(value: &mut Value) {
-    match value {
-        Value::Number(n) => *value = Value::from(n.as_f64().expect("a finite number")),
-        Value::Array(items) => items.iter_mut().for_each(floats),
-        Value::Object(map) => map.values_mut().for_each(floats),
-        _ => {}
-    }
-}
-
-/// The JSON definition of `kind` as the library sends it: the features always, no empty options,
-/// and the feature `value` of a number entity, which the library adds.
-fn json_definition(cfg: &DeviceConfig, kind: EntityKind) -> Value {
-    let mut def = serde_json::to_value(crate::entities::definition(cfg, kind)).expect("json");
-    let map = def.as_object_mut().expect("an object");
-    let features = map.entry("features").or_insert_with(|| json!([]));
-    if matches!(kind, EntityKind::Number(_)) {
-        assert_eq!(&json!([]), features, "{kind:?}");
-        *features = json!(["value"]);
-    }
-    if map.get("options") == Some(&json!({})) {
-        map.remove("options");
-    }
-    if kind == EntityKind::Remote {
-        // The typed remote also has the commands of its buttons as simple commands.
-        let simple = map["options"]["simple_commands"]
-            .as_array_mut()
-            .expect("simple commands");
-        let at = media_player::BASE_COMMANDS.len();
-        simple.splice(at..at, [json!("channel_up"), json!("channel_down")]);
-    }
-    floats(&mut def);
-    def
-}
-
 /// The library checks of the definition (simple command names, buttons, pages, ranges, options)
 /// pass for each typed entity of each configuration.
 #[test]
@@ -771,22 +725,6 @@ fn the_library_checks_pass_for_the_typed_entities() {
                 EntityKind::Number(_) => lib::Number::validate(&features, &options),
             };
             checked.unwrap_or_else(|e| panic!("{kind:?}: {e}"));
-        }
-    }
-}
-
-/// The typed entities have the ids, names, device classes, features and options of the JSON
-/// definitions.
-#[test]
-fn typed_entities_match_the_json_definitions() {
-    assert_all_kinds_covered();
-    for cfg in entity_cfgs() {
-        let kinds: Vec<EntityKind> = EntityKind::all(&cfg).collect();
-        assert!(kinds.len() > 10, "{}", kinds.len());
-        for kind in kinds {
-            let mut typed = typed_definition(&cfg, kind);
-            floats(&mut typed);
-            assert_eq!(json_definition(&cfg, kind), typed, "{kind:?}");
         }
     }
 }

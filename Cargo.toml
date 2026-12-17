@@ -9,10 +9,10 @@ authors = ["Henrik Widlund"]
 publish = false
 
 [features]
-default = ["mdns-sd"]
+default = ["mdns"]
 # mDNS service publishing. The Remote needs it to find the driver.
 # Pure Rust, works on all platforms and in cross builds.
-mdns-sd = ["dep:mdns-sd", "dep:hostname"]
+mdns = ["ucr-integration/mdns"]
 # Trace logs with the full telnet and HEOS lines. They can hold titles and account names: only
 # for tests, never in a release.
 sensitive-logs = ["denon-marantz/sensitive-logs"]
@@ -20,33 +20,24 @@ sensitive-logs = ["denon-marantz/sensitive-logs"]
 [dependencies]
 uc_api = { git = "https://github.com/unfoldedcircle/api-model-rs", tag = "v0.24.0" }
 denon-marantz = { git = "https://github.com/henrikwidlund/rusty-denon-marantz", rev = "aad53f37e79ae35c9e235c9bb3b415f19f0fd527", features = ["mdns", "serde", "heos", "https"] }
-# The Integration API server. A commit of PR #150 (setup flow redesign): no release has the crate
-# yet.
+# The Integration API server, the setup flow and the device store. A commit of PR #150 (setup flow
+# redesign): no release has the crate yet.
 ucr-integration = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "b4295f0c479d89918156b121813476bee5e4d033", default-features = false }
 
-# WebSocket server
-actix = "0.13"
-actix-web = { version = "4.20", default-features = false, features = ["macros"] }
-actix-ws = "0.4"
 futures = { version = "0.3", default-features = false, features = ["std"] }
-tokio = { version = "1.54", features = ["macros", "net", "rt", "signal", "sync", "time"] }
+tokio = { version = "1.54", features = ["macros", "net", "rt", "sync", "time"] }
 # Pin projection for the futures of the device actor context.
 pin-project-lite = "0.2"
 tokio-stream = { version = "0.1", features = ["sync"] }
-
-# mDNS publishing
-hostname = { version = "0.4", optional = true }
 
 # JSON (de)serialization
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
-rust-fsm = "0.8"
 const_format = "0.2"
 strum = { version = "0.28", features = ["derive"] }
 thiserror = "2.0"
 jiff = { version = "1.0", default-features = false, features = ["serde", "std"] }
-bytestring = "1.6"
 
 # Logging. The library logs with tracing. The driver and other crates log with `log`: tracing-log
 # forwards these records to the tracing subscriber.
@@ -54,7 +45,6 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "parking_lot", "smallvec", "tracing-log"] }
 tracing-log = { version = "0.2", default-features = false, features = ["log-tracer", "std"] }
 log = "0.4"
-mdns-sd = { version = "0.22", optional = true }
 
 [build-dependencies]
 built = { version = "0.9", features = ["cargo-lock"] }
@@ -85,8 +75,8 @@ multiple_crate_versions = "allow"
 significant_drop_tightening = "allow"
 # Needs `repository` and other fields that are not set.
 cargo_common_metadata = "allow"
-# Each actix runtime has one thread: the controller and the devices run on the main thread, the
-# connections on the server worker thread. Futures do not need to be `Send`.
+# The device actors, their links and the device manager run as local tasks on one thread. Their
+# futures do not need to be `Send`.
 future_not_send = "allow"
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
@@ -96,7 +86,7 @@ cast_precision_loss = "allow"
 cast_sign_loss = "allow"
 # Method paths of the library enums are longer than the closures.
 redundant_closure_for_method_calls = "allow"
-# Actix handlers take messages by value.
+# Device actor handlers take messages by value.
 needless_pass_by_value = "allow"
 
 # Full LTO and one codegen unit give the smallest binary for the Remote. The native and Docker

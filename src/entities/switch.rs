@@ -9,20 +9,7 @@ use crate::errors::ServiceError;
 use denon_marantz::proto::Trigger;
 use denon_marantz::{Avr, Query, State};
 use serde_json::{Map, Value};
-use uc_api::intg::AvailableIntgEntity;
-use uc_api::{SwitchDeviceClass, SwitchFeature};
 use ucr_integration::entity as lib;
-
-pub fn definition(mut entity: AvailableIntgEntity) -> AvailableIntgEntity {
-    entity.device_class = Some(SwitchDeviceClass::Switch.as_ref().into());
-    entity.features = Some(
-        [SwitchFeature::OnOff, SwitchFeature::Toggle]
-            .iter()
-            .map(|f| f.as_ref().to_string())
-            .collect(),
-    );
-    entity
-}
 
 pub const fn name(kind: SwitchKind) -> &'static str {
     match kind {
@@ -102,13 +89,6 @@ pub async fn command(avr: &Avr, kind: SwitchKind, op: SwitchOp) -> Result<(), Se
 }
 
 /// The switch entity `kind` of a receiver.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the typed entities are used once main.rs runs on ucr-integration"
-    )
-)]
 pub fn entity(cfg: &DeviceConfig, kind: SwitchKind) -> lib::Entity<lib::Switch> {
     let kind = EntityKind::Switch(kind);
     lib::Switch::entity(kind.entity_id(cfg.key()), entity_name(&cfg.name, kind))

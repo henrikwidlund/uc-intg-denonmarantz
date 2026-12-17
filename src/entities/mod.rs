@@ -28,9 +28,7 @@ use crate::errors::ServiceError;
 use denon_marantz::State;
 use denon_marantz::heos::PlayerState;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
 use uc_api::EntityType;
-use uc_api::intg::AvailableIntgEntity;
 
 /// What the entities show: the receiver state and the driver configuration.
 #[expect(
@@ -58,18 +56,17 @@ pub struct View<'a> {
     /// from the last position that HEOS reported. Its time goes out in
     /// `media_position_updated_at`.
     pub position: Option<media_player::Position>,
-    /// The connection is in its start and has sent no media player state yet, no media command
-    /// has worked, HEOS can give the play state (the main zone is on and plays network audio),
-    /// and the controller has the state of a main zone that is on: the last media player state
-    /// that the actor sent is `ON`, `PLAYING`, `PAUSED` or `BUFFERING`. While [`Self::heos`] has
-    /// no play state, the media player leaves out its state: the controller keeps the one that
-    /// it has. A wake-up then does not show `ON` for a short time. The first state of a new
-    /// actor goes out: the controller has no state of a main zone that is on.
+    /// The connection is in its start and has sent no media player state yet, no media command has
+    /// worked, HEOS can give the play state (the main zone is on and plays network audio), and the
+    /// link has the state of a main zone that is on: the last media player state that the actor
+    /// sent is `ON`, `PLAYING`, `PAUSED` or `BUFFERING`. While [`Self::heos`] has no play state,
+    /// the media player leaves out its state: the link keeps the one that it has. A wake-up then
+    /// does not show `ON` for a short time. The first state of a new actor goes out: the link has
+    /// no state of a main zone that is on.
     pub play_state_pending: bool,
     /// The item on HEOS has the text of the last item with text that a send of the media player
     /// read from HEOS (see `media_player::same_shown_item`): the picture and the ids can differ. A
-    /// position and a length that are not known are then left out: the controller keeps what it
-    /// has.
+    /// position and a length that are not known are then left out: the link keeps what it has.
     pub keep_position: bool,
 }
 
@@ -264,57 +261,6 @@ impl EntityKind {
             Self::Number(n) => write!(out, "{ty}.{}.{key}", n.as_ref()),
         };
     }
-
-    /// Parse an entity id into the device key and the entity kind.
-    pub fn parse(entity_id: &str) -> Option<(&str, Self)> {
-        let (ty, rest) = entity_id.split_once('.')?;
-        match ty {
-            "media_player" => Some((rest, Self::MediaPlayer)),
-            "remote" => Some((rest, Self::Remote)),
-            "select" => {
-                let (kind, key) = rest.split_once('.')?;
-                Some((key, Self::Select(kind.parse().ok()?)))
-            }
-            "sensor" => {
-                let (kind, key) = rest.split_once('.')?;
-                Some((key, Self::Sensor(kind.parse().ok()?)))
-            }
-            "switch" => {
-                let (kind, key) = rest.split_once('.')?;
-                Some((key, Self::Switch(kind.parse().ok()?)))
-            }
-            "number" => {
-                let (kind, key) = rest.split_once('.')?;
-                Some((key, Self::Number(kind.parse().ok()?)))
-            }
-            _ => None,
-        }
-    }
-}
-
-/// Build the definition of one entity.
-pub fn definition(cfg: &DeviceConfig, kind: EntityKind) -> AvailableIntgEntity {
-    let entity = AvailableIntgEntity {
-        entity_id: kind.entity_id(cfg.key()),
-        device_id: None,
-        entity_type: kind.entity_type(),
-        device_class: None,
-        name: HashMap::from([("en".to_string(), entity_name(&cfg.name, kind))]),
-        icon: None,
-        description: None,
-        features: None,
-        area: None,
-        options: None,
-        attributes: None,
-    };
-    match kind {
-        EntityKind::MediaPlayer => media_player::definition(entity, cfg),
-        EntityKind::Remote => remote::definition(entity, cfg),
-        EntityKind::Select(_) => entity,
-        EntityKind::Sensor(k) => sensor::definition(entity, k),
-        EntityKind::Switch(_) => switch::definition(entity),
-        EntityKind::Number(k) => number::definition(entity, k),
-    }
 }
 
 /// Insert all attributes of an entity.
@@ -341,10 +287,9 @@ const MEDIA_TEXTS: [&str; 4] = [
 ];
 
 /// The media player attributes of the position. They belong to the title: they are kept when
-/// the title is kept. `media_position_updated_at` stays in the send, but the controller sends a
-/// time only with a position (see `keep_changes` in `src/controller/devices.rs`): the Remote then
-/// counts on from the position and time that it has, unless the state becomes `PLAYING` (see
-/// `restamp_position` there).
+/// the title is kept. `media_position_updated_at` stays in the send, but the position pre-filter
+/// of the link sends a time only with a position (see `driver::position`): the Remote then counts
+/// on from the position and time that it has, unless the state becomes `PLAYING`.
 const MEDIA_POSITION_ATTRS: [&str; 2] = ["media_position", "media_duration"];
 
 /// Take the values that are not known out of the new attributes `attrs` of an entity, where
@@ -903,27 +848,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn entity_id_round_trip() {
-        let c = cfg(true, true);
-        for kind in EntityKind::all(&c) {
-            let id = kind.entity_id("SERIAL0000001");
-            assert_eq!(
-                Some(("SERIAL0000001", kind)),
-                EntityKind::parse(&id),
-                "{id}"
-            );
-        }
-    }
-
-    #[test]
-    fn invalid_entity_ids() {
-        assert_eq!(None, EntityKind::parse("media_player"));
-        assert_eq!(None, EntityKind::parse("select.KEY"));
-        assert_eq!(None, EntityKind::parse("select.unknown.KEY"));
-        assert_eq!(None, EntityKind::parse("light.KEY"));
-    }
-
     /// The object of a JSON value.
     fn map(v: Value) -> Map<String, Value> {
         v.as_object().cloned().expect("object")
@@ -1440,31 +1364,16 @@ pub(crate) mod tests {
 
     proptest! {
         #[test]
-        fn any_entity_id_round_trips(kind in entity_kind(), key in "\\PC{0,30}", start in "\\PC{0,10}") {
+        fn appending_an_entity_id_keeps_the_text(
+            kind in entity_kind(),
+            key in "\\PC{0,30}",
+            start in "\\PC{0,10}",
+        ) {
             let id = kind.entity_id(&key);
-            prop_assert_eq!(Some((key.as_str(), kind)), EntityKind::parse(&id));
             // Appending keeps the text that is already there.
             let mut out = start.clone();
             kind.write_entity_id(&key, &mut out);
             prop_assert_eq!(format!("{start}{id}"), out);
-        }
-
-        #[test]
-        fn parse_never_panics(id in "\\PC{0,40}") {
-            if let Some((key, kind)) = EntityKind::parse(&id) {
-                prop_assert_eq!(id.as_str(), kind.entity_id(key));
-            }
-        }
-
-        #[test]
-        fn parse_of_id_like_text_never_panics(
-            ty in "(media_player|remote|select|sensor|switch|number|light)",
-            rest in "[a-z_0-9.]{0,30}",
-        ) {
-            let id = format!("{ty}.{rest}");
-            if let Some((key, kind)) = EntityKind::parse(&id) {
-                prop_assert_eq!(id.as_str(), kind.entity_id(key));
-            }
         }
     }
 }

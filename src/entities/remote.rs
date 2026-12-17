@@ -13,10 +13,9 @@ use crate::errors::ServiceError;
 use crate::logging::RemoteText;
 use denon_marantz::Zone;
 use denon_marantz::proto::Power;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::sync::LazyLock;
 use std::time::Duration;
-use uc_api::intg::{AvailableIntgEntity, IntgRemoteFeature, IntgRemoteOptionField};
 use ucr_integration::entity as lib;
 
 /// Highest repeat count of a command.
@@ -42,40 +41,6 @@ static UI: LazyLock<Ui> = LazyLock::new(|| {
         buttons: ui["buttons"].take(),
     }
 });
-
-pub fn definition(mut entity: AvailableIntgEntity, cfg: &DeviceConfig) -> AvailableIntgEntity {
-    entity.features = Some(
-        [
-            IntgRemoteFeature::SendCmd,
-            IntgRemoteFeature::OnOff,
-            IntgRemoteFeature::Toggle,
-        ]
-        .iter()
-        .map(|f| f.as_ref().to_string())
-        .collect(),
-    );
-    let simple: Vec<&str> = media_player::BASE_COMMANDS
-        .iter()
-        .copied()
-        .chain(simple_commands::supported(cfg))
-        .collect();
-    let mut options = Map::new();
-    options.insert(
-        IntgRemoteOptionField::SimpleCommands.as_ref().into(),
-        json!(simple),
-    );
-    options.insert(
-        IntgRemoteOptionField::ButtonMapping.as_ref().into(),
-        UI.buttons.clone(),
-    );
-    let pages = if cfg.is_denon { &UI.denon } else { &UI.marantz };
-    options.insert(
-        IntgRemoteOptionField::UserInterface.as_ref().into(),
-        json!({ "pages": pages_for(pages, cfg) }),
-    );
-    entity.options = Some(options);
-    entity
-}
 
 /// The UI pages without the buttons of commands that the receiver does not have. A page without
 /// buttons is left out.
@@ -148,35 +113,14 @@ impl RemoteRun {
 }
 
 /// The button mapping of `resources/remote_ui.json`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the typed entities are used once main.rs runs on ucr-integration"
-    )
-)]
 static BUTTONS: LazyLock<Vec<lib::ui::ButtonMapping>> =
     LazyLock::new(|| serde_json::from_value(UI.buttons.clone()).unwrap_or_default());
 
 /// Commands of buttons that are not in [`media_player::BASE_COMMANDS`]. The library takes only
 /// simple commands and commands of the remote entity as commands of a button.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the typed entities are used once main.rs runs on ucr-integration"
-    )
-)]
 const BUTTON_COMMANDS: [&str; 2] = ["channel_up", "channel_down"];
 
 /// The remote entity of a receiver.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the typed entities are used once main.rs runs on ucr-integration"
-    )
-)]
 pub fn entity(cfg: &DeviceConfig) -> lib::Entity<lib::Remote> {
     let kind = EntityKind::Remote;
     let simple = media_player::BASE_COMMANDS
@@ -386,8 +330,7 @@ mod tests {
             cfg.is_denon = is_denon;
             cfg.comm_api_version = CommApiVersion::parse(version);
             cfg.receiver_type = generation;
-            let entity = crate::entities::definition(&cfg, EntityKind::Remote);
-            entity.options.expect("options")["simple_commands"]
+            entity(&cfg).definition()["options"]["simple_commands"]
                 .as_array()
                 .expect("simple_commands")
                 .contains(&json!("stop"))

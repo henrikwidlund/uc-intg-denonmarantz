@@ -13,6 +13,7 @@ A section without text stops the release.
 ### Added
 
 - The remote entity has `channel_up` and `channel_down` as simple commands.
+- `UC_MDNS_LOCAL_HOSTNAME` sets the host name that mDNS announces.
 
 ### Changed
 
@@ -28,6 +29,25 @@ A section without text stops the release.
 - The error texts of the driver start with a lowercase letter.
 - A restore and `config.json` accept a receiver name or serial number with control characters or over 100
   characters: the control characters are removed and the text is cut. A restore refused such a backup.
+- The driver runs on the `ucr-integration` library of Unfolded Circle. It serves the Remote, announces the
+  driver with mDNS and runs the setup.
+- mDNS announces the host name `denonavr-rs.local`, not the host name of the computer.
+- New setup. Tick _Advanced setup_ on the first page to enter the address of a receiver, back up or restore.
+  The setup has no debug log option in this version. On the Remote, this version can neither turn the debug log
+  on nor off: a stored `debug_log` value stays.
+- A backup of an earlier version cannot be restored: make a new backup after the update.
+- A restored empty list removes all receivers.
+- The receivers are listed in the order in which they were added, not by name.
+- A command is answered at once, before it is sent to the receiver. An error that comes after the answer is
+  only written to the log.
+- Only Ctrl-C and SIGTERM stop the driver. SIGQUIT does not.
+- The driver does not start when `UC_INTEGRATION_INTERFACE` is not an IP address,
+  `UC_INTEGRATION_HTTP_PORT` is not a port number, or `UC_SETUP_TIMEOUT` is not a number. A setup has no time
+  limit unless `UC_SETUP_TIMEOUT` sets one.
+- The messages of `UC_API_MSG_TRACING` are in the log without the debug log too.
+- A connect that a command starts, with its reconnects, stays until a Remote uses the receiver and then stops
+  using it.
+- The cargo feature `mdns-sd` is now `mdns`.
 
 ### Fixed
 

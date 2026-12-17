@@ -221,11 +221,12 @@ async fn run_manager(
     }
 }
 
-/// A driver with the setup flow on a [`FakeNetwork`] and a [`FakeManager`].
-struct Setup {
+/// A driver with the setup flow on a network, by default a [`FakeNetwork`], and a
+/// [`FakeManager`].
+struct Setup<N = Arc<FakeNetwork>> {
     driver: TestDriver,
     store: DeviceStore<DeviceConfig>,
-    network: Arc<FakeNetwork>,
+    network: N,
     manager: Arc<FakeManager>,
     dir: PathBuf,
 }
@@ -234,6 +235,15 @@ impl Setup {
     /// A driver with `devices` in the configuration directory of the test `name`. A search
     /// finds `found`.
     async fn start(name: &str, devices: &[DeviceConfig], found: Vec<Found>) -> Self {
+        let network = Arc::<FakeNetwork>::default();
+        *network.found.lock().expect("lock") = found;
+        Self::start_on(name, devices, network).await
+    }
+}
+
+impl<N: Network + Clone> Setup<N> {
+    /// A driver with `devices` in the configuration directory of the test `name`, on `network`.
+    async fn start_on(name: &str, devices: &[DeviceConfig], network: N) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "uc-intg-denonmarantz-setup-{name}-{}",
             std::process::id()
@@ -243,12 +253,10 @@ impl Setup {
         let text = serde_json::to_vec(devices).expect("json");
         std::fs::write(dir.join("config.json"), text).expect("write");
         let store = open_devices(&dir).await.expect("store");
-        let network = Arc::<FakeNetwork>::default();
-        *network.found.lock().expect("lock") = found;
         let manager = Arc::<FakeManager>::default();
         let (host, requests) = host();
         tokio::spawn(run_manager(Arc::clone(&manager), requests, store.clone()));
-        let flow = denon_flow(host, Arc::clone(&network), store.clone()).expect("texts");
+        let flow = denon_flow(host, network.clone(), store.clone()).expect("texts");
         let driver = TestDriver::start_with(|b| b.setup(flow)).await;
         Self {
             driver,
@@ -268,7 +276,7 @@ impl Setup {
     }
 }
 
-impl Drop for Setup {
+impl<N> Drop for Setup<N> {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
@@ -1132,12 +1140,54 @@ async fn a_restore_of_an_old_backup_is_refused() {
     page(&mut session, ADVANCED).await;
     let restore = answer(&mut session, json!({ "uc.mode": "restore" }), RESTORE).await;
     assert!(restore.field_ids().contains(&"uc.config"));
-    let old = crate::config_store::backup_json(&[&configured()]).expect("backup");
+    let old = json!({ "version": 1, "devices": [configured()] }).to_string();
     let again = answer(&mut session, json!({ "uc.config": old }), RESTORE).await;
     let message = again.error_message().expect("a message");
     assert!(message.contains("make a new backup"), "{message}");
     session.abort().await.expect("abort");
     assert_eq!(vec![configured()], setup.stored());
+}
+
+/// A restore with one bad receiver is refused, and nothing changes. A name with a control character
+/// is restored without it.
+#[tokio::test]
+async fn a_restore_refuses_a_bad_receiver_and_cleans_a_name() {
+    let setup = Setup::start("restore-check", &[configured()], Vec::new()).await;
+    let mut remote = setup.remote().await;
+    let mut session = start(&mut remote, false, true).await;
+    page(&mut session, ADVANCED).await;
+    answer(&mut session, json!({ "uc.mode": "restore" }), RESTORE).await;
+    let second = DeviceConfig {
+        id: String::new(),
+        ..configured()
+    };
+    let bad = serde_json::to_string(&[configured(), second]).expect("json");
+    let again = answer(&mut session, json!({ "uc.config": bad }), RESTORE).await;
+    assert!(again.error_message().is_some(), "{:?}", again.raw());
+    assert_eq!(vec![configured()], setup.stored());
+    // A bad address is a rule of the driver, not of the library.
+    let bad_address = DeviceConfig {
+        id: "0005CD000002".into(),
+        address: "192.0.2.1 x".into(),
+        ..configured()
+    };
+    let bad = serde_json::to_string(&[configured(), bad_address]).expect("json");
+    let again = answer(&mut session, json!({ "uc.config": bad }), RESTORE).await;
+    assert!(again.error_message().is_some(), "{:?}", again.raw());
+    assert_eq!(vec![configured()], setup.stored());
+
+    let named = DeviceConfig {
+        name: "A\nB".into(),
+        ..configured()
+    };
+    let backup = serde_json::to_string(&[named]).expect("json");
+    let result = last(&mut session, json!({ "uc.config": backup })).await;
+    assert_eq!(SetupResult::Completed, result);
+    let expected = DeviceConfig {
+        name: "AB".into(),
+        ..configured()
+    };
+    assert_eq!(vec![expected], setup.stored());
 }
 
 /// A refused address is echoed on one line and cut to its start. An IPv6 address keeps its zone,
@@ -1923,11 +1973,11 @@ mod entered {
     use std::time::Duration;
 
     /// The address of the fake receivers.
-    const FAKE_HOST: &str = "127.0.0.1";
+    pub(super) const FAKE_HOST: &str = "127.0.0.1";
     /// The host name of the tests that resolve names with [`resolve_to`].
     const HOST_NAME: &str = "receiver.test";
     /// The first IP address of [`HOST_NAME`].
-    const FIRST_IP: &str = "192.0.2.1";
+    pub(super) const FIRST_IP: &str = "192.0.2.1";
     /// The second IP address of [`HOST_NAME`].
     const SECOND_IP: &str = "192.0.2.2";
     /// The third IP address of [`HOST_NAME`].
@@ -2176,6 +2226,268 @@ mod entered {
                 .await
         );
         task.abort();
+    }
+}
+
+/// The setup flow on the receivers of the network ([`Receivers`]), with a fake receiver at the
+/// address of each receiver.
+mod receivers {
+    use super::entered::{FAKE_HOST, FIRST_IP};
+    use super::{
+        ADDRESS, ADVANCED, Info, MENU, Network, QuerySet, Receivers, Setup, SetupErrorKind,
+        StoredIds, after_asking, answer, last, page, start,
+    };
+    use crate::config_store::{DeviceConfig, IdKind, open_devices};
+    use crate::device::discovery::{self, Identified, TEST_BUILDER, TestBuilder};
+    use crate::test_support::{Fake, plain_listener, test_builder, test_cfg};
+    use denon_marantz::ReceiverType;
+    use serde_json::json;
+    use ucr_integration_testing::{SetupPage, SetupResult, SetupSession, SetupStep};
+
+    /// The setup flow keeps the futures of [`Receivers`] on the stack of the main thread, which
+    /// is 1 MiB on Windows. A future that reads a receiver must be on the heap.
+    ///
+    /// The test build cannot see the future of the network search: it searches with a stub. The
+    /// row "search" still checks that the search is on the heap, as a box has the same size for
+    /// any future.
+    #[test]
+    fn the_futures_of_the_receivers_are_small() {
+        const LIMIT: usize = 512;
+        let ids = StoredIds::of(&test_cfg());
+        let info = Info::new(String::new(), ReceiverType::AvrX2016, 8080);
+        let sizes = [
+            ("search", size_of_val(&Receivers.search())),
+            (
+                "at_address",
+                size_of_val(&Receivers.at_address(String::new())),
+            ),
+            ("identify", size_of_val(&Receivers.identify(FAKE_HOST))),
+            ("detect", size_of_val(&Receivers.detect(FAKE_HOST, true))),
+            (
+                "other_receiver_at",
+                size_of_val(&Receivers.other_receiver_at(FIRST_IP, &ids)),
+            ),
+            (
+                "resolve",
+                size_of_val(&Receivers.resolve(String::new(), ids.clone())),
+            ),
+            (
+                "probe",
+                size_of_val(&Receivers.probe(FAKE_HOST, info, QuerySet::default(), "")),
+            ),
+        ];
+        for (name, size) in sizes {
+            assert!(size <= LIMIT, "{name}: {size} bytes");
+        }
+    }
+
+    /// Each receiver on this thread is the fake receiver on the HTTP port `port`. With `old`, it
+    /// also answers on the ports of the old receiver types, as an old receiver does.
+    fn use_fake(port: u16, old: bool) {
+        let setup: TestBuilder = std::rc::Rc::new(move |_, _| {
+            let builder = test_builder(port, 1, denon_marantz::Avr::builder(FAKE_HOST));
+            if old {
+                builder.probes(&[(ReceiverType::AvrX, port), (ReceiverType::Avr, port)])
+            } else {
+                builder
+            }
+        });
+        TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
+    }
+
+    /// Enters the address of the fake receiver in the advanced setup, and returns the next
+    /// page.
+    async fn enter_fake(session: &mut SetupSession<'_>) -> SetupPage {
+        page(session, ADVANCED).await;
+        answer(session, json!({ "uc.mode": "address" }), ADDRESS).await;
+        let address = json!({ "uc.address": FAKE_HOST });
+        session.answer(address).await.expect("answered");
+        match after_asking(session).await {
+            SetupStep::Page(page) => page,
+            SetupStep::Done(result) => panic!("{result:?} instead of a page"),
+        }
+    }
+
+    /// Enters the address of the fake receiver, which must show its options page.
+    async fn options_of_fake(session: &mut SetupSession<'_>) {
+        let options = enter_fake(session).await;
+        let title = options.title();
+        assert!(
+            title.starts_with("Options for ") && title.ends_with(" - 127.0.0.1)"),
+            "{title}"
+        );
+    }
+
+    /// A receiver that cannot be used is not read, and the reason says why.
+    #[tokio::test]
+    async fn the_reason_is_given_when_a_receiver_cannot_be_used() {
+        let cases = [
+            (
+                Fake::start_busy().await,
+                "the answers do not prove the receiver type",
+            ),
+            (
+                Fake::start_without_description().await,
+                "the receiver did not send its description",
+            ),
+            (
+                Fake::start_without_mac().await,
+                "the receiver gave no MAC address",
+            ),
+            (
+                Fake::start_old_with_empty_serial().await,
+                "the receiver gave no serial number",
+            ),
+        ];
+        for (fake, reason) in cases {
+            use_fake(fake.port(), true);
+            let avr = discovery::identify(FAKE_HOST, None)
+                .await
+                .expect("identify");
+            assert_eq!(Err(reason), Identified::new(&avr).map(|_| ()));
+            let result = Receivers.identify(FAKE_HOST).await.map(|_| ());
+            assert!(
+                matches!(result, Err(SetupErrorKind::Other)),
+                "{reason}: {result:?}"
+            );
+        }
+    }
+
+    /// An old receiver without a MAC address gets its serial number as the id.
+    #[tokio::test]
+    async fn an_old_receiver_gets_its_serial_number_as_id() {
+        let fake = Fake::start_old().await;
+        use_fake(fake.port(), true);
+        let id = Receivers.identify(FAKE_HOST).await.expect("identified");
+        assert_eq!(
+            ("XXX", IdKind::Serial, Some("XXX"), None),
+            (
+                id.id.as_str(),
+                id.id_kind,
+                id.serial.as_deref(),
+                id.mac.as_deref()
+            )
+        );
+    }
+
+    /// An old receiver with a control character in its serial number is stored with the cleaned
+    /// serial number as the id and as the serial number, and the file loads again.
+    #[tokio::test]
+    async fn a_serial_number_with_a_control_character_is_stored_cleaned() {
+        let fake = Fake::start_old_with_serial("XX\u{2028}X").await;
+        use_fake(fake.port(), true);
+        let setup = Setup::start_on("real-control-serial", &[], Receivers).await;
+        let mut remote = setup.remote().await;
+        let mut session = start(&mut remote, false, true).await;
+        options_of_fake(&mut session).await;
+        let values = json!({ "connection_mode": "use_http" });
+        assert_eq!(SetupResult::Completed, last(&mut session, values).await);
+        let cfg = &setup.stored()[0];
+        assert_eq!(
+            ("XXX", IdKind::Serial, Some("XXX")),
+            (cfg.id.as_str(), cfg.id_kind, cfg.serial.as_deref())
+        );
+        let loaded = open_devices(&setup.dir).await.expect("store").all();
+        assert_eq!(
+            vec!["XXX"],
+            loaded.iter().map(|c| c.id.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    /// An old receiver whose serial number has only a control character gets an empty id: the
+    /// setup fails before a probe, and nothing is stored. DEL is used because XML does not allow
+    /// most other control characters, and white space would be no serial number.
+    #[tokio::test]
+    async fn a_receiver_without_an_id_is_not_added() {
+        let fake = Fake::start_old_with_serial("\u{7f}").await;
+        let port = fake.port();
+        // A probe would connect to this telnet port.
+        let (telnet, telnet_port) = plain_listener(FAKE_HOST).await;
+        let builder: TestBuilder = std::rc::Rc::new(move |_, _| {
+            test_builder(port, telnet_port, denon_marantz::Avr::builder(FAKE_HOST))
+                .probes(&[(ReceiverType::AvrX, port), (ReceiverType::Avr, port)])
+        });
+        TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(builder));
+        let setup = Setup::start_on("real-no-id", &[], Receivers).await;
+        let mut remote = setup.remote().await;
+        let mut session = start(&mut remote, false, true).await;
+        options_of_fake(&mut session).await;
+        let values = json!({ "connection_mode": "use_telnet" });
+        let result = last(&mut session, values).await;
+        assert_eq!(SetupResult::Failed("OTHER".into()), result);
+        assert_eq!(Vec::<DeviceConfig>::new(), setup.stored());
+        // A connect of a probe would be done before the result: the system accepts it without
+        // the listener.
+        let probed =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(telnet.poll_accept(cx).is_ready()))
+                .await;
+        assert!(!probed, "a probe connected");
+    }
+
+    /// A receiver that does not give its description is not found at its address: the address
+    /// page shows again, and nothing is stored.
+    #[tokio::test]
+    async fn a_receiver_without_its_description_is_not_added() {
+        let fake = Fake::start_without_description().await;
+        use_fake(fake.port(), false);
+        let setup = Setup::start_on("real-no-description", &[], Receivers).await;
+        let mut remote = setup.remote().await;
+        let mut session = start(&mut remote, false, true).await;
+        let again = enter_fake(&mut session).await;
+        assert_eq!(ADDRESS, again.title());
+        assert_eq!(Some("No receiver was found."), again.error_message());
+        session.abort().await.expect("abort");
+        assert_eq!(Vec::<DeviceConfig>::new(), setup.stored());
+    }
+
+    /// A receiver with an empty serial number is stored by its MAC address.
+    #[tokio::test]
+    async fn a_receiver_without_a_serial_number_is_added_by_its_mac_address() {
+        let fake = Fake::start_with_empty_serial().await;
+        use_fake(fake.port(), false);
+        let setup = Setup::start_on("real-no-serial", &[], Receivers).await;
+        let mut remote = setup.remote().await;
+        let mut session = start(&mut remote, false, true).await;
+        options_of_fake(&mut session).await;
+        let values = json!({ "connection_mode": "use_http" });
+        assert_eq!(SetupResult::Completed, last(&mut session, values).await);
+        let cfg = &setup.stored()[0];
+        assert_eq!(
+            ("0123456789AB", IdKind::Mac, None),
+            (cfg.id.as_str(), cfg.id_kind, cfg.serial.as_deref())
+        );
+    }
+
+    /// The configure page saves a new IP address where a receiver answers that cannot be compared:
+    /// it gives only a MAC address, and only a serial number is stored.
+    #[tokio::test]
+    async fn the_options_save_an_ip_address_of_a_receiver_that_cannot_be_compared() {
+        let fake = Fake::start_with_empty_serial().await;
+        use_fake(fake.port(), false);
+        let old = DeviceConfig {
+            address: "192.0.2.6".into(),
+            ..test_cfg()
+        };
+        let setup = Setup::start_on(
+            "real-configure-unknown",
+            std::slice::from_ref(&old),
+            Receivers,
+        )
+        .await;
+        let mut remote = setup.remote().await;
+        let mut session = start(&mut remote, true, true).await;
+        page(&mut session, MENU).await;
+        let action = json!({ "uc.action": "configure_device" });
+        answer(&mut session, action, "Configure AVR").await;
+        let values = json!({ "address": FIRST_IP, "probe_again": "false" });
+        assert_eq!(SetupResult::Completed, last(&mut session, values).await);
+        let cfg = &setup.stored()[0];
+        assert_eq!(
+            (FIRST_IP, None, None),
+            (cfg.address.as_str(), cfg.host.as_deref(), cfg.mac())
+        );
+        // The receiver answered: the address was not saved for lack of an answer.
+        assert!(fake.description_reads() > 0, "the receiver was not asked");
     }
 }
 

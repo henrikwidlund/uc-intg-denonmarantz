@@ -78,14 +78,6 @@ pub struct Found {
 }
 
 impl Found {
-    /// The serial number and the MAC address.
-    pub(crate) fn ids(&self) -> ReceiverIds<'_> {
-        ReceiverIds {
-            serial_number: self.serial.as_deref(),
-            mac_address: self.mac.as_deref(),
-        }
-    }
-
     /// The name with the model and the address, as the pages show it.
     pub(crate) fn label(&self) -> String {
         let address = self.host.as_deref().unwrap_or(&self.address);
@@ -184,85 +176,103 @@ pub struct Detected {
 }
 
 /// The [`Network`] of the receivers.
+///
+/// Each future that reads a receiver is on the heap: it holds the state of a receiver connection,
+/// which is over 10 KiB in a debug build. The setup runs on the main thread, and its stack is 1 MiB
+/// on Windows.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Receivers;
 
 impl Network for Receivers {
-    async fn search(&self) -> Result<Vec<Found>, AvrError> {
-        let receivers = discovery::discover().await?;
-        // The search does not say if the receiver has Dirac or a tuner: ask each one.
-        let detected = futures::future::join_all(receivers.iter().map(|r| detect(&r.host))).await;
-        Ok(receivers
-            .iter()
-            .zip(detected)
-            .map(|(r, d)| Found::new(r, d))
-            .collect())
-    }
-
-    async fn at_address(&self, entered: String) -> Result<Found, AvrError> {
-        let EnteredAvr { avr, at } = identify_entered(entered, ENTERED_TIMEOUT).await?;
-        let id = Identified::new(&avr).map_err(|reason| {
-            AvrError::InvalidRequest(format!("[{}] not used: {reason}", at.address))
-        })?;
-        let tuner = detect_tuner(&avr).await;
-        Ok(Found::from_identified(at, &id, tuner))
-    }
-
-    async fn identify(&self, host: &str) -> Result<Identified, SetupErrorKind> {
-        let avr = discovery::identify(host, None)
-            .await
-            .map_err(|e| setup_error(&e))?;
-        Identified::new(&avr).map_err(|reason| {
-            warn!("[{host}] not used: {reason}");
-            SetupErrorKind::Other
+    fn search(&self) -> impl Future<Output = Result<Vec<Found>, AvrError>> + Send {
+        Box::pin(async {
+            let receivers = discovery::discover().await?;
+            // The search does not say if the receiver has Dirac or a tuner: ask each one.
+            let detected =
+                futures::future::join_all(receivers.iter().map(|r| detect(&r.host))).await;
+            Ok(receivers
+                .iter()
+                .zip(detected)
+                .map(|(r, d)| Found::new(r, d))
+                .collect())
         })
     }
 
-    async fn detect(&self, host: &str, ask_tuner: bool) -> Option<Detected> {
-        let avr = tokio::time::timeout(DETECT_TIMEOUT, discovery::identify(host, None))
-            .await
-            .ok()?
-            .ok()?;
-        let tuner = if ask_tuner {
-            detect_tuner(&avr).await
-        } else {
-            None
-        };
-        Some(Detected {
-            dirac: avr.info().dirac_live,
-            tuner,
-            signal_check: signal_check(&avr.info()),
+    fn at_address(&self, entered: String) -> impl Future<Output = Result<Found, AvrError>> + Send {
+        Box::pin(async move {
+            let EnteredAvr { avr, at } = identify_entered(entered, ENTERED_TIMEOUT).await?;
+            let id = Identified::new(&avr).map_err(|reason| {
+                AvrError::InvalidRequest(format!("[{}] not used: {reason}", at.address))
+            })?;
+            let tuner = detect_tuner(&avr).await;
+            Ok(Found::from_identified(at, &id, tuner))
         })
     }
 
-    async fn other_receiver_at(&self, ip: &str, ids: &StoredIds) -> bool {
-        match tokio::time::timeout(DETECT_TIMEOUT, discovery::identify(ip, None)).await {
-            Ok(Ok(avr)) => ids.same(&avr.info()) == Some(false),
-            Ok(Err(e)) => {
-                debug!("[{ip}] identify failed, the address is saved without a check: {e}");
-                false
-            }
-            Err(_) => {
-                info!(
-                    "[{ip}] no answer within {DETECT_TIMEOUT:?}, the address is saved without a check"
-                );
-                false
-            }
-        }
+    fn identify(
+        &self,
+        host: &str,
+    ) -> impl Future<Output = Result<Identified, SetupErrorKind>> + Send {
+        Box::pin(async move {
+            let avr = discovery::identify(host, None)
+                .await
+                .map_err(|e| setup_error(&e))?;
+            Identified::new(&avr).map_err(|reason| {
+                warn!("[{host}] not used: {reason}");
+                SetupErrorKind::Other
+            })
+        })
     }
 
-    async fn resolve(&self, host: String, ids: StoredIds) -> Entered {
-        resolve_within(host, ids, ENTERED_TIMEOUT).await
+    fn detect(&self, host: &str, ask_tuner: bool) -> impl Future<Output = Option<Detected>> + Send {
+        Box::pin(async move {
+            let avr = tokio::time::timeout(DETECT_TIMEOUT, discovery::identify(host, None))
+                .await
+                .ok()?
+                .ok()?;
+            let tuner = if ask_tuner {
+                detect_tuner(&avr).await
+            } else {
+                None
+            };
+            Some(Detected {
+                dirac: avr.info().dirac_live,
+                tuner,
+                signal_check: signal_check(&avr.info()),
+            })
+        })
     }
 
-    async fn probe(
+    fn other_receiver_at(&self, ip: &str, ids: &StoredIds) -> impl Future<Output = bool> + Send {
+        Box::pin(async move {
+            match tokio::time::timeout(DETECT_TIMEOUT, discovery::identify(ip, None)).await {
+                Ok(Ok(avr)) => ids.same(&avr.info()) == Some(false),
+                Ok(Err(e)) => {
+                    debug!("[{ip}] identify failed, the address is saved without a check: {e}");
+                    false
+                }
+                Err(_) => {
+                    info!(
+                        "[{ip}] no answer within {DETECT_TIMEOUT:?}, the address is saved without a check"
+                    );
+                    false
+                }
+            }
+        })
+    }
+
+    fn resolve(&self, host: String, ids: StoredIds) -> impl Future<Output = Entered> + Send {
+        Box::pin(resolve_within(host, ids, ENTERED_TIMEOUT))
+    }
+
+    fn probe(
         &self,
         host: &str,
         info: Info,
         stored: QuerySet,
         name: &str,
-    ) -> Result<ProbeResult, AvrError> {
-        discovery::probe(host, info, stored, name).await
+    ) -> impl Future<Output = Result<ProbeResult, AvrError>> + Send {
+        Box::pin(discovery::probe(host, info, stored, name))
     }
 }
 

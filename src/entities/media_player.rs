@@ -12,13 +12,12 @@ use denon_marantz::heos::{MediaType, NowPlaying, PlayState, PlayerState, RepeatM
 use denon_marantz::proto::PlayingKind;
 use denon_marantz::proto::Power;
 use denon_marantz::{ValueRange, Volume, Zone};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::str::FromStr;
-use uc_api::intg::AvailableIntgEntity;
 use uc_api::{
     MediaContentType, MediaPlayerAttribute as Attr, MediaPlayerCommand as Cmd,
-    MediaPlayerDeviceClass, MediaPlayerFeature as F, MediaPlayerRepeatMode,
+    MediaPlayerRepeatMode,
 };
 use ucr_integration::entity as lib;
 
@@ -26,30 +25,6 @@ use ucr_integration::entity as lib;
 const MAX_VOLUME: f32 = Volume::MAX.db_above_min();
 /// Longest text that is sent to the receiver as it is. The same limit as in the Python integration.
 pub(crate) const MAX_RAW_LEN: usize = 28;
-
-const FEATURES: &[F] = &[
-    F::OnOff,
-    F::Toggle,
-    F::Volume,
-    F::VolumeUpDown,
-    F::MuteToggle,
-    F::Mute,
-    F::Unmute,
-    F::PlayPause,
-    F::Stop,
-    F::Next,
-    F::Previous,
-    F::MediaTitle,
-    F::MediaArtist,
-    F::MediaAlbum,
-    F::MediaImageUrl,
-    F::MediaType,
-    F::SelectSource,
-    F::DPad,
-    F::Menu,
-    F::ContextMenu,
-    F::Info,
-];
 
 /// Simple commands of the remote entity for every receiver, in the names of the Python
 /// integration. Commands that need a parameter are left out: a simple command has none.
@@ -73,34 +48,6 @@ pub const BASE_COMMANDS: &[&str] = &[
     "context_menu",
     "info",
 ];
-
-pub fn definition(mut entity: AvailableIntgEntity, cfg: &DeviceConfig) -> AvailableIntgEntity {
-    entity.device_class = Some(MediaPlayerDeviceClass::Receiver.as_ref().into());
-    let mut features: Vec<String> = FEATURES.iter().map(|f| f.as_ref().to_string()).collect();
-    if cfg.support_sound_mode {
-        features.push(F::SelectSoundMode.as_ref().to_string());
-    }
-    // Channel up and down select the tuner presets.
-    if cfg.offers(Feature::Tuner) {
-        features.push(F::ChannelSwitcher.as_ref().to_string());
-    }
-    // The Remote keeps the features of an entity: a receiver that may have HEOS gets them before
-    // HEOS answers.
-    if cfg.may_have_heos() {
-        features.push(F::MediaPosition.as_ref().to_string());
-        features.push(F::MediaDuration.as_ref().to_string());
-        features.push(F::Repeat.as_ref().to_string());
-        features.push(F::Shuffle.as_ref().to_string());
-    }
-    entity.features = Some(features);
-    let mut options = Map::new();
-    options.insert(
-        "simple_commands".into(),
-        json!(simple_commands::supported(cfg)),
-    );
-    entity.options = Some(options);
-    entity
-}
 
 /// Entity state of the media player.
 pub fn state(v: &View<'_>) -> &'static str {
@@ -307,22 +254,17 @@ pub struct Position {
     pub position: u64,
     /// 0 for a live station.
     pub duration: u64,
-    /// The time of `position`, for `media_position_updated_at`. `None`: the controller uses the
-    /// time of the send.
+    /// The time of `position`, for `media_position_updated_at`. `None`: the position pre-filter
+    /// of the link uses the time of now.
     pub updated_at: Option<jiff::Timestamp>,
 }
 
-/// The `media_position_updated_at` of `position`. Without a time, the controller gives the
-/// position the time of the send, see [`position_timestamp`].
+/// The `media_position_updated_at` of `position`. `None`: the position pre-filter of the link
+/// uses the time of now.
 fn position_time(position: Option<Position>) -> Value {
     position
         .and_then(|position| position.updated_at)
         .map_or(Value::Null, |time| position_text(time).into())
-}
-
-/// Time of now for `media_position_updated_at`, see [`position_text`].
-pub fn position_timestamp() -> String {
-    position_text(jiff::Timestamp::now())
 }
 
 /// Time for `media_position_updated_at`, like `2026-11-04T15:37:27.106292+00:00`.
@@ -424,13 +366,6 @@ pub fn invalid_param(name: &str) -> ServiceError {
 }
 
 /// The features of every media player, see [`entity`].
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the typed entities are used once main.rs runs on ucr-integration"
-    )
-)]
 const TYPED_FEATURES: &[lib::MediaPlayerFeature] = {
     use lib::MediaPlayerFeature as T;
     &[
@@ -460,13 +395,6 @@ const TYPED_FEATURES: &[lib::MediaPlayerFeature] = {
 
 /// The features of HEOS. The Remote keeps the features of an entity: a receiver that may have
 /// HEOS gets them before HEOS answers.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the typed entities are used once main.rs runs on ucr-integration"
-    )
-)]
 const HEOS_FEATURES: [lib::MediaPlayerFeature; 4] = [
     lib::MediaPlayerFeature::MediaPosition,
     lib::MediaPlayerFeature::MediaDuration,
@@ -475,13 +403,6 @@ const HEOS_FEATURES: [lib::MediaPlayerFeature; 4] = [
 ];
 
 /// The media player entity of a receiver.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the typed entities are used once main.rs runs on ucr-integration"
-    )
-)]
 pub fn entity(cfg: &DeviceConfig) -> lib::Entity<lib::MediaPlayer> {
     use lib::MediaPlayerFeature as T;
     let kind = EntityKind::MediaPlayer;
@@ -681,17 +602,6 @@ mod tests {
         assert!((receiver_volume(100, scale(-10)).db() - -80.0).abs() < f32::EPSILON);
         // A partial step rounds down to the step below the highest value.
         assert!((receiver_volume(81, scale(803)).db() - 0.0).abs() < f32::EPSILON);
-    }
-
-    #[test]
-    fn position_timestamp_has_microseconds_and_offset() {
-        let ts = position_timestamp();
-        let ts = ts.as_str();
-        // Same shape as `2026-11-04T15:37:27.106292+00:00`.
-        assert_eq!(32, ts.len(), "{ts}");
-        assert!(ts.ends_with("+00:00"), "{ts}");
-        assert_eq!(Some('.'), ts.chars().nth(19), "{ts}");
-        assert!(ts.parse::<jiff::Timestamp>().is_ok(), "{ts}");
     }
 
     /// Empty text is not sent: the receiver would get an empty line.

@@ -84,8 +84,16 @@ const BASE_STEPS: [&str; 3] = ["setup", "entities", "states"];
 /// the start volume (not above -40 dB, only with the second connection) if it is higher, and check
 /// the driver log. They always run, also after a stop with a signal, see [`run`].
 const END_STEPS: [&str; 2] = ["restore_power", "log"];
-/// Steps that run only if `--only` names them.
-const OPT_IN_STEPS: [&str; 2] = ["ws_idle", "receiver_restart"];
+/// Steps that run only if `--only` names them. `abort_setup`, `ws_close`, `debug_log` and
+/// `unused_receiver` check driver log lines that the driver on `ucr-integration` does not write.
+const OPT_IN_STEPS: [&str; 6] = [
+    "ws_idle",
+    "receiver_restart",
+    "abort_setup",
+    "ws_close",
+    "debug_log",
+    "unused_receiver",
+];
 
 /// A step in [`END_STEPS`] always runs. Else `--skip` wins. Without `--only`, all steps except
 /// [`OPT_IN_STEPS`] run. With `--only`, the named steps and [`BASE_STEPS`] run.

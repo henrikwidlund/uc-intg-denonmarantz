@@ -736,13 +736,6 @@ pub async fn select_option(
 }
 
 /// The select entity `kind` of a receiver.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the typed entities are used once main.rs runs on ucr-integration"
-    )
-)]
 pub fn entity(cfg: &DeviceConfig, kind: SelectKind) -> lib::Entity<lib::Select> {
     let kind = EntityKind::Select(kind);
     lib::Select::entity(kind.entity_id(cfg.key()), entity_name(&cfg.name, kind))

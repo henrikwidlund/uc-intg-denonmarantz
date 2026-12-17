@@ -12,14 +12,6 @@
 //! a [`Network`], asks for the options of a new receiver, probes it, and runs the own actions of
 //! the menu. It probes a configured receiver through a [`ManagerHost`].
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the setup flow on ucr-integration is not used yet"
-    )
-)]
-
 pub mod host;
 pub mod network;
 pub mod pages;

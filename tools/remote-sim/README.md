@@ -809,9 +809,9 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
     `config.json` must get a probe with a higher `number` than before within 10 s after the setup.
 - `quick_wake` sends standby and wake-up events with short gaps.
   - No connect may fail in the step.
-  - After the last standby the driver must stay disconnected until the driver line of the last wake-up event
-    (`Got event: exit_standby`).
-  - From this line on, the driver must connect once, not drop the connection, log no driver line at level WARN
+  - After the last standby the driver must stay disconnected until the last wake-up event: the driver line
+    `Got event: exit_standby`, or the time the sim sends the event when the driver logs no such line.
+  - From then on, the driver must connect once, not drop the connection, log no driver line at level WARN
     or ERROR, and keep the telnet link open (with telnet, it must open).
 - `ws_keepalive` and `ws_close` use another, plain WebSocket connection to the driver, because they send ping
   and close frames themselves.
@@ -942,7 +942,8 @@ Only one receiver address is allowed. An unknown option is refused.
 - A check that is in both lists does not run.
 - `restore_power` and `log` always run at the end, also with `--only` and `--skip`.
 - If `metadata`, `setup`, `entities` or `states` fails, only `restore_power` and `log` run after it.
-- `ws_idle` and `receiver_restart` run only if `--only` names them.
+- `ws_idle`, `receiver_restart`, `abort_setup`, `ws_close`, `debug_log` and `unused_receiver` run only if `--only`
+  names them. The last four check driver log lines that the driver on `ucr-integration` does not write.
 
 `--kinds` and `--avoid-sources`:
 

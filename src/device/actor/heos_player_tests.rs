@@ -92,8 +92,8 @@ async fn repeat_and_shuffle_go_to_heos_until_their_deadline() {
         rig.telnet.send("ZMON");
         until("on", || media_state(&rig.events) == Some("PLAYING".into())).await;
 
-        // Without HEOS in use, the command is `Blocked` and nothing is sent. The controller answers
-        // OK.
+        // Without HEOS in use, the command is `Blocked` and nothing is sent. The command handler
+        // answers OK.
         rig.telnet.send("SIDVD");
         until("DVD", || attr("media_title") == Some("DVD".into())).await;
         let off = send("repeat", serde_json::json!({"repeat": "OFF"}));
@@ -248,9 +248,9 @@ async fn the_first_states_of_a_connection_come_at_the_time_limit_without_heos() 
     .await;
 }
 
-/// The first send of the connection has all entities, and HEOS has given no title. The media
-/// player has the state `ON`: the actor is new, so the controller has no state of a main zone
-/// that is on (see `View::play_state_pending`).
+/// The first send of the connection has all entities, and HEOS has given no title. The media player
+/// has the state `ON`: the actor is new, so the link has no state of a main zone that is on (see
+/// `View::play_state_pending`).
 fn assert_first_states_without_heos(events: &Mutex<Vec<DeviceEvent>>) {
     let (_, first) = marked_changes_of_connection(events, 1).remove(0);
     assert_all_entities(&kinds_of(&first));
@@ -1025,281 +1025,6 @@ async fn an_item_with_only_a_picture_sends_no_position() {
     .await;
 }
 
-/// A controller with one receiver that plays a song on HEOS, and the Remotes A and B. Both
-/// subscribed the media player and read the states. A is in standby, and B keeps the receiver
-/// connected. The position 150 s went out to B, and the media player does not change any more.
-/// The cached time is more than 1 s old.
-struct TwoRemotes {
-    _heos: FakeHeos,
-    _http: Fake,
-    _telnet: crate::test_support::FakeTelnet,
-    controller: crate::controller::test_util::TestController,
-    a: crate::controller::test_util::TestRemote,
-    b: crate::controller::test_util::TestRemote,
-    /// The id of the media player.
-    id: String,
-}
-
-impl TwoRemotes {
-    /// `name` is the name of the test directory.
-    async fn start(name: &str) -> Self {
-        use crate::controller::R2EventMsg;
-        use crate::controller::test_util::{connect, controller, entity_states};
-        use crate::device::discovery::{TEST_BUILDER, TestBuilder};
-        use crate::test_support::{
-            FakeTelnet, quick_http_with_timeout, test_builder_with, test_telnet_config,
-        };
-        use uc_api::intg::ws::R2Event;
-        let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
-        TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
-        let http = Fake::start(true).await;
-        http.set_main_source("NET");
-        let telnet = FakeTelnet::start(answers_all).await;
-        let (http_port, telnet_port) = (http.port(), telnet.port);
-        let setup: TestBuilder = std::rc::Rc::new(move |_, builder| {
-            test_builder_with(http_port, test_telnet_config(telnet_port), builder)
-                .http_config(quick_http_with_timeout(quick_http().request_timeout))
-        });
-        TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
-        let config = serde_json::to_string(&[cfg()]).expect("json");
-        let controller = controller(name, Some(&config));
-        let id = format!("media_player.{}", cfg().id);
-        let (a, b) = (
-            connect(&controller, "a").await,
-            connect(&controller, "b").await,
-        );
-        for ws_id in ["a", "b"] {
-            subscribe(&controller, ws_id, &id).await;
-        }
-        // The sound mode comes late in the start. Its send has the position too.
-        let sent = |name: &str, value: &str| {
-            a.filter("entity_change")
-                .iter()
-                .any(|data| data["attributes"][name] == value)
-        };
-        until("the song and the sound mode at A", || {
-            sent("media_title", "A Song") && sent("sound_mode", "DOLBY DIGITAL")
-        })
-        .await;
-        for remote in [&a, &b] {
-            entity_states(&controller, remote).await;
-        }
-        heos.progress(100_000, 200_000);
-        until("the position at A", || {
-            positions(&a, &id).iter().any(|(p, _)| *p >= 100)
-        })
-        .await;
-        let standby = R2EventMsg {
-            ws_id: "a".into(),
-            event: R2Event::EnterStandby,
-        };
-        controller.send(standby).await.expect("send");
-        heos.progress(150_000, 200_000);
-        until("the position at B", || {
-            positions(&b, &id).iter().any(|(p, _)| *p >= 150)
-        })
-        .await;
-        // HEOS can send more changes after the position. They must not come after the step of
-        // the test.
-        until_async(
-            "the media player at B to stop changing",
-            || async {
-                let before = b.filter("entity_change").len();
-                // Part of the time check: no change in this time.
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                (before, b.filter("entity_change").len())
-            },
-            |(before, after)| before == after,
-        )
-        .await;
-        crate::controller::test_util::settle(&controller, &[&a, &b]).await;
-        let rig = Self {
-            _heos: heos,
-            _http: http,
-            _telnet: telnet,
-            controller,
-            a,
-            b,
-            id,
-        };
-        rig.age_cache().await;
-        rig
-    }
-
-    /// Make the cached time of the position more than 1 s old: a cached time then fails the
-    /// check of [`Self::until_new_time`]. A send of the cache with the position counted on passes
-    /// it.
-    async fn age_cache(&self) {
-        // Part of the time check: the cached time is more than 1 s before the next step.
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-    }
-
-    /// Wait until `remote` gets the media player with a position of at least 150 s and a time
-    /// less than 1 s before `since`, or later. A sent time is the moment at which HEOS was at the
-    /// whole second of the position, so it can be up to 1 s before the send. Only the
-    /// `entity_change` events from index `from` on are read.
-    async fn until_new_time(
-        &self,
-        remote: &crate::controller::test_util::TestRemote,
-        from: usize,
-        since: jiff::Timestamp,
-    ) {
-        until("a position with a new time", || {
-            positions(remote, &self.id)[from..]
-                .iter()
-                .any(|(p, at)| *p >= 150 && *at + jiff::SignedDuration::from_secs(1) > since)
-        })
-        .await;
-    }
-
-    /// Wait for a send of the actor that must not come, then check that `remote` has `count`
-    /// `entity_change` events of the media player with a position.
-    async fn assert_position_sends(
-        &self,
-        remote: &crate::controller::test_util::TestRemote,
-        count: usize,
-    ) {
-        // Part of the time check: time for a send of the actor that must not come.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        crate::controller::test_util::settle(&self.controller, &[remote]).await;
-        assert_eq!(count, positions(remote, &self.id).len());
-    }
-
-    /// True if the last `get_entity_states` answer at `remote` has the media player with a
-    /// position and time as in [`Self::until_new_time`].
-    fn answer_has_new_time(
-        &self,
-        remote: &crate::controller::test_util::TestRemote,
-        since: jiff::Timestamp,
-    ) -> bool {
-        remote
-            .last("entity_states")
-            .as_array()
-            .expect("list")
-            .iter()
-            .filter(|state| state["entity_id"] == self.id.as_str())
-            .any(|state| {
-                let attrs = &state["attributes"];
-                let at = attrs["media_position_updated_at"]
-                    .as_str()
-                    .and_then(|text| text.parse::<jiff::Timestamp>().ok());
-                attrs["media_position"].as_u64().is_some_and(|p| p >= 150)
-                    && at.is_some_and(|at| at + jiff::SignedDuration::from_secs(1) > since)
-            })
-    }
-}
-
-/// Subscribe the Remote `ws_id` to the entity `id`.
-async fn subscribe(controller: &actix::Addr<crate::controller::Controller>, ws_id: &str, id: &str) {
-    use crate::controller::test_util::request;
-    use uc_api::intg::ws::R2Request;
-    let ids = serde_json::json!({ "entity_ids": [id] });
-    request(controller, ws_id, R2Request::SubscribeEvents, Some(ids))
-        .await
-        .expect("subscribe");
-}
-
-/// The positions of the `entity_change` events of the media player `id` at `remote`, with
-/// their times.
-fn positions(
-    remote: &crate::controller::test_util::TestRemote,
-    id: &str,
-) -> Vec<(u64, jiff::Timestamp)> {
-    remote
-        .filter("entity_change")
-        .iter()
-        .filter(|data| data["entity_id"] == id)
-        .filter_map(|data| {
-            let attrs = &data["attributes"];
-            let position = attrs["media_position"].as_u64()?;
-            let at = attrs["media_position_updated_at"].as_str()?.parse().ok()?;
-            Some((position, at))
-        })
-        .collect()
-}
-
-/// When A wakes up with `exit_standby`, the cached position has the time of an older send, and
-/// A does not count on from it. A gets the cached state with the position counted on, with a time
-/// less than 1 s before the wake-up. The position of the actor after `RefreshPosition` has the
-/// same start, so it is not sent again.
-#[tokio::test]
-async fn a_remote_that_wakes_up_gets_the_position_with_a_new_time() {
-    local(async {
-        use crate::controller::R2EventMsg;
-        use uc_api::intg::ws::R2Event;
-        let rig = TwoRemotes::start("wake-position").await;
-        let from = positions(&rig.a, &rig.id).len();
-        let wake = jiff::Timestamp::now();
-        let exit = R2EventMsg {
-            ws_id: "a".into(),
-            event: R2Event::ExitStandby,
-        };
-        rig.controller.send(exit).await.expect("send");
-        rig.until_new_time(&rig.a, from, wake).await;
-        rig.assert_position_sends(&rig.a, from + 1).await;
-    })
-    .await;
-}
-
-/// A wakes up with a `get_entity_states` request: the answer has the position counted on, with a
-/// time less than 1 s before the wake-up. The position of the actor after `RefreshPosition` has
-/// the same start, so it is not sent as an event.
-#[tokio::test]
-async fn a_remote_that_wakes_up_with_a_request_gets_the_position_with_a_new_time() {
-    local(async {
-        use crate::controller::test_util::entity_states;
-        let rig = TwoRemotes::start("wake-request-position").await;
-        let from = positions(&rig.a, &rig.id).len();
-        let wake = jiff::Timestamp::now();
-        entity_states(&rig.controller, &rig.a).await;
-        assert!(rig.answer_has_new_time(&rig.a, wake));
-        rig.assert_position_sends(&rig.a, from).await;
-    })
-    .await;
-}
-
-/// A new session sends no `connect` event. The answer to its first `get_entity_states` has the
-/// position counted on, with a time less than 1 s before the request. The position of the actor
-/// after `RefreshPosition` has the same start, so it is not sent as an event.
-#[tokio::test]
-async fn a_new_session_gets_the_position_with_a_new_time() {
-    local(async {
-        use crate::controller::test_util::{connect, entity_states};
-        let rig = TwoRemotes::start("session-position").await;
-        let c = connect(&rig.controller, "c").await;
-        subscribe(&rig.controller, "c", &rig.id).await;
-        let read = jiff::Timestamp::now();
-        entity_states(&rig.controller, &c).await;
-        assert!(rig.answer_has_new_time(&c, read));
-        rig.assert_position_sends(&c, 0).await;
-    })
-    .await;
-}
-
-/// A Remote that read the states and subscribes the media player later gets the cached state
-/// with the position counted on, with a time less than 1 s before the subscribe. The position of
-/// the actor after `RefreshPosition` at the first read and at the subscribe has the same start,
-/// so no Remote gets it again.
-#[tokio::test]
-async fn a_subscribe_of_the_media_player_gets_the_position_with_a_new_time() {
-    local(async {
-        use crate::controller::test_util::{connect, entity_states};
-        let rig = TwoRemotes::start("subscribe-position").await;
-        let c = connect(&rig.controller, "c").await;
-        subscribe(&rig.controller, "c", &format!("remote.{}", cfg().id)).await;
-        let from_b = positions(&rig.b, &rig.id).len();
-        entity_states(&rig.controller, &c).await;
-        rig.age_cache().await;
-        let from_c = positions(&c, &rig.id).len();
-        let subscribed = jiff::Timestamp::now();
-        subscribe(&rig.controller, "c", &rig.id).await;
-        rig.until_new_time(&c, from_c, subscribed).await;
-        rig.assert_position_sends(&c, from_c + 1).await;
-        rig.assert_position_sends(&rig.b, from_b).await;
-    })
-    .await;
-}
-
 /// The sends of the media player with all attributes that have this title.
 fn sends_with_title(rig: &Rig, title: &str) -> Vec<serde_json::Map<String, Value>> {
     let events = rig.events.lock().expect("lock");
@@ -1789,7 +1514,7 @@ async fn wake_up(rig: &Rig) {
 }
 
 #[tokio::test]
-async fn the_state_during_the_start_goes_out_unless_the_controller_has_an_on_state() {
+async fn the_state_during_the_start_goes_out_unless_the_link_has_an_on_state() {
     local(async {
         // Own limit: the wait for HEOS that the test lets end. The start waits much longer.
         let (rig, _heos, _hold) = heos_rig_with_held_start(
@@ -1800,7 +1525,7 @@ async fn the_state_during_the_start_goes_out_unless_the_controller_has_an_on_sta
             Duration::from_millis(200),
         )
         .await;
-        // The controller has no state of a main zone that is on: the first state goes out.
+        // The link has no state of a main zone that is on: the first state goes out.
         let (pending, player) = first_player(&rig, 1).await;
         assert!(pending);
         assert_eq!(Some(&Value::from("ON")), player.get("state"), "{player:?}");
@@ -1808,7 +1533,7 @@ async fn the_state_during_the_start_goes_out_unless_the_controller_has_an_on_sta
         let (pending, player) = first_player(&rig, 2).await;
         assert!(pending);
         assert_eq!(None, player.get("state"), "{player:?}");
-        // The controller gets `UNAVAILABLE`: the state of the next connection goes out.
+        // The link gets `UNAVAILABLE`: the state of the next connection goes out.
         rig.actor.send(LoseConnection).await.expect("lose");
         rig.actor.send(DeviceMsg::Connect).await.expect("connect");
         let (pending, player) = first_player(&rig, 3).await;
@@ -1892,7 +1617,7 @@ async fn a_heos_stop_during_the_start_sends_the_state_on() {
         let (rig, _heos, _hold) =
             heos_rig_with_held_start(true, true, stopped, false, Duration::from_secs(60)).await;
         first_player(&rig, 1).await;
-        // After a wake-up, the controller has a state that it could keep.
+        // After a wake-up, the link has a state that it could keep.
         wake_up(&rig).await;
         let (pending, player) = first_player(&rig, 2).await;
         assert!(pending);
@@ -1909,7 +1634,7 @@ async fn a_source_that_is_not_network_audio_sends_its_state_during_the_start() {
             heos_rig_with_held_start(true, false, HeosItem::song(), true, Duration::from_secs(60))
                 .await;
         first_player(&rig, 1).await;
-        // After a wake-up, the controller has a state that it could keep.
+        // After a wake-up, the link has a state that it could keep.
         wake_up(&rig).await;
         let (pending, player) = first_player(&rig, 2).await;
         assert!(pending);
@@ -1962,7 +1687,7 @@ async fn a_power_on_during_the_start_after_a_wake_up_with_the_receiver_off_sends
         .await;
         let (_, player) = first_player(&rig, 1).await;
         assert_eq!(Some(&Value::from("OFF")), player.get("state"), "{player:?}");
-        // The controller has the state off: a power on must not be kept back.
+        // The link has the state off: a power on must not be kept back.
         wake_up(&rig).await;
         let (_, player) = first_player(&rig, 2).await;
         assert_eq!(Some(&Value::from("OFF")), player.get("state"), "{player:?}");
@@ -2113,7 +1838,7 @@ async fn after_the_first_state_of_a_connection_each_send_during_the_start_has_th
             player_states(&rig, 2).contains(&(true, Some(Value::from("ON"))))
         })
         .await;
-        // The controller has the state on again, and HEOS still has no play state.
+        // The link has the state on again, and HEOS still has no play state.
         let sends = player_states(&rig, 2).len();
         rig.telnet.send("NSE1A Title");
         until("the title", || player_states(&rig, 2).len() > sends).await;

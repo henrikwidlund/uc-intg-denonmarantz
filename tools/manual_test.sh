@@ -8,8 +8,8 @@
 # pages, the entities on the Remote, the pages and buttons of the remote entity (also a held
 # button), adding and removing a second receiver, AirPlay track restart and track change, the
 # sleep and wake of the Remote, and, with the driver installed on the Remote, a log export from
-# the Remote with the debug log on. The program tools/remote-sim tests everything else, also the
-# checks that ask the owner a question. Run it first.
+# the Remote. The program tools/remote-sim tests everything else, also the checks that ask the
+# owner a question. Run it first.
 #
 # The script shows one numbered step at a time: what to prepare, what to do and what to watch
 # for. Enter runs the step command (if the step has one). You then type what happened. All
@@ -39,8 +39,8 @@ BIN="$PWD/target/release/uc-intg-denonmarantz"
 DRIVER_PID=""
 SELECTION="$*"
 STEP=0
-# Debug lines of the driver and the library.
-DRIVER_LOG_LEVEL="info,uc_intg_denonmarantz=debug,denon_marantz=debug"
+# Debug lines of the driver and the libraries.
+DRIVER_LOG_LEVEL="info,uc_intg_denonmarantz=debug,denon_marantz=debug,ucr_integration=debug"
 # Texts that many steps use.
 RECEIVER_ON="The receiver is on."
 LOG_PROBLEMS="recent_log 'WARN|ERROR'"
@@ -137,7 +137,7 @@ start_driver() {
 
 
 recent_log() {
-    # Log lines of the driver from this run, without the HTTP server lines.
+    # Log lines of the driver from this run.
     if [[ "$MODE" = remote ]]; then
         echo "The driver runs on the Remote. Its log is checked in the step 'Log export from the Remote'."
         return
@@ -146,7 +146,7 @@ recent_log() {
         echo "No log file. Look in the RustRover console for lines with: ${1:-any text}"
         return
     fi
-    tail -c "+$((LOG_START + 1))" "$LOG" | grep -v "actix_server" | grep -E "${1:-.}" | tail -n "${2:-15}"
+    tail -c "+$((LOG_START + 1))" "$LOG" | grep -E "${1:-.}" | tail -n "${2:-15}"
 }
 
 trap stop_driver EXIT
@@ -375,26 +375,24 @@ fi
 
 step "Setup: discovery and options" \
 "The receiver is on or in network standby." \
-"Start the setup. On the page 'Restore': leave 'Restore from backup' unticked.
-On the page 'Setup mode': leave the address empty. Press Next.
-Pick the receiver. Keep the defaults. Press Next. With more than one receiver, also press Next on the page
-'Options for ...'.
-Then start the setup again: 'Configuration mode' > 'Configure selected device' > Next. Press Next on the
+"Start the setup. On the first page, leave 'Advanced setup' unticked. Press Next.
+Pick the receiver. Press Next. Keep the defaults on the page 'Options for ...'. Press Next.
+Then start the setup again: 'Configuration mode' > 'Configure a receiver' > Next. Press Next on the
 next page without a change.
-Then once more 'Configure selected device': write the host name of the receiver in the address field (for
-example the name that the router shows). Press Next. Open 'Configure selected device' again, then cancel." \
-"The page 'Setup mode' says that the address is optional and that the search finds receivers only on the
-same network as this integration (the Remote, or the computer it runs on). A page 'Please choose your Denon
-or Marantz AVR' has the receiver and these fields: show all sources, manufacturer, connection mode, Dirac,
-AM/FM tuner, signal check time (5 s; not on receivers from before about 2016) and a note. With more than one
-receiver to choose from, the fields come on the next page 'Options for <name> (<model> - <address>)', with the
-defaults of the chosen receiver.
+Then start the setup again with 'Advanced setup' ticked, and choose 'Configure a receiver': write the host
+name of the receiver in the address field (for example the name that the router shows). Press Next. Open
+'Configure a receiver' again, then cancel." \
+"A page 'Choose your Denon or Marantz AVR' has the receiver. The page 'Options for <name> (<model> -
+<address>)' has these fields, with the defaults of the chosen receiver: show all sources, manufacturer,
+connection mode, Dirac, AM/FM tuner, signal check time (5 s; not on receivers from before about 2016) and a
+note.
 'Device supports Dirac' shows the real value of the receiver.
 On each page, all notes and field labels show in full: no text is cut or ends with '...'.
 The setup ends with success in about a second.
-The page 'Configure your AVR' shows the address and the same fields with the saved values.
+The page 'Configure <name>' shows the same fields with the saved values. With 'Advanced setup' it also
+shows the address.
 With the host name the setup also ends with success, and the address field then shows the host name." \
-"recent_log 'discovering|adding|not found|host name|WARN|ERROR'"
+"recent_log 'discovering|added|not found|host name|WARN|ERROR'"
 
 step "Setup: entities" \
 "Setup is done." \
@@ -431,9 +429,10 @@ the volume buttons still work while it runs." \
 step "Add and remove a second receiver" \
 "At least one receiver is configured. A second receiver is on the network. Skip this step if you
 do not have one." \
-"Start the setup. On 'Configuration mode' choose the action 'Add a new device' and add the second
-receiver. Add its entities. Then start the setup again, choose the second receiver in 'Configured
-devices' and the action 'Delete selected device'." \
+"Start the setup. On 'Configuration mode' choose the action 'Add a new receiver' and add the second
+receiver. Add its entities. Then start the setup again. On 'Configuration mode' choose the action
+'Remove a receiver' and press Next. On the next page choose the second receiver in 'Configured
+receivers'." \
 "The second receiver and its entities are added without a restart. After the delete, the first
 receiver still works. Note what the Remote shows for the entities of the second receiver." \
 "$LOG_PROBLEMS"
@@ -483,15 +482,12 @@ The log shows 'connected in' and the time (with the driver on the Remote: see th
 if [[ "$MODE" = remote ]]; then
     step "Log export from the Remote" \
 "The steps above are done. Allow about 5 minutes." \
-"Start the setup. On the page 'Configuration mode' tick 'Debug log (for error reports, more log
-lines)', choose the action 'Save settings' and press Next. Press a few buttons that do not change the
-volume or the source. Let the Remote sleep for a minute and wake it, so that the driver connects
-again. Within a minute after the wake, export the log in the web configurator and save the file: the
-export can have only the newest lines. Press Enter and type the path. Then turn the debug log off
-the same way: untick it, 'Save settings', Next." \
-"The driver and library line counts are above 0. 'connected in' and 'the start has ended' are above 0.
-'telnet connected' is above 0 with the connection mode 'Use Telnet connection'. These counts show that
-the export has debug lines. Each line under 'Warnings and errors' is about a step above where
+"Press a few buttons that do not change the volume or the source. Let the Remote sleep for a minute
+and wake it, so that the driver connects again. Within a minute after the wake, export the log in the
+web configurator and save the file: the export can have only the newest lines. Press Enter and type
+the path." \
+"The driver line count and 'connected in' are above 0. The debug counts can be 0: this version cannot
+turn on the debug log on the Remote. Each line under 'Warnings and errors' is about a step above where
 something did not work." \
 "check_export"
 else

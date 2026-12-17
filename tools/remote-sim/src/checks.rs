@@ -1859,8 +1859,8 @@ const TELNET_RETRY: &str = "] telnet not open, trying again";
 /// Part of the driver line for the wake-up event.
 const WAKE_EVENT: &str = "] Got event: exit_standby";
 
-/// The mark of the first driver line for the wake-up event in `log` at or after `wake`. `wake` if
-/// there is none. Lines of the standby that come after `wake` but before the event do not count
+/// The mark of the first driver line for the wake-up event in `log` at or after `wake`. `wake`, the
+/// mark taken just before the event was sent, if there is none. Lines of the standby that come after `wake` but before the event do not count
 /// as lines after the wake-up.
 fn wake_start(log: &LogText, wake: LogMark) -> LogMark {
     log.driver_lines()
@@ -1868,7 +1868,7 @@ fn wake_start(log: &LogText, wake: LogMark) -> LogMark {
         .map_or(wake, |l| l.mark())
 }
 
-/// Checks the log from the driver line of the last wake-up event of [`quick_wake`] on: no failed
+/// Checks the log from the last wake-up event of [`quick_wake`] on, see [`wake_start`]: no failed
 /// connect since the step started, then exactly one connect, no drop and no driver line at level
 /// WARN or ERROR. The telnet link must not be lost and must be open again after a telnet retry.
 /// With `telnet`, it must open. Returns the number of telnet retry lines after the last wake-up.
@@ -1999,8 +1999,8 @@ async fn standby_burst(ctx: &mut Ctx, from: LogMark) -> Result<LogMark, Fail> {
 
 /// The Remote wakes up and goes to standby again with short gaps. With the short gaps, a standby
 /// can come while a connect still runs, and a wake-up while the old link still closes. After the
-/// last standby the driver must disconnect from the receiver and stay disconnected until the driver
-/// line of the last wake-up event. No connect may fail during the step. From this line on, the
+/// last standby the driver must disconnect from the receiver and stay disconnected until the last
+/// wake-up event, see [`wake_start`]. No connect may fail during the step. From then on, the
 /// driver must connect once, stay connected, log no driver line at level WARN or ERROR and show the
 /// values of the receiver. If the step fails before the last wake-up, the Remote wakes up again.
 /// The result shows the connect time of the driver, how many connects were canceled in the step and
@@ -9367,28 +9367,12 @@ mod tests {
         .join("\n");
         let actor = ("src/device/actor/", actor_src.as_str());
         let setup = (
-            "src/controller/handler/setup.rs",
-            include_str!("../../../src/controller/handler/setup.rs"),
-        );
-        let ws = (
-            "src/server/ws/connection.rs",
-            include_str!("../../../src/server/ws/connection.rs"),
-        );
-        let controller = (
-            "src/controller/mod.rs",
-            include_str!("../../../src/controller/mod.rs"),
+            "src/setup/mod.rs",
+            include_str!("../../../src/setup/mod.rs"),
         );
         let device = (
             "src/device/mod.rs",
             include_str!("../../../src/device/mod.rs"),
-        );
-        let (abort_head, abort_states) = ABORT_LINE.split_once(": ").unwrap();
-        let (abort_from, abort_to) = abort_states.split_once(" -> ").unwrap();
-        let debug_log = DEBUG_ON_LINE.strip_suffix(" on").unwrap();
-        assert_eq!(Some(debug_log), DEBUG_OFF_LINE.strip_suffix(" off"));
-        let devices = (
-            "src/controller/devices.rs",
-            include_str!("../../../src/controller/devices.rs"),
         );
         let (command, ignored) = IGNORED_LINE.split_once(' ').unwrap();
         // The log name of the command is its command id: the `name()` of the library command.
@@ -9428,33 +9412,6 @@ mod tests {
                 ),
             ),
             (
-                "WAKE_EVENT",
-                // The event name comes from the Remote.
-                format!(
-                    "{}{{msg}}",
-                    WAKE_EVENT.strip_suffix("exit_standby").unwrap()
-                ),
-                (
-                    "src/server/ws/events.rs",
-                    include_str!("../../../src/server/ws/events.rs"),
-                ),
-            ),
-            (
-                "ABORT_LINE",
-                format!("{abort_head}: {{old_state:?}} -> {{state:?}}"),
-                controller,
-            ),
-            ("ABORT_LINE", format!("    {abort_from} => {{"), controller),
-            ("ABORT_LINE", format!("    {abort_to} => {{"), controller),
-            ("CLOSE_LINE", format!("\"[{{}}]{CLOSE_LINE}"), ws),
-            ("STOP_LINE", format!("\"[{{}}]{STOP_LINE}\""), ws),
-            ("RUST_LOG_LINE", format!(", {RUST_LOG_LINE}\""), setup),
-            (
-                "DEBUG_ON_LINE",
-                format!("{debug_log} {{}}\", if on {{ \"on\" }} else {{ \"off\" }}"),
-                setup,
-            ),
-            (
                 "DEBUG_START_LINE",
                 format!("\"{DEBUG_START_LINE}\""),
                 ("src/main.rs", include_str!("../../../src/main.rs")),
@@ -9465,11 +9422,6 @@ mod tests {
                 actor,
             ),
             ("ADDRESS_LINE", format!("{ADDRESS_LINE}{{}} -> "), actor),
-            (
-                "NOT_IN_USE_LINE",
-                format!("\"[{{}}{NOT_IN_USE_LINE}\""),
-                devices,
-            ),
             (
                 "NOT_DONE_PARTS",
                 format!("\"[{{name}}] {{cmd_name}}{}{{after}}: ", NOT_DONE_PARTS[0]),
@@ -10145,8 +10097,8 @@ mod tests {
             "absent": ["VSVST ?"],
             "complete": true
         });
-        let message = format!("[1] {PROBE_FAILED_LINE}: timeout");
-        let setup = "uc_intg_denonmarantz::controller::handler::setup";
+        let message = format!("{PROBE_FAILED_LINE}: timeout");
+        let setup = "uc_intg_denonmarantz::setup";
         let failed = LogText::of(&test_line("WARN", setup, &message));
         let other = LogText::of(&format!(
             "{}{message}\n",
@@ -10974,7 +10926,7 @@ mod tests {
 
     #[test]
     fn debug_lines_count_only_the_level() {
-        let setup = "uc_intg_denonmarantz::controller::handler::setup";
+        let setup = "uc_intg_denonmarantz::setup";
         let text = "[2026-11-26T10:00:00.123Z DEBUG uc_intg_denonmarantz] [A] <- {}\n\
             [2026-11-26T10:00:00.124Z INFO  uc_intg_denonmarantz] title: A DEBUG song\n\
             DEBUG at the start\n\
@@ -11046,36 +10998,6 @@ mod tests {
     }
 
     #[test]
-    fn abort_line_matches_the_driver_log() {
-        let src = code_part(include_str!("../../../src/controller/mod.rs"));
-        assert!(src.contains(r#"info!("State machine transition: {old_state:?} -> {state:?}")"#));
-        let (from, to) = ABORT_LINE
-            .strip_prefix("State machine transition: ")
-            .and_then(|states| states.split_once(" -> "))
-            .expect("two states");
-        let block = src
-            .split_once(&format!("    {from} => {{"))
-            .and_then(|(_, rest)| rest.split_once('}'))
-            .map(|(block, _)| block)
-            .expect("state of ABORT_LINE");
-        assert!(block.contains(&format!("AbortSetup => {to}")));
-        let setup = code_part(include_str!("../../../src/controller/handler/setup.rs"));
-        assert!(
-            setup.contains("operation_mode::Input::AbortSetup"),
-            "a user abort uses the AbortSetup input"
-        );
-        let event = code_part(include_str!("../../../src/controller/handler/r2_event.rs"));
-        let abort = event
-            .split_once("R2Event::AbortDriverSetup =>")
-            .map(|(_, rest)| rest.split_once("R2Event::").map_or(rest, |(arm, _)| arm))
-            .expect("abort event arm");
-        assert!(
-            abort.contains("self.abort_setup(&msg.ws_id, false, ctx)"),
-            "the abort event is not a timeout"
-        );
-    }
-
-    #[test]
     fn session_end_finds_the_lines_of_one_session() {
         let session_end = |text: &str, peer| super::session_end(&LogText::of(text), peer);
         let peer = "127.0.0.1:5000";
@@ -11110,20 +11032,6 @@ mod tests {
                 "[ts DEBUG uc_intg_denonmarantz] [127.0.0.1:5000#1] stopped\n",
                 peer
             )
-        );
-    }
-
-    #[test]
-    fn session_end_lines_match_the_driver_log() {
-        let src = code_part(include_str!("../../../src/server/ws/connection.rs"));
-        assert!(src.contains(r#"debug!("[{}] stopped", self.id);"#));
-        assert!(
-            src.contains(r#"info!("[{}] Remote closed connection. Reason: {reason:?}", self.id);"#)
-        );
-        let index = code_part(include_str!("../../../src/server/ws/mod.rs"));
-        assert!(
-            index.contains(r#"|addr| format!("{addr}#{number}")"#),
-            "id is ip:port#number"
         );
     }
 
@@ -11200,14 +11108,6 @@ mod tests {
         assert_eq!(None, split_suffix("TV"));
         assert_eq!(None, split_suffix("TV (GAME"));
         assert_eq!(None, split_suffix("TV(GAME)"));
-    }
-
-    #[test]
-    fn idle_time_is_longer_than_the_driver_timeout() {
-        let src = code_part(include_str!("../../../src/configuration.rs"));
-        assert!(src.contains("interval: Duration::from_secs(20),"));
-        assert!(src.contains("timeout: Duration::from_secs(40),"));
-        const { assert!(IDLE_SECS > 40) };
     }
 
     #[test]
@@ -11874,9 +11774,10 @@ mod tests {
     #[test]
     fn refused_codes_match_the_driver_source() {
         assert_eq!(REFUSED_CODES, [501]);
-        let src = code_part(include_str!("../../../src/server/ws/connection.rs"));
+        // `NotImplemented` is 501 in the library.
+        let src = code_part(include_str!("../../../src/errors.rs"));
         assert!(src.contains(
-            r#"ServiceError::NotSupported(e) => (501, "NOT_IMPLEMENTED", Cow::Owned(e)),"#
+            "ServiceError::NotSupported(text) => Self::NotImplemented(error_text(text)),"
         ));
         // The errors that the driver answers with OK. White space is left out: the test does not
         // depend on the line breaks.
@@ -11889,8 +11790,8 @@ mod tests {
             )
             .expect("the arm");
         assert!(value.trim_start_matches('{').starts_with("true"));
-        let devices = code_part(include_str!("../../../src/controller/devices.rs"));
-        assert!(devices.contains("Ok(Err(e)) if e.answers_ok() => Ok(()),"));
+        let handlers = code_part(include_str!("../../../src/driver/handlers.rs"));
+        assert!(handlers.contains("if e.answers_ok() {\n        return Ok(());"));
     }
 
     #[test]

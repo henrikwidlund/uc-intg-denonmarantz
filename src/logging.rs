@@ -1,12 +1,13 @@
 // Copyright (c) 2026 Henrik Widlund
 // SPDX-License-Identifier: MPL-2.0
 
-//! Logger with a debug log that can be turned on and off while the driver runs.
+//! Logger with a debug log option.
 //!
-//! A user cannot set environment variables on the Remote, so the debug log is a setup option.
-//! Where `RUST_LOG` can be set, for example on a computer, it overrides the option.
+//! A user cannot set environment variables on the Remote, so the debug log is an option in
+//! `settings.json`, read at the start. Where `RUST_LOG` can be set, for example on a computer, it
+//! overrides the option.
 //!
-//! The library logs with `tracing`. The driver and other crates log with `log`: [`LogTracer`]
+//! The libraries log with `tracing`. The driver and other crates log with `log`: [`LogTracer`]
 //! forwards these records to the same subscriber.
 //!
 //! Line layout: `[<UTC time with ms> <LEVEL> <target>] <message> <fields> <spans>`, for example
@@ -27,7 +28,6 @@ use tracing_subscriber::fmt::format::{DefaultFields, Writer};
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields, FormattedFields, MakeWriter};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::{LookupSpan, Registry};
-use tracing_subscriber::reload;
 
 /// Log filter without the debug log.
 const DEFAULT_FILTER: &str = "info";
@@ -35,49 +35,56 @@ const DEFAULT_FILTER: &str = "info";
 /// `denon_marantz` also covers the other library crates. They are listed so that they are easy
 /// to see.
 const DEBUG_FILTER: &str = "info,uc_intg_denonmarantz=debug,denon_marantz=debug,\
-    denon_marantz_proto=debug,denon_marantz_discovery=debug,denon_marantz_heos=debug";
+    denon_marantz_proto=debug,denon_marantz_discovery=debug,denon_marantz_heos=debug,\
+    ucr_integration=debug";
+/// Filter part for the messages that `ucr-integration` traces when `UC_API_MSG_TRACING` is `in`,
+/// `out` or `all`.
+const MSG_TRACING_FILTER: &str = "ucr_integration::msg=debug";
+/// Which messages `ucr-integration` traces: `in`, `out` or `all`.
+const ENV_API_MSG_TRACING: &str = "UC_API_MSG_TRACING";
 
-/// Switch of the log filter. `None` if `RUST_LOG` is set.
-static FILTER: OnceLock<Option<reload::Handle<EnvFilter, Registry>>> = OnceLock::new();
+/// `true` if `RUST_LOG` sets the log filter. Set by [`init`].
+static RUST_LOG_SET: OnceLock<bool> = OnceLock::new();
 
 /// Start the logger. Call it once, before anything is logged.
 pub fn init(debug: bool) {
     let rust_log = std::env::var("RUST_LOG").ok();
+    let msg_tracing = std::env::var(ENV_API_MSG_TRACING)
+        .is_ok_and(|v| matches!(v.as_str(), "in" | "out" | "all"));
     let filter = rust_log
         .as_deref()
-        .map_or_else(|| option_filter(debug), env_filter_of);
-    let (filter, handle) = reload::Layer::new(filter);
+        .map_or_else(|| option_filter(debug, msg_tracing), env_filter_of);
     let subscriber = Registry::default()
         .with(filter)
         .with(fmt_layer(journal_stream(), std::io::stderr));
     if tracing::subscriber::set_global_default(subscriber).is_err() {
         return;
     }
-    let _ = FILTER.set(rust_log.is_none().then_some(handle));
+    let _ = RUST_LOG_SET.set(rust_log.is_some());
     let _ = LogTracer::builder()
         .with_max_level(LevelFilter::current().as_log())
         .init();
 }
 
-/// Turn the debug log on or off. Does nothing if `RUST_LOG` is set.
-pub fn set_debug(on: bool) {
-    if let Some(Some(handle)) = FILTER.get()
-        && handle.reload(option_filter(on)).is_ok()
-    {
-        log::set_max_level(LevelFilter::current().as_log());
-    }
-}
-
 /// Returns `true` if `RUST_LOG` sets the log filter.
 pub fn rust_log_sets_filter() -> bool {
-    FILTER.get().is_some_and(Option::is_none)
+    RUST_LOG_SET.get().is_some_and(|&set| set)
 }
 
-/// The filter of the setup option.
-fn option_filter(debug: bool) -> EnvFilter {
-    EnvFilter::builder()
-        .with_regex(false)
-        .parse_lossy(if debug { DEBUG_FILTER } else { DEFAULT_FILTER })
+/// The filter of the debug log option. With `msg_tracing`, the messages that `ucr-integration`
+/// traces are logged too.
+fn option_filter(debug: bool, msg_tracing: bool) -> EnvFilter {
+    let filter = if debug { DEBUG_FILTER } else { DEFAULT_FILTER };
+    let filter = EnvFilter::builder().with_regex(false).parse_lossy(filter);
+    if msg_tracing {
+        // A valid directive: the parse cannot fail.
+        match MSG_TRACING_FILTER.parse() {
+            Ok(directive) => filter.add_directive(directive),
+            Err(_) => filter,
+        }
+    } else {
+        filter
+    }
 }
 
 /// The filter of `RUST_LOG`. Bad parts are left out, and each one gives a message on stderr.
@@ -419,7 +426,7 @@ mod tests {
 
     #[test]
     fn line_layout_for_remote_sim() {
-        let (sub, capture) = subscriber(option_filter(true), false);
+        let (sub, capture) = subscriber(option_filter(true, false), false);
         tracing::subscriber::with_default(sub, || {
             tracing::info!(target: "uc_intg_denonmarantz::device::actor", "[A] connected in 20 ms");
             tracing::warn!(target: "uc_intg_denonmarantz", "careful");
@@ -459,7 +466,7 @@ mod tests {
                 .map(|l| l.rsplit_once("] ").expect("message").1.to_owned())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(vec!["skipped avr{id=1}"], rest(option_filter(false)));
+        assert_eq!(vec!["skipped avr{id=1}"], rest(option_filter(false, false)));
         assert_eq!(
             vec!["skipped"],
             rest(env_filter_of("denon_marantz::telnet=debug"))
@@ -474,7 +481,7 @@ mod tests {
 
     #[test]
     fn span_context_follows_the_message() {
-        let (sub, capture) = subscriber(option_filter(true), false);
+        let (sub, capture) = subscriber(option_filter(true, false), false);
         tracing::subscriber::with_default(sub, || {
             let host = "10.0.0.1";
             let id = 1_u64;
@@ -498,20 +505,22 @@ mod tests {
         assert!(lines[0].contains("] telnet connected"));
     }
 
-    /// Log records keep their target, and the debug option shows driver debug lines but not actix
-    /// debug lines.
+    /// Log records keep their target. The debug option shows the debug lines of the driver and of
+    /// the libraries in its filter, such as `ucr_integration::msg`, but not the debug lines of
+    /// other crates. Message tracing adds only `ucr_integration::msg`.
     #[test]
     fn log_records_keep_their_target() {
         let emit = || {
             let tracer = LogTracer::new();
             for (level, target, text) in [
-                (log::Level::Info, "actix_server::builder", "actix info"),
-                (log::Level::Debug, "actix_server::builder", "actix detail"),
+                (log::Level::Info, "other_crate::module", "other info"),
+                (log::Level::Debug, "other_crate::module", "other detail"),
                 (
                     log::Level::Debug,
-                    "uc_intg_denonmarantz::controller",
+                    "uc_intg_denonmarantz::driver",
                     "driver detail",
                 ),
+                (log::Level::Debug, "ucr_integration::msg", "message"),
             ] {
                 tracer.log(
                     &log::Record::builder()
@@ -523,9 +532,11 @@ mod tests {
                 );
             }
         };
-        let (sub, normal) = subscriber(option_filter(false), false);
+        let (sub, normal) = subscriber(option_filter(false, false), false);
         tracing::subscriber::with_default(sub, emit);
-        let (sub, debug) = subscriber(option_filter(true), false);
+        let (sub, debug) = subscriber(option_filter(true, false), false);
+        tracing::subscriber::with_default(sub, emit);
+        let (sub, traced) = subscriber(option_filter(false, true), false);
         tracing::subscriber::with_default(sub, emit);
         let rests = |c: &Capture| -> Vec<String> {
             c.lines()
@@ -534,15 +545,23 @@ mod tests {
                 .collect()
         };
         assert_eq!(
-            vec!["INFO  actix_server::builder] actix info"],
+            vec!["INFO  other_crate::module] other info"],
             rests(&normal)
         );
         assert_eq!(
             vec![
-                "INFO  actix_server::builder] actix info",
-                "DEBUG uc_intg_denonmarantz::controller] driver detail",
+                "INFO  other_crate::module] other info",
+                "DEBUG uc_intg_denonmarantz::driver] driver detail",
+                "DEBUG ucr_integration::msg] message",
             ],
             rests(&debug)
+        );
+        assert_eq!(
+            vec![
+                "INFO  other_crate::module] other info",
+                "DEBUG ucr_integration::msg] message",
+            ],
+            rests(&traced)
         );
     }
 
@@ -572,7 +591,7 @@ mod tests {
 
     #[test]
     fn journal_lines_have_a_prefix_a_short_time_and_no_level_name() {
-        let (sub, capture) = subscriber(option_filter(true), true);
+        let (sub, capture) = subscriber(option_filter(true, false), true);
         tracing::subscriber::with_default(sub, || {
             tracing::warn!(target: "uc_intg_denonmarantz", "careful");
             tracing::debug!(target: "uc_intg_denonmarantz", "detail");
@@ -597,7 +616,7 @@ mod tests {
             let _enter = span.enter();
             tracing::info!(target: "uc_intg_denonmarantz", text = %"c\r\nd", "one\ntwo\x1b");
         };
-        let (sub, journal) = subscriber(option_filter(false), true);
+        let (sub, journal) = subscriber(option_filter(false, false), true);
         tracing::subscriber::with_default(sub, emit);
         let lines = journal.lines();
         assert_eq!(1, lines.len(), "{lines:?}");
@@ -607,7 +626,7 @@ mod tests {
             split_time_of_day(line).1
         );
 
-        let (sub, plain) = subscriber(option_filter(false), false);
+        let (sub, plain) = subscriber(option_filter(false, false), false);
         tracing::subscriber::with_default(sub, emit);
         assert_eq!(4, plain.lines().len());
     }
@@ -638,14 +657,14 @@ mod tests {
     fn filters_select_the_lines() {
         let emit = || {
             tracing::debug!(target: "denon_marantz_heos::client", "heos detail");
-            tracing::debug!(target: "actix_server", "actix detail");
-            tracing::info!(target: "actix_server", "actix info");
+            tracing::debug!(target: "other_crate", "other detail");
+            tracing::info!(target: "other_crate", "other info");
         };
-        let (sub, debug) = subscriber(option_filter(true), false);
+        let (sub, debug) = subscriber(option_filter(true, false), false);
         tracing::subscriber::with_default(sub, emit);
-        let (sub, normal) = subscriber(option_filter(false), false);
+        let (sub, normal) = subscriber(option_filter(false, false), false);
         tracing::subscriber::with_default(sub, emit);
-        let (sub, env) = subscriber(env_filter_of("actix_server=debug,bad=level"), false);
+        let (sub, env) = subscriber(env_filter_of("other_crate=debug,bad=level"), false);
         tracing::subscriber::with_default(sub, emit);
         let (sub, empty) = subscriber(env_filter_of(""), false);
         tracing::subscriber::with_default(sub, || {
@@ -658,21 +677,22 @@ mod tests {
                 .map(|l| l.rsplit_once("] ").expect("message").1.to_owned())
                 .collect()
         };
-        assert_eq!(vec!["heos detail", "actix info"], texts(&debug));
-        assert_eq!(vec!["actix info"], texts(&normal));
-        assert_eq!(vec!["actix detail", "actix info"], texts(&env));
+        assert_eq!(vec!["heos detail", "other info"], texts(&debug));
+        assert_eq!(vec!["other info"], texts(&normal));
+        assert_eq!(vec!["other detail", "other info"], texts(&env));
         assert_eq!(vec!["failure"], texts(&empty));
     }
 
-    /// The library logs with `tracing`. The driver needs these lines in its log, with the span.
-    #[actix::test]
+    /// The receiver library logs with `tracing`. The driver needs these lines in its log, with the
+    /// span.
+    #[tokio::test]
     async fn library_log_lines_reach_the_log() {
         // With only one dispatcher, `tracing` asks the dispatcher of the thread that first logs at
         // a callsite whether the callsite is on. A test thread without a dispatcher then turns the
         // callsite off for all threads. A second dispatcher that stays alive stops this.
         static SECOND: OnceLock<tracing::Dispatch> = OnceLock::new();
         SECOND.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new()));
-        let (sub, capture) = subscriber(option_filter(true), false);
+        let (sub, capture) = subscriber(option_filter(true, false), false);
         let _guard = tracing::subscriber::set_default(sub);
         // Another test thread can register a callsite before this dispatcher exists and store it
         // as off after the rebuild of `set_default`. A second rebuild turns it on again.
@@ -698,6 +718,38 @@ mod tests {
             "{lines:?}"
         );
         assert!(!lines.iter().any(|l| l.contains("avr;")), "{lines:?}");
+    }
+
+    /// `ucr-integration` logs with `tracing` on targets that start with `ucr_integration`, for
+    /// example the command lane in `entity/worker.rs`. Its warnings reach the log with their
+    /// fields. Its debug lines, such as a refused command, need the debug log.
+    #[test]
+    fn integration_library_lines_reach_the_log() {
+        let emit = || {
+            tracing::warn!(
+                target: "ucr_integration::entity::worker",
+                entity = "media_player.a",
+                cmd_id = "on",
+                "the command handler did not finish in time"
+            );
+            tracing::debug!(
+                target: "ucr_integration::entity::worker",
+                entity = "remote.a",
+                cmd_id = "stop_send",
+                "the command was refused"
+            );
+        };
+        let warning = "WARN  ucr_integration::entity::worker] the command handler did not \
+                       finish in time entity=\"media_player.a\" cmd_id=\"on\"";
+        let refusal = "DEBUG ucr_integration::entity::worker] the command was refused \
+                       entity=\"remote.a\" cmd_id=\"stop_send\"";
+        for (debug, expected) in [(false, vec![warning]), (true, vec![warning, refusal])] {
+            let (sub, capture) = subscriber(option_filter(debug, false), false);
+            tracing::subscriber::with_default(sub, emit);
+            let lines = capture.lines();
+            let rests: Vec<&str> = lines.iter().map(|l| split_time(l).1).collect();
+            assert_eq!(expected, rests, "debug log {debug}");
+        }
     }
 
     #[test]

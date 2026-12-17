@@ -40,6 +40,7 @@ macro_rules! probe_time {
         "takes about 20 seconds, sometimes longer"
     };
 }
+#[cfg(test)]
 pub(crate) use probe_time;
 
 /// Note of a page that a probe follows when telnet is chosen.

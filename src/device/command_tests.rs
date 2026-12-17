@@ -6,7 +6,7 @@
 use super::Command;
 use super::commands::{Expected, Job, run, run_steps};
 use crate::config_store::DeviceConfig;
-use crate::entities::command::{DeviceOp, EntityCommand};
+use crate::entities::command::DeviceOp;
 use crate::entities::{
     EntityKind, NumberKind, SelectKind, SwitchKind, View, media_player, remote, select,
 };
@@ -341,16 +341,6 @@ async fn a_repeated_toggle_in_a_run_flips_each_time() {
     assert_eq!(
         vec!["ZMOFF", "ZMON", "ZMOFF"],
         sent_by_run(json!({ "sequence": ["toggle"], "repeat": 3 })).await
-    );
-}
-
-#[test]
-fn a_sensor_has_no_commands() {
-    let kind = EntityKind::Sensor(crate::entities::SensorKind::DiracFilter);
-    let parsed = EntityCommand::from_api(kind, "on", Map::new());
-    assert!(
-        matches!(&parsed, Err(ServiceError::NotSupported(text)) if text == r#"unknown command: "on""#),
-        "{parsed:?}"
     );
 }
 
