@@ -617,11 +617,9 @@ version = "0.1.0"
 dependencies = [
  "denon-marantz",
  "denon-marantz-heos",
- "futures-util",
  "jiff",
  "serde_json",
  "tokio",
- "tokio-tungstenite",
  "tracing-subscriber",
  "ucr-ws-client",
 ]

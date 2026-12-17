@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use ws::Client;
 
 /// All steps in the order of [`run`].
-const STEPS: [&str; 46] = [
+const STEPS: [&str; 42] = [
     "metadata",
     "setup",
     "entities",
@@ -59,10 +59,6 @@ const STEPS: [&str; 46] = [
     "volume_step",
     "probe_again",
     "backup_restore",
-    "ws_keepalive",
-    "ws_idle",
-    "ws_close",
-    "ws_driver_restart",
     "unreachable",
     "config_file",
     "address_lookup",
@@ -84,16 +80,8 @@ const BASE_STEPS: [&str; 3] = ["setup", "entities", "states"];
 /// the start volume (not above -40 dB, only with the second connection) if it is higher, and check
 /// the driver log. They always run, also after a stop with a signal, see [`run`].
 const END_STEPS: [&str; 2] = ["restore_power", "log"];
-/// Steps that run only if `--only` names them. `abort_setup`, `ws_close`, `debug_log` and
-/// `unused_receiver` check driver log lines that the driver on `ucr-integration` does not write.
-const OPT_IN_STEPS: [&str; 6] = [
-    "ws_idle",
-    "receiver_restart",
-    "abort_setup",
-    "ws_close",
-    "debug_log",
-    "unused_receiver",
-];
+/// Steps that run only if `--only` names them.
+const OPT_IN_STEPS: [&str; 1] = ["receiver_restart"];
 
 /// A step in [`END_STEPS`] always runs. Else `--skip` wins. Without `--only`, all steps except
 /// [`OPT_IN_STEPS`] run. With `--only`, the named steps and [`BASE_STEPS`] run.
@@ -1396,13 +1384,6 @@ async fn middle_steps(ctx: &mut Ctx) {
     ctx.step("volume_step", checks::volume_step).await;
     ctx.step("probe_again", checks::probe_again).await;
     ctx.step("backup_restore", checks::backup_restore).await;
-    // WebSocket behavior, each with another WebSocket connection.
-    ctx.step("ws_keepalive", checks::ws_keepalive).await;
-    // Takes 45 s, so only with `--only ws_idle`.
-    ctx.step("ws_idle", checks::ws_idle).await;
-    ctx.step("ws_close", checks::ws_close).await;
-    ctx.step("ws_driver_restart", checks::ws_driver_restart)
-        .await;
     ctx.step("unreachable", checks::unreachable).await;
     ctx.step("config_file", checks::config_file).await;
     ctx.step("address_lookup", checks::address_lookup).await;

@@ -5,8 +5,8 @@
 
 use super::parts::{EMPTY, combine};
 use super::{
-    CONNECTED_LINE, UNUSED_ADDRESS, config_back, config_device, connect_ms, first_error, not_done,
-    read_config, restart, wait_available,
+    COMMAND_END_WAIT, CONNECTED_LINE, EndKind, UNUSED_ADDRESS, config_back, config_device,
+    connect_ms, first_error, read_config, restart, wait_available, wait_command_end,
 };
 use crate::driver::LogMark;
 use crate::driver::log::LogText;
@@ -99,10 +99,9 @@ async fn search_part(ctx: &mut Ctx, config: &Value, address: &str, option: Optio
     }
 }
 
-/// Send the current dimmer option again while the driver still connects. The answer must be OK
-/// and come in less than 10 s, and the driver log must have no line that the command was not
-/// done, see [`not_done`]. Skips if the connect line of the driver starts before the command was
-/// sent.
+/// Send the current dimmer option again while the driver still connects. The answer must be OK,
+/// and the driver log must have the line that the command was done, see [`wait_command_end`].
+/// Skips if the connect line of the driver starts before the command was sent.
 async fn command_during_connect(ctx: &mut Ctx, from: LogMark, option: Option<&str>) -> Check {
     const ENDED: &str = "the connect ended before the command";
     let option = option.ok_or_else(|| Fail::skip("no dimmer option"))?;
@@ -121,19 +120,28 @@ async fn command_during_connect(ctx: &mut Ctx, from: LogMark, option: Option<&st
         )
         .await?;
     let ms = start.elapsed().as_millis();
+    // A command that was not done is answered OK too: only its end line tells.
+    let end = wait_command_end(ctx, "select_option", sent).await?;
     let (log, _) = ctx.driver.log_lines(from).await;
     if connected_before(&log, sent) {
         return Err(Fail::skip(ENDED));
     }
-    // A command that was not done is answered OK too.
-    if let Some(reason) = not_done(&log, "select_option", sent) {
-        return Err(Fail::new(format!(
-            "dimmer {option} not done during the connect, answer in {ms} ms: {reason}"
-        )));
+    match end {
+        Some(end) if end.kind == EndKind::Done => Ok(format!(
+            "dimmer {option} sent during the connect, answer in {ms} ms, done {} ms later",
+            end.waited.as_millis()
+        )),
+        Some(end) => Err(Fail::new(format!(
+            "dimmer {option}{} during the connect: {}, answer in {ms} ms",
+            end.kind.part(),
+            end.reason
+        ))),
+        None => Err(Fail::new(format!(
+            "dimmer {option} sent during the connect, answer in {ms} ms, no end line in the \
+             driver log after {} s",
+            COMMAND_END_WAIT.as_secs()
+        ))),
     }
-    Ok(format!(
-        "dimmer {option} sent during the connect, answer in {ms} ms"
-    ))
 }
 
 /// The first connect line of the driver in `log` starts before the mark `sent`. The marks of the
@@ -171,7 +179,7 @@ async fn connected(
             "no address change to {address} in the driver log"
         )));
     }
-    // The controller saves the new address after the connect.
+    // The driver saves the new address after the connect.
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let config = read_config(ctx).await?;

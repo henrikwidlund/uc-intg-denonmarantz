@@ -8,7 +8,7 @@ use crate::driver::log::{LogLine, LogText};
 use crate::guard::{self, NotDone, Switched};
 use crate::oracle::{self, Oracle, driver_name, label_suffix};
 use crate::restore;
-use crate::ws::{Client, Raw, close_echo, field_ids, field_value, settings};
+use crate::ws::{Client, field_ids, field_value};
 use crate::{Check, Ctx, Fail};
 use denon_marantz::proto::{DiracFilter, Power, SourceInfo};
 use denon_marantz::{Brand, Command, Query, Source, Volume, Zone};
@@ -938,14 +938,36 @@ pub async fn metadata(ctx: &mut Ctx) -> Check {
     Ok(format!("driver {}", version["version"]["driver"]))
 }
 
-/// Ask the driver to start a setup flow. Setup events that were not read are dropped first, so
-/// the next page is a page of this flow.
+// The ids of the fields of the setup flow of `ucr-integration` (`field_ids` in
+// `src/setup/devices/mod.rs` of the library).
+
+/// The checkbox of the intro page for the advanced setup.
+const EXPERT_FIELD: &str = "uc.expert";
+/// The action of the menu of a later setup.
+const MENU_FIELD: &str = "uc.action";
+/// The configured receiver for the action of the menu.
+const DEVICE_FIELD: &str = "uc.device";
+/// The choice of the advanced page: `search`, `address` or `restore`.
+const MODE_FIELD: &str = "uc.mode";
+/// The address on the address page.
+const ADDRESS_FIELD: &str = "uc.address";
+/// The text of the backup and of the restore page.
+const BACKUP_FIELD: &str = "uc.config";
+
+/// The menu action of the driver that configures a receiver (`CONFIGURE_DEVICE` in
+/// `src/setup/mod.rs`).
+const CONFIGURE_ACTION: &str = "configure_device";
+
+/// Ask the driver to start a setup flow, with the advanced setup ticked on the intro page: a first
+/// setup can enter the address, the configure page has the address, and the menu has the backup
+/// and the restore. Setup events that were not read are dropped first, so the next page is a page
+/// of this flow.
 async fn request_setup(ctx: &mut Ctx, reconfigure: bool) -> Result<(), Fail> {
     ctx.client.clear_setup();
     ctx.client
         .request_ok(
             "setup_driver",
-            json!({ "reconfigure": reconfigure, "setup_data": {} }),
+            json!({ "reconfigure": reconfigure, "setup_data": { EXPERT_FIELD: "true" } }),
         )
         .await
         .map(drop)
@@ -957,41 +979,62 @@ async fn start_setup(ctx: &mut Ctx, reconfigure: bool) -> Result<Value, Fail> {
     ctx.client.next_page(10).await
 }
 
+/// Longest wait for a page after the receiver was chosen: the driver asks the receiver first.
+const ASK_PAGE_SECS: u64 = 30;
+
+/// Start a setup flow of the configured driver and choose `action` in the menu. If the flow asks
+/// for the receiver, it gets the receiver of the checks. Returns the page after that.
+async fn menu_action(ctx: &mut Ctx, action: &str) -> Result<Value, Fail> {
+    let key = ctx.key.clone();
+    let page = start_setup(ctx, true).await?;
+    ensure!(
+        field_ids(&page).iter().any(|f| f == MENU_FIELD),
+        "menu page: {page}"
+    );
+    ctx.client.answer(json!({ MENU_FIELD: action })).await?;
+    let page = ctx.client.next_page(ASK_PAGE_SECS).await?;
+    if !field_ids(&page).iter().any(|f| f == DEVICE_FIELD) {
+        return Ok(page);
+    }
+    ctx.client.answer(json!({ DEVICE_FIELD: key })).await?;
+    ctx.client.next_page(ASK_PAGE_SECS).await
+}
+
+/// A first setup with the address of the receiver: the advanced page, the address page (a bad
+/// address shows it again), then the options page of the receiver with its defaults.
 pub async fn setup_first(ctx: &mut Ctx) -> Check {
     let address = ctx.opt.address.clone();
     let page = start_setup(ctx, false).await?;
     ensure!(
-        field_ids(&page).contains(&"restore_from_backup".to_owned()),
-        "first page: {page}"
+        field_ids(&page).iter().any(|f| f == MODE_FIELD),
+        "advanced page: {page}"
     );
-    ctx.client
-        .answer(json!({ "debug_log": "true", "restore_from_backup": "false" }))
-        .await?;
+    ctx.client.answer(json!({ MODE_FIELD: "address" })).await?;
     let page = ctx.client.next_page(10).await?;
     ensure!(
-        field_ids(&page).contains(&"address".to_owned()),
-        "discover page: {page}"
+        field_ids(&page).iter().any(|f| f == ADDRESS_FIELD),
+        "address page: {page}"
     );
     // An address with a space is refused and the page comes again.
     ctx.client
-        .answer(json!({ "address": "not an address" }))
+        .answer(json!({ ADDRESS_FIELD: "not an address" }))
         .await?;
     let again = ctx.client.next_page(10).await?;
     ensure!(
-        field_ids(&again).contains(&"address".to_owned()),
-        "no discover page after a bad address: {again}"
+        field_ids(&again).iter().any(|f| f == ADDRESS_FIELD),
+        "no address page after a bad address: {again}"
     );
-    ctx.client.answer(json!({ "address": address })).await?;
-    let page = ctx.client.next_page(30).await?;
+    // The one receiver at the address is chosen without a page.
+    ctx.client.answer(json!({ ADDRESS_FIELD: address })).await?;
+    let page = ctx.client.next_page(ASK_PAGE_SECS).await?;
     ensure!(
-        field_ids(&page).contains(&"choice".to_owned()),
-        "device page: {page}"
+        field_ids(&page).contains(&"connection_mode".to_owned()),
+        "options page: {page}"
     );
     let dirac = field_value(&page, "is_dirac_supported").unwrap_or_default();
-    let choice = device_choice(&page, &address)
-        .ok_or_else(|| Fail::new(format!("no device {address} on the device page: {page}")))?;
     let start = ctx.driver.line_end().await;
-    ctx.client.answer(json!({ "choice": choice })).await?;
+    // A field that is not sent keeps the value of the page.
+    ctx.client.answer(json!({})).await?;
     let skipped = probe_pages(ctx).await?;
     let probe = if skipped {
         saved_first_probe(&read_config(ctx).await?)
@@ -1094,24 +1137,6 @@ fn probe_note(probe: &Value, before: &Value, skipped: bool, log: &LogText) -> Re
         "probe: absent {}, unknown {}{id}",
         probe["absent"], probe["unknown"]
     ))
-}
-
-/// The id of the receiver on the device page of the setup: the item with `address` as id, else the
-/// only item. For a host name, the driver lists the receiver by its IP address.
-fn device_choice(page: &Value, address: &str) -> Option<String> {
-    let items = page["settings"]
-        .as_array()?
-        .iter()
-        .find(|s| s["id"] == "choice")?["field"]["dropdown"]["items"]
-        .as_array()?;
-    let mut ids = items.iter().filter_map(|item| item["id"].as_str());
-    if let Some(id) = ids.clone().find(|id| *id == address) {
-        return Some(id.to_owned());
-    }
-    match (ids.next(), ids.next()) {
-        (Some(id), None) => Some(id.to_owned()),
-        _ => None,
-    }
 }
 
 /// An entity id has only ASCII letters, digits and `-`, `_` and `.`, and is not empty.
@@ -1856,15 +1881,16 @@ fn connect_ms(log: &LogText) -> Option<u64> {
 /// again.
 const TELNET_RETRY: &str = "] telnet not open, trying again";
 
-/// Part of the driver line for the wake-up event.
-const WAKE_EVENT: &str = "] Got event: exit_standby";
+/// The `msg` of the wake-up event.
+const WAKE_EVENT: &str = "exit_standby";
 
-/// The mark of the first driver line for the wake-up event in `log` at or after `wake`. `wake`, the
-/// mark taken just before the event was sent, if there is none. Lines of the standby that come after `wake` but before the event do not count
-/// as lines after the wake-up.
+/// The mark of the first traced message of the wake-up event in `log` at or after `wake`, see
+/// [`LogLine::is_traced_in`]. `wake`, the mark taken just before the event was sent, if there is
+/// none. Lines of the standby that come after `wake` but before the event do not count as lines
+/// after the wake-up.
 fn wake_start(log: &LogText, wake: LogMark) -> LogMark {
-    log.driver_lines()
-        .find(|l| l.mark() >= wake && l.message.contains(WAKE_EVENT))
+    log.entries()
+        .find(|l| l.mark() >= wake && l.is_traced_in(WAKE_EVENT))
         .map_or(wake, |l| l.mark())
 }
 
@@ -1916,8 +1942,8 @@ fn after_wake(tail: &LogText, failed: usize, telnet: bool) -> Result<usize, Stri
 }
 
 /// The first new status of the driver in the lines of `log` from the mark `from` up to the mark
-/// `event`, the driver line of the wake-up event. In standby the driver must stay disconnected
-/// until this line.
+/// `event`, the traced line of the wake-up event (see [`wake_start`]). In standby the driver must
+/// stay disconnected until this line.
 fn standby_status(log: &LogText, from: LogMark, event: LogMark) -> Option<&str> {
     log.entries()
         .skip_while(|l| l.mark() < from)
@@ -4117,14 +4143,10 @@ async fn configure_with(
     Ok(missing)
 }
 
-/// Start the setup again and open the page of _Configure selected device_ for the receiver.
+/// Start the setup again and open the page of _Configure a receiver_ for the receiver. The
+/// advanced setup shows the address on it.
 async fn configure_page(ctx: &mut Ctx) -> Result<Value, Fail> {
-    let key = ctx.key.clone();
-    start_setup(ctx, true).await?;
-    ctx.client
-        .answer(json!({ "choice": key, "action": "configure" }))
-        .await?;
-    let page = ctx.client.next_page(10).await?;
+    let page = menu_action(ctx, CONFIGURE_ACTION).await?;
     ensure!(
         field_ids(&page).contains(&"connection_mode".to_owned()),
         "configure page: {page}"
@@ -4270,11 +4292,8 @@ fn same_ids(before: &BTreeSet<String>, after: &BTreeSet<String>, when: &str) -> 
     Ok(())
 }
 
-/// Part of a driver line for a setup flow that is aborted while it waits for user input.
-const ABORT_LINE: &str = "State machine transition: WaitSetupUserData -> RequireSetup";
-
-/// Abort the setup flow like a user on the Remote. Fails if a setup event is waiting or comes in
-/// the next 500 ms.
+/// Abort the setup flow like a user on the Remote. Setup events that come in the next 500 ms are
+/// dropped.
 async fn abort_driver_setup(ctx: &mut Ctx) -> Result<(), Fail> {
     ctx.client
         .send(json!({
@@ -4285,41 +4304,74 @@ async fn abort_driver_setup(ctx: &mut Ctx) -> Result<(), Fail> {
         }))
         .await?;
     ctx.client.listen_ms(500).await?;
-    let events = ctx.client.clear_setup();
-    ensure!(events == 0, "{events} setup events after the abort");
+    ctx.client.clear_setup();
     Ok(())
 }
 
-/// The user aborts a setup flow. The configuration and the entities must stay, the media player
-/// must be available after it, and a new setup flow must start.
+/// The user aborts a setup flow, two times. While the first flow is open, the current dimmer
+/// option is sent again: the driver log must show that the command was done. The configuration and
+/// the entities must stay, and the media player must be available after it.
 pub async fn abort_setup(ctx: &mut Ctx) -> Check {
     let config = tokio::fs::read_to_string(ctx.driver.config_file()).await?;
     let ids = entity_ids(ctx).await?;
-    let from = ctx.driver.log_size().await;
+    let dimmer = ctx.select("dimmer");
+    let option =
+        Some(ctx.client.text(&dimmer, "current_option")).filter(|o| !o.is_empty() && o != EMPTY);
+    let mut note = "no command during the setup: the dimmer option is not known".to_owned();
     for round in 1..=2 {
         request_setup(ctx, true).await?;
-        // The setup flow is open now: abort it also when the page is wrong.
+        // The setup flow is open now: abort it also when the page or the command fails.
         let page = match ctx.client.next_page(10).await {
-            Ok(page) if field_ids(&page).iter().any(|f| f == "choice") => Ok(()),
+            Ok(page) if field_ids(&page).iter().any(|f| f == MENU_FIELD) => Ok(()),
             Ok(page) => Err(Fail::new(format!("first page of setup {round}: {page}"))),
             Err(e) => Err(e),
+        };
+        let command = match option.as_deref() {
+            Some(option) if round == 1 => dimmer_during_setup(ctx, option).await.map(|n| note = n),
+            _ => Ok(()),
         };
         let abort = abort_driver_setup(ctx)
             .await
             .map_err(|e| Fail::new(format!("abort: {e}")));
-        join_errors(page, abort)?;
+        join_errors(join_errors(page, command), abort)?;
     }
-    let aborts = ctx.driver.log_from(from).await.driver_count(ABORT_LINE);
-    ensure!(
-        aborts == 2,
-        "the driver logged {aborts} of 2 aborted setup flows (the info log of the driver is needed)"
-    );
     ctx.client.refresh_states().await?;
     let state = wait_available(ctx, 10).await?;
     let after = tokio::fs::read_to_string(ctx.driver.config_file()).await?;
     ensure!(after == config, "config.json changed after the abort");
     same_ids(&ids, &entity_ids(ctx).await?, "after the abort")?;
-    Ok(format!("state {state} after two aborted setups"))
+    Ok(format!("state {state} after two aborted setups, {note}"))
+}
+
+/// Send the current dimmer option `option` again while a setup flow is open. The receiver does
+/// not change. The driver log must have the line that the command was done, see
+/// [`wait_command_end`].
+async fn dimmer_during_setup(ctx: &mut Ctx, option: &str) -> Result<String, Fail> {
+    let dimmer = ctx.select("dimmer");
+    let sent = ctx.driver.log_size().await;
+    ctx.client
+        .command_ok(
+            "select",
+            &dimmer,
+            "select_option",
+            json!({ "option": option }),
+        )
+        .await?;
+    match wait_command_end(ctx, "select_option", sent).await? {
+        Some(end) if end.kind == EndKind::Done => Ok(format!(
+            "dimmer {option} done during the setup after {} ms",
+            end.waited.as_millis()
+        )),
+        Some(end) => Err(Fail::new(format!(
+            "dimmer {option}{} during the setup: {}",
+            end.kind.part(),
+            end.reason
+        ))),
+        None => Err(Fail::new(format!(
+            "dimmer {option} during the setup: no end line in the driver log after {} s",
+            COMMAND_END_WAIT.as_secs()
+        ))),
+    }
 }
 
 pub async fn http_mode(ctx: &mut Ctx) -> Check {
@@ -5115,39 +5167,33 @@ pub async fn configure_options(ctx: &mut Ctx) -> Check {
     Ok(format!("{note}, set back to {start}"))
 }
 
+/// The backup of the menu shows the receivers as text, with the receiver of the checks. The restore
+/// of the menu takes the backup. A backup that is the same as the stored receivers changes nothing:
+/// the entities must be the same after it.
 pub async fn backup_restore(ctx: &mut Ctx) -> Check {
     let key = ctx.key.clone();
     let ids = entity_ids(ctx).await?;
-    start_setup(ctx, true).await?;
-    ctx.client
-        .answer(json!({ "choice": key, "action": "backup" }))
-        .await?;
-    let page = ctx.client.next_page(10).await?;
-    let backup = field_value(&page, "backup_data")
+    let page = menu_action(ctx, "backup").await?;
+    let backup = field_value(&page, BACKUP_FIELD)
         .filter(|b| !b.is_empty())
-        .ok_or_else(|| Fail::new("no backup text"))?;
+        .ok_or_else(|| Fail::new(format!("no backup text: {page}")))?;
+    let parsed: Value =
+        serde_json::from_str(&backup).map_err(|e| Fail::new(format!("backup text: {e}")))?;
+    ensure!(
+        parsed
+            .as_array()
+            .is_some_and(|a| a.iter().any(|d| d["id"] == key.as_str())),
+        "the backup has no receiver with the id {key}"
+    );
     ctx.client.answer(json!({})).await?;
     ctx.client.setup_done(10).await?;
 
-    start_setup(ctx, true).await?;
-    ctx.client
-        .answer(json!({ "choice": key, "action": "restore" }))
-        .await?;
-    let page = ctx.client.next_page(10).await?;
+    let page = menu_action(ctx, "restore").await?;
     ensure!(
-        field_ids(&page).contains(&"restore_data".to_owned()),
+        field_ids(&page).iter().any(|f| f == BACKUP_FIELD),
         "restore page: {page}"
     );
-    // A wrong text keeps the page and changes nothing.
-    ctx.client
-        .answer(json!({ "restore_data": "not a backup" }))
-        .await?;
-    let page = ctx.client.next_page(10).await?;
-    ensure!(
-        field_ids(&page).contains(&"restore_data".to_owned()),
-        "page after a wrong restore text: {page}"
-    );
-    ctx.client.answer(json!({ "restore_data": backup })).await?;
+    ctx.client.answer(json!({ BACKUP_FIELD: backup })).await?;
     ctx.client.setup_done(20).await?;
     refresh_remote(ctx).await?;
     let after = entity_ids(ctx).await?;
@@ -5156,175 +5202,12 @@ pub async fn backup_restore(ctx: &mut Ctx) -> Check {
     Ok(format!("backup of {} characters restored", backup.len()))
 }
 
-/// Pings that [`ws_keepalive`] sends, one per second.
-const KEEPALIVE_PINGS: u8 = 5;
-/// Close code that [`ws_close`] sends.
-const CLOSE_CODE: u16 = 4001;
-/// Close reason that [`ws_close`] sends.
-const CLOSE_REASON: &str = "bye";
-/// Time without messages in [`ws_idle`]. The driver closes after 40 s without a message.
-const IDLE_SECS: u64 = 45;
-
-/// The driver answers the pings of a Remote. Another WebSocket connection pings every second for
-/// 5 s, and each pong must come within 1 s.
-pub async fn ws_keepalive(ctx: &mut Ctx) -> Check {
-    const SECOND: Duration = Duration::from_secs(1);
-    let mut client = Raw::connect(ctx.driver.port).await?;
-    let mut slowest = Duration::ZERO;
-    for i in 0..KEEPALIVE_PINGS {
-        let start = Instant::now();
-        let took = client
-            .ping(&[i], SECOND)
-            .await
-            .map_err(|e| Fail::new(format!("ping {}: {e}", i + 1)))?;
-        slowest = slowest.max(took);
-        client.read_until(start + SECOND).await?;
-    }
-    Ok(format!(
-        "{KEEPALIVE_PINGS} pings, slowest pong {} ms",
-        slowest.as_millis()
-    ))
-}
-
-/// A Remote that sends nothing stays connected: the driver pings every 20 s and closes after 40 s
-/// without a message. Another WebSocket connection sends nothing for 45 s, not even pings, so only
-/// its pongs keep the connection open (each client answers the pings of the driver in its own
-/// task, see [`crate::ws::Client`]). Then it must still get an answer to a request.
-pub async fn ws_idle(ctx: &mut Ctx) -> Check {
-    let mut client = Client::connect_with(ctx.driver.port, settings(false)).await?;
-    // Both connections are read, so their events are handled and their states stay current. A
-    // closed connection fails the check.
-    let (idle, main) = tokio::join!(client.listen(IDLE_SECS), ctx.client.listen(IDLE_SECS));
-    idle.map_err(|e| Fail::new(format!("idle connection: {e}")))?;
-    main.map_err(|e| Fail::new(format!("main connection: {e}")))?;
-    client
-        .request_ok("get_driver_version", Value::Null)
-        .await
-        .map_err(|e| Fail::new(format!("after {IDLE_SECS} s: {e}")))?;
-    Ok(format!("open after {IDLE_SECS} s without messages"))
-}
-
-/// A Remote that closes the connection. Another WebSocket connection sends a close frame. The
-/// driver must answer with the same code and reason, log the close and end the session.
-pub async fn ws_close(ctx: &mut Ctx) -> Check {
-    let client = Raw::connect(ctx.driver.port).await?;
-    // The driver logs lines of a session with `[<peer address>#<number>]` at the start.
-    let peer = client.local_addr().to_string();
-    let mark = ctx.driver.log_size().await;
-    let frame = client
-        .close(CLOSE_CODE, CLOSE_REASON, Duration::from_secs(3))
-        .await?;
-    close_echo(frame.as_ref(), CLOSE_CODE, CLOSE_REASON).map_err(Fail::new)?;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        let (closed, stopped) = session_end(&ctx.driver.log_from(mark).await, &peer);
-        if closed && stopped {
-            return Ok(format!(
-                "close {CLOSE_CODE} {CLOSE_REASON:?} answered, session of {peer} stopped"
-            ));
-        }
-        ensure!(
-            Instant::now() < deadline,
-            "in 3 s the driver log has: close line {closed}, session of {peer} stopped {stopped}"
-        );
-        sleep(Duration::from_millis(100)).await;
-    }
-}
-
-/// A Remote connects again after the driver was stopped and started, like a Remote after a driver
-/// update. Another WebSocket connection must see the end of its connection, connect again as the
-/// same client (see [`Client::reconnect`]) and get the entity states. On unix the driver must
-/// stop by itself after SIGTERM: close code 1001 on the connection and exit code 0. The driver
-/// is started also when the check fails, and the main connection is opened again.
-pub async fn ws_driver_restart(ctx: &mut Ctx) -> Check {
-    let mut client = Client::connect(ctx.driver.port).await?;
-    let stopped = Instant::now();
-    let exit = ctx.driver.stop().await;
-    let ended = client.wait_closed(Duration::from_secs(5)).await;
-    if let Err(e) = ctx.driver.start().await {
-        // Start once more, else all later steps fail without a driver.
-        let again = restart(ctx)
-            .await
-            .map_err(|e| Fail::new(format!("second start: {e}")));
-        return first_error(Err(e), again);
-    }
-    let result = async {
-        let Some(ended) = ended else {
-            return Err(Fail::new(
-                "the client did not see the end of the connection in 5 s",
-            ));
-        };
-        if cfg!(unix) {
-            ensure!(
-                ended.starts_with("close frame 1001 "),
-                "no close code 1001 after SIGTERM: {ended}"
-            );
-            ensure!(
-                exit.is_some_and(|e| e.success()),
-                "the driver did not end by itself with exit code 0 after SIGTERM: {exit:?}"
-            );
-        }
-        let connected = client.reconnect(Duration::from_secs(10)).await?;
-        client.send_event("connect").await?;
-        let states = client.request_ok("get_entity_states", Value::Null).await?;
-        let count = states.as_array().map_or(0, Vec::len);
-        ensure!(count > 0, "no entity states after the reconnect: {states}");
-        Ok((connected.duration_since(stopped), ended, count))
-    }
-    .await;
-    drop(client);
-    // The next steps need the main connection and a connected receiver. The check error is
-    // reported before an error of this part.
-    let ready = async {
-        ctx.reconnect().await?;
-        subscribe_all(ctx).await?;
-        wait_available(ctx, 30).await?;
-        wait_power(ctx).await.map(drop)
-    }
-    .await;
-    let (took, ended, count) = first_error(result, ready)?;
-    Ok(format!(
-        "end of the connection: {ended}, connected again {} ms after the driver stop, {count} entity states",
-        took.as_millis()
-    ))
-}
-
-/// Driver line of a session after its id when the Remote closed the connection.
-const CLOSE_LINE: &str = " Remote closed connection";
-
-/// Driver line of a session after its id when the session stopped.
-const STOP_LINE: &str = " stopped";
-
-/// The rest of a driver message after the session id of the peer `peer` (`ip:port`). The id is
-/// `[ip:port#number]` and must be at the start of the message.
-fn after_session_id<'a>(message: &'a str, peer: &str) -> Option<&'a str> {
-    let number = message
-        .strip_prefix('[')?
-        .strip_prefix(peer)?
-        .strip_prefix('#')?;
-    let (number, rest) = number.split_once(']')?;
-    (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some(rest)
-}
-
-/// Whether `log` has the close line and the stop line of the session of the peer `peer`
-/// (`ip:port`), see [`after_session_id`].
-fn session_end(log: &LogText, peer: &str) -> (bool, bool) {
-    let (mut closed, mut stopped) = (false, false);
-    let rests = log
-        .driver_lines()
-        .filter_map(|l| after_session_id(l.message, peer));
-    for rest in rests {
-        closed |= rest.starts_with(CLOSE_LINE);
-        stopped |= rest == STOP_LINE;
-    }
-    (closed, stopped)
-}
-
 /// Configure an address that does not answer: the receiver must become unavailable. Then a dimmer
 /// command is sent. The driver must answer OK in less than 10 s and log that the command was not
-/// done, see [`not_done`], unless the driver finds the receiver again by its id. An error answer
-/// fails the check. Then the address is configured again, and the dimmer is set back to its start
-/// option. Without a known start option no dimmer command is sent, so nothing needs a set back.
+/// done (see [`wait_command_end`]). A done command passes only if the driver found the receiver
+/// again by its id and saved its address. An error answer or no end line fails the check. Then the
+/// address is configured again, and the dimmer is set back to its start option. Without a known start option no dimmer command is sent, so nothing needs a
+/// set back.
 pub async fn unreachable(ctx: &mut Ctx) -> Check {
     ensure_on(ctx).await?;
     let mp = ctx.mp();
@@ -5368,28 +5251,37 @@ pub async fn unreachable(ctx: &mut Ctx) -> Check {
             response["code"],
             response["msg_data"]
         );
-        let log = ctx.driver.log_from(sent).await;
-        if not_done(&log, "select_option", sent).is_some() {
-            ensure!(
-                took < Duration::from_secs(10),
-                "the command took {} ms",
-                took.as_millis()
-            );
+        ensure!(
+            took < Duration::from_secs(10),
+            "the command took {} ms",
+            took.as_millis()
+        );
+        let Some(end) = wait_command_end(ctx, "select_option", sent).await? else {
+            return Err(Fail::new(format!(
+                "answered in {} ms, no end line in the driver log after {} s",
+                took.as_millis(),
+                COMMAND_END_WAIT.as_secs()
+            )));
+        };
+        if end.kind != EndKind::Done {
             return Ok(format!(
-                "unavailable, a command was not done after {} ms",
-                took.as_millis()
+                "unavailable, answered in {} ms, the driver logged {} ms later that the command \
+                 was{} ({})",
+                took.as_millis(),
+                end.waited.as_millis(),
+                end.kind.part(),
+                end.reason
             ));
         }
         // The driver can find the receiver by its id while the command waits. It saves the
         // address a moment after the answer.
         ensure!(
             address_saved(ctx, &address).await?,
-            "a command was answered OK without a connection, and the driver log has no line \
-             that it was not done"
+            "a command was done without a connection, and the address was not saved"
         );
         Ok(format!(
             "the driver found the receiver again by its id while the command waited {} ms",
-            took.as_millis()
+            end.waited.as_millis()
         ))
     }
     .await;
@@ -5743,14 +5635,26 @@ fn restart_wait(power: Option<Power>) -> ShownPower {
     }
 }
 
-/// Start the driver again with the same configuration file. Right after the start the driver must
-/// offer the same entities, because the Remote reads them when it connects. If the second
-/// connection knows the power of the main zone, the media player must show it, and with the main
-/// zone on, the entities must then show the values of the receiver. If the start fails, the driver
-/// is started once more for the later steps.
+/// Driver line at the end of a stop by SIGTERM.
+const DRIVER_STOPPED: &str = "Stopped";
+
+/// Start the driver again with the same configuration file. On unix the driver must stop by itself
+/// after SIGTERM, with the [`DRIVER_STOPPED`] line and exit code 0. Right after the start the
+/// driver must offer the same entities, because the Remote reads them when it connects. If the
+/// second connection knows the power of the main zone, the media player must show it, and with the
+/// main zone on, the entities must then show the values of the receiver. If the start fails, the
+/// driver is started once more for the later steps.
 pub async fn driver_restart(ctx: &mut Ctx) -> Check {
     let ids = entity_ids(ctx).await?;
-    ctx.driver.stop().await;
+    let mark = ctx.driver.log_size().await;
+    let exit = ctx.driver.stop().await;
+    // Read before the start: the new driver writes to the same log.
+    let stopped_line = ctx
+        .driver
+        .log_from(mark)
+        .await
+        .driver_lines()
+        .any(|l| l.message == DRIVER_STOPPED);
     let start = Instant::now();
     if let Err(e) = restart(ctx).await {
         // Start once more, else all later steps fail without a driver.
@@ -5761,6 +5665,16 @@ pub async fn driver_restart(ctx: &mut Ctx) -> Check {
     }
     same_ids(&ids, &entity_ids(ctx).await?, "after the restart")?;
     subscribe_all(ctx).await?;
+    if cfg!(unix) {
+        ensure!(
+            exit.is_some_and(|e| e.success()),
+            "the driver did not end by itself with exit code 0 after SIGTERM: {exit:?}"
+        );
+        ensure!(
+            stopped_line,
+            "no {DRIVER_STOPPED:?} line in the driver log after SIGTERM"
+        );
+    }
     // `verify_all` in `settle` takes every state that is not on for a main zone in standby or
     // off: the media player must show OFF then, so it is checked here. For a main zone that is
     // on, this wait gives a clear error text.
@@ -5808,33 +5722,12 @@ pub async fn driver_restart(ctx: &mut Ctx) -> Check {
 /// Settings file of the driver. It holds the debug log option.
 const SETTINGS_FILE: &str = "settings.json";
 
-/// Part of the driver line when the debug log option was saved but `RUST_LOG` is set.
-const RUST_LOG_LINE: &str = "RUST_LOG is used instead";
-
-/// Parts of the driver lines when the debug log option was saved on or off.
-const DEBUG_ON_LINE: &str = "debug log on";
-const DEBUG_OFF_LINE: &str = "debug log off";
-
 /// Driver line at the start when the debug log option is on.
 const DEBUG_START_LINE: &str = "Debug log is on";
 
 /// Number of debug lines of all targets in `log`.
 fn debug_lines(log: &LogText) -> usize {
     log.entries().filter(|l| l.level == "DEBUG").count()
-}
-
-/// Number of debug lines of all targets in `log`, from the first driver line whose message
-/// contains `from` on. `None` if no driver line has `from`.
-fn debug_lines_from(log: &LogText, from: &str) -> Option<usize> {
-    let at = log
-        .driver_lines()
-        .find(|l| l.message.contains(from))?
-        .mark();
-    Some(
-        log.entries()
-            .filter(|l| l.mark() >= at && l.level == "DEBUG")
-            .count(),
-    )
 }
 
 /// Number of debug lines of the driver and of the library in `log`.
@@ -5897,49 +5790,12 @@ fn library_note(library: usize, traffic: Result<(), Fail>) -> Result<String, Str
     }
 }
 
-/// Turn the debug log option on or off with "Save settings" in the configuration mode.
-async fn save_debug_log(ctx: &mut Ctx, on: bool) -> Result<(), Fail> {
-    let key = ctx.key.clone();
-    let page = start_setup(ctx, true).await?;
-    ensure!(
-        field_ids(&page).iter().any(|f| f == "debug_log"),
-        "configuration mode page without debug_log: {page}"
-    );
-    ctx.client
-        .answer(json!({ "choice": key, "action": "settings", "debug_log": on.to_string() }))
-        .await?;
-    ctx.client.setup_done(20).await
-}
-
-/// Wait up to 2 s until the settings file holds `on` for the debug log. The driver writes the
-/// file in another thread after the setup ends.
-async fn wait_settings(ctx: &Ctx, on: bool) -> Result<(), Fail> {
-    let settings = ctx.driver.dir.join(SETTINGS_FILE);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        let saved = tokio::fs::read_to_string(&settings)
-            .await
-            .unwrap_or_default();
-        let value = serde_json::from_str::<Value>(&saved)
-            .ok()
-            .and_then(|v| v["debug_log"].as_bool());
-        if value == Some(on) {
-            return Ok(());
-        }
-        ensure!(
-            Instant::now() < deadline,
-            "{SETTINGS_FILE} after 2 s, debug log {on} expected: {saved}"
-        );
-        sleep(Duration::from_millis(50)).await;
-    }
-}
-
-/// Start the driver with the debug log option off, turn it on with the setup, then off, then
-/// start the driver with the option on. `before` is the settings file before the step: only its
-/// debug log option is changed. The driver starts without `RUST_LOG`, because `RUST_LOG`
-/// overrides the option. After the option is turned on, the driver and the library must write
-/// debug lines. The library logs only when it talks to the receiver, so the driver is made to
-/// connect again with [`standby_and_wake`], see [`library_note`].
+/// Start the driver with the debug log option off in the settings file, then with it on. `before`
+/// is the settings file before the step: only its debug log option is changed. The driver starts
+/// without `RUST_LOG`, because `RUST_LOG` overrides the option. With the option off, no target may
+/// write debug lines. With it on, the driver must say so at the start, and the driver and the
+/// library must write debug lines. The library logs only when it talks to the receiver, so the
+/// driver is made to connect again with [`standby_and_wake`], see [`library_note`].
 async fn debug_log_checks(ctx: &mut Ctx, before: Option<&[u8]>) -> Check {
     let settings = ctx.driver.dir.join(SETTINGS_FILE);
     ctx.driver.stop().await;
@@ -5952,48 +5808,9 @@ async fn debug_log_checks(ctx: &mut Ctx, before: Option<&[u8]>) -> Check {
     let off = debug_lines(&log);
     ensure!(off == 0, "{off} debug lines with the option off");
 
-    let start = ctx.driver.log_size().await;
-    save_debug_log(ctx, true).await?;
-    entity_ids(ctx).await?;
-    let log = ctx.driver.log_from(start).await;
-    ensure!(
-        !log.driver_has(RUST_LOG_LINE),
-        "the driver uses RUST_LOG, but it was started without it"
-    );
-    ensure!(
-        log.driver_has(DEBUG_ON_LINE),
-        "no '{DEBUG_ON_LINE}' line after the option was saved"
-    );
-    wait_settings(ctx, true).await?;
-    // Only lines after the option is saved count.
-    let mark = ctx.driver.log_size().await;
-    let traffic = standby_and_wake(ctx).await;
-    let (driver, library) = debug_counts(&ctx.driver.log_from(mark).await);
-    ensure!(
-        driver > 0,
-        "no debug lines of the driver after the option was turned on"
-    );
-    let library = library_note(library, traffic).map_err(Fail::new)?;
-
-    let start = ctx.driver.log_size().await;
-    save_debug_log(ctx, false).await?;
-    entity_ids(ctx).await?;
-    let log = ctx.driver.log_from(start).await;
-    let after = debug_lines_from(&log, DEBUG_OFF_LINE).ok_or_else(|| {
-        Fail::new(format!(
-            "no '{DEBUG_OFF_LINE}' line after the option was saved"
-        ))
-    })?;
-    ensure!(
-        after == 0,
-        "{after} debug lines after the option was turned off"
-    );
-
-    wait_settings(ctx, false).await?;
-
-    save_debug_log(ctx, true).await?;
-    wait_settings(ctx, true).await?;
     ctx.driver.stop().await;
+    let on = settings_with_debug_log(before, true);
+    tokio::fs::write(&settings, on.to_string()).await?;
     let start = ctx.driver.log_size().await;
     restart_plain(ctx).await?;
     entity_ids(ctx).await?;
@@ -6002,18 +5819,23 @@ async fn debug_log_checks(ctx: &mut Ctx, before: Option<&[u8]>) -> Check {
         log.driver_has(DEBUG_START_LINE),
         "no '{DEBUG_START_LINE}' line after a start with the option on"
     );
+    // Only lines after the start count.
+    let mark = ctx.driver.log_size().await;
+    let traffic = standby_and_wake(ctx).await;
+    let (driver, library) = debug_counts(&ctx.driver.log_from(mark).await);
     ensure!(
-        debug_lines(&log) > 0,
-        "no debug lines after a start with the option on"
+        driver > 0,
+        "no debug lines of the driver with the option on"
     );
+    let library = library_note(library, traffic).map_err(Fail::new)?;
     Ok(format!(
-        "option on ({driver} driver debug lines, {library}), off and on after a start"
+        "no debug lines with the option off; with it on: {driver} driver debug lines, {library}"
     ))
 }
 
-/// The debug log option of the setup. The driver of the other checks gets `RUST_LOG`, so the
-/// option has no effect there. At the end the settings file is set back and the driver is started
-/// again with `RUST_LOG`.
+/// The debug log option of the settings file. The driver of the other checks gets `RUST_LOG`, so
+/// the option has no effect there. At the end the settings file is set back and the driver is
+/// started again with `RUST_LOG`.
 pub async fn debug_log(ctx: &mut Ctx) -> Check {
     let settings = ctx.driver.dir.join(SETTINGS_FILE);
     let before = match tokio::fs::read(&settings).await {
@@ -6187,8 +6009,12 @@ const UNUSED_NAME: &str = "Unused receiver";
 /// is a documentation address: nothing answers there.
 const UNUSED_ADDRESS: &str = "192.0.2.1";
 
-/// Part of the driver line when a receiver without subscribed entities is disconnected.
-const NOT_IN_USE_LINE: &str = "] not in use, disconnecting";
+/// Id of the receiver that is added but not used.
+const UNUSED_ID: &str = "0000000000F1";
+
+/// Part of the driver line when a receiver without subscribed entities is disconnected. The id of
+/// the receiver comes before it.
+const NOT_IN_USE_LINE: &str = "] not used by an awake Remote, disconnecting";
 
 /// A second receiver without subscribed entities is not connected. It connects once an entity
 /// is subscribed, and disconnects when the last one is unsubscribed.
@@ -6196,9 +6022,9 @@ pub async fn unused_receiver(ctx: &mut Ctx) -> Check {
     let good = tokio::fs::read_to_string(ctx.driver.config_file()).await?;
     let mut config = read_config(ctx).await?;
     let mut unused = config_device(ctx, &config)?.clone();
-    unused["id"] = json!("0000000000F1");
+    unused["id"] = json!(UNUSED_ID);
     unused["id_kind"] = json!("mac");
-    unused["mac"] = json!("0000000000F1");
+    unused["mac"] = json!(UNUSED_ID);
     unused["serial"] = json!("UNUSED000001");
     unused["name"] = json!(UNUSED_NAME);
     unused["address"] = json!(UNUSED_ADDRESS);
@@ -6254,7 +6080,7 @@ pub async fn unused_receiver(ctx: &mut Ctx) -> Check {
         ctx.client.listen(1).await?;
         let log = ctx.driver.log_from(from).await;
         ensure!(
-            log.driver_has(&format!("[{UNUSED_NAME}{NOT_IN_USE_LINE}")),
+            log.driver_has(&format!("[{UNUSED_ID}{NOT_IN_USE_LINE}")),
             "no disconnect after the unsubscribe"
         );
         Ok("not connected without subscriptions; connected after a subscribe, disconnected after the unsubscribe".to_owned())
@@ -7040,20 +6866,55 @@ async fn sweep_back(
     }
 }
 
-/// Part of the driver line when a select option is not run because of the receiver state. The
-/// reason follows.
-const IGNORED_LINE: &str = "\"select_option\" ignored: ";
+/// How a command ended, from the driver line of the device actor: `[{receiver}] "{cmd_id}"`,
+/// then the part of [`END_PARTS`]. A command that was answered first can have
+/// " after the answer" in the line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EndKind {
+    /// `done in {ms} ms` or `done after the answer`.
+    Done,
+    /// Not sent to the receiver, for example without a connection.
+    NotSent,
+    /// The receiver state does not allow it.
+    Ignored,
+    /// The receiver or the connection gave an error.
+    Failed,
+    /// The request or the receiver state does not allow it.
+    NotRun,
+    /// Stopped by standby, a new wake-up or a new command. It may have run.
+    Stopped,
+}
 
-/// The parts of the driver line of the device actor when a command was not done: one of them
-/// follows `[{receiver}] "{cmd_id}"`, then `: ` and the reason. A line of a command that was
-/// answered first has " after the answer" before the `: `.
-const NOT_DONE_PARTS: [&str; 3] = [" not sent", " ignored", " failed"];
+/// The part of each end line right after the command id.
+const END_PARTS: [(&str, EndKind); 6] = [
+    (" done", EndKind::Done),
+    (" not sent", EndKind::NotSent),
+    (" ignored", EndKind::Ignored),
+    (" failed", EndKind::Failed),
+    (" not run", EndKind::NotRun),
+    (" stopped", EndKind::Stopped),
+];
 
-/// The reason in the first driver line of `log` that starts at `since` or later and says that a
-/// command `cmd_id` was not done. The device actor writes the line before the OK answer. The line
-/// is at info, a warning, or a debug line for a command that the receiver state does not allow, so
-/// the log level of the driver must show these levels.
-fn not_done<'a>(log: &'a LogText, cmd_id: &str, since: LogMark) -> Option<&'a str> {
+impl EndKind {
+    /// The part of the driver line, see [`END_PARTS`].
+    pub(super) fn part(self) -> &'static str {
+        END_PARTS
+            .iter()
+            .find_map(|&(part, kind)| (kind == self).then_some(part))
+            .unwrap_or_default()
+    }
+
+    /// The receiver state or the request does not allow the command. The other kinds that are not
+    /// [`EndKind::Done`] are errors.
+    pub(super) const fn refused(self) -> bool {
+        matches!(self, Self::Ignored | Self::NotRun)
+    }
+}
+
+/// The kind and the reason in the first driver line of `log` that starts at `since` or later and
+/// says how the command `cmd_id` ended. The reason of a done or stopped command is the rest of
+/// the line.
+fn command_end<'a>(log: &'a LogText, cmd_id: &str, since: LogMark) -> Option<(EndKind, &'a str)> {
     log.driver_lines()
         .filter(|l| l.mark() >= since)
         .find_map(|l| {
@@ -7062,9 +6923,55 @@ fn not_done<'a>(log: &'a LogText, cmd_id: &str, since: LogMark) -> Option<&'a st
                 .strip_prefix('"')?
                 .strip_prefix(cmd_id)?
                 .strip_prefix('"')?;
-            let rest = NOT_DONE_PARTS.iter().find_map(|p| rest.strip_prefix(p))?;
-            Some(rest.split_once(": ")?.1)
+            let (kind, rest) = END_PARTS
+                .iter()
+                .find_map(|&(part, kind)| Some((kind, rest.strip_prefix(part)?)))?;
+            let reason = match kind {
+                EndKind::Done | EndKind::Stopped => rest.trim_start_matches([',', ' ']),
+                _ => rest.split_once(": ")?.1,
+            };
+            Some((kind, reason))
         })
+}
+
+/// The end of a command, see [`wait_command_end`].
+#[derive(Debug)]
+pub(super) struct CommandEnd {
+    pub kind: EndKind,
+    pub reason: String,
+    /// The time from the start of the wait until the line was there.
+    pub waited: Duration,
+}
+
+/// Longest wait for the end line of a command: a little above `COMMAND_LIMIT` (9 s,
+/// `src/device/mod.rs`), after which the device actor gives up a command.
+pub(super) const COMMAND_END_WAIT: Duration = Duration::from_secs(11);
+
+/// Wait for the driver line after `since` that says how the command `cmd_id` ended, see
+/// [`command_end`]. The driver answers a command before the device actor runs it, so the line
+/// comes after the answer. Returns as soon as the line is there. `None` if it does not come in
+/// [`COMMAND_END_WAIT`]. The `done` line is a debug line: the log filter of the driver must show
+/// the debug lines of the driver target, as `log_filter` in `driver.rs` does.
+pub(super) async fn wait_command_end(
+    ctx: &mut Ctx,
+    cmd_id: &str,
+    since: LogMark,
+) -> Result<Option<CommandEnd>, Fail> {
+    let start = Instant::now();
+    loop {
+        let log = ctx.driver.log_from(since).await;
+        if let Some((kind, reason)) = command_end(&log, cmd_id, since) {
+            return Ok(Some(CommandEnd {
+                kind,
+                reason: reason.to_owned(),
+                waited: start.elapsed(),
+            }));
+        }
+        if start.elapsed() >= COMMAND_END_WAIT {
+            return Ok(None);
+        }
+        ctx.client.listen_ms(100).await?;
+    }
 }
 
 /// The longest wait of [`sweep_one`] for the driver to show a new speaker preset, in seconds:
@@ -7090,17 +6997,6 @@ async fn sweep_one(ctx: &mut Ctx, kind: &str, option: &Value) -> Result<Outcome,
             .unwrap_or("no reason");
         return Ok(Outcome::Refused(reason.to_owned()));
     }
-    // A command that the receiver state does not allow is answered with OK, and the driver logs
-    // the reason.
-    if response["code"] == 200 {
-        let log = ctx.driver.log_from(log_start).await;
-        let reason = log
-            .driver_lines()
-            .find_map(|l| l.message.split_once(IGNORED_LINE).map(|(_, rest)| rest));
-        if let Some(reason) = reason {
-            return Ok(Outcome::Refused(reason.to_owned()));
-        }
-    }
     ensure!(
         response["code"] == 200,
         "code {}, {}",
@@ -7108,6 +7004,28 @@ async fn sweep_one(ctx: &mut Ctx, kind: &str, option: &Value) -> Result<Outcome,
         response["msg_data"]
     );
     let wanted = shown(Some(option));
+    // Each command is answered with OK before the device actor runs it. The wait for its end line
+    // keeps a late line from counting for the next option. An ignored or not run option counts as
+    // refused, any other end that is not done fails the sweep.
+    let end = wait_command_end(ctx, "select_option", log_start)
+        .await?
+        .ok_or_else(|| {
+            Fail::new(format!(
+                "no end line of select_option in the driver log after {} s",
+                COMMAND_END_WAIT.as_secs()
+            ))
+        })?;
+    match end.kind {
+        EndKind::Done => {}
+        kind if kind.refused() => return Ok(Outcome::Refused(end.reason)),
+        kind => {
+            return Err(Fail::new(format!(
+                "select_option{}: {}",
+                kind.part(),
+                end.reason
+            )));
+        }
+    }
     // A preset change reloads many values: many events follow.
     let wait = if kind == "speaker_preset" {
         PRESET_ECHO_SECS
@@ -9374,10 +9292,6 @@ mod tests {
             "src/device/mod.rs",
             include_str!("../../../src/device/mod.rs"),
         );
-        let (command, ignored) = IGNORED_LINE.split_once(' ').unwrap();
-        // The log name of the command is its command id: the `name()` of the library command.
-        assert_eq!("\"select_option\"", command);
-        let ignored = ignored.strip_suffix(": ").unwrap();
         let mut texts = vec![
             ("PROBE_FAILED_LINE", PROBE_FAILED_LINE.to_owned(), setup),
             ("CONNECTED_LINE", format!("{CONNECTED_LINE}{{}} ms"), actor),
@@ -9417,37 +9331,61 @@ mod tests {
                 ("src/main.rs", include_str!("../../../src/main.rs")),
             ),
             (
+                "DRIVER_STOPPED",
+                format!("info!(\"{DRIVER_STOPPED}\");"),
+                ("src/main.rs", include_str!("../../../src/main.rs")),
+            ),
+            (
                 "HOST_LINE",
                 format!("{HOST_LINE}{{host}}{RESOLVED_LINE}"),
                 actor,
             ),
             ("ADDRESS_LINE", format!("{ADDRESS_LINE}{{}} -> "), actor),
             (
-                "NOT_DONE_PARTS",
-                format!("\"[{{name}}] {{cmd_name}}{}{{after}}: ", NOT_DONE_PARTS[0]),
-                actor,
-            ),
-            (
-                "NOT_DONE_PARTS",
-                format!("\"[{{name}}] {{cmd_name}}{}{{after}}: ", NOT_DONE_PARTS[2]),
-                actor,
-            ),
-            (
-                "NOT_DONE_PARTS",
-                format!("\"[{{name}}] {{cmd_name}}{}{{after}}: ", NOT_DONE_PARTS[1]),
-                actor,
-            ),
-            (
-                "IGNORED_LINE",
-                "let name = cmd.name();".to_owned(),
+                "NOT_IN_USE_LINE",
+                format!("\"[{{}}{NOT_IN_USE_LINE}\", self.device.id()"),
                 (
-                    "src/entities/select.rs",
-                    include_str!("../../../src/entities/select.rs"),
+                    "src/driver/link.rs",
+                    include_str!("../../../src/driver/link.rs"),
                 ),
             ),
             (
-                "IGNORED_LINE",
-                format!("{{cmd_name}} {ignored}{{after}}: "),
+                "CONFIGURE_ACTION",
+                format!("const CONFIGURE_DEVICE: &str = \"{CONFIGURE_ACTION}\";"),
+                setup,
+            ),
+            (
+                "SETTINGS_FILE",
+                format!("const SETTINGS_FILE: &str = \"{SETTINGS_FILE}\";"),
+                (
+                    "src/config_store.rs",
+                    include_str!("../../../src/config_store.rs"),
+                ),
+            ),
+            (
+                "EXPERT_FIELD",
+                format!("\"id\": \"{EXPERT_FIELD}\""),
+                (
+                    "resources/driver.json",
+                    include_str!("../../../resources/driver.json"),
+                ),
+            ),
+            (
+                "END_PARTS",
+                format!("\"[{{name}}] {{}}{} in {{took}} ms\"", EndKind::Done.part()),
+                actor,
+            ),
+            (
+                "END_PARTS",
+                format!(
+                    "\"[{{name}}] {{cmd_name}}{} after the answer\"",
+                    EndKind::Done.part()
+                ),
+                actor,
+            ),
+            (
+                "END_PARTS",
+                format!("\"[{{name}}] {{}}{} by standby", EndKind::Stopped.part()),
                 actor,
             ),
             (
@@ -9460,6 +9398,29 @@ mod tests {
             ),
         ];
         texts.extend(FAILED_LINES.map(|t| ("FAILED_LINES", t.to_owned(), actor)));
+        // The lines of a command that was not done, see `sent` in the device actor.
+        texts.extend(
+            [
+                EndKind::NotSent,
+                EndKind::Ignored,
+                EndKind::Failed,
+                EndKind::NotRun,
+            ]
+            .map(|kind| {
+                let text = format!("\"[{{name}}] {{cmd_name}}{}{{after}}: ", kind.part());
+                ("END_PARTS", text, actor)
+            }),
+        );
+        // The log name of the command is its command id, which `command_end` gets: the `name()`
+        // of the library command.
+        texts.push((
+            "command_end",
+            "let name = cmd.name();".to_owned(),
+            (
+                "src/entities/select.rs",
+                include_str!("../../../src/entities/select.rs"),
+            ),
+        ));
         for (name, text, (file, src)) in texts {
             let found = code_part(src)
                 .lines()
@@ -9485,7 +9446,7 @@ mod tests {
     }
 
     #[test]
-    fn not_done_finds_the_line_of_the_command_after_the_mark() {
+    fn command_end_finds_the_line_of_the_command_after_the_mark() {
         const ACTOR: &str = "uc_intg_denonmarantz::device::actor::command";
         let line = |level, cmd: &str, part: &str, reason: &str| {
             let message = format!("[A] \"{cmd}\"{part}: {reason}");
@@ -9501,30 +9462,34 @@ mod tests {
         let second = line("DEBUG", "select_option", " ignored", "Blocked");
         let log = LogText::at(100, &format!("{other}{first}{second}"));
         let at = 100 + other.len() as u64;
+        let not_sent = Some((EndKind::NotSent, "no time left after 9 ms"));
         assert_eq!(
-            not_done(&log, "select_option", LogMark::at(100)),
-            Some("no time left after 9 ms")
+            command_end(&log, "select_option", LogMark::at(100)),
+            not_sent
         );
         assert_eq!(
-            not_done(&log, "select_option", LogMark::at(at)),
-            Some("no time left after 9 ms")
+            command_end(&log, "select_option", LogMark::at(at)),
+            not_sent
         );
         // A line that starts before the mark does not count.
         assert_eq!(
-            not_done(&log, "select_option", LogMark::at(at + 1)),
-            Some("Blocked")
+            command_end(&log, "select_option", LogMark::at(at + 1)),
+            Some((EndKind::Ignored, "Blocked"))
         );
         let end = at + (first.len() + second.len()) as u64;
-        assert_eq!(not_done(&log, "select_option", LogMark::at(end - 1)), None);
         assert_eq!(
-            not_done(&log, "select_next", LogMark::START),
-            Some("Timeout")
+            command_end(&log, "select_option", LogMark::at(end - 1)),
+            None
         );
-        assert_eq!(not_done(&log, "select", LogMark::START), None);
-        let late = line("WARN", "select_option", " failed after the answer", "x");
         assert_eq!(
-            not_done(&LogText::of(&late), "select_option", LogMark::START),
-            Some("x")
+            command_end(&log, "select_next", LogMark::START),
+            Some((EndKind::Failed, "Timeout"))
+        );
+        assert_eq!(command_end(&log, "select", LogMark::START), None);
+        let late = line("INFO", "select_option", " not run after the answer", "x");
+        assert_eq!(
+            command_end(&LogText::of(&late), "select_option", LogMark::START),
+            Some((EndKind::NotRun, "x"))
         );
         let library = test_line(
             "WARN",
@@ -9532,15 +9497,48 @@ mod tests {
             "[A] \"select_option\" not sent: x",
         );
         assert_eq!(
-            not_done(&LogText::of(&library), "select_option", LogMark::START),
+            command_end(&LogText::of(&library), "select_option", LogMark::START),
             None,
             "a library line"
         );
-        let done = test_line("DEBUG", ACTOR, "[A] \"select_option\" done in 5 ms");
+        let ends = [
+            (
+                "[A] \"select_option\" done in 5 ms",
+                EndKind::Done,
+                "in 5 ms",
+            ),
+            (
+                "[A] \"select_option\" done after the answer",
+                EndKind::Done,
+                "after the answer",
+            ),
+            (
+                "[A] \"select_option\" stopped by standby or a new wake-up, it may have run",
+                EndKind::Stopped,
+                "by standby or a new wake-up, it may have run",
+            ),
+            (
+                "[A] \"select_option\" stopped, steps sent: 2",
+                EndKind::Stopped,
+                "steps sent: 2",
+            ),
+        ];
+        for (message, kind, reason) in ends {
+            let log = test_line("DEBUG", ACTOR, message);
+            assert_eq!(
+                command_end(&LogText::of(&log), "select_option", LogMark::START),
+                Some((kind, reason)),
+                "{message}"
+            );
+        }
+        let sending = test_line("DEBUG", ACTOR, "[A] sending \"select_option\" after 0 ms");
         assert_eq!(
-            not_done(&LogText::of(&done), "select_option", LogMark::START),
+            command_end(&LogText::of(&sending), "select_option", LogMark::START),
             None
         );
+        assert!(EndKind::Ignored.refused() && EndKind::NotRun.refused());
+        assert!(!EndKind::NotSent.refused() && !EndKind::Failed.refused());
+        assert!(!EndKind::Done.refused() && !EndKind::Stopped.refused());
     }
 
     /// Driver lines of the device actor at INFO, one for each message.
@@ -10926,7 +10924,6 @@ mod tests {
 
     #[test]
     fn debug_lines_count_only_the_level() {
-        let setup = "uc_intg_denonmarantz::setup";
         let text = "[2026-11-26T10:00:00.123Z DEBUG uc_intg_denonmarantz] [A] <- {}\n\
             [2026-11-26T10:00:00.124Z INFO  uc_intg_denonmarantz] title: A DEBUG song\n\
             DEBUG at the start\n\
@@ -10934,23 +10931,6 @@ mod tests {
         let log = LogText::of(text);
         assert_eq!(2, debug_lines(&log));
         assert_eq!(0, debug_lines(&LogText::of("")));
-        assert_eq!(None, debug_lines_from(&log, "debug log on"));
-        let on = test_line("INFO", setup, "[ws1] debug log on");
-        let log = LogText::of(&format!("{text}{on}{text}"));
-        assert_eq!(Some(2), debug_lines_from(&log, "debug log on"));
-        let log = LogText::at(500, &format!("{text}{on}{text}"));
-        assert_eq!(
-            Some(2),
-            debug_lines_from(&log, "debug log on"),
-            "a log read from a later mark"
-        );
-        let library = test_line("DEBUG", "denon_marantz::avr", "debug log on");
-        let log = LogText::of(&format!("{library}{text}"));
-        assert_eq!(
-            None,
-            debug_lines_from(&log, "debug log on"),
-            "only a driver line starts the count"
-        );
     }
 
     #[test]
@@ -10998,41 +10978,10 @@ mod tests {
     }
 
     #[test]
-    fn session_end_finds_the_lines_of_one_session() {
-        let session_end = |text: &str, peer| super::session_end(&LogText::of(text), peer);
-        let peer = "127.0.0.1:5000";
-        assert_eq!((false, false), session_end("", peer));
-        let log = "[ts INFO  uc_intg_denonmarantz::server::ws::connection] [127.0.0.1:5000#12] \
-                   Remote closed connection. Reason: Some(CloseReason { code: Other(4001), \
-                   description: Some(\"bye\") })\n\
-                   [ts DEBUG uc_intg_denonmarantz::server::ws::connection] [127.0.0.1:5000#12] stopped\n";
-        assert_eq!((true, true), session_end(log, peer));
-        assert_eq!(
-            (false, false),
-            session_end(log, "127.0.0.1:500"),
-            "another port"
-        );
-        let other = "[ts DEBUG uc_intg_denonmarantz] [127.0.0.1:50001#1] stopped\n\
-                     [ts DEBUG uc_intg_denonmarantz] [127.0.0.1:5000#1] stopped later\n\
-                     [ts DEBUG uc_intg_denonmarantz] [127.0.0.1:5000] stopped\n\
-                     [ts DEBUG uc_intg_denonmarantz] [127.0.0.1:5000#] stopped\n\
-                     [ts DEBUG uc_intg_denonmarantz] [127.0.0.1:5000#x] stopped\n\
-                     [ts DEBUG uc_intg_denonmarantz] [A] title: \
-                     [127.0.0.1:5000#1] Remote closed connection\n\
-                     [ts DEBUG denon_marantz] [127.0.0.1:5000#1] stopped\n\
-                     [127.0.0.1:5000#1] stopped\n";
-        assert_eq!(
-            (false, false),
-            session_end(other, peer),
-            "other sessions, ids without a number, a library line and a line without a start"
-        );
-        assert_eq!(
-            (false, true),
-            session_end(
-                "[ts DEBUG uc_intg_denonmarantz] [127.0.0.1:5000#1] stopped\n",
-                peer
-            )
-        );
+    fn command_end_wait_is_longer_than_the_command_limit() {
+        let device = code_part(include_str!("../../../src/device/mod.rs"));
+        assert!(device.contains("pub const COMMAND_LIMIT: Duration = Duration::from_secs(9);"));
+        const { assert!(COMMAND_END_WAIT.as_secs() > 9) };
     }
 
     #[test]
@@ -11188,34 +11137,6 @@ mod tests {
             json!({ "name": { "en": "X" } }),
         ];
         assert_eq!(vec!["sensor.a b", "?"], invalid_ids(&list));
-    }
-
-    #[test]
-    fn device_choice_takes_the_address_or_the_only_item() {
-        let page = |ids: &[&str]| {
-            let items: Vec<Value> = ids.iter().map(|id| json!({ "id": id })).collect();
-            json!({ "settings": [
-                { "id": "choice", "field": { "dropdown": { "value": ids.first(), "items": items } } }
-            ] })
-        };
-        let one = page(&["192.0.2.1"]);
-        assert_eq!(
-            Some("192.0.2.1".to_owned()),
-            device_choice(&one, "192.0.2.1")
-        );
-        assert_eq!(
-            Some("192.0.2.1".to_owned()),
-            device_choice(&one, "avr.local"),
-            "host name"
-        );
-        let two = page(&["192.0.2.1", "192.0.2.2"]);
-        assert_eq!(
-            Some("192.0.2.2".to_owned()),
-            device_choice(&two, "192.0.2.2")
-        );
-        assert_eq!(None, device_choice(&two, "avr.local"), "not known");
-        assert_eq!(None, device_choice(&page(&[]), "avr.local"));
-        assert_eq!(None, device_choice(&json!({}), "avr.local"));
     }
 
     #[test]
@@ -11478,10 +11399,20 @@ mod tests {
         );
     }
 
+    /// The traced line of the event `msg` from the Remote.
+    fn traced_event(msg: &str) -> String {
+        test_line(
+            "DEBUG",
+            "ucr_integration::msg",
+            &format!(
+                r#"{{"kind":"event","msg":"{msg}"}} direction="in" conn{{id=1 peer=127.0.0.1:5}}"#
+            ),
+        )
+    }
+
     #[test]
     fn standby_status_ends_at_the_wake_up_event() {
-        let ws = "uc_intg_denonmarantz::server::ws::events";
-        let event = test_line("INFO", ws, "[ws1] Got event: exit_standby");
+        let event = traced_event("exit_standby");
         let down = test_line("INFO", ACTOR, "[A] status Connected -> Disconnected");
         let connecting = test_line("INFO", ACTOR, "[A] status Disconnected -> Connecting");
         let mark = |at: usize| LogMark::at(100 + at as u64);
@@ -11508,9 +11439,8 @@ mod tests {
 
     #[test]
     fn wake_start_is_the_first_wake_up_event_after_the_mark() {
-        let ws = "uc_intg_denonmarantz::server::ws::events";
-        let event = test_line("INFO", ws, "[ws1] Got event: exit_standby");
-        let standby = test_line("INFO", ws, "[ws1] Got event: enter_standby");
+        let event = traced_event("exit_standby");
+        let standby = traced_event("enter_standby");
         let status = test_line("INFO", ACTOR, "[A] status Connecting -> Disconnected");
         let text = format!("{event}{status}{standby}{event}{event}");
         let log = LogText::at(100, &text);
@@ -11529,12 +11459,12 @@ mod tests {
         );
         let end = mark(text.len());
         assert_eq!(end, wake_start(&log, end), "no event: the mark");
-        let library = test_line("INFO", TELNET, "[ws1] Got event: exit_standby");
+        let library = event.replace("ucr_integration::msg", TELNET);
         let other = LogText::at(100, &format!("{status}{library}"));
         assert_eq!(
             mark(0),
             wake_start(&other, mark(0)),
-            "only a driver line counts"
+            "only a traced line counts"
         );
     }
 

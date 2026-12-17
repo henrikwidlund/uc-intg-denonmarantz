@@ -8,6 +8,7 @@
 //! Line layout of the driver (`src/logging.rs`): `[<time> <LEVEL> <target>] <message>`, with the
 //! fields and spans after the message. The level name is padded to 5 characters. The driver
 //! writes no ANSI colors. A message with a new line in it goes on over lines without the start.
+//! The lines of `ucr-integration` have the same layout, as it logs through the same subscriber.
 
 use super::LogMark;
 
@@ -17,6 +18,9 @@ const DRIVER_TARGET: &str = "uc_intg_denonmarantz";
 /// Target of the library lines. The modules add `::<module>`, the other library crates
 /// `_<name>`, for example `denon_marantz_heos`.
 const LIBRARY_TARGET: &str = "denon_marantz";
+
+/// Target of the messages that `ucr-integration` traces, see [`LogLine::is_traced_in`].
+const TRACE_TARGET: &str = "ucr_integration::msg";
 
 /// The level names of the driver log.
 const LEVELS: [&str; 5] = ["ERROR", "WARN", "INFO", "DEBUG", "TRACE"];
@@ -48,6 +52,16 @@ impl LogLine<'_> {
     /// True for a line of a library crate or one of its modules.
     pub fn is_library(&self) -> bool {
         has_target(self.target, LIBRARY_TARGET, &["::", "_"])
+    }
+
+    /// True for a traced message that the driver received with the JSON key and value `"msg"`
+    /// and `msg`. `ucr-integration` writes it only with `UC_API_MSG_TRACING` set to `in` or
+    /// `all` and the target at debug, see `Driver::command`. The line has the JSON text without
+    /// spaces and the field `direction="in"`.
+    pub fn is_traced_in(&self, msg: &str) -> bool {
+        self.target == TRACE_TARGET
+            && self.message.contains(" direction=\"in\"")
+            && self.message.contains(&format!("\"msg\":\"{msg}\""))
     }
 
     /// True for a line at level WARN or ERROR.
@@ -230,8 +244,8 @@ mod tests {
         let error = parse("[t ERROR uc_intg_denonmarantz] broken").expect("ERROR line");
         assert_eq!(("ERROR", "broken"), (error.level, error.message));
         assert!(error.is_problem());
-        let actix = parse("[t INFO  actix_server::builder] shown").expect("another crate");
-        assert!(!actix.is_driver() && !actix.is_library());
+        let other = parse("[t INFO  tokio_tungstenite::x] shown").expect("another crate");
+        assert!(!other.is_driver() && !other.is_library());
         let empty = parse("[t INFO  uc_intg_denonmarantz] ").expect("empty message");
         assert_eq!("", empty.message);
     }
@@ -272,6 +286,25 @@ mod tests {
         assert_eq!((false, true), target("denon_marantz_heos::client"));
         assert_eq!((false, false), target("denon_marantzx"));
         assert_eq!((false, false), target("denon_marantz_"));
+    }
+
+    #[test]
+    fn traced_messages_are_found_by_their_msg() {
+        let line = "[t DEBUG ucr_integration::msg] {\"cat\":\"REMOTE\",\"kind\":\"event\",\
+                    \"msg\":\"exit_standby\"} direction=\"in\" conn{id=1 peer=127.0.0.1:5}";
+        let l = parse(line).expect("a traced line");
+        assert!(l.is_traced_in("exit_standby"));
+        assert!(!l.is_traced_in("enter_standby"));
+        let out = line.replace("direction=\"in\"", "direction=\"out\"");
+        assert!(
+            !parse(&out).unwrap().is_traced_in("exit_standby"),
+            "outgoing"
+        );
+        let other = line.replace("ucr_integration::msg", "ucr_integration::transport");
+        assert!(
+            !parse(&other).unwrap().is_traced_in("exit_standby"),
+            "other target"
+        );
     }
 
     #[test]

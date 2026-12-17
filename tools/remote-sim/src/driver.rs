@@ -56,8 +56,8 @@ impl Driver {
         self.start_with(true).await
     }
 
-    /// Start the driver. Without `rust_log`, the driver gets no `RUST_LOG`, so the setup option
-    /// sets the debug log.
+    /// Start the driver. Without `rust_log`, the driver gets no `RUST_LOG` and no
+    /// `UC_API_MSG_TRACING`, so the debug log option of `settings.json` sets the debug log.
     pub async fn start_with(&mut self, rust_log: bool) -> Result<(), Fail> {
         self.stop().await;
         // Another process on the port would look like a started driver.
@@ -108,12 +108,20 @@ impl Driver {
             .env("UC_INTEGRATION_HTTP_PORT", self.port.to_string())
             .env("UC_DISABLE_MDNS_PUBLISH", "true");
         if rust_log {
-            command.env(
-                "RUST_LOG",
-                log_filter(std::env::var("RUST_LOG").ok().as_deref()),
-            );
+            // The traced messages mark when the driver got an event, see
+            // `LogLine::is_traced_in`.
+            command
+                .env(
+                    "RUST_LOG",
+                    log_filter(std::env::var("RUST_LOG").ok().as_deref()),
+                )
+                .env("UC_API_MSG_TRACING", "in");
         } else {
-            command.env_remove("RUST_LOG");
+            // With `UC_API_MSG_TRACING`, the driver logs the traced messages also with the
+            // debug log option off. They would count as debug lines.
+            command
+                .env_remove("RUST_LOG")
+                .env_remove("UC_API_MSG_TRACING");
         }
         command.stdin(Stdio::null()).kill_on_drop(true);
         #[cfg(unix)]
@@ -330,11 +338,13 @@ fn lossy(bytes: Vec<u8>) -> String {
     String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-/// Log filter of the driver. Checks read its info and debug lines. A `RUST_LOG` of the caller is
-/// added after the default, for example to trace the telnet lines. A level in it for the same
-/// target, or a global level, replaces the one in the default.
+/// Log filter of the driver. Checks read its info and debug lines, and the messages from the
+/// Remote that `ucr-integration` traces. A `RUST_LOG` of the caller is added after the default,
+/// for example to trace the telnet lines. A level in it for the same target, or a global level,
+/// replaces the one in the default.
 fn log_filter(caller: Option<&str>) -> String {
-    const DEFAULT: &str = "info,uc_intg_denonmarantz=debug,denon_marantz=debug";
+    const DEFAULT: &str =
+        "info,uc_intg_denonmarantz=debug,denon_marantz=debug,ucr_integration::msg=debug";
     match caller {
         Some(caller) if !caller.is_empty() => format!("{DEFAULT},{caller}"),
         _ => DEFAULT.to_owned(),
@@ -636,9 +646,16 @@ mod tests {
 
     #[test]
     fn caller_filter_is_added_after_the_default() {
-        let default = "info,uc_intg_denonmarantz=debug,denon_marantz=debug";
+        let default =
+            "info,uc_intg_denonmarantz=debug,denon_marantz=debug,ucr_integration::msg=debug";
         assert_eq!(default, log_filter(None));
         assert_eq!(default, log_filter(Some("")));
+        // The driver uses the same names for the traced messages of `ucr-integration`.
+        let logging = log::code_part(include_str!("../../../src/logging.rs"));
+        assert!(
+            logging.contains(r#"const MSG_TRACING_FILTER: &str = "ucr_integration::msg=debug";"#)
+        );
+        assert!(logging.contains(r#"const ENV_API_MSG_TRACING: &str = "UC_API_MSG_TRACING";"#));
         assert_eq!(
             format!("{default},denon_marantz=trace"),
             log_filter(Some("denon_marantz=trace"))
