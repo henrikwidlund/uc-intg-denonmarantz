@@ -3977,6 +3977,89 @@ pub async fn volume_step(ctx: &mut Ctx) -> Check {
 /// The lowest volume that the volume check sets, below its start volume.
 const VOLUME_STEP_DOWN: f64 = 2.0;
 
+/// How long `hold` holds `volume_down`.
+const HOLD_TIME: Duration = Duration::from_secs(1);
+
+/// Hold `volume_down` on the remote entity for [`HOLD_TIME`] with the press-and-hold requests of
+/// the Remote (`send_cmd` with `press` every 100 ms, then `stop_send`), and check that the
+/// receiver volume went down a few steps and stopped at the release, with at most one volume step
+/// of the setup after it. The volume only goes down. The start volume is set back. Skips when
+/// the remote entity has no press-and-hold: start the tool with `UC_PRESS_AND_HOLD=1`, which the
+/// driver gets.
+pub async fn hold(ctx: &mut Ctx) -> Check {
+    let remote = ctx.remote();
+    let entities = entity_list(ctx).await?;
+    let features = entities
+        .iter()
+        .find(|e| e["entity_id"] == json!(remote))
+        .map_or_default(|e| strings(&e["features"]));
+    if !features.iter().any(|f| f == "stop_send") {
+        return Err(Fail::skip(
+            "the remote entity has no press-and-hold: run the tool with UC_PRESS_AND_HOLD=1",
+        ));
+    }
+    let start = volume_start(ctx).await?;
+    // One repeat can be on its way at the release: one volume step of the setup.
+    let config = read_config(ctx).await?;
+    let step = if config_device(ctx, &config)?["volume_step"] == 1.0 {
+        1.0
+    } else {
+        0.5
+    };
+    // The volume after the hold, for the undo.
+    let mut lowest = None;
+    let result = async {
+        let held = json!({ "command": "volume_down", "repeat": 4, "press": true });
+        let end = Instant::now() + HOLD_TIME;
+        while Instant::now() < end {
+            ctx.client
+                .command_ok("remote", &remote, "send_cmd", held.clone())
+                .await?;
+            ctx.client.listen_ms(100).await?;
+        }
+        ctx.client
+            .command_ok("remote", &remote, "stop_send", json!({}))
+            .await?;
+        let no_volume = || Fail::new("the receiver volume cannot be read");
+        let released = receiver_volume(ctx).await?.ok_or_else(no_volume)?;
+        // Time for steps that must not come.
+        ctx.client.listen_ms(1500).await?;
+        let after = receiver_volume(ctx).await?.ok_or_else(no_volume)?;
+        lowest = Some(after);
+        ensure!(
+            after <= released && released <= start,
+            "the volume went up: {start} at the start, {released} at the release, {after} after"
+        );
+        ensure!(
+            start - after >= 1.5,
+            "the volume went down only from {start} to {after}"
+        );
+        ensure!(
+            released - after <= step,
+            "the volume went on after the release: {released} at the release, {after} after, \
+             step {step}"
+        );
+        Ok(format!(
+            "volume {start}: {released} at the release, {after} after"
+        ))
+    }
+    .await;
+    // Back up to the start volume, which is not above the limit. A volume below the one after the
+    // hold was set by someone else: it stays.
+    let undo = async {
+        let fresh = receiver_volume(ctx)
+            .await?
+            .ok_or_else(|| Fail::new("no second connection"))?;
+        if lowest.is_some_and(|low| fresh < low) {
+            return Ok(());
+        }
+        set_volume(ctx, start).await?;
+        wait_player_floor(ctx, start).await
+    }
+    .await;
+    first_error(result, undo)
+}
+
 /// The volume that the volume check sends to set the volume back: `start` if `fresh` is not
 /// `start` and not below the lowest volume that the check sets. A lower volume was set by someone
 /// else: it stays.

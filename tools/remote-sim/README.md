@@ -520,7 +520,7 @@ Volume during the set back:
 The steps run in this order: `metadata`, `setup`, `entities`, `states`, `position_sends`, `values`, `signal`, `heos`,
 `media_info`, `remote_ui`, `standby`, `remote_wake`, `quick_wake`, `unused_receiver`, `selects`,
 `remote_commands`, `media_keys`, `mute`, `source`, `sound_mode`, `volume`, `power`, `abort_setup`, `http_mode`,
-`configure_options`, `volume_step`, `probe_again`, `backup_restore`, `unreachable`, `config_file`,
+`configure_options`, `volume_step`, `hold`, `probe_again`, `backup_restore`, `unreachable`, `config_file`,
 `address_lookup`, `driver_restart`, `debug_log`, `python_config`, `broken_config`, `select_sweep`,
 `extra_entities`, `settings_restore`, `simple_commands`, `receiver_restart`, `restore_power`, `log`.
 
@@ -776,6 +776,11 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
   For each, it checks `config.json` and the size of one `volume_up` step on the `volume_db` sensor. The
   player must show the receiver volume rounded down (27.5 shows as 27). The volume starts 2 dB below the
   start value and stays below it. The option and the volume are set back. It skips like the `volume` check.
+- `hold` runs only with `--only hold`. It needs press-and-hold on the remote entity: run the tool with
+  `UC_PRESS_AND_HOLD=1`, which the driver gets, else it skips. It holds `volume_down` for 1 s with the requests
+  of a held button (`send_cmd` with `press` every 100 ms, then `stop_send`). The receiver volume must go down
+  by at least 1.5 dB, never up, and after the release at most one volume step more (0.5 dB, or 1 dB with the
+  1 dB step of the setup). The start volume is set back. It skips like the `volume` check.
 - `remote_commands` sends `DIMMER_TOGGLE` with the remote entity and sets the dimmer back after each part, also
   after a failure. The check is skipped if the start dimmer option is not known: the toggles could not be set
   back. The parts:
@@ -945,7 +950,7 @@ Only one receiver address is allowed. An unknown option is refused.
 - A check that is in both lists does not run.
 - `restore_power` and `log` always run at the end, also with `--only` and `--skip`.
 - If `metadata`, `setup`, `entities` or `states` fails, only `restore_power` and `log` run after it.
-- `receiver_restart` runs only if `--only` names it.
+- `hold` and `receiver_restart` run only if `--only` names them.
 
 `--kinds` and `--avoid-sources`:
 

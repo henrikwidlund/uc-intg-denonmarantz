@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use ws::Client;
 
 /// All steps in the order of [`run`].
-const STEPS: [&str; 42] = [
+const STEPS: [&str; 43] = [
     "metadata",
     "setup",
     "entities",
@@ -57,6 +57,7 @@ const STEPS: [&str; 42] = [
     "http_mode",
     "configure_options",
     "volume_step",
+    "hold",
     "probe_again",
     "backup_restore",
     "unreachable",
@@ -81,7 +82,7 @@ const BASE_STEPS: [&str; 3] = ["setup", "entities", "states"];
 /// the driver log. They always run, also after a stop with a signal, see [`run`].
 const END_STEPS: [&str; 2] = ["restore_power", "log"];
 /// Steps that run only if `--only` names them.
-const OPT_IN_STEPS: [&str; 1] = ["receiver_restart"];
+const OPT_IN_STEPS: [&str; 2] = ["hold", "receiver_restart"];
 
 /// A step in [`END_STEPS`] always runs. Else `--skip` wins. Without `--only`, all steps except
 /// [`OPT_IN_STEPS`] run. With `--only`, the named steps and [`BASE_STEPS`] run.
@@ -1382,6 +1383,8 @@ async fn middle_steps(ctx: &mut Ctx) {
     ctx.step("configure_options", checks::configure_options)
         .await;
     ctx.step("volume_step", checks::volume_step).await;
+    // Needs a driver with press-and-hold, so only with `--only hold`.
+    ctx.step("hold", checks::hold).await;
     ctx.step("probe_again", checks::probe_again).await;
     ctx.step("backup_restore", checks::backup_restore).await;
     ctx.step("unreachable", checks::unreachable).await;
