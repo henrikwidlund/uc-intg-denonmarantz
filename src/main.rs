@@ -4,223 +4,87 @@
 
 //! Denon and Marantz receiver integration for the Unfolded Circle Remote.
 //!
-//! Implements the Integration-API as a WebSocket server. The receivers are controlled
-//! with the `denon-marantz` library.
+//! `ucr-integration` serves the Integration-API. The receivers are controlled with the
+//! `denon-marantz` library.
 
 mod config_store;
 mod configuration;
-mod controller;
 mod device;
+mod driver;
 mod entities;
 mod errors;
 mod logging;
-mod server;
+mod setup;
 mod startup;
 #[cfg(test)]
 mod test_support;
-mod util;
 #[cfg(test)]
 mod wait_limit_tests;
 
-use crate::configuration::{ENV_DISABLE_MDNS_PUBLISH, Settings};
-use crate::controller::Controller;
-use crate::server::{Shutdown, publish_service};
-use crate::util::bool_from_env;
-use actix::Actor;
-use actix_web::dev::Server;
-use actix_web::{App, HttpServer, web};
-use log::{error, info, warn};
+use crate::driver::manager::{self, Manager};
+use crate::setup::network::Receivers;
+use log::{error, info};
 use startup::{APP_VERSION, built_info};
 use std::io;
-use std::net::TcpListener;
-use std::time::Duration;
-use uc_api::intg::IntegrationDriverUpdate;
-use uc_api::util::text_from_language_map;
+use ucr_integration::{Integration, ShutdownSignal};
 
-#[actix_web::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<()> {
-    let settings = Settings::from_env();
-    let loaded = config_store::load_settings(&settings.config_home);
-    let driver_settings = loaded.as_ref().copied().unwrap_or_default();
-    logging::init(driver_settings.debug_log);
+    // The device actors and the device manager are local tasks.
+    tokio::task::LocalSet::new().run_until(run()).await
+}
+
+async fn run() -> io::Result<()> {
+    // The log level page of the setup also offers debug and trace for these targets only. A name
+    // matches each target that starts with it, so `denon_marantz` also covers the other crates of
+    // the receiver library.
+    let log = ucr_integration::logging::init().with_driver_targets([
+        env!("CARGO_CRATE_NAME"),
+        "denon_marantz",
+        "ucr_integration",
+    ]);
+    // Catches Ctrl-C and SIGTERM from here on, also while the driver starts. After the logger, so
+    // that a failure to listen for a signal is logged.
+    let signal = ShutdownSignal::new();
     info!("Starting {} {APP_VERSION}", built_info::PKG_NAME);
-    if let Err(e) = &loaded {
-        error!("{e}. Using the default settings");
-    }
-    if let Some(value) = configuration::bad_http_port() {
-        warn!(
-            "UC_INTEGRATION_HTTP_PORT is not a port: {value:?}. Using port {}",
-            settings.http_port
-        );
-    }
-    if driver_settings.debug_log && !logging::rust_log_sets_filter() {
-        info!("Debug log is on");
-    }
-    // A start error is also logged: the log line has the time and the level. The line of the
-    // listener also has the address.
-    let driver_metadata = configuration::get_driver_metadata()
-        .inspect_err(|e| error!("Cannot read the driver metadata: {e}"))?;
-    let signals =
-        StopSignals::new().inspect_err(|e| error!("Cannot listen for stop signals: {e}"))?;
-    let address = format!("{}:{}", settings.interface, settings.http_port);
-    let listener =
-        TcpListener::bind(&address).inspect_err(|e| error!("Cannot listen on {address}: {e}"))?;
-    info!("Listening on: {address}");
+    let config_home = ucr_integration::config::config_dir();
+    let metadata = configuration::driver_metadata()
+        .inspect_err(|e| error!("Cannot read the driver metadata: {e}"))
+        .map_err(io::Error::other)?;
 
-    let heartbeat = web::Data::new(settings.heartbeat);
-    let authentication = web::Data::new(server::Authentication::new(&driver_metadata));
-    let api_port = settings.http_port;
-    let controller =
-        web::Data::new(Controller::new(settings, driver_settings, driver_metadata.clone()).start());
-    let shutdown = Shutdown::default();
-    let connections = web::Data::new(shutdown.clone());
-
-    let http_server = HttpServer::new(move || {
-        App::new()
-            .app_data(heartbeat.clone())
-            .app_data(authentication.clone())
-            .app_data(controller.clone())
-            .app_data(connections.clone())
-            .service(server::ws_index)
-    })
-    .workers(1)
-    // `run_until_signal` stops the server.
-    .disable_signals()
-    // A WebSocket connection that did not close does not end by itself: do not wait the
-    // default 30 s.
-    .shutdown_timeout(SERVER_STOP_TIMEOUT.as_secs())
-    .listen(listener)
-    .inspect_err(|e| error!("Cannot listen on {address}: {e}"))?;
-
-    if !bool_from_env(ENV_DISABLE_MDNS_PUBLISH) {
-        publish_mdns(api_port, driver_metadata);
-    }
-
-    let result = run_until_signal(http_server.run(), signals, shutdown)
+    let store = config_store::open_devices(&config_home)
         .await
-        .inspect_err(|e| error!("Server error: {e}"));
+        .inspect_err(|e| error!("Cannot read the configured receivers: {e}"))
+        .map_err(io::Error::other)?;
+
+    let (host, requests) = setup::host::host();
+    // The menu of the advanced setup offers the log level.
+    let flow = setup::denon_flow(host, Receivers, store.clone())
+        .inspect_err(|e| error!("Cannot read the setup texts: {e}"))
+        .map_err(io::Error::other)?
+        .with_log_level(log);
+    let integration = Integration::builder(metadata)
+        .setup(flow)
+        .bind()
+        .await
+        .inspect_err(|e| error!("Cannot start the driver: {e}"))
+        .map_err(io::Error::other)?;
+    info!("Listening on: {}", integration.local_addr());
+
+    let manager = Manager::new(integration.handle(), store, Box::new(manager::start_denon))
+        .await
+        .inspect_err(|e| error!("Cannot add the receivers: {e}"))
+        .map_err(io::Error::other)?;
+    tokio::task::spawn_local(manager.run(requests));
+
+    // Ctrl-C or SIGTERM stops the driver: the library closes each Remote connection with the
+    // close code 1001 and waits up to 5 s for them. A second Ctrl-C or SIGTERM ends the process
+    // at once. The connections to the receivers are not closed: they end with the process.
+    let result = integration
+        .run_until(signal)
+        .await
+        .inspect_err(|e| error!("Server error: {e}"))
+        .map_err(io::Error::other);
     info!("Stopped");
     result
-}
-
-/// Longest wait for the Remote connections to close when the driver stops.
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
-/// Longest wait for the server to end its connections after the Remote connections are closed.
-/// The server checks once each second.
-const SERVER_STOP_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// The signals that stop the driver: SIGTERM, SIGINT and SIGQUIT on Unix, Ctrl-C on other
-/// systems.
-struct StopSignals {
-    #[cfg(unix)]
-    terminate: tokio::signal::unix::Signal,
-    #[cfg(unix)]
-    interrupt: tokio::signal::unix::Signal,
-    #[cfg(unix)]
-    quit: tokio::signal::unix::Signal,
-}
-
-impl StopSignals {
-    #[cfg(unix)]
-    fn new() -> io::Result<Self> {
-        use tokio::signal::unix::{SignalKind, signal};
-        Ok(Self {
-            terminate: signal(SignalKind::terminate())?,
-            interrupt: signal(SignalKind::interrupt())?,
-            quit: signal(SignalKind::quit())?,
-        })
-    }
-
-    #[cfg(not(unix))]
-    #[allow(clippy::unnecessary_wraps)]
-    const fn new() -> io::Result<Self> {
-        Ok(Self {})
-    }
-
-    /// Wait for the next signal. Returns its name.
-    #[cfg(unix)]
-    async fn recv(&mut self) -> &'static str {
-        tokio::select! {
-            _ = self.terminate.recv() => "SIGTERM",
-            _ = self.interrupt.recv() => "SIGINT",
-            _ = self.quit.recv() => "SIGQUIT",
-        }
-    }
-
-    /// Wait for the next signal. Returns its name.
-    #[cfg(not(unix))]
-    #[allow(clippy::unused_self, clippy::needless_pass_by_ref_mut)]
-    async fn recv(&mut self) -> &'static str {
-        if let Err(e) = tokio::signal::ctrl_c().await {
-            error!("Cannot listen for Ctrl-C: {e}");
-            std::future::pending::<()>().await;
-        }
-        "Ctrl-C"
-    }
-}
-
-/// Run the server until it ends or a signal comes. At the first signal: close each Remote
-/// connection with the close code 1001, waiting up to [`CLOSE_TIMEOUT`], then stop the server.
-/// The server lets its connections end for up to [`SERVER_STOP_TIMEOUT`]. A second signal ends
-/// the wait at once. The connections to the receivers are not closed: they end with the
-/// process.
-async fn run_until_signal(
-    server: Server,
-    mut signals: StopSignals,
-    shutdown: Shutdown,
-) -> io::Result<()> {
-    let handle = server.handle();
-    tokio::pin!(server);
-    let signal = tokio::select! {
-        result = &mut server => return result,
-        signal = signals.recv() => signal,
-    };
-    info!("{signal} received, stopping");
-    let stop = async {
-        if !shutdown.close_connections(CLOSE_TIMEOUT).await {
-            warn!(
-                "Remote connections still open after {} s",
-                CLOSE_TIMEOUT.as_secs()
-            );
-        }
-        // The server handles the stop only while it is polled.
-        let ((), result) = tokio::join!(handle.stop(true), &mut server);
-        result
-    };
-    tokio::select! {
-        result = stop => result,
-        signal = signals.recv() => {
-            warn!("{signal} received again, stopping at once");
-            Ok(())
-        }
-    }
-}
-
-/// Advertise the integration driver with mDNS.
-fn publish_mdns(api_port: u16, drv_metadata: IntegrationDriverUpdate) {
-    let Some(driver_id) = drv_metadata.driver_id else {
-        error!("driver_id missing in driver metadata, mDNS service not published");
-        return;
-    };
-    let txt = vec![
-        format!(
-            "name={}",
-            text_from_language_map(drv_metadata.name.as_ref(), "en")
-                .unwrap_or("Denon and Marantz AVR")
-        ),
-        format!(
-            "developer={}",
-            drv_metadata
-                .developer
-                .and_then(|d| d.name)
-                .unwrap_or_default()
-        ),
-        // `/` is the default of the spec. It is sent so that the path is clear.
-        "ws_path=/".into(),
-        format!("pwd={}", drv_metadata.pwd_protected.unwrap_or_default()),
-        format!("ver={APP_VERSION}"),
-    ];
-    if let Err(e) = publish_service(driver_id, "uc-integration", "tcp", api_port, txt) {
-        error!("Error publishing mDNS service: {e}");
-    }
 }

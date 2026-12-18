@@ -9,15 +9,15 @@ use denon_marantz::proto::{NetworkAudioCommand, PlayingKind, Power};
 use denon_marantz::{
     Ask, AskWait, Avr, AvrBuilder, Brand, Command, DiscoveredReceiver, Error, HeosPlayerStatus,
     HttpConfig, Info, InfoCheck, MissingId, MissingSources, PageStatus, Probe, Query, QuerySet,
-    ReceiverIds, ReceiverType, SettingsAvailabilityDetails, SpecFeature, StableId, StartOptions,
-    StartReport, Started, State, TelnetConfig, TelnetSync, TunerInfo, UpdateMethod, Zone,
+    ReceiverType, SettingsAvailabilityDetails, SpecFeature, StableId, StartOptions, StartReport,
+    Started, State, TelnetConfig, TelnetSync, TunerInfo, UpdateMethod, Zone,
 };
 use log::{debug, info};
 use std::borrow::Cow;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::time::{sleep, timeout};
+use std::time::Duration;
+use tokio::time::{Instant, sleep, timeout};
 
 /// Shortest time limit of one connect try, see [`Stall`].
 pub(crate) const STALL_MIN: Duration = Duration::from_millis(200);
@@ -414,7 +414,7 @@ impl GatedAvr {
         name: &str,
         limit: Duration,
     ) -> Result<ProbeResult, Error> {
-        let end = tokio::time::Instant::now() + limit;
+        let end = Instant::now() + limit;
         let probe = async {
             let result = probe_on(&self.avr, stored, name, end).await;
             if let Ok(probe) = &result {
@@ -479,7 +479,7 @@ pub(crate) async fn probe_within(
     tokio::pin!(heos);
     let mut ready = None;
     // The own connection has no other reads: no gate.
-    let probe = probe_on(&avr, stored, name, tokio::time::Instant::now() + limit);
+    let probe = probe_on(&avr, stored, name, Instant::now() + limit);
     tokio::pin!(probe);
     let result = loop {
         tokio::select! {
@@ -534,7 +534,7 @@ async fn probe_on(
     avr: &Avr,
     stored: QuerySet,
     name: &str,
-    end: tokio::time::Instant,
+    end: Instant,
 ) -> Result<ProbeResult, Error> {
     let probe = probe_tries(end, name, |rest| avr.telnet_probe(rest)).await?;
     let result = ProbeResult::new(&probe, stored);
@@ -551,15 +551,15 @@ async fn probe_on(
 /// Run `try_once` until its probe is complete, up to [`PROBE_TRIES`] times. The tries end at
 /// `end`: each one gets the time that is left.
 async fn probe_tries<F: Future<Output = Result<Probe, Error>>>(
-    end: tokio::time::Instant,
+    end: Instant,
     name: &str,
     mut try_once: impl FnMut(Duration) -> F,
 ) -> Result<Probe, Error> {
     let mut tries = 1;
     loop {
-        let rest = end.saturating_duration_since(tokio::time::Instant::now());
+        let rest = end.saturating_duration_since(Instant::now());
         let probe = try_once(rest).await?;
-        if probe.complete || tries == PROBE_TRIES || tokio::time::Instant::now() >= end {
+        if probe.complete || tries == PROBE_TRIES || Instant::now() >= end {
             return Ok(probe);
         }
         debug!("[{name}] telnet probe not complete, probing again");
@@ -1081,14 +1081,6 @@ pub struct Identified {
 }
 
 impl Identified {
-    /// The serial number and the MAC address.
-    pub fn ids(&self) -> ReceiverIds<'_> {
-        ReceiverIds {
-            serial_number: self.serial.as_deref(),
-            mac_address: self.mac.as_deref(),
-        }
-    }
-
     /// Fails with the reason if the answers do not prove the receiver type, if the description
     /// was not read, or if the receiver gives no MAC address and is not an old receiver with a
     /// serial number.
@@ -1416,7 +1408,7 @@ mod page_tests {
     async fn the_tries_of_a_probe_share_the_time_limit() {
         let limit = Duration::from_millis(600);
         // Own limit: the time limit of the probe that the test checks.
-        let end = || tokio::time::Instant::now() + limit;
+        let end = || Instant::now() + limit;
         let step = Duration::from_millis(200);
         let mut rests = Vec::new();
         let probe = probe_tries(end(), "AVR", |rest| {

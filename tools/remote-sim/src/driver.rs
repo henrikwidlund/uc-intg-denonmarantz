@@ -56,8 +56,8 @@ impl Driver {
         self.start_with(true).await
     }
 
-    /// Start the driver. Without `rust_log`, the driver gets no `RUST_LOG`, so the setup option
-    /// sets the debug log.
+    /// Start the driver. The driver never gets `UC_LOG_LEVEL`. Without `rust_log` it also gets no
+    /// `RUST_LOG`, so the level chosen on the log level page of the setup, or else info, is used.
     pub async fn start_with(&mut self, rust_log: bool) -> Result<(), Fail> {
         self.stop().await;
         // Another process on the port would look like a started driver.
@@ -107,6 +107,11 @@ impl Driver {
             .env("UC_INTEGRATION_INTERFACE", "127.0.0.1")
             .env("UC_INTEGRATION_HTTP_PORT", self.port.to_string())
             .env("UC_DISABLE_MDNS_PUBLISH", "true");
+        // The traced messages mark when the driver got an event, see `LogLine::is_traced_in`.
+        // `ucr-integration` logs them only if its target is at debug.
+        command
+            .env("UC_API_MSG_TRACING", "in")
+            .env_remove("UC_LOG_LEVEL");
         if rust_log {
             command.env(
                 "RUST_LOG",
@@ -330,11 +335,13 @@ fn lossy(bytes: Vec<u8>) -> String {
     String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-/// Log filter of the driver. Checks read its info and debug lines. A `RUST_LOG` of the caller is
-/// added after the default, for example to trace the telnet lines. A level in it for the same
-/// target, or a global level, replaces the one in the default.
+/// Log filter of the driver. Checks read its info and debug lines, and the messages from the
+/// Remote that `ucr-integration` traces. A `RUST_LOG` of the caller is added after the default,
+/// for example to trace the telnet lines. A level in it for the same target, or a global level,
+/// replaces the one in the default.
 fn log_filter(caller: Option<&str>) -> String {
-    const DEFAULT: &str = "info,uc_intg_denonmarantz=debug,denon_marantz=debug";
+    const DEFAULT: &str =
+        "info,uc_intg_denonmarantz=debug,denon_marantz=debug,ucr_integration::msg=debug";
     match caller {
         Some(caller) if !caller.is_empty() => format!("{DEFAULT},{caller}"),
         _ => DEFAULT.to_owned(),
@@ -636,7 +643,8 @@ mod tests {
 
     #[test]
     fn caller_filter_is_added_after_the_default() {
-        let default = "info,uc_intg_denonmarantz=debug,denon_marantz=debug";
+        let default =
+            "info,uc_intg_denonmarantz=debug,denon_marantz=debug,ucr_integration::msg=debug";
         assert_eq!(default, log_filter(None));
         assert_eq!(default, log_filter(Some("")));
         assert_eq!(

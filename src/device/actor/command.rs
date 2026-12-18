@@ -3,37 +3,42 @@
 
 //! Commands and remote runs: wait, send and send again.
 
+use super::ctx::Ctx;
 use super::state::pause_change;
-use super::{Connecting, DenonActor};
+use super::{Connecting, DenonActor, OwnAddr};
 use crate::config_store::DeviceConfig;
 use crate::device::commands::{self, Expected};
 use crate::device::discovery::GatedAvr;
-use crate::device::{Command, DeviceStatus, heos};
-use crate::entities::{EntityKind, remote};
+use crate::device::{Command, CommandReply, DeviceStatus, heos};
+use crate::entities::remote;
 use crate::errors::ServiceError;
 use crate::logging::{RemoteError, RemoteText};
-use actix::WeakAddr;
-use actix::prelude::*;
 use denon_marantz::Avr;
 use log::{debug, info, warn};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::watch;
-use tokio::time::{sleep_until, timeout_at};
+use tokio::time::{Instant, sleep_until, timeout_at};
 
 /// The wait of a command for the connect and for the commands before it ends this long before
 /// the deadline of the command, so that the send has this time. Nothing is sent when the wait
 /// ends this way.
 const SEND_TIME: Duration = Duration::from_secs(1);
 
-/// Asks for what a command needs to be sent again, see [`send_again`]. The answer is `None` after a
-/// [`Disconnect`], a reconnect after a setup change, or a [`Stop`].
+/// The time until which a command with this deadline can still be sent: [`SEND_TIME`] before
+/// the deadline. `None` when that time is over.
+fn send_end(deadline: Instant) -> Option<Instant> {
+    deadline
+        .checked_sub(SEND_TIME)
+        .filter(|end| Instant::now() < *end)
+}
+
+/// Asks for what a command needs to be sent again, see [`send_again`]. The answer is `None` after
+/// a [`Disconnect`] or a reconnect after a setup change. After a [`Stop`], no answer comes.
 ///
-/// [`Disconnect`]: crate::device::Disconnect
-/// [`Stop`]: crate::device::Stop
-#[derive(Message)]
-#[rtype(result = "Option<Again>")]
-struct SendAgain {
+/// [`Disconnect`]: crate::device::DeviceMsg::Disconnect
+/// [`Stop`]: crate::device::DeviceMsg::Stop
+pub(super) struct SendAgain {
     /// See [`Resend::without_state`].
     without_state: bool,
     /// See [`Resend::disconnects`].
@@ -49,7 +54,7 @@ struct Target {
 }
 
 /// The answer to [`SendAgain`].
-struct Again {
+pub(super) struct Again {
     target: Target,
     /// A running connect, if the command must wait for it.
     connecting: Option<Connecting>,
@@ -63,19 +68,12 @@ impl DenonActor {
         stale(attempt, disconnects, self.disconnects)
     }
 
-    /// The answer to a command that needs no receiver. A stop ends the remote runs that were
-    /// received before it. A command that waited in the mailbox until its time is over does
-    /// nothing, also no connect. A remote command with more steps can run longer once it has
-    /// started.
+    /// The answer to a command whose deadline has passed: it does nothing, also no connect, and it
+    /// ends no remote run. A remote command with more steps can run longer once it has started.
     fn answer_at_once(&self, msg: &Command) -> Option<Result<(), ServiceError>> {
-        if msg.kind == EntityKind::Remote && remote::is_stop(&msg.cmd_id) {
-            self.run_stop.send_replace(());
-            return Some(Ok(()));
-        }
-        if tokio::time::Instant::now() >= msg.deadline {
-            let name = &self.cfg.name;
-            info!("[{name}] {} not sent: no time left", command_name(msg));
-            return Some(Err(ServiceError::Timeout));
+        if Instant::now() >= msg.deadline {
+            let failure = Failure::not_sent(ServiceError::Timeout, NotSent::NoTime(None));
+            return Some(sent(Err(failure), &self.cfg.name, command_name(msg), false));
         }
         None
     }
@@ -83,99 +81,91 @@ impl DenonActor {
     /// Start a connect for a command if there is no connection, see
     /// [`Self::connect_for_command`]. Gives the running connect that the command waits for.
     /// `NotConnected`: there is no connection, and no connect that a command waits for.
-    fn command_link(
-        &mut self,
-        ctx: &mut Context<Self>,
-    ) -> Result<Option<Connecting>, ServiceError> {
+    fn command_link(&mut self, ctx: &mut Ctx<Self>) -> Result<Option<Connecting>, Failure> {
         self.connect_for_command(ctx);
         // A command can come right after the Remote wakes up, while the connect still runs.
         let connecting = self.running_connect();
         if self.avr.is_none() && connecting.is_none() {
-            return Err(ServiceError::NotConnected);
+            return Err(Failure::not_sent(ServiceError::NotConnected, NOT_CONNECTED));
         }
         Ok(connecting)
     }
 
     /// Run the steps of a remote command in the background. It first waits for a running connect,
-    /// until the deadline of `msg`. A stop ends the wait and the run. A close of the connection
-    /// also stops the run. A run that still waits for the connect then logs that the command is
-    /// not sent, or that the receiver is not connected. A run in progress logs the number of sent
-    /// steps at debug.
+    /// until the deadline of `msg`. A new command ends the wait and the run (see
+    /// [`Self::stop_runs`]). A close of the connection also stops the run. A run that still waits
+    /// for the connect then logs why it is not sent, see [`sent`]. A run in progress logs the number of sent steps at debug.
     fn spawn_run(
         &self,
         run: remote::RemoteRun,
         msg: Command,
         connecting: Option<Connecting>,
-        ctx: &mut Context<Self>,
+        ctx: &mut Ctx<Self>,
     ) {
         let lock = self.cmd_lock.clone();
         let cfg = Arc::clone(&self.cfg);
         let expected = self.expected.clone();
         let received = Instant::now();
-        // One run at a time: a run that is in progress or waits ends.
-        self.run_stop.send_replace(());
         let mut stop = self.run_stop.subscribe();
         let disconnects = self.disconnects;
         let attempt = connecting.as_ref().map(|c| c.attempt.clone());
         let deadline = msg.deadline;
-        ctx.spawn(
-            async move {
-                // A stop ends the wait for the connect.
-                let stopped = tokio::select! {
-                    biased;
-                    _ = stop.changed() => true,
-                    _ = timeout_at(deadline, connect_ended(connecting)) => false,
-                };
-                (stop, stopped)
-            }
-            .into_actor(self)
-            .then(move |(stop, stopped), act, _| {
-                let avr = act.gated();
-                let heos = act.heos.clone();
-                let stale = act.stale(attempt.as_ref(), disconnects);
-                // No connection, and no connect that a command waits for.
-                let no_link = avr.is_none() && act.running_connect().is_none();
-                async move {
-                    let name = cfg.name.as_str();
-                    // A close of the connection also stops the run: its reason is logged first.
-                    if stale {
-                        log_stale(name, &msg);
-                        return;
-                    }
-                    let stopped = stopped || stop.has_changed().unwrap_or(true);
-                    let Some(avr) = avr.filter(|_| !stopped) else {
-                        if stopped && !no_link {
-                            debug!("[{name}] {} stopped, steps sent: 0", command_name(&msg));
-                        } else {
-                            warn!(
-                                "[{name}] {}: the receiver is not connected",
-                                command_name(&msg)
-                            );
-                        }
-                        return;
-                    };
-                    log_sending(name, &msg, received, false);
-                    let result = commands::run_steps(
-                        &avr,
-                        heos.as_ref(),
-                        &cfg,
-                        &expected,
-                        &run,
-                        &lock,
-                        stop,
-                    )
-                    .await;
-                    if let Ok(Some(steps)) = result {
-                        debug!(
-                            "[{name}] {} stopped, steps sent: {steps}",
-                            command_name(&msg)
-                        );
-                    }
-                    let _ = sent(result.map(drop), name, command_name(&msg), false);
+        let wait = async move {
+            // A new command or a close ends the wait for the connect.
+            let stopped = tokio::select! {
+                biased;
+                _ = stop.changed() => true,
+                _ = timeout_at(deadline, connect_ended(connecting)) => false,
+            };
+            (stop, stopped)
+        };
+        // Two steps: the run below is polled in the next pass, so messages can come between the
+        // steps. A new command and a close of the connection change `stop`: the run checks it at
+        // its first poll and sends nothing.
+        ctx.spawn(wait, move |(stop, stopped), act: &mut Self, ctx| {
+            let avr = act.gated();
+            let heos = act.heos.clone();
+            let stale = act.stale(attempt.as_ref(), disconnects);
+            // No connection, and no connect that a command waits for.
+            let no_link = avr.is_none() && act.running_connect().is_none();
+            let steps = async move {
+                let name = cfg.name.as_str();
+                // A close of the connection also stops the run: its reason is logged first.
+                if stale {
+                    let failure = Failure::not_sent(ServiceError::NotConnected, NotSent::Stale);
+                    let _ = sent(Err(failure), name, command_name(&msg), false);
+                    return;
                 }
-                .into_actor(act)
-            }),
-        );
+                let stopped = stopped || stop.has_changed().unwrap_or(true);
+                let Some(avr) = avr.filter(|_| !stopped) else {
+                    if stopped && !no_link {
+                        debug!("[{name}] {} stopped, steps sent: 0", command_name(&msg));
+                    } else {
+                        // With a link, the connect still ran at the deadline.
+                        let failure = if no_link {
+                            Failure::not_sent(ServiceError::NotConnected, NOT_CONNECTED)
+                        } else {
+                            let why = NotSent::NoTime(Some(received));
+                            Failure::not_sent(ServiceError::Timeout, why)
+                        };
+                        let _ = sent(Err(failure), name, command_name(&msg), false);
+                    }
+                    return;
+                };
+                log_sending(name, &msg, received, false);
+                let result =
+                    commands::run_steps(&avr, heos.as_ref(), &cfg, &expected, &run, &lock, stop)
+                        .await;
+                if let Ok(Some(steps)) = result {
+                    debug!(
+                        "[{name}] {} stopped, steps sent: {steps}",
+                        command_name(&msg)
+                    );
+                }
+                let _ = sent(result.map(drop), name, command_name(&msg), false);
+            };
+            ctx.spawn(steps, |(), _, _| {});
+        });
     }
 
     /// Where a command goes now. Before the start ends, only a command that does not read the
@@ -207,12 +197,9 @@ async fn wait_turn(
     connecting: Option<Connecting>,
     early: watch::Receiver<Option<Arc<Avr>>>,
     without_state: bool,
-    deadline: tokio::time::Instant,
+    deadline: Instant,
 ) -> Result<tokio::sync::OwnedMutexGuard<()>, ServiceError> {
-    let Some(end) = deadline
-        .checked_sub(SEND_TIME)
-        .filter(|end| tokio::time::Instant::now() < *end)
-    else {
+    let Some(end) = send_end(deadline) else {
         return Err(ServiceError::Timeout);
     };
     timeout_at(end, async {
@@ -231,10 +218,12 @@ async fn wait_turn(
 /// Answer with the result of `send`, or with a timeout at `deadline`. A send that is not done then
 /// is not stopped: it ends in the background, so that a telnet line is not cut. A lock that `send`
 /// holds stays held until the send ends, so the next commands still come after it. `finish` gets
-/// the output of the send, and `true` when the answer was a timeout.
+/// the output of the send, and `true` when the answer was a timeout. `log_timeout` writes the log
+/// line for the timeout.
 async fn answer_by<T>(
     send: impl Future<Output = T> + 'static,
-    deadline: tokio::time::Instant,
+    deadline: Instant,
+    log_timeout: impl FnOnce(),
     finish: impl FnOnce(T, bool) -> Result<(), ServiceError> + 'static,
 ) -> Result<(), ServiceError> {
     let mut send = Box::pin(send);
@@ -242,7 +231,8 @@ async fn answer_by<T>(
         biased;
         result = &mut send => finish(result, false),
         () = sleep_until(deadline) => {
-            actix::spawn(async move {
+            log_timeout();
+            tokio::task::spawn_local(async move {
                 let _ = finish(send.await, true);
             });
             Err(ServiceError::Timeout)
@@ -285,10 +275,9 @@ async fn connect_ended(connecting: Option<Connecting>) {
     }
 }
 
-impl Handler<SendAgain> for DenonActor {
-    type Result = Option<Again>;
-
-    fn handle(&mut self, msg: SendAgain, _: &mut Self::Context) -> Self::Result {
+impl DenonActor {
+    /// The answer to [`SendAgain`].
+    pub(super) fn send_again_target(&self, msg: &SendAgain) -> Option<Again> {
         if !self.want || msg.disconnects != self.disconnects {
             return None;
         }
@@ -307,17 +296,10 @@ impl Handler<SendAgain> for DenonActor {
     }
 }
 
-/// The name of a command for the log: the command of a remote entity, else the command id. The
-/// name comes from the Remote, so it is written as [`RemoteText`].
+/// The name of a command for the log, see [`Command::name`]. The name can come from the Remote,
+/// so it is written as [`RemoteText`].
 pub(super) fn command_name(msg: &Command) -> RemoteText<'_> {
-    RemoteText(
-        msg.params
-            .as_ref()
-            .filter(|_| msg.kind == EntityKind::Remote)
-            .and_then(|p| p.get("command"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(&msg.cmd_id),
-    )
+    RemoteText(&msg.name)
 }
 
 /// Run a command. With `attempt`, the command stops once another connect attempt starts or the
@@ -366,7 +348,7 @@ pub(super) async fn send_command(
 
 /// What [`send_again`] needs.
 pub(super) struct Resend {
-    pub(super) addr: WeakAddr<DenonActor>,
+    pub(super) addr: OwnAddr,
     /// See [`commands::Job::without_state`]. False when the receiver was connected.
     pub(super) without_state: bool,
     /// The value of `DenonActor::disconnects` when the command came.
@@ -392,7 +374,7 @@ async fn send_to(
     expected: &Expected,
     job: &commands::Job,
     name: &str,
-) -> Result<(), ServiceError> {
+) -> Result<(), Failure> {
     let first = match &target.avr {
         Some(avr) => {
             let heos = target.heos.as_ref();
@@ -405,47 +387,44 @@ async fn send_to(
         Err(ServiceError::NotConnected) => {
             Box::pin(send_again(resend, cfg, expected, job, name)).await
         }
-        other => other,
+        other => other.map_err(Failure::from),
     }
 }
 
 /// Send once more a command that was surely not sent: there was no receiver, or the library
 /// answered `NotConnected`. The caller holds the command lock. It waits for a running connect,
-/// until [`SEND_TIME`] before the deadline of the command. Nothing is sent after a [`Disconnect`] or a
-/// reconnect after a setup change since the command came. When nothing is sent, the answer is
-/// `Timeout` if the time was over or the connect still runs after the wait, else `NotConnected`.
+/// until [`SEND_TIME`] before the deadline of the command. Nothing is sent after a
+/// [`Disconnect`] or a reconnect after a setup change since the command came. When nothing is
+/// sent, the answer is `Timeout` if the time was over or the connect still runs after the wait,
+/// else `NotConnected`, with the reason for the log, see [`sent`].
 /// A source command sends power on and then the source: power on can be sent twice.
 ///
-/// [`Disconnect`]: crate::device::Disconnect
+/// [`Disconnect`]: crate::device::DeviceMsg::Disconnect
 pub(super) async fn send_again(
     resend: &Resend,
     cfg: &DeviceConfig,
     expected: &Expected,
     job: &commands::Job,
     name: &str,
-) -> Result<(), ServiceError> {
+) -> Result<(), Failure> {
     let msg = job.msg();
     let cmd = command_name(msg);
-    let not_sent = |reason: &str| {
-        info!("[{name}] {cmd} not sent: {reason}");
-        Err(ServiceError::NotConnected)
+    let not_sent = |reason: &'static str| {
+        let why = NotSent::Reason(reason);
+        Err(Failure::not_sent(ServiceError::NotConnected, why))
     };
     let no_time = || {
-        log_no_time(name, msg, resend.received);
-        Err(ServiceError::Timeout)
+        let why = NotSent::NoTime(Some(resend.received));
+        Err(Failure::not_sent(ServiceError::Timeout, why))
     };
-    let Some(end) = msg
-        .deadline
-        .checked_sub(SEND_TIME)
-        .filter(|end| tokio::time::Instant::now() < *end)
-    else {
+    let Some(end) = send_end(msg.deadline) else {
         return no_time();
     };
-    let Some(addr) = resend.addr.upgrade() else {
+    let addr = &resend.addr;
+    if !addr.alive() {
         return not_sent("stopped");
-    };
-    // An error means that the actor is gone.
-    let Ok(Some(again)) = addr.send(resend.ask()).await else {
+    }
+    let Ok(Some(again)) = addr.send_again(resend.ask()).await else {
         return not_sent("disconnected, setup changed or stopped");
     };
     let mut target = again.target;
@@ -461,7 +440,7 @@ pub(super) async fn send_again(
             }
         };
         let _ = timeout_at(end, wait).await;
-        let Ok(Some(again)) = addr.send(resend.ask()).await else {
+        let Ok(Some(again)) = addr.send_again(resend.ask()).await else {
             return not_sent("disconnected, setup changed or stopped");
         };
         still_connecting = again.connecting.is_some();
@@ -474,11 +453,9 @@ pub(super) async fn send_again(
             not_sent("no receiver")
         };
     };
-    if tokio::time::Instant::now() >= end {
+    if Instant::now() >= end {
         return no_time();
     }
-    // The send can end after the answer: it does not keep the actor address.
-    drop(addr);
     let waited = resend.received.elapsed().as_millis();
     info!("[{name}] {cmd} not sent, sending again after {waited} ms");
     send_command(
@@ -491,22 +468,86 @@ pub(super) async fn send_again(
         name,
     )
     .await
+    .map_err(Failure::from)
 }
 
-/// The answer to a sent command, and its log. `late`: the command was answered with a timeout
-/// before the send ended.
+/// Why a command was not sent, for the log line of its error, see [`sent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NotSent {
+    /// Its time was over. With the time when the command came, for the wait in the log.
+    NoTime(Option<Instant>),
+    /// A close or a setup change during the wait for a connect, see [`stale`].
+    Stale,
+    /// Another reason, as text for the log.
+    Reason(&'static str),
+}
+
+impl std::fmt::Display for NotSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoTime(None) => f.write_str("no time left"),
+            Self::NoTime(Some(received)) => {
+                let waited = received.elapsed().as_millis();
+                write!(f, "no time left after {waited} ms")
+            }
+            Self::Stale => f.write_str("disconnected or setup changed during the wait"),
+            Self::Reason(reason) => f.write_str(reason),
+        }
+    }
+}
+
+/// The reason for a command when there is no connection and no connect that it can wait for.
+const NOT_CONNECTED: NotSent = NotSent::Reason("the receiver is not connected");
+
+/// The error of a command, with the reason when it was not sent. Only [`sent`] logs it.
+#[derive(Debug, PartialEq)]
+pub(super) struct Failure {
+    pub(super) error: ServiceError,
+    pub(super) not_sent: Option<NotSent>,
+}
+
+impl Failure {
+    const fn not_sent(error: ServiceError, why: NotSent) -> Self {
+        Self {
+            error,
+            not_sent: Some(why),
+        }
+    }
+}
+
+impl From<ServiceError> for Failure {
+    fn from(error: ServiceError) -> Self {
+        Self {
+            error,
+            not_sent: None,
+        }
+    }
+}
+
+/// The answer to a command, and the one log line of its error. `late`: the command was answered
+/// with a timeout before the send ended. A command that was not sent is logged at info with its
+/// reason.
 pub(super) fn sent(
-    result: Result<(), ServiceError>,
+    result: Result<(), impl Into<Failure>>,
     name: &str,
     cmd_name: RemoteText<'_>,
     late: bool,
 ) -> Result<(), ServiceError> {
     let after = if late { " after the answer" } else { "" };
-    match result {
+    let result = result.map_err(Into::into);
+    if let Err(Failure {
+        error,
+        not_sent: Some(why),
+    }) = result
+    {
+        info!("[{name}] {cmd_name} not sent{after}: {why}");
+        return Err(error);
+    }
+    match result.map_err(|f| f.error) {
         // The command is not possible, see `ServiceError::Blocked`. The answer to the Remote is OK,
         // see `ServiceError::answers_ok`.
         Err(ServiceError::Blocked(reason)) => {
-            info!(
+            debug!(
                 "[{name}] {cmd_name} ignored{after}: {}",
                 RemoteError(&reason)
             );
@@ -531,33 +572,38 @@ pub(super) fn sent(
     }
 }
 
-/// Log a command that is not sent because its time is over.
-fn log_no_time(name: &str, msg: &Command, received: Instant) {
-    let waited = received.elapsed().as_millis();
-    info!(
-        "[{name}] {} not sent: no time left after {waited} ms",
-        command_name(msg)
-    );
+/// Send the answer to a command if its sender wants one.
+pub(super) fn answer_to(reply: Option<CommandReply>, answer: Result<(), ServiceError>) {
+    if let Some(reply) = reply {
+        let _ = reply.send(answer);
+    }
 }
 
 /// Whether a command that came during a connect must not be sent: since it came, a [`Disconnect`]
 /// or a reconnect after a setup change came (`then` differs from `now`), and the connection was
 /// closed or opened again. `attempt` is from [`Connecting`], `None` for a command that came while
 /// connected. Such a command, and one whose connection did not change, is sent before a
-/// disconnect closes the connection, if the disconnect gets the command lock in time, see the
-/// `Disconnect` handler.
+/// disconnect closes the connection, if the disconnect gets the command lock in time, see
+/// `DenonActor::disconnect`.
 ///
-/// [`Disconnect`]: crate::device::Disconnect
+/// [`Disconnect`]: crate::device::DeviceMsg::Disconnect
 fn stale(attempt: Option<&watch::Receiver<u64>>, then: u64, now: u64) -> bool {
     then != now && attempt.is_some_and(|a| a.has_changed().unwrap_or(true))
 }
 
-/// Log a command that waited for a connect and is not sent, see [`stale`].
-fn log_stale(name: &str, msg: &Command) {
-    info!(
-        "[{name}] {} not sent: disconnected or setup changed during the wait",
-        command_name(msg)
-    );
+/// The log line of [`answer_by`] for a command that is answered with a timeout. The send takes
+/// the command, so the line gets a copy of its name. Only a name from the Remote is not static,
+/// and it is short.
+fn timeout_line(cfg: &Arc<DeviceConfig>, msg: &Command) -> impl FnOnce() + use<> {
+    let cfg = Arc::clone(cfg);
+    let cmd = msg.name.clone();
+    move || {
+        debug!(
+            "[{}] {} answered with a timeout, the send goes on",
+            cfg.name,
+            RemoteText(&cmd)
+        );
+    }
 }
 
 /// Log how long a command waited before it goes to the receiver.
@@ -570,36 +616,72 @@ fn log_sending(name: &str, msg: &Command, received: Instant, early: bool) {
     );
 }
 
-impl Handler<Command> for DenonActor {
-    type Result = ResponseActFuture<Self, Result<(), ServiceError>>;
+impl DenonActor {
+    /// The end of the remote runs that run or wait, for a new command. Each run stops before its
+    /// next step, so the new command does not wait for the rest of the run.
+    fn stop_runs(&self) {
+        self.run_stop.send_replace(());
+    }
 
-    fn handle(&mut self, msg: Command, ctx: &mut Self::Context) -> Self::Result {
-        if let Some(answer) = self.answer_at_once(&msg) {
-            return Box::pin(fut::ready(answer));
+    /// Start a remote command with more than one step. It is answered at once, as the Python
+    /// integration does: the Remote waits at most 10 s for an answer. The steps do not hold up the
+    /// other commands.
+    fn start_steps(
+        &mut self,
+        run: remote::RemoteRun,
+        msg: Command,
+        reply: Option<CommandReply>,
+        ctx: &mut Ctx<Self>,
+    ) {
+        match self.command_link(ctx) {
+            Ok(connecting) => {
+                self.stop_runs();
+                self.spawn_run(run, msg, connecting, ctx);
+                answer_to(reply, Ok(()));
+            }
+            Err(e) => self.answer_error(&msg, e, reply),
         }
-        // The command is parsed before the connect: a command that is not valid or is `Blocked`
-        // starts none.
-        let (job, connecting) = match commands::Job::parse(msg) {
-            commands::Parsed::Single(job) => match self.command_link(ctx) {
-                Ok(connecting) => (job, connecting),
-                Err(e) => return Box::pin(fut::ready(Err(e))),
+    }
+
+    /// Log the error of a command that does not run and answer it, see [`sent`].
+    fn answer_error(&self, msg: &Command, e: impl Into<Failure>, reply: Option<CommandReply>) {
+        answer_to(
+            reply,
+            sent(Err(e), &self.cfg.name, command_name(msg), false),
+        );
+    }
+
+    /// Run an entity command. The answer goes to `reply` if there is one, at once or from a future
+    /// of the actor. Each error is logged, see [`sent`]. A command that can be sent first ends the
+    /// remote runs before it, see [`Self::stop_runs`].
+    pub(super) fn command(
+        &mut self,
+        msg: Command,
+        reply: Option<CommandReply>,
+        ctx: &mut Ctx<Self>,
+    ) {
+        if let Some(answer) = self.answer_at_once(&msg) {
+            answer_to(reply, answer);
+            return;
+        }
+        // An operation that does not fit the entity starts no connect.
+        let (job, connecting) = match commands::Job::sort(msg) {
+            commands::Sorted::Single(job) => match self.command_link(ctx) {
+                Ok(connecting) => {
+                    self.stop_runs();
+                    (job, connecting)
+                }
+                Err(e) => return self.answer_error(job.msg(), e, reply),
             },
-            // A remote command with more than one step is answered at once, as the Python
-            // integration does: the Remote waits at most 10 s for an answer. The steps do not
-            // hold up the other commands.
-            commands::Parsed::Steps(run, msg) => {
-                let answer = self
-                    .command_link(ctx)
-                    .map(|connecting| self.spawn_run(run, msg, connecting, ctx));
-                return Box::pin(fut::ready(answer));
+            commands::Sorted::Steps(run, msg) => {
+                self.start_steps(run, msg, reply, ctx);
+                return;
             }
-            commands::Parsed::Invalid(e, msg) => {
-                let answer = sent(Err(e), &self.cfg.name, command_name(&msg), false);
-                return Box::pin(fut::ready(answer));
-            }
+            commands::Sorted::Mismatch(e, msg) => return self.answer_error(&msg, e, reply),
         };
         if let Some((link, action)) = self.heos_target(&job) {
-            return self.heos_command(link, action, job);
+            self.heos_command(link, action, job, reply, ctx);
+            return;
         }
         let msg = job.msg();
         let lock = self.cmd_lock.clone();
@@ -617,99 +699,117 @@ impl Handler<Command> for DenonActor {
         // the action of both entities sets the pause.
         let pause = job.action().and_then(pause_change);
         let deadline = msg.deadline;
-        Box::pin(
-            async move { wait_turn(lock, connecting, early, without_state, deadline).await }
-                .into_actor(self)
-                .then(move |guard, act, ctx| {
-                    let target = act.target(without_state);
-                    let addr = act.me.clone().unwrap_or_else(|| ctx.address().downgrade());
-                    let stale = act.stale(attempt.as_ref(), disconnects);
-                    async move {
-                        // The name of the configuration that the command came with.
-                        let name = cfg.name.as_str();
-                        let guard = match guard {
-                            Ok(guard) => guard,
-                            Err(ServiceError::Timeout) => {
-                                log_no_time(name, job.msg(), received);
-                                return Err(ServiceError::Timeout);
-                            }
-                            Err(e) => return Err(e),
-                        };
-                        if stale {
-                            log_stale(name, job.msg());
-                            return Err(ServiceError::NotConnected);
-                        }
-                        // The wait can end late when the actor is busy.
-                        if tokio::time::Instant::now() >= deadline {
-                            log_no_time(name, job.msg(), received);
-                            return Err(ServiceError::Timeout);
-                        }
-                        if target.avr.is_some() {
-                            log_sending(name, job.msg(), received, target.attempt.is_some());
-                        }
-                        let resend = Resend {
-                            addr,
-                            without_state,
-                            disconnects,
-                            received,
-                        };
-                        let send = async move {
-                            let _guard = guard;
-                            let result =
-                                send_to(target, &resend, &cfg, &expected, &job, &cfg.name).await;
-                            (result, cfg, job)
-                        };
-                        let finish = |(result, cfg, job): (_, Arc<DeviceConfig>, commands::Job),
-                                      late| {
-                            sent(result, &cfg.name, command_name(job.msg()), late)
-                        };
-                        answer_by(send, deadline, finish).await
-                    }
-                    .into_actor(act)
-                })
-                .map(move |result, act, ctx| {
-                    // The receiver does not tell a pause from a stop: the pause is remembered here, as
-                    // the Python integration does.
-                    if result.is_ok()
-                        && let Some(change) = pause
-                    {
-                        act.track_pause(change, was_playing, ctx);
-                    }
-                    result
-                }),
-        )
+        let wait = wait_turn(lock, connecting, early, without_state, deadline);
+        // Two steps: the send below is polled in the next pass, so messages can come between the
+        // steps. The send holds the command lock from the end of the wait, so a `Disconnect`
+        // waits for it. At its first poll it checks that `SEND_TIME` is left before the
+        // deadline, and a send before the end of the start checks the connect attempt there (see
+        // `send_command`). A close that does not wait for the lock (a lost connection or a setup
+        // change) between the steps changes `link`: the send then drops the receiver of `target`
+        // and asks the actor again (see `send_again`), so it never sends on a closed connection.
+        ctx.spawn(wait, move |guard, act: &mut Self, ctx| {
+            let mut target = act.target(without_state);
+            let link = act.attempt.subscribe();
+            let addr = act.me.clone();
+            let stale = act.stale(attempt.as_ref(), disconnects);
+            let send = async move {
+                // The name of the configuration that the command came with.
+                let name = cfg.name.as_str();
+                let not_sent = |error, why| {
+                    let failure = Failure::not_sent(error, why);
+                    sent(Err(failure), name, command_name(job.msg()), false)
+                };
+                let no_time = NotSent::NoTime(Some(received));
+                let guard = match guard {
+                    Ok(guard) => guard,
+                    Err(ServiceError::Timeout) => return not_sent(ServiceError::Timeout, no_time),
+                    Err(e) => return sent(Err(e), name, command_name(job.msg()), false),
+                };
+                if stale {
+                    return not_sent(ServiceError::NotConnected, NotSent::Stale);
+                }
+                // The wait can end late when the actor is busy. The send needs `SEND_TIME` before
+                // the deadline, as in `wait_turn`.
+                if send_end(deadline).is_none() {
+                    return not_sent(ServiceError::Timeout, no_time);
+                }
+                // The connection was closed or replaced after the first step.
+                if target.attempt.is_none() && link.has_changed().unwrap_or(true) {
+                    target.avr = None;
+                }
+                if target.avr.is_some() {
+                    log_sending(name, job.msg(), received, target.attempt.is_some());
+                }
+                let resend = Resend {
+                    addr,
+                    without_state,
+                    disconnects,
+                    received,
+                };
+                let log_timeout = timeout_line(&cfg, job.msg());
+                let send = async move {
+                    let _guard = guard;
+                    let result = send_to(target, &resend, &cfg, &expected, &job, &cfg.name).await;
+                    (result, cfg, job)
+                };
+                let finish = |(result, cfg, job): (
+                    Result<(), Failure>,
+                    Arc<DeviceConfig>,
+                    commands::Job,
+                ),
+                              late| {
+                    sent(result, &cfg.name, command_name(job.msg()), late)
+                };
+                answer_by(send, deadline, log_timeout, finish).await
+            };
+            ctx.spawn(send, move |result, act: &mut Self, ctx| {
+                // The receiver does not tell a pause from a stop: the pause is remembered here, as
+                // the Python integration does.
+                if result.is_ok()
+                    && let Some(change) = pause
+                {
+                    act.track_pause(change, was_playing, ctx);
+                }
+                answer_to(reply, result);
+            });
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::local;
     use super::*;
+    use crate::entities::EntityKind;
     use serde_json::Map;
     use std::sync::atomic::Ordering;
     use tokio::sync::oneshot;
     use tokio::time::timeout;
 
     /// A deadline that leaves `wait` for the wait before the send.
-    fn deadline_after(wait: Duration) -> tokio::time::Instant {
+    fn deadline_after(wait: Duration) -> Instant {
         // Own limit: the deadline of the send that the test checks.
-        tokio::time::Instant::now() + SEND_TIME + wait
+        Instant::now() + SEND_TIME + wait
     }
 
     fn no_receiver() -> watch::Receiver<Option<Arc<Avr>>> {
         watch::channel(None).1
     }
 
-    #[actix::test]
+    #[tokio::test]
     async fn the_wait_for_the_lock_ends_before_the_deadline() {
-        let lock = Arc::new(tokio::sync::Mutex::new(()));
-        let _held = lock.clone().lock_owned().await;
-        let start = Instant::now();
-        let deadline = deadline_after(Duration::from_millis(200));
-        let result = wait_turn(lock, None, no_receiver(), false, deadline).await;
-        assert!(matches!(result, Err(ServiceError::Timeout)));
-        let waited = start.elapsed();
-        assert!(waited >= Duration::from_millis(200), "{waited:?}");
-        assert!(waited < Duration::from_secs(1), "{waited:?}");
+        local(async {
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            let _held = lock.clone().lock_owned().await;
+            let start = Instant::now();
+            let deadline = deadline_after(Duration::from_millis(200));
+            let result = wait_turn(lock, None, no_receiver(), false, deadline).await;
+            assert!(matches!(result, Err(ServiceError::Timeout)));
+            let waited = start.elapsed();
+            assert!(waited >= Duration::from_millis(200), "{waited:?}");
+            assert!(waited < Duration::from_secs(1), "{waited:?}");
+        })
+        .await;
     }
 
     #[test]
@@ -725,150 +825,182 @@ mod tests {
         assert!(!stale(Some(&attempt), 1, 1));
     }
 
-    #[actix::test]
+    #[tokio::test]
     async fn the_wait_for_a_connect_ends_when_another_connect_starts() {
-        let (_status, status) = watch::channel(DeviceStatus::Connecting);
-        let (attempt_tx, attempt) = watch::channel(0);
-        let (_early_tx, early) = watch::channel(None);
-        let connecting = || {
-            Some(Connecting {
-                status: status.clone(),
-                attempt: attempt.clone(),
-            })
-        };
-        let (usable, ended) = (
-            connect_usable(connecting(), early),
-            connect_ended(connecting()),
-        );
-        attempt_tx.send_modify(|a| *a += 1);
-        let both = async { tokio::join!(usable, ended) };
-        timeout(crate::test_support::WAIT_LIMIT, both)
-            .await
-            .expect("the waits end");
-    }
-
-    #[actix::test]
-    async fn the_wait_for_a_connect_ends_before_the_deadline() {
-        let (_status, status) = watch::channel(DeviceStatus::Connecting);
-        let (_attempt, attempt) = watch::channel(0);
-        for without_state in [false, true] {
-            let start = Instant::now();
-            let deadline = deadline_after(Duration::from_millis(200));
-            let lock = Arc::default();
-            let connecting = Some(Connecting {
-                status: status.clone(),
-                attempt: attempt.clone(),
-            });
-            // The actor keeps the sender while it runs.
+        local(async {
+            let (_status, status) = watch::channel(DeviceStatus::Connecting);
+            let (attempt_tx, attempt) = watch::channel(0);
             let (_early_tx, early) = watch::channel(None);
-            let result = wait_turn(lock, connecting, early, without_state, deadline).await;
-            assert!(matches!(result, Err(ServiceError::Timeout)));
-            // After the wait. The connect does not end.
-            let waited = start.elapsed();
-            assert!(waited >= Duration::from_millis(200), "{waited:?}");
-            assert!(waited < Duration::from_secs(1), "{waited:?}");
-        }
+            let connecting = || {
+                Some(Connecting {
+                    status: status.clone(),
+                    attempt: attempt.clone(),
+                })
+            };
+            let (usable, ended) = (
+                connect_usable(connecting(), early),
+                connect_ended(connecting()),
+            );
+            attempt_tx.send_modify(|a| *a += 1);
+            let both = async { tokio::join!(usable, ended) };
+            timeout(crate::test_support::WAIT_LIMIT, both)
+                .await
+                .expect("the waits end");
+        })
+        .await;
     }
 
-    #[actix::test]
+    #[tokio::test]
+    async fn the_wait_for_a_connect_ends_before_the_deadline() {
+        local(async {
+            let (_status, status) = watch::channel(DeviceStatus::Connecting);
+            let (_attempt, attempt) = watch::channel(0);
+            for without_state in [false, true] {
+                let start = Instant::now();
+                let deadline = deadline_after(Duration::from_millis(200));
+                let lock = Arc::default();
+                let connecting = Some(Connecting {
+                    status: status.clone(),
+                    attempt: attempt.clone(),
+                });
+                // The actor keeps the sender while it runs.
+                let (_early_tx, early) = watch::channel(None);
+                let result = wait_turn(lock, connecting, early, without_state, deadline).await;
+                assert!(matches!(result, Err(ServiceError::Timeout)));
+                // After the wait. The connect does not end.
+                let waited = start.elapsed();
+                assert!(waited >= Duration::from_millis(200), "{waited:?}");
+                assert!(waited < Duration::from_secs(1), "{waited:?}");
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn a_command_without_time_left_for_the_send_does_not_wait() {
-        let lock = Arc::new(tokio::sync::Mutex::new(()));
-        let _held = lock.clone().lock_owned().await;
-        let start = Instant::now();
-        // Own limit: the deadline of the wait that the test checks.
-        let deadline = tokio::time::Instant::now() + SEND_TIME / 2;
-        let result = wait_turn(lock, None, no_receiver(), false, deadline).await;
-        assert!(matches!(result, Err(ServiceError::Timeout)));
-        let waited = start.elapsed();
-        assert!(waited < SEND_TIME / 4, "{waited:?}");
+        local(async {
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            let _held = lock.clone().lock_owned().await;
+            let start = Instant::now();
+            // Own limit: the deadline of the wait that the test checks.
+            let deadline = Instant::now() + SEND_TIME / 2;
+            let result = wait_turn(lock, None, no_receiver(), false, deadline).await;
+            assert!(matches!(result, Err(ServiceError::Timeout)));
+            let waited = start.elapsed();
+            assert!(waited < SEND_TIME / 4, "{waited:?}");
+        })
+        .await;
     }
 
-    #[actix::test]
+    #[tokio::test]
     async fn a_long_send_is_answered_at_the_deadline_and_ends_later() {
-        let lock = Arc::new(tokio::sync::Mutex::new(()));
-        let guard = lock.clone().lock_owned().await;
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let send_done = done.clone();
-        let send = async move {
-            let _guard = guard;
-            // Part of the time check: the send takes longer than its deadline.
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            send_done.store(true, Ordering::SeqCst);
-            Ok(())
-        };
-        let start = Instant::now();
-        // Own limit: the deadline of the send that the test checks.
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
-        let (late_tx, late_rx) = oneshot::channel();
-        let finish = move |result, late| {
-            let _ = late_tx.send(late);
-            result
-        };
-        assert_eq!(
-            Err(ServiceError::Timeout),
-            answer_by(send, deadline, finish).await
-        );
-        let waited = start.elapsed();
-        assert!(waited >= Duration::from_millis(100), "{waited:?}");
-        assert!(waited < Duration::from_millis(400), "{waited:?}");
-        // The send goes on and keeps the lock: the next command waits for it.
-        assert!(lock.try_lock().is_err());
-        let _next = timeout(crate::test_support::WAIT_LIMIT, lock.lock())
-            .await
-            .expect("the send ends");
-        assert!(done.load(Ordering::SeqCst));
-        assert_eq!(Ok(true), late_rx.await);
+        local(async {
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            let guard = lock.clone().lock_owned().await;
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let send_done = done.clone();
+            let send = async move {
+                let _guard = guard;
+                // Part of the time check: the send takes longer than its deadline.
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                send_done.store(true, Ordering::SeqCst);
+                Ok(())
+            };
+            let start = Instant::now();
+            // Own limit: the deadline of the send that the test checks.
+            let deadline = Instant::now() + Duration::from_millis(100);
+            let (late_tx, late_rx) = oneshot::channel();
+            let finish = move |result, late| {
+                let _ = late_tx.send(late);
+                result
+            };
+            assert_eq!(
+                Err(ServiceError::Timeout),
+                answer_by(send, deadline, || {}, finish).await
+            );
+            let waited = start.elapsed();
+            assert!(waited >= Duration::from_millis(100), "{waited:?}");
+            assert!(waited < Duration::from_millis(400), "{waited:?}");
+            // The send goes on and keeps the lock: the next command waits for it.
+            assert!(lock.try_lock().is_err());
+            let _next = timeout(crate::test_support::WAIT_LIMIT, lock.lock())
+                .await
+                .expect("the send ends");
+            assert!(done.load(Ordering::SeqCst));
+            assert_eq!(Ok(true), late_rx.await);
+        })
+        .await;
     }
 
-    #[actix::test]
+    #[tokio::test]
     async fn a_send_before_the_deadline_gives_its_result() {
-        // Own limit: the deadline of the send that the test checks.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        let failed = async { Err(ServiceError::NotConnected) };
-        assert_eq!(
-            Err(ServiceError::NotConnected),
-            answer_by(failed, deadline, |result, late| {
-                assert!(!late);
-                result
-            })
-            .await
-        );
+        local(async {
+            // Own limit: the deadline of the send that the test checks.
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let failed = async { Err(ServiceError::NotConnected) };
+            assert_eq!(
+                Err(ServiceError::NotConnected),
+                answer_by(
+                    failed,
+                    deadline,
+                    || {},
+                    |result, late| {
+                        assert!(!late);
+                        result
+                    }
+                )
+                .await
+            );
+        })
+        .await;
     }
 
     #[test]
     fn the_log_names_the_remote_command_else_the_command_id() {
         let cmd = |kind, cmd_id: &str, command: Option<&str>| {
-            Command::new(
+            Command::api(
                 kind,
-                cmd_id.to_owned(),
+                cmd_id,
                 command.map(|c| Map::from_iter([("command".to_owned(), c.into())])),
             )
         };
         let remote = cmd(EntityKind::Remote, "send_cmd", Some("MUTE_TOGGLE"));
         assert_eq!(r#""MUTE_TOGGLE""#, command_name(&remote).to_string());
-        let sequence = cmd(EntityKind::Remote, "send_cmd_sequence", None);
+        let sequence = Command::api(
+            EntityKind::Remote,
+            "send_cmd_sequence",
+            Some(Map::from_iter([(
+                "sequence".to_owned(),
+                vec!["back"].into(),
+            )])),
+        );
         assert_eq!(
             r#""send_cmd_sequence""#,
             command_name(&sequence).to_string()
         );
-        let media = cmd(EntityKind::MediaPlayer, "volume", Some("x"));
-        assert_eq!(r#""volume""#, command_name(&media).to_string());
+        let media = cmd(EntityKind::MediaPlayer, "volume_up", Some("x"));
+        assert_eq!(r#""volume_up""#, command_name(&media).to_string());
+        let raw = cmd(EntityKind::MediaPlayer, "MVUP", None);
+        assert_eq!(r#""MVUP""#, command_name(&raw).to_string());
         // A name from the Remote is cut and stays on one line.
         let long = format!("a\n{}", "x".repeat(60_000));
-        let name = command_name(&cmd(EntityKind::Remote, "send_cmd", Some(&long))).to_string();
+        let mut msg = remote;
+        msg.name = long.into();
+        let name = command_name(&msg).to_string();
         assert!(name.starts_with(r#""a\nxxx"#), "{name}");
         assert!(name.ends_with(r#"x"..."#), "{name}");
         // 100 characters, one of them escaped, the quotes and `...`. All are ASCII, so the
         // length in bytes is the count of characters.
-        assert_eq!(100 + 1 + 2 + 3, name.len(), "{name}");
-        let name = command_name(&cmd(EntityKind::MediaPlayer, &long, None)).to_string();
         assert_eq!(100 + 1 + 2 + 3, name.len(), "{name}");
     }
 
     #[test]
     fn sent_passes_each_error_on() {
         for late in [false, true] {
-            assert_eq!(Ok(()), sent(Ok(()), "A", RemoteText("c"), late));
+            assert_eq!(
+                Ok(()),
+                sent(Ok::<(), ServiceError>(()), "A", RemoteText("c"), late)
+            );
             let errors: [fn() -> ServiceError; 4] = [
                 || ServiceError::Blocked("x".into()),
                 || ServiceError::NotSupported("x".into()),
@@ -877,7 +1009,25 @@ mod tests {
             ];
             for e in errors {
                 assert_eq!(Err(e()), sent(Err(e()), "A", RemoteText("c"), late));
+                // A command that was not sent keeps its error.
+                let failure = Failure::not_sent(e(), NotSent::Reason("x"));
+                assert_eq!(Err(e()), sent(Err(failure), "A", RemoteText("c"), late));
             }
         }
+    }
+
+    #[test]
+    fn the_reason_of_a_command_that_was_not_sent_is_text() {
+        assert_eq!("no time left", NotSent::NoTime(None).to_string());
+        let text = NotSent::NoTime(Some(Instant::now())).to_string();
+        assert!(
+            text.starts_with("no time left after ") && text.ends_with(" ms"),
+            "{text}"
+        );
+        assert_eq!(
+            "disconnected or setup changed during the wait",
+            NotSent::Stale.to_string()
+        );
+        assert_eq!("x", NotSent::Reason("x").to_string());
     }
 }

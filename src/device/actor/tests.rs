@@ -1,43 +1,121 @@
 // Copyright (c) 2026 Henrik Widlund
 // SPDX-License-Identifier: MPL-2.0
 
-//! Shared helpers of the actor tests: a rig with a fake HTTP server and a fake telnet port, and the
-//! test messages of the actor.
+//! Shared helpers of the actor tests: a rig with a fake HTTP server and a fake telnet port, the
+//! test messages of the actor, and the tests of the actor loop.
+//!
+//! The actor runs as a local task, so each test runs its body in [`local`]:
+//!
+//! ```ignore
+//! #[tokio::test]
+//! async fn name() {
+//!     local(async {
+//!         let rig = rig(answers_all, QUICK).await;
+//!         rig.actor.send(DeviceMsg::Disconnect).await.expect("disconnect");
+//!         let wants = rig.actor.send(Wants).await.expect("send");
+//!         assert!(!wants.want);
+//!     })
+//!     .await;
+//! }
+//! ```
+//!
+//! - `rig.actor` is a [`DeviceAddr`]. `send` of a [`DeviceMsg`] answers when the actor has
+//!   handled it. `do_send` does not wait.
+//! - A test message of [`test_hooks`] (for example [`Wants`]) or [`Run`] / [`RunCtx`] answers
+//!   with its result. `do_send` takes them too.
+//! - `rig.events` has each [`Event`] that the actor sent, see [`collector`].
+//! - `#[tokio::test(start_paused = true)]` only for tests without a fake receiver: the fakes use
+//!   real sockets.
 
-use super::DenonActor;
+use super::ctx::Ctx;
+use super::ctx::tests::ready_rx;
+use super::{DenonActor, MAX_MESSAGES_IN_A_ROW, OwnAddr};
 use crate::config_store::{self, DeviceConfig};
 use crate::device::discovery::{TEST_BUILDER, TEST_DISCOVERY, TestBuilder};
-use crate::device::{Connect, DeviceEvent, DeviceStatus, Disconnect, UpdateConfig};
+use crate::device::{
+    ConfigChanged, DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus, DeviceStopped, EventSink,
+};
 use crate::entities::EntityKind;
+use crate::entities::tests::json;
+pub(super) use crate::test_support::local;
 use crate::test_support::{
     Fake, FakeTelnet, FakeWeb, HEOS_VERSION, Hold, WAIT_LIMIT, quick_http, quick_http_with_timeout,
     test_builder, test_builder_with, test_cfg, test_telnet_config, until, until_async,
 };
-use actix::{Actor, Addr, Context, Handler};
 use denon_marantz::Info;
 use denon_marantz::proto::telnet::answer_prefix;
 use serde_json::{Map, Value};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use test_hooks::{CommandLockFree, GetProbeStatus, HoldCommandLock, ProbeStatus, WantState, Wants};
+pub(super) use test_hooks::{Nothing, Run, RunCtx};
+use tokio::sync::{mpsc, oneshot};
 
-/// Collects what the actor sends to the controller.
-pub(super) struct Collector(pub(super) Arc<Mutex<Vec<DeviceEvent>>>);
-
-impl Actor for Collector {
-    type Context = Context<Self>;
+/// What the actor sent to the link or to the device manager, as [`collector`] keeps it.
+#[derive(Debug)]
+pub(super) enum Event {
+    /// A [`DeviceEvent::Changes`], with the attribute names of the API, see
+    /// `entities::tests::json`.
+    Changes {
+        changes: Changes,
+        start_pending: bool,
+    },
+    /// A [`DeviceEvent::Status`].
+    Status { status: DeviceStatus, wanted: bool },
+    /// The configuration of a [`ConfigChanged`] for the device manager, with its version.
+    Config {
+        cfg: Box<DeviceConfig>,
+        version: u64,
+    },
 }
 
-impl Handler<DeviceEvent> for Collector {
-    type Result = ();
-
-    fn handle(&mut self, event: DeviceEvent, _: &mut Context<Self>) {
-        self.0.lock().expect("lock").push(event);
+impl From<DeviceEvent> for Event {
+    fn from(event: DeviceEvent) -> Self {
+        match event {
+            DeviceEvent::Changes {
+                changes,
+                start_pending,
+            } => Self::Changes {
+                changes: changes
+                    .iter()
+                    .map(|change| (change.kind(), json(change)))
+                    .collect(),
+                start_pending,
+            },
+            DeviceEvent::Status { status, wanted } => Self::Status { status, wanted },
+        }
     }
 }
 
-/// The entities of one update of the actor, with their attributes.
+/// A sink whose events go to `events`. Changes and statuses keep their order. A configuration
+/// for the device manager can come before events that the actor sent before it, but never after
+/// an event that the actor sent after it. The task that fills `events` needs a
+/// [`tokio::task::LocalSet`], as the actor does. It ends when the actor drops the sink.
+pub(super) fn collector(events: &Arc<Mutex<Vec<Event>>>) -> EventSink {
+    let (configs_tx, mut configs) = mpsc::unbounded_channel();
+    let (sink, mut others) = EventSink::channel(configs_tx);
+    let events = Arc::clone(events);
+    tokio::task::spawn_local(async move {
+        loop {
+            // A configuration first: it is queued before each event that was sent after it.
+            let event = tokio::select! {
+                biased;
+                Some(ConfigChanged { cfg, version, .. }) = configs.recv() => {
+                    Event::Config { cfg, version }
+                }
+                Some(event) = others.recv() => Event::from(event),
+                else => break,
+            };
+            events.lock().expect("lock").push(event);
+        }
+    });
+    sink
+}
+
+/// The entities of one update of the actor, with the attribute names of the API, see
+/// `entities::tests::json`.
 pub(super) type Changes = Vec<(EntityKind, Map<String, Value>)>;
 
 /// The MAC address and serial number of the fake receiver.
@@ -45,8 +123,8 @@ pub(super) const FAKE_MAC: &str = "0123456789AB";
 pub(super) const FAKE_SERIAL: &str = "XXX";
 
 pub(super) struct Rig {
-    pub(super) actor: Addr<DenonActor>,
-    pub(super) events: Arc<Mutex<Vec<DeviceEvent>>>,
+    pub(super) actor: DeviceAddr,
+    pub(super) events: Arc<Mutex<Vec<Event>>>,
     pub(super) http: Fake,
     pub(super) telnet: FakeTelnet,
 }
@@ -160,14 +238,13 @@ pub(super) async fn rig_with_telnet(
     });
     TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
     let events = Arc::new(Mutex::new(Vec::new()));
-    let collector = Collector(events.clone()).start();
     let actor = actor(DenonActor::new(
         "SERIAL0000001".into(),
         cfg(http_port),
-        collector.recipient(),
+        collector(&events),
     ))
     .start();
-    actor.send(Connect).await.expect("connect");
+    actor.send(DeviceMsg::Connect).await.expect("connect");
     Rig {
         actor,
         events,
@@ -196,17 +273,17 @@ pub(super) async fn held_start_rig(
 }
 
 /// The state of the media player that the actor sent last.
-pub(super) fn media_state(events: &Mutex<Vec<DeviceEvent>>) -> Option<Value> {
+pub(super) fn media_state(events: &Mutex<Vec<Event>>) -> Option<Value> {
     entity_state(events, EntityKind::MediaPlayer, "state")
 }
 
 /// How often the actor has sent this status.
-pub(super) fn status_count(events: &Mutex<Vec<DeviceEvent>>, wanted: DeviceStatus) -> usize {
+pub(super) fn status_count(events: &Mutex<Vec<Event>>, wanted: DeviceStatus) -> usize {
     events
         .lock()
         .expect("lock")
         .iter()
-        .filter(|event| matches!(event, DeviceEvent::Status { status, .. } if *status == wanted))
+        .filter(|event| matches!(event, Event::Status { status, .. } if *status == wanted))
         .count()
 }
 
@@ -271,13 +348,13 @@ pub(super) async fn older_receiver() -> Fake {
 }
 
 /// The last names that the actor stored.
-pub(super) fn stored(events: &Mutex<Vec<DeviceEvent>>) -> (Vec<String>, Vec<String>) {
+pub(super) fn stored(events: &Mutex<Vec<Event>>) -> (Vec<String>, Vec<String>) {
     let events = events.lock().expect("lock");
     events
         .iter()
         .rev()
         .find_map(|event| match event {
-            DeviceEvent::Config { cfg, .. } => Some((
+            Event::Config { cfg, .. } => Some((
                 cfg.tuner_preset_names.clone(),
                 cfg.network_favorite_names.clone(),
             )),
@@ -293,17 +370,17 @@ pub(super) async fn dynamic_eq_queries_after_the_start(rig: &Rig) -> usize {
 }
 
 /// The number of entity updates that the actor sent.
-pub(super) fn changes_count(events: &Mutex<Vec<DeviceEvent>>) -> usize {
+pub(super) fn changes_count(events: &Mutex<Vec<Event>>) -> usize {
     events
         .lock()
         .expect("lock")
         .iter()
-        .filter(|event| matches!(event, DeviceEvent::Changes { .. }))
+        .filter(|event| matches!(event, Event::Changes { .. }))
         .count()
 }
 
 /// Wait until the actor sent no entity update for 500 ms.
-pub(super) async fn until_quiet(events: &Mutex<Vec<DeviceEvent>>) {
+pub(super) async fn until_quiet(events: &Mutex<Vec<Event>>) {
     until_async(
         "the actor to stop sending",
         || async {
@@ -318,12 +395,12 @@ pub(super) async fn until_quiet(events: &Mutex<Vec<DeviceEvent>>) {
 }
 
 /// The attributes of the media player in the first states after the first `Connected` status.
-pub(super) fn first_states(events: &Mutex<Vec<DeviceEvent>>) -> Map<String, Value> {
+pub(super) fn first_states(events: &Mutex<Vec<Event>>) -> Map<String, Value> {
     let events = events.lock().expect("lock");
-    let connected = |event: &DeviceEvent| {
+    let connected = |event: &Event| {
         matches!(
             event,
-            DeviceEvent::Status {
+            Event::Status {
                 status: DeviceStatus::Connected,
                 ..
             }
@@ -333,7 +410,7 @@ pub(super) fn first_states(events: &Mutex<Vec<DeviceEvent>>) -> Map<String, Valu
     events[at + 1..]
         .iter()
         .find_map(|event| match event {
-            DeviceEvent::Changes { changes, .. } => changes
+            Event::Changes { changes, .. } => changes
                 .iter()
                 .find(|(kind, _)| *kind == EntityKind::MediaPlayer)
                 .map(|(_, attrs)| attrs.clone()),
@@ -346,18 +423,18 @@ pub(super) fn first_states(events: &Mutex<Vec<DeviceEvent>>) -> Map<String, Valu
 /// configuration not counted. `None` until that event came. `Err` with the event if it is not a
 /// change with the state of each of its entities.
 pub(super) fn states_after(
-    events: &Mutex<Vec<DeviceEvent>>,
+    events: &Mutex<Vec<Event>>,
     end: DeviceStatus,
 ) -> Option<Result<Vec<EntityKind>, String>> {
     let events = events.lock().expect("lock");
     let at = events
         .iter()
-        .position(|event| matches!(event, DeviceEvent::Status { status, .. } if *status == end))?;
+        .position(|event| matches!(event, Event::Status { status, .. } if *status == end))?;
     let next = events[at + 1..]
         .iter()
-        .find(|event| !matches!(event, DeviceEvent::Config { .. }))?;
+        .find(|event| !matches!(event, Event::Config { .. }))?;
     Some(match next {
-        DeviceEvent::Changes { changes, .. }
+        Event::Changes { changes, .. }
             if changes.iter().all(|(_, attrs)| attrs.contains_key("state")) =>
         {
             Ok(changes.iter().map(|(kind, _)| *kind).collect())
@@ -366,8 +443,8 @@ pub(super) fn states_after(
     })
 }
 
-/// The controller answers a held `get_entity_states` request with the first change after the
-/// end status of a connect. This change must have all entities, see
+/// The link shows a new connection after the first change that follows the status `Connected`,
+/// see `driver::link::CONNECTED_HOLD`. This change must have all entities, see
 /// `DenonActor::start_first_emit`.
 pub(super) fn assert_all_entities(kinds: &[EntityKind]) {
     assert_eq!(Some(&EntityKind::MediaPlayer), kinds.first());
@@ -380,7 +457,7 @@ pub(super) fn assert_all_entities(kinds: &[EntityKind]) {
 /// 1, in order, each with its `start_pending` mark. Empty until that status and an update after
 /// it came.
 pub(super) fn marked_changes_after(
-    events: &Mutex<Vec<DeviceEvent>>,
+    events: &Mutex<Vec<Event>>,
     wanted: DeviceStatus,
     nth: usize,
 ) -> Vec<(bool, Changes)> {
@@ -388,8 +465,8 @@ pub(super) fn marked_changes_after(
     let mut out = Vec::new();
     for event in events.lock().expect("lock").iter() {
         match event {
-            DeviceEvent::Status { status, .. } if *status == wanted => seen += 1,
-            DeviceEvent::Changes {
+            Event::Status { status, .. } if *status == wanted => seen += 1,
+            Event::Changes {
                 changes,
                 start_pending,
                 ..
@@ -402,14 +479,14 @@ pub(super) fn marked_changes_after(
 
 /// As [`marked_changes_after`], for the status `Connected` number `nth`.
 pub(super) fn marked_changes_of_connection(
-    events: &Mutex<Vec<DeviceEvent>>,
+    events: &Mutex<Vec<Event>>,
     nth: usize,
 ) -> Vec<(bool, Changes)> {
     marked_changes_after(events, DeviceStatus::Connected, nth)
 }
 
 /// The entity updates of [`marked_changes_of_connection`], without their marks.
-pub(super) fn changes_of_connection(events: &Mutex<Vec<DeviceEvent>>, nth: usize) -> Vec<Changes> {
+pub(super) fn changes_of_connection(events: &Mutex<Vec<Event>>, nth: usize) -> Vec<Changes> {
     marked_changes_of_connection(events, nth)
         .into_iter()
         .map(|(_, changes)| changes)
@@ -431,13 +508,13 @@ pub(super) fn attrs_of(changes: &Changes, kind: EntityKind) -> Option<&Map<Strin
 
 /// The last state of an entity that the actor sent.
 pub(super) fn entity_state(
-    events: &Mutex<Vec<DeviceEvent>>,
+    events: &Mutex<Vec<Event>>,
     kind: EntityKind,
     attr: &str,
 ) -> Option<Value> {
     let events = events.lock().expect("lock");
     events.iter().rev().find_map(|event| match event {
-        DeviceEvent::Changes { changes, .. } => changes
+        Event::Changes { changes, .. } => changes
             .iter()
             .find(|(k, _)| *k == kind)
             .and_then(|(_, attrs)| attrs.get(attr).cloned()),
@@ -460,12 +537,18 @@ pub(super) async fn setup_change_during_the_disconnect_wait() -> (Rig, usize) {
         .send(HoldCommandLock(Duration::from_millis(1500)))
         .await
         .expect("hold");
-    rig.actor.send(Disconnect).await.expect("disconnect");
+    rig.actor
+        .send(DeviceMsg::Disconnect)
+        .await
+        .expect("disconnect");
     let setup = DeviceConfig {
         signal_poll_secs: Some(60),
         ..cfg()
     };
-    rig.actor.send(UpdateConfig(setup)).await.expect("update");
+    rig.actor
+        .send(DeviceMsg::UpdateConfig(Box::new(setup)))
+        .await
+        .expect("update");
     (rig, connected)
 }
 
@@ -480,7 +563,7 @@ pub(super) async fn forward(mut socket: tokio::net::TcpStream, target: u16) {
 /// not answer. The search finds no receiver.
 pub(super) async fn connect_http_only(
     cfg: DeviceConfig,
-) -> (Addr<DenonActor>, Arc<Mutex<Vec<DeviceEvent>>>, Fake) {
+) -> (DeviceAddr, Arc<Mutex<Vec<Event>>>, Fake) {
     let http = Fake::start(true).await;
     let http_port = http.port();
     let setup: TestBuilder = Rc::new(move |_, builder| test_builder(http_port, 1, builder));
@@ -491,31 +574,30 @@ pub(super) async fn connect_http_only_to(
     http: Fake,
     setup: TestBuilder,
     cfg: DeviceConfig,
-) -> (Addr<DenonActor>, Arc<Mutex<Vec<DeviceEvent>>>, Fake) {
+) -> (DeviceAddr, Arc<Mutex<Vec<Event>>>, Fake) {
     TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
     TEST_DISCOVERY.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
     let events = Arc::new(Mutex::new(Vec::new()));
-    let collector = Collector(events.clone()).start();
     let cfg = DeviceConfig {
         use_telnet: false,
         ..cfg
     };
-    let actor = DenonActor::new(cfg.id.as_str().into(), cfg, collector.recipient())
+    let actor = DenonActor::new(cfg.id.as_str().into(), cfg, collector(&events))
         .with_retry_delay(Duration::from_secs(60))
         .start();
-    actor.send(Connect).await.expect("connect");
+    actor.send(DeviceMsg::Connect).await.expect("connect");
     (actor, events, http)
 }
 
 /// The receiver values that the actor stored last.
-pub(super) fn stored_info(events: &Mutex<Vec<DeviceEvent>>) -> Option<Info> {
+pub(super) fn stored_info(events: &Mutex<Vec<Event>>) -> Option<Info> {
     events
         .lock()
         .expect("lock")
         .iter()
         .rev()
         .find_map(|event| match event {
-            DeviceEvent::Config { cfg, .. } => cfg.info().cloned(),
+            Event::Config { cfg, .. } => cfg.info().cloned(),
             _ => None,
         })
 }
@@ -578,7 +660,7 @@ pub(super) const PORT_PAGE: &str = denon_marantz::proto::SettingsGroup::General.
 pub(super) async fn http_actor_with_web(
     cfg: DeviceConfig,
     web: &FakeWeb,
-) -> (Addr<DenonActor>, Arc<Mutex<Vec<DeviceEvent>>>, Fake) {
+) -> (DeviceAddr, Arc<Mutex<Vec<Event>>>, Fake) {
     http_actor_with_timeout(cfg, web, quick_http().request_timeout).await
 }
 
@@ -588,7 +670,7 @@ pub(super) async fn http_actor_with_timeout(
     cfg: DeviceConfig,
     web: &FakeWeb,
     timeout: Duration,
-) -> (Addr<DenonActor>, Arc<Mutex<Vec<DeviceEvent>>>, Fake) {
+) -> (DeviceAddr, Arc<Mutex<Vec<Event>>>, Fake) {
     http_actor_with_signal(cfg, web, timeout, None).await
 }
 
@@ -599,7 +681,7 @@ pub(super) async fn http_actor_with_signal(
     web: &FakeWeb,
     timeout: Duration,
     signal_poll_secs: Option<u16>,
-) -> (Addr<DenonActor>, Arc<Mutex<Vec<DeviceEvent>>>, Fake) {
+) -> (DeviceAddr, Arc<Mutex<Vec<Event>>>, Fake) {
     http_actor_with_poll(
         cfg,
         web,
@@ -618,7 +700,7 @@ pub(super) async fn http_actor_with_poll(
     timeout: Duration,
     signal_poll_secs: Option<u16>,
     poll: Duration,
-) -> (Addr<DenonActor>, Arc<Mutex<Vec<DeviceEvent>>>, Fake) {
+) -> (DeviceAddr, Arc<Mutex<Vec<Event>>>, Fake) {
     let http = Fake::start(true).await;
     let (http_port, web_port) = (http.port(), web.port());
     let web_config = WEB_CONFIG.take();
@@ -632,29 +714,28 @@ pub(super) async fn http_actor_with_poll(
     TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
     TEST_DISCOVERY.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
     let events = Arc::new(Mutex::new(Vec::new()));
-    let collector = Collector(events.clone()).start();
     let cfg = DeviceConfig {
         use_telnet: false,
         signal_poll_secs,
         ..cfg
     };
-    let actor = DenonActor::new(cfg.id.as_str().into(), cfg, collector.recipient())
+    let actor = DenonActor::new(cfg.id.as_str().into(), cfg, collector(&events))
         .with_retry_delay(Duration::from_secs(60))
         .with_poll_interval(poll)
         .with_signal_interval(Duration::from_millis(100))
         .start();
-    actor.send(Connect).await.expect("connect");
+    actor.send(DeviceMsg::Connect).await.expect("connect");
     (actor, events, http)
 }
 
-/// The configurations that the actor sent to the controller.
-pub(super) fn configs(events: &Mutex<Vec<DeviceEvent>>) -> Vec<DeviceConfig> {
+/// The configurations that the actor sent to the device manager.
+pub(super) fn configs(events: &Mutex<Vec<Event>>) -> Vec<DeviceConfig> {
     events
         .lock()
         .expect("lock")
         .iter()
         .filter_map(|event| match event {
-            DeviceEvent::Config { cfg, .. } => Some(DeviceConfig::clone(cfg)),
+            Event::Config { cfg, .. } => Some(DeviceConfig::clone(cfg)),
             _ => None,
         })
         .collect()
@@ -706,10 +787,13 @@ pub(super) async fn failed_connect_rig(wait: Duration) -> Rig {
     )
     .await;
     until("the stored values", || stored_info(&rig.events).is_some()).await;
-    rig.actor.send(Disconnect).await.expect("disconnect");
+    rig.actor
+        .send(DeviceMsg::Disconnect)
+        .await
+        .expect("disconnect");
     let disconnected = status_count(&rig.events, DeviceStatus::Disconnected);
     rig.http.reads().hold();
-    rig.actor.send(Connect).await.expect("connect");
+    rig.actor.send(DeviceMsg::Connect).await.expect("connect");
     until("the failed connect", || {
         status_count(&rig.events, DeviceStatus::Disconnected) > disconnected
     })
@@ -722,47 +806,601 @@ pub(super) async fn wants(rig: &Rig) -> WantState {
     rig.actor.send(Wants).await.expect("send")
 }
 
+/// The address that the futures of `actor` use to send to it. It does not keep the actor alive.
+pub(super) fn own_addr(actor: &DeviceAddr) -> OwnAddr {
+    OwnAddr(actor.tx.downgrade())
+}
+
+/// An actor that is not started. Its events go to a [`collector`] that no test reads.
+fn new_actor() -> DenonActor {
+    DenonActor::new("SERIAL0000001".into(), cfg(), collector(&Arc::default()))
+}
+
+/// An actor that is not connected. It does not connect until it gets `Connect`.
+pub(super) fn idle_actor() -> DeviceAddr {
+    new_actor().start()
+}
+
+/// An actor that is not connected, with a channel sink. Returns its address and the receiver of
+/// its events.
+fn channel_actor() -> (DeviceAddr, mpsc::UnboundedReceiver<DeviceEvent>) {
+    let (sink, events) = EventSink::channel(mpsc::unbounded_channel().0);
+    let actor = DenonActor::new("SERIAL0000001".into(), cfg(), sink).start();
+    (actor, events)
+}
+
+/// The statuses in `events`, with their `wanted` flag.
+fn statuses(events: &mut mpsc::UnboundedReceiver<DeviceEvent>) -> Vec<(DeviceStatus, bool)> {
+    std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            DeviceEvent::Status { status, wanted } => Some((status, wanted)),
+            DeviceEvent::Changes { .. } => None,
+        })
+        .collect()
+}
+
+/// The status tells whether the connection is wanted. A disconnect that is asked for after a
+/// lost connection sends `Disconnected` again, not wanted.
+#[tokio::test]
+async fn status_tells_whether_the_connection_is_wanted() {
+    local(async {
+        use DeviceStatus::{Connected, Disconnected};
+        let (actor, mut events) = channel_actor();
+        let connected = Run(|act: &mut DenonActor| {
+            act.want = true;
+            act.set_status(Connected);
+        });
+        actor.send(connected).await.expect("send");
+        let lost = RunCtx(|act: &mut DenonActor, ctx: &mut Ctx<DenonActor>| {
+            act.lost_connection(ctx);
+        });
+        actor.send(lost).await.expect("send");
+        actor.send(DeviceMsg::Disconnect).await.expect("send");
+        actor.send(DeviceMsg::Disconnect).await.expect("send");
+        assert_eq!(
+            vec![
+                (Connected, true),
+                (Disconnected, true),
+                (Disconnected, false)
+            ],
+            statuses(&mut events)
+        );
+    })
+    .await;
+}
+
+/// A disconnect that is asked for while the status is `Connected`, without a connection, sends
+/// `Disconnected`, not wanted.
+#[tokio::test]
+async fn a_requested_disconnect_is_not_wanted() {
+    local(async {
+        use DeviceStatus::{Connected, Disconnected};
+        let (actor, mut events) = channel_actor();
+        let connected = Run(|act: &mut DenonActor| {
+            act.want = true;
+            act.set_status(Connected);
+        });
+        actor.send(connected).await.expect("send");
+        actor.send(DeviceMsg::Disconnect).await.expect("send");
+        assert_eq!(
+            vec![(Connected, true), (Disconnected, false)],
+            statuses(&mut events)
+        );
+    })
+    .await;
+}
+
+/// A disconnect that is asked for with a connection to a fake receiver sends `Disconnected`, not
+/// wanted, after the wait for a running command.
+#[tokio::test]
+async fn a_requested_disconnect_of_a_connection_is_not_wanted() {
+    local(async {
+        use DeviceStatus::{Connected, Disconnected};
+        let rig = rig(answers_all, QUICK).await;
+        until("connected", || status_count(&rig.events, Connected) == 1).await;
+        rig.actor.send(DeviceMsg::Disconnect).await.expect("send");
+        until("disconnected", || {
+            status_count(&rig.events, Disconnected) == 1
+        })
+        .await;
+        let statuses: Vec<(DeviceStatus, bool)> = rig
+            .events
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter_map(|event| match event {
+                Event::Status { status, wanted } => Some((*status, *wanted)),
+                _ => None,
+            })
+            .collect();
+        // The statuses of the connect come before.
+        let last = &statuses[statuses.len().saturating_sub(2)..];
+        assert_eq!([(Connected, true), (Disconnected, false)], last);
+    })
+    .await;
+}
+
+/// The order in which test messages and callbacks ran.
+type Order = Arc<Mutex<Vec<&'static str>>>;
+
+/// A message that adds `what` to `order`.
+fn log_msg(order: &Order, what: &'static str) -> Run<impl FnOnce(&mut DenonActor) + Send + use<>> {
+    let order = Arc::clone(order);
+    Run(move |_: &mut DenonActor| order.lock().expect("lock").push(what))
+}
+
+/// A polled entry becomes ready and a message comes, both before the next poll of the actor.
+#[tokio::test]
+async fn loop_runs_a_queued_message_before_a_ready_callback() {
+    local(async {
+        let actor = idle_actor();
+        let order = Order::default();
+        let (done, ran) = oneshot::channel();
+        let (ready, wait) = oneshot::channel::<()>();
+        let log = Arc::clone(&order);
+        actor
+            .send(RunCtx(move |_: &mut DenonActor, ctx: &mut Ctx<_>| {
+                ctx.spawn(wait, move |_, _, _| {
+                    log.lock().expect("lock").push("callback");
+                    let _ = done.send(());
+                });
+            }))
+            .await
+            .expect("send");
+        // A pass after this message polls the entry.
+        actor.send(Nothing).await.expect("send");
+        ready.send(()).expect("send");
+        actor.do_send(log_msg(&order, "message"));
+        tokio::time::timeout(WAIT_LIMIT, ran)
+            .await
+            .expect("callback in time")
+            .expect("callback");
+        assert_eq!(vec!["message", "callback"], *order.lock().expect("lock"));
+    })
+    .await;
+}
+
+/// A callback sends a message to its own actor. The other futures of the pass run first.
+#[tokio::test]
+async fn loop_polls_all_entries_before_a_new_message() {
+    local(async {
+        let actor = idle_actor();
+        let order = Order::default();
+        let (log, own) = (Arc::clone(&order), actor.clone());
+        let message = log_msg(&order, "message");
+        actor.do_send(RunCtx(move |_: &mut DenonActor, ctx: &mut Ctx<_>| {
+            let first = Arc::clone(&log);
+            ctx.spawn(ready_rx(), move |_, _, _| {
+                first.lock().expect("lock").push("first");
+                own.do_send(message);
+            });
+            ctx.spawn(ready_rx(), move |_, _, _| {
+                log.lock().expect("lock").push("second");
+            });
+        }));
+        until("the message", || order.lock().expect("lock").len() == 3).await;
+        assert_eq!(
+            vec!["first", "second", "message"],
+            *order.lock().expect("lock")
+        );
+    })
+    .await;
+}
+
+/// A callback starts a future and sends a message to its own actor. The message comes first.
+#[tokio::test]
+async fn loop_polls_a_new_entry_after_the_mailbox() {
+    local(async {
+        let actor = idle_actor();
+        let order = Order::default();
+        let (log, own) = (Arc::clone(&order), actor.clone());
+        let message = log_msg(&order, "message");
+        actor.do_send(RunCtx(move |_: &mut DenonActor, ctx: &mut Ctx<_>| {
+            ctx.spawn(ready_rx(), move |_, _, ctx| {
+                log.lock().expect("lock").push("outer");
+                let inner = Arc::clone(&log);
+                ctx.spawn(ready_rx(), move |_, _, _| {
+                    inner.lock().expect("lock").push("inner");
+                });
+                own.do_send(message);
+            });
+        }));
+        until("the inner callback", || {
+            order.lock().expect("lock").len() == 3
+        })
+        .await;
+        assert_eq!(
+            vec!["outer", "message", "inner"],
+            *order.lock().expect("lock")
+        );
+    })
+    .await;
+}
+
+/// A callback wakes a future that the pass has already polled, and another task. Without a
+/// start or cancel the actor yields, so the other task runs first.
+#[tokio::test]
+async fn loop_yields_after_a_pass_without_start_or_cancel() {
+    local(async {
+        let actor = idle_actor();
+        let order = Order::default();
+        let (wake_task, task_woken) = oneshot::channel::<()>();
+        let log = Arc::clone(&order);
+        let task = tokio::task::spawn_local(async move {
+            let _ = task_woken.await;
+            log.lock().expect("lock").push("task");
+        });
+        // Only orders the steps: the task waits on its channel.
+        tokio::task::yield_now().await;
+        let (wake_earlier, earlier) = oneshot::channel::<()>();
+        let log = Arc::clone(&order);
+        actor.do_send(RunCtx(move |_: &mut DenonActor, ctx: &mut Ctx<_>| {
+            let first = Arc::clone(&log);
+            ctx.spawn(earlier, move |_, _, _| {
+                first.lock().expect("lock").push("earlier");
+            });
+            ctx.spawn(ready_rx(), move |_, _, _| {
+                log.lock().expect("lock").push("waker");
+                let _ = wake_task.send(());
+                let _ = wake_earlier.send(());
+            });
+        }));
+        until("the callbacks", || order.lock().expect("lock").len() == 3).await;
+        tokio::time::timeout(WAIT_LIMIT, task)
+            .await
+            .expect("task in time")
+            .expect("task");
+        assert_eq!(
+            vec!["waker", "task", "earlier"],
+            *order.lock().expect("lock")
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn loop_runs_nothing_after_stop() {
+    local(async {
+        // `Stop` as a message, with a polled entry that gets ready in the same task poll, an
+        // entry that never ends, and messages after it.
+        let actor = idle_actor();
+        let order = Order::default();
+        let log = Arc::clone(&order);
+        let (ready, wait) = oneshot::channel::<()>();
+        let (held, held_answer) = oneshot::channel::<()>();
+        actor
+            .send(RunCtx(move |_: &mut DenonActor, ctx: &mut Ctx<_>| {
+                ctx.spawn(wait, move |_, _, _| {
+                    log.lock().expect("lock").push("callback");
+                });
+                let pending = async move {
+                    let _held = held;
+                    std::future::pending::<()>().await;
+                };
+                ctx.spawn(pending, |(), _, _| {});
+            }))
+            .await
+            .expect("send");
+        // A pass after this message polls the entries.
+        actor.send(Nothing).await.expect("send");
+        ready.send(()).expect("send");
+        actor.do_send(DeviceMsg::Stop);
+        actor.do_send(log_msg(&order, "message"));
+        assert_eq!(Err(DeviceStopped), actor.send(Nothing).await);
+        // The entry is dropped with the actor: its answer channel is closed.
+        let held = tokio::time::timeout(WAIT_LIMIT, held_answer)
+            .await
+            .expect("closed in time");
+        assert!(held.is_err(), "no answer");
+        until("the actor to stop", || !actor.connected()).await;
+        assert!(order.lock().expect("lock").is_empty());
+
+        // `stop` in a callback, with a second ready callback.
+        let actor = idle_actor();
+        let log = Arc::clone(&order);
+        actor.do_send(RunCtx(move |_: &mut DenonActor, ctx: &mut Ctx<_>| {
+            ctx.spawn(ready_rx(), |_, _, ctx| ctx.stop());
+            ctx.spawn(ready_rx(), move |_, _, _| {
+                log.lock().expect("lock").push("second");
+            });
+        }));
+        until("the actor to stop", || !actor.connected()).await;
+        assert!(order.lock().expect("lock").is_empty());
+    })
+    .await;
+}
+
+/// The own address of a started actor does not keep it running: when the last `DeviceAddr` is
+/// dropped, the actor ends after its last entry. The actor holds the only sink of its events,
+/// so the sink is dropped with it.
+#[tokio::test]
+async fn a_started_actor_ends_after_its_entries_when_the_addresses_are_dropped() {
+    local(async {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let actor = DenonActor::new("SERIAL0000001".into(), cfg(), collector(&events)).start();
+        let order = Order::default();
+        let log = Arc::clone(&order);
+        actor
+            .send(RunCtx(move |_: &mut DenonActor, ctx: &mut Ctx<_>| {
+                ctx.run_later(Duration::from_millis(100), move |_, _| {
+                    log.lock().expect("lock").push("later");
+                });
+            }))
+            .await
+            .expect("send");
+        drop(actor);
+        until("the end of the actor", || Arc::strong_count(&events) == 1).await;
+        assert_eq!(vec!["later"], *order.lock().expect("lock"));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn loop_ends_when_the_addresses_are_dropped_and_it_is_idle() {
+    local(async {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut task = tokio::task::spawn_local(new_actor().run(rx));
+        let order = Order::default();
+        let log = Arc::clone(&order);
+        let later = move |_: &mut DenonActor, ctx: &mut Ctx<DenonActor>| {
+            ctx.run_later(Duration::from_secs(1), move |_, _| {
+                log.lock().expect("lock").push("later");
+            });
+        };
+        tx.send(DeviceMsg::Run(Box::new(later))).expect("send");
+        drop(tx);
+        let start = tokio::time::Instant::now();
+        // Own limit: paused time, before the timer ends at 1 s.
+        let waiting = tokio::time::timeout(Duration::from_millis(500), &mut task).await;
+        assert!(waiting.is_err(), "a timer is left");
+        tokio::time::timeout(WAIT_LIMIT, task)
+            .await
+            .expect("loop ends")
+            .expect("loop");
+        assert_eq!(1, start.elapsed().as_secs());
+        assert_eq!(vec!["later"], *order.lock().expect("lock"));
+    })
+    .await;
+}
+
+/// The messages use no coop budget, as in actix: after a full batch of messages, a ready
+/// tokio future runs its callback.
+#[tokio::test]
+async fn loop_polls_the_futures_after_a_burst_of_messages() {
+    local(async {
+        let actor = idle_actor();
+        let handled = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(AtomicUsize::new(usize::MAX));
+        let (count, at) = (Arc::clone(&handled), Arc::clone(&seen));
+        let (ready, wait) = oneshot::channel::<()>();
+        actor
+            .send(RunCtx(move |_: &mut DenonActor, ctx: &mut Ctx<_>| {
+                ctx.spawn(wait, move |_, _, _| {
+                    at.store(count.load(Ordering::Relaxed), Ordering::Relaxed);
+                });
+            }))
+            .await
+            .expect("send");
+        ready.send(()).expect("send");
+        for _ in 0..2 * MAX_MESSAGES_IN_A_ROW {
+            let count = Arc::clone(&handled);
+            actor.do_send(Run(move |_: &mut DenonActor| {
+                count.fetch_add(1, Ordering::Relaxed);
+            }));
+        }
+        actor.send(Nothing).await.expect("send");
+        assert_eq!(MAX_MESSAGES_IN_A_ROW, seen.load(Ordering::Relaxed));
+    })
+    .await;
+}
+
+/// After a full batch of messages the task yields: another task runs before the next batch.
+#[tokio::test]
+async fn loop_yields_after_a_burst_of_messages() {
+    local(async {
+        let actor = idle_actor();
+        actor.send(Nothing).await.expect("send");
+        let handled = Arc::new(AtomicUsize::new(0));
+        let (wake, woken) = oneshot::channel::<()>();
+        let count = Arc::clone(&handled);
+        // Woken by the first message, so it runs after the first poll of the actor.
+        let task = tokio::task::spawn_local(async move {
+            let _ = woken.await;
+            count.load(Ordering::Relaxed)
+        });
+        let mut wake = Some(wake);
+        for _ in 0..2 * MAX_MESSAGES_IN_A_ROW {
+            let count = Arc::clone(&handled);
+            let wake = wake.take();
+            actor.do_send(Run(move |_: &mut DenonActor| {
+                count.fetch_add(1, Ordering::Relaxed);
+                if let Some(wake) = wake {
+                    let _ = wake.send(());
+                }
+            }));
+        }
+        let seen = tokio::time::timeout(WAIT_LIMIT, task)
+            .await
+            .expect("task in time")
+            .expect("task");
+        assert_eq!(MAX_MESSAGES_IN_A_ROW, seen);
+    })
+    .await;
+}
+
 /// Messages and settings of the actor that only the tests use.
 pub(in crate::device) mod test_hooks {
-    use crate::device::DeviceStatus;
     use crate::device::actor::DenonActor;
+    use crate::device::actor::ctx::Ctx;
     use crate::device::actor::probe::ProbeEvent;
-    use actix::prelude::*;
+    use crate::device::{DeviceMsg, DeviceStatus, Request};
     use denon_marantz::{Avr, Error as AvrError, Info};
     use std::sync::Arc;
     use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    /// A function that a test runs on the actor, see [`DeviceMsg::Run`].
+    pub(crate) type TestFn = Box<dyn FnOnce(&mut DenonActor, &mut Ctx<DenonActor>) + Send>;
+
+    /// For any message but `Command`: the answer `()` comes when the actor has handled it. A
+    /// reply channel in the message gets its own answer.
+    impl Request for DeviceMsg {
+        type Reply = ();
+
+        fn into_msg(self, reply: oneshot::Sender<()>) -> DeviceMsg {
+            // The answer of a command comes later, on its own channel: send the `Command` itself.
+            debug_assert!(
+                !matches!(self, Self::Command(..)),
+                "send a Command, not DeviceMsg::Command"
+            );
+            Self::Run(Box::new(move |act, ctx| {
+                act.dispatch(self, ctx);
+                let _ = reply.send(());
+            }))
+        }
+    }
+
+    /// Runs the function on the actor and returns its result.
+    pub(crate) struct Run<F>(pub(crate) F);
+
+    impl<F, R> Request for Run<F>
+    where
+        F: FnOnce(&mut DenonActor) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        type Reply = R;
+
+        fn into_msg(self, reply: oneshot::Sender<R>) -> DeviceMsg {
+            DeviceMsg::Run(Box::new(move |act, _| {
+                let _ = reply.send(self.0(act));
+            }))
+        }
+    }
+
+    /// [`Run`] without an answer.
+    impl<F, R> From<Run<F>> for DeviceMsg
+    where
+        F: FnOnce(&mut DenonActor) -> R + Send + 'static,
+    {
+        fn from(run: Run<F>) -> Self {
+            Self::Run(Box::new(move |act, _| {
+                let _ = run.0(act);
+            }))
+        }
+    }
+
+    /// Runs the function on the actor, with its context, and returns its result.
+    pub(crate) struct RunCtx<F>(pub(crate) F);
+
+    impl<F, R> Request for RunCtx<F>
+    where
+        F: FnOnce(&mut DenonActor, &mut Ctx<DenonActor>) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        type Reply = R;
+
+        fn into_msg(self, reply: oneshot::Sender<R>) -> DeviceMsg {
+            DeviceMsg::Run(Box::new(move |act, ctx| {
+                let _ = reply.send(self.0(act, ctx));
+            }))
+        }
+    }
+
+    /// [`RunCtx`] without an answer.
+    impl<F, R> From<RunCtx<F>> for DeviceMsg
+    where
+        F: FnOnce(&mut DenonActor, &mut Ctx<DenonActor>) -> R + Send + 'static,
+    {
+        fn from(run: RunCtx<F>) -> Self {
+            Self::Run(Box::new(move |act, ctx| {
+                let _ = run.0(act, ctx);
+            }))
+        }
+    }
+
+    /// A test message that runs `$run` on the actor. `$run` takes the message, the actor and its
+    /// context, and gives the answer. It can be sent with an answer (`send`) or without
+    /// (`do_send`).
+    macro_rules! hook {
+        ($msg:ty => $reply:ty, $run:expr) => {
+            impl Request for $msg {
+                type Reply = $reply;
+
+                fn into_msg(self, reply: oneshot::Sender<$reply>) -> DeviceMsg {
+                    DeviceMsg::Run(Box::new(move |act, ctx| {
+                        let run: fn($msg, &mut DenonActor, &mut Ctx<DenonActor>) -> $reply = $run;
+                        let _ = reply.send(run(self, act, ctx));
+                    }))
+                }
+            }
+
+            impl From<$msg> for DeviceMsg {
+                fn from(msg: $msg) -> Self {
+                    Self::Run(Box::new(move |act, ctx| {
+                        let run: fn($msg, &mut DenonActor, &mut Ctx<DenonActor>) -> $reply = $run;
+                        let _ = run(msg, act, ctx);
+                    }))
+                }
+            }
+        };
+    }
+
+    /// Does nothing. The answer comes after the actor handled the messages before it. For tests.
+    pub struct Nothing;
+
+    hook!(Nothing => (), |_, _, _| {});
 
     /// The receiver of the current connection, for the tests.
-    #[derive(Message)]
-    #[rtype(result = "Option<std::sync::Weak<Avr>>")]
     pub struct CurrentAvr;
 
+    hook!(CurrentAvr => Option<std::sync::Weak<Avr>>, |_, act, _| {
+        act.avr.as_ref().map(Arc::downgrade)
+    });
+
     /// True while the read after a telnet reconnect runs, for the tests.
-    #[derive(Message)]
-    #[rtype(result = "bool")]
     pub struct Refreshing;
+
+    hook!(Refreshing => bool, |_, act, _| act.timers.refresh.is_some());
 
     /// Holds the command lock for this time, like a command that runs, for the tests. The lock
     /// must be free.
-    #[derive(Message)]
-    #[rtype(result = "()")]
     pub struct HoldCommandLock(pub Duration);
 
+    hook!(HoldCommandLock => (), |msg, act, _| {
+        let guard = act
+            .cmd_lock
+            .clone()
+            .try_lock_owned()
+            .expect("free command lock");
+        tokio::task::spawn_local(async move {
+            // Part of the time check: the test holds the command lock this long.
+            tokio::time::sleep(msg.0).await;
+            drop(guard);
+        });
+    });
+
     /// Asks if the command lock is free, for the tests.
-    #[derive(Message)]
-    #[rtype(result = "bool")]
     pub struct CommandLockFree;
 
+    hook!(CommandLockFree => bool, |_, act, _| act.cmd_lock.try_lock().is_ok());
+
     /// Asks for [`WantState`], for the tests.
-    #[derive(Message)]
-    #[rtype(result = "WantState")]
     pub struct Wants;
+
+    hook!(Wants => WantState, |_, act, _| WantState {
+        want: act.want,
+        reconnect: act.timers.reconnect.is_some(),
+        status: act.status,
+        keep_state: act.keep_state,
+        poll_failures: act.poll_failures,
+        telnet_up: act.telnet_up,
+    });
 
     /// The connection state of the actor, for the tests.
     #[derive(Debug, Clone, Copy)]
     #[expect(clippy::struct_excessive_bools, reason = "test status flags")]
     pub struct WantState {
-        /// The controller wants a connection.
+        /// The link or a command wants a connection.
         pub want: bool,
         /// A reconnect is planned.
         pub reconnect: bool,
@@ -778,65 +1416,39 @@ pub(in crate::device) mod test_hooks {
 
     /// End the read over HTTP as failed, like a receiver that does not answer. A running read is
     /// stopped. For tests.
-    #[derive(Message)]
-    #[rtype(result = "()")]
     pub struct FailPollRead;
 
-    impl Handler<FailPollRead> for DenonActor {
-        type Result = ();
-
-        fn handle(&mut self, _: FailPollRead, ctx: &mut Self::Context) {
-            if let Some(handle) = self.timers.poll_read.take() {
-                ctx.cancel_future(handle);
-            }
-            self.poll_read_done(false, ctx);
+    hook!(FailPollRead => (), |_, act, ctx| {
+        if let Some(handle) = act.timers.poll_read.take() {
+            ctx.cancel(handle);
         }
-    }
+        act.poll_read_done(false, ctx);
+    });
 
     /// Take `info` as the receiver values that a connect gave, and send the configuration if it
     /// changed. For tests.
-    #[derive(Message)]
-    #[rtype(result = "()")]
     pub struct TakeReceiverInfo(pub Info);
 
-    impl Handler<TakeReceiverInfo> for DenonActor {
-        type Result = ();
-
-        fn handle(&mut self, msg: TakeReceiverInfo, _: &mut Self::Context) {
-            if self.update_receiver_info(&msg.0, self.cfg_version) {
-                self.send_config();
-            }
+    hook!(TakeReceiverInfo => (), |msg, act, _| {
+        if act.update_receiver_info(&msg.0, act.cfg_version) {
+            act.send_config();
         }
-    }
+    });
 
     /// Move the wall-clock time of the kept HEOS position by this much, like a step of the wall
     /// clock in the other direction. For tests.
-    #[derive(Message)]
-    #[rtype(result = "()")]
     pub struct ShiftHeosWallTime(pub jiff::SignedDuration);
 
-    impl Handler<ShiftHeosWallTime> for DenonActor {
-        type Result = ();
-
-        fn handle(&mut self, msg: ShiftHeosWallTime, _: &mut Self::Context) {
-            if let Some(heos) = self.heos_position.as_mut() {
-                heos.wall_at += msg.0;
-            }
+    hook!(ShiftHeosWallTime => (), |msg, act, _| {
+        if let Some(heos) = act.heos_position.as_mut() {
+            heos.wall_at += msg.0;
         }
-    }
+    });
 
     /// Handle the connection as lost, like a check that finds another receiver. For tests.
-    #[derive(Message)]
-    #[rtype(result = "()")]
     pub struct LoseConnection;
 
-    impl Handler<LoseConnection> for DenonActor {
-        type Result = ();
-
-        fn handle(&mut self, _: LoseConnection, ctx: &mut Self::Context) {
-            self.lost_connection(ctx);
-        }
-    }
+    hook!(LoseConnection => (), |_, act, ctx| act.lost_connection(ctx));
 
     impl DenonActor {
         /// Set the time before a page or a telnet query that failed is tried again. For tests.
@@ -902,125 +1514,43 @@ pub(in crate::device) mod test_hooks {
     }
 
     /// Ask for the [`ProbeStatus`]. For tests.
-    #[derive(Message)]
-    #[rtype(result = "ProbeStatus")]
     pub struct GetProbeStatus;
 
-    impl Handler<GetProbeStatus> for DenonActor {
-        type Result = MessageResult<GetProbeStatus>;
-
-        fn handle(&mut self, _: GetProbeStatus, _: &mut Self::Context) -> Self::Result {
-            let p = &self.probe;
-            MessageResult(ProbeStatus {
-                relinks: p.relinks,
-                started: p.last_id,
-                due: p.due.is_some(),
-                running: p.running.is_some(),
-                finished: p.finished,
-                synced: p.synced,
-                asked: p.asked.is_some(),
-                refreshing: self.refreshing,
-            })
+    hook!(GetProbeStatus => ProbeStatus, |_, act, _| {
+        let p = &act.probe;
+        ProbeStatus {
+            relinks: p.relinks,
+            started: p.last_id,
+            due: p.due.is_some(),
+            running: p.running.is_some(),
+            finished: p.finished,
+            synced: p.synced,
+            asked: p.asked.is_some(),
+            refreshing: act.refreshing,
         }
-    }
+    });
 
     /// End the running probe as if its telnet connection was lost. For tests.
-    #[derive(Message)]
-    #[rtype(result = "()")]
     pub struct LoseProbe;
 
-    impl Handler<LoseProbe> for DenonActor {
-        type Result = ();
-
-        fn handle(&mut self, _: LoseProbe, ctx: &mut Self::Context) {
-            let Some(running) = &self.probe.running else {
-                return;
-            };
-            ctx.cancel_future(running.handle);
-            let id = running.id;
-            self.on_probe(ProbeEvent::Done(id, Err(AvrError::NotConnected)), ctx);
-        }
-    }
+    hook!(LoseProbe => (), |_, act, ctx| {
+        let Some(running) = &act.probe.running else {
+            return;
+        };
+        ctx.cancel(running.handle);
+        let id = running.id;
+        act.on_probe(ProbeEvent::Done(id, Err(AvrError::NotConnected)), ctx);
+    });
 
     /// Ignore the telnet link events from now on, as if they were not handled yet. For tests.
-    #[derive(Message)]
-    #[rtype(result = "()")]
     pub struct SkipLinkEvents;
 
-    impl Handler<SkipLinkEvents> for DenonActor {
-        type Result = ();
-
-        fn handle(&mut self, _: SkipLinkEvents, _: &mut Self::Context) {
-            self.probe.skip_links = true;
-        }
-    }
+    hook!(SkipLinkEvents => (), |_, act, _| act.probe.skip_links = true);
 
     /// Take the event that the reads after a telnet reconnect are in. For tests.
-    #[derive(Message)]
-    #[rtype(result = "()")]
     pub struct RelinkSyncedNow;
 
-    impl Handler<RelinkSyncedNow> for DenonActor {
-        type Result = ();
-
-        fn handle(&mut self, _: RelinkSyncedNow, ctx: &mut Self::Context) {
-            self.on_probe(ProbeEvent::RelinkSynced, ctx);
-        }
-    }
-
-    impl Handler<CurrentAvr> for DenonActor {
-        type Result = Option<std::sync::Weak<Avr>>;
-
-        fn handle(&mut self, _: CurrentAvr, _: &mut Self::Context) -> Self::Result {
-            self.avr.as_ref().map(Arc::downgrade)
-        }
-    }
-
-    impl Handler<CommandLockFree> for DenonActor {
-        type Result = bool;
-
-        fn handle(&mut self, _: CommandLockFree, _: &mut Self::Context) -> bool {
-            self.cmd_lock.try_lock().is_ok()
-        }
-    }
-
-    impl Handler<HoldCommandLock> for DenonActor {
-        type Result = ();
-
-        fn handle(&mut self, msg: HoldCommandLock, _: &mut Self::Context) {
-            let guard = self
-                .cmd_lock
-                .clone()
-                .try_lock_owned()
-                .expect("free command lock");
-            actix::spawn(async move {
-                // Part of the time check: the test holds the command lock this long.
-                tokio::time::sleep(msg.0).await;
-                drop(guard);
-            });
-        }
-    }
-
-    impl Handler<Refreshing> for DenonActor {
-        type Result = bool;
-
-        fn handle(&mut self, _: Refreshing, _: &mut Self::Context) -> Self::Result {
-            self.timers.refresh.is_some()
-        }
-    }
-
-    impl Handler<Wants> for DenonActor {
-        type Result = MessageResult<Wants>;
-
-        fn handle(&mut self, _: Wants, _: &mut Self::Context) -> Self::Result {
-            MessageResult(WantState {
-                want: self.want,
-                reconnect: self.timers.reconnect.is_some(),
-                status: self.status,
-                keep_state: self.keep_state,
-                poll_failures: self.poll_failures,
-                telnet_up: self.telnet_up,
-            })
-        }
-    }
+    hook!(RelinkSyncedNow => (), |_, act, ctx| {
+        act.on_probe(ProbeEvent::RelinkSynced, ctx);
+    });
 }

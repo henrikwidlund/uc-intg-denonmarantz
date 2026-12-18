@@ -8,6 +8,7 @@
 /driver.log
 /tools/remote-sim/target
 /settings.json
+/log_level.json
 remote-sim-restore.txt
 /tools/remote-sim/avoid-sources.txt
 /UCR3_logs*

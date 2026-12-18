@@ -13,6 +13,7 @@ driver.log
 **/config.json*
 **/*.json.tmp
 settings.json
+log_level.json
 remote-sim-restore.txt
 .manual-test-setup
 .config-backup-*/

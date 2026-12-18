@@ -5,7 +5,9 @@
 
 use crate::config_store::{BeforeRead, DeviceConfig, Feature};
 use crate::entities::sensor::EMPTY;
-use crate::entities::{SelectKind, View, availability, is_off};
+use crate::entities::{
+    Attributes, EntityKind, SelectKind, View, drop_same, entity_name, is_off, store, take_unknown,
+};
 use crate::errors::ServiceError;
 use crate::logging::RemoteText;
 use denon_marantz::proto::NetworkAudioCommand;
@@ -18,16 +20,14 @@ use denon_marantz::proto::{
 use denon_marantz::{
     Avr, Command, MAX_TUNER_PRESET, Query, SoundModeEntry, Source, SpecFeature, State, Zone,
 };
-use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::fmt::Write;
+use ucr_integration::entity as lib;
 
 /// Options of a select: the shown text, and the current one.
 pub struct Choices {
     pub options: Vec<String>,
     pub current: Option<String>,
-    /// The options are numbers, as the Python integration sends them.
-    pub numeric: bool,
 }
 
 /// The active sound mode as an option of the sound mode select.
@@ -193,67 +193,123 @@ const fn before_read(kind: SelectKind) -> BeforeRead {
     }
 }
 
-/// Insert the attributes of a select.
-pub fn attributes(v: &View<'_>, kind: SelectKind, out: &mut Map<String, Value>) {
-    out.insert("state".into(), availability(v).into());
+/// The attributes of a select. `None`: not in the send.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SelectAttrs {
+    pub state: Option<lib::SelectState>,
+    pub current_option: Option<String>,
+    pub options: Option<Vec<String>>,
+}
+
+impl Attributes for SelectAttrs {
+    type Update = lib::SelectUpdate;
+
+    /// An empty option ([`EMPTY`]) and an empty list of options are taken out.
+    fn keep_known(&mut self, known: &Self) {
+        if self.state == Some(lib::SelectState::Unavailable) {
+            return;
+        }
+        take_unknown(
+            &mut self.current_option,
+            known.current_option.as_ref(),
+            |o| o == EMPTY,
+        );
+        take_unknown(&mut self.options, known.options.as_ref(), Vec::is_empty);
+    }
+
+    fn drop_same(&mut self, known: &Self) {
+        let Self {
+            state,
+            current_option,
+            options,
+        } = self;
+        drop_same(state, known.state.as_ref());
+        drop_same(current_option, known.current_option.as_ref());
+        drop_same(options, known.options.as_ref());
+    }
+
+    fn update(&self) -> lib::SelectUpdate {
+        let Self {
+            state,
+            current_option,
+            options,
+        } = self;
+        let mut update = lib::SelectUpdate::new();
+        if let Some(state) = *state {
+            update = update.state(state);
+        }
+        if let Some(option) = current_option {
+            update = update.current_option(option.as_str());
+        }
+        if let Some(options) = options {
+            update = update.options(options.iter().map(String::as_str));
+        }
+        update
+    }
+
+    fn store(self, known: &mut Self) {
+        let Self {
+            state,
+            current_option,
+            options,
+        } = self;
+        store(state, &mut known.state);
+        store(current_option, &mut known.current_option);
+        store(options, &mut known.options);
+    }
+}
+
+/// The state of a select: `ON` when connected.
+const fn state(v: &View<'_>) -> lib::SelectState {
+    if v.connected {
+        lib::SelectState::On
+    } else {
+        lib::SelectState::Unavailable
+    }
+}
+
+/// The attributes of a select.
+pub fn attributes(v: &View<'_>, kind: SelectKind) -> SelectAttrs {
     let off = is_off(v);
     // While the receiver is off, only the input source keeps its options.
     if off && kind != SelectKind::InputSource {
-        out.insert("options".into(), Value::Array(vec![EMPTY.into()]));
-        out.insert("current_option".into(), EMPTY.into());
-        return;
+        return SelectAttrs {
+            state: Some(state(v)),
+            current_option: Some(EMPTY.to_owned()),
+            options: Some(vec![EMPTY.to_owned()]),
+        };
     }
     let choices = choices(v, kind);
     let current = choices
         .current
         .filter(|_| !off)
         .unwrap_or_else(|| EMPTY.to_owned());
-    let numeric = choices.numeric && !off;
-    if numeric {
-        let options: Vec<Value> = choices.options.iter().map(|o| number(o)).collect();
-        out.insert("options".into(), options.into());
-    } else {
-        out.insert("options".into(), choices.options.into());
-    }
-    out.insert("current_option".into(), option_value(current, numeric));
-}
-
-/// An option of a numeric select as a number. Text that is not a number stays text.
-fn number(text: &str) -> Value {
-    text.parse::<u8>().map_or_else(|_| text.into(), Value::from)
-}
-
-/// The current option: a number for a numeric select, see [`number`], else the text.
-fn option_value(current: String, numeric: bool) -> Value {
-    if numeric {
-        number(&current)
-    } else {
-        current.into()
+    SelectAttrs {
+        state: Some(state(v)),
+        current_option: Some(current),
+        options: Some(choices.options),
     }
 }
 
-/// Insert the state and the current option of a select, without its options. For the selects
-/// with many options when only the current one can have changed.
-pub fn current_attributes(v: &View<'_>, kind: SelectKind, out: &mut Map<String, Value>) {
-    out.insert("state".into(), availability(v).into());
-    let (current, numeric) = match kind {
-        _ if is_off(v) => (None, false),
-        SelectKind::TunerPreset => (
-            v.state
-                .device()
-                .tuner
-                .preset
-                .and_then(|n| tuner_preset_label(v, n)),
-            false,
-        ),
-        SelectKind::NetworkFavorite => (None, false),
-        _ => {
-            let choices = choices(v, kind);
-            (choices.current, choices.numeric)
-        }
+/// The state and the current option of a select, without its options. For the selects with many
+/// options when only the current one can have changed.
+pub fn current_attributes(v: &View<'_>, kind: SelectKind) -> SelectAttrs {
+    let current = match kind {
+        _ if is_off(v) => None,
+        SelectKind::TunerPreset => v
+            .state
+            .device()
+            .tuner
+            .preset
+            .and_then(|n| tuner_preset_label(v, n)),
+        SelectKind::NetworkFavorite => None,
+        _ => choices(v, kind).current,
     };
-    let current = current.unwrap_or_else(|| EMPTY.to_owned());
-    out.insert("current_option".into(), option_value(current, numeric));
+    SelectAttrs {
+        state: Some(state(v)),
+        current_option: Some(current.unwrap_or_else(|| EMPTY.to_owned())),
+        options: None,
+    }
 }
 
 /// All options of the select and the current one.
@@ -287,7 +343,6 @@ pub fn choices(v: &View<'_>, kind: SelectKind) -> Choices {
             Choices {
                 options,
                 current: v.sound_mode.map(str::to_owned),
-                numeric: false,
             }
         }
         SelectKind::InputSource => {
@@ -297,7 +352,6 @@ pub fn choices(v: &View<'_>, kind: SelectKind) -> Choices {
                     .map(|(_, label)| label.into_owned())
                     .collect(),
                 current,
-                numeric: false,
             }
         }
         SelectKind::DiracFilter => {
@@ -320,16 +374,13 @@ pub fn choices(v: &View<'_>, kind: SelectKind) -> Choices {
             Choices {
                 options,
                 current: position.map(|i| labels[i].clone()),
-                numeric: false,
             }
         }
         SelectKind::SpeakerPreset => {
-            let mut c = enum_choices(SpeakerPreset::ALL, device.speaker_preset, |x| match x {
+            enum_choices(SpeakerPreset::ALL, device.speaker_preset, |x| match x {
                 SpeakerPreset::One => "1",
                 _ => "2",
-            });
-            c.numeric = true;
-            c
+            })
         }
         SelectKind::ReferenceLevelOffset => enum_choices(
             ReferenceLevelOffset::ALL,
@@ -373,7 +424,6 @@ pub fn choices(v: &View<'_>, kind: SelectKind) -> Choices {
         SelectKind::NetworkFavorite => Choices {
             options: network_favorite_labels(v).map(|(_, label)| label).collect(),
             current: None,
-            numeric: false,
         },
         SelectKind::TunerPreset => {
             let current = device.tuner.preset;
@@ -389,7 +439,6 @@ pub fn choices(v: &View<'_>, kind: SelectKind) -> Choices {
             Choices {
                 options,
                 current: found,
-                numeric: false,
             }
         }
         SelectKind::QuickSelect => {
@@ -400,7 +449,6 @@ pub fn choices(v: &View<'_>, kind: SelectKind) -> Choices {
             Choices {
                 options: labels,
                 current,
-                numeric: false,
             }
         }
     }
@@ -515,7 +563,6 @@ fn enum_choices<T: Copy>(all: &[T], current: Option<T>, label: fn(T) -> &'static
     Choices {
         options: all.iter().map(|v| label(*v).to_owned()).collect(),
         current: current.map(|v| label(v).to_owned()),
-        numeric: false,
     }
 }
 
@@ -597,14 +644,21 @@ enum SoundModeChoice<'a> {
     Group(SoundModeGroup),
 }
 
-/// A name from the receiver list first, then the name of a group with a select code. The Remote
-/// can send a group name from the list it got before the receiver list arrived.
+/// A name from the receiver list first, then the name of a group with a select code, then a list
+/// name that the library knows, if its group has a select code. The Remote can send a name from
+/// the list it got before the receiver list arrived or changed.
 fn sound_mode_choice<'a>(modes: &'a [SoundModeEntry], option: &str) -> Option<SoundModeChoice<'a>> {
     modes
         .iter()
         .find(|e| e.name == option)
         .map(SoundModeChoice::Entry)
-        .or_else(|| SoundModeGroup::from_select_code(option).map(SoundModeChoice::Group))
+        .or_else(|| {
+            SoundModeGroup::from_select_code(option)
+                .or_else(|| {
+                    SoundModeGroup::from_list_name(option).filter(|g| g.select_code().is_some())
+                })
+                .map(SoundModeChoice::Group)
+        })
 }
 
 fn find<T: Copy>(all: &[T], label: fn(T) -> &'static str, option: &str) -> Option<T> {
@@ -732,6 +786,45 @@ pub async fn select_option(
         }
     }
     Ok(())
+}
+
+/// The select entity `kind` of a receiver.
+pub fn entity(cfg: &DeviceConfig, kind: SelectKind) -> lib::Entity<lib::Select> {
+    let kind = EntityKind::Select(kind);
+    lib::Select::entity(kind.entity_id(cfg.key()), entity_name(&cfg.name, kind))
+}
+
+/// What a select command does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectOp {
+    /// Select the option with this text.
+    Option(String),
+    /// The first option.
+    First,
+    /// The last option.
+    Last,
+    /// The option after the current one. With `cycle`, the first one after the last one.
+    Next { cycle: bool },
+    /// The option before the current one. With `cycle`, the last one before the first one.
+    Previous { cycle: bool },
+}
+
+/// Map a select command of the library to its name for the log and its operation. The library
+/// has checked the parameters. The name is the command id of the library, see
+/// [`lib::SelectCommand::name`], also for a command that this driver does not know: that command
+/// is not supported (501).
+pub fn parse(cmd: lib::SelectCommand) -> (&'static str, Result<SelectOp, ServiceError>) {
+    use lib::SelectCommand as C;
+    let name = cmd.name();
+    let op = match cmd {
+        C::Option(option) => SelectOp::Option(option),
+        C::First => SelectOp::First,
+        C::Last => SelectOp::Last,
+        C::Next { cycle, .. } => SelectOp::Next { cycle },
+        C::Previous { cycle, .. } => SelectOp::Previous { cycle },
+        _ => return crate::entities::not_supported(name),
+    };
+    (name, Ok(op))
 }
 
 #[cfg(test)]
@@ -1027,7 +1120,7 @@ mod tests {
     }
 
     #[test]
-    fn the_current_option_of_a_numeric_select_is_a_number_in_both_forms() {
+    fn the_current_option_of_the_speaker_preset_is_the_same_in_both_forms() {
         let cfg = crate::entities::tests::cfg(true, true);
         let mut state = State::new(true);
         for line in ["PWON", "ZMON", "SPPR 2"] {
@@ -1048,12 +1141,12 @@ mod tests {
             keep_position: false,
         };
         let kind = SelectKind::SpeakerPreset;
-        assert!(choices(&view, kind).numeric);
-        let (mut all, mut current) = (Map::new(), Map::new());
-        attributes(&view, kind, &mut all);
-        current_attributes(&view, kind, &mut current);
-        assert_eq!(Value::from(2), all["current_option"]);
-        assert_eq!(all["current_option"], current["current_option"]);
+        let all = attributes(&view, kind);
+        assert_eq!(Some("2"), all.current_option.as_deref());
+        assert_eq!(
+            all.current_option,
+            current_attributes(&view, kind).current_option
+        );
     }
 
     fn entry(name: &str) -> SoundModeEntry {
@@ -1065,7 +1158,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sound_mode_is_found_by_receiver_name_or_group_name() {
+    fn a_sound_mode_is_found_by_receiver_name_group_name_or_list_name() {
         let modes = [entry("Dolby Surround"), entry("Stereo")];
         assert!(matches!(
             sound_mode_choice(&modes, "Stereo"),
@@ -1081,6 +1174,11 @@ mod tests {
             Some(SoundModeChoice::Group(SoundModeGroup::Stereo))
         ));
         assert!(sound_mode_choice(&modes, "Nonsense").is_none());
+        // A list name that is not in the receiver list.
+        assert!(matches!(
+            sound_mode_choice(&[entry("Stereo")], "Dolby Surround"),
+            Some(SoundModeChoice::Group(SoundModeGroup::DolbyDigital))
+        ));
         // A group without a select code.
         assert!(sound_mode_choice(&[], "ALL ZONE STEREO").is_none());
     }

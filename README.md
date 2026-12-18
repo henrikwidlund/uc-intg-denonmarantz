@@ -71,6 +71,9 @@ Audyssey. Please report problems as [issues](https://github.com/henrikwidlund/uc
   - Up to 15 UI pages, button mapping, repeat and button sequences.
   - A command repeats up to 20 times, a sequence has up to 100 commands, and the delay between commands is
     up to 5 seconds. A repeat of 4 counts as 1: the Remote sends 4 for a held button.
+  - A repeat of a sequence sends the whole sequence again. A new command ends a sequence or a repeat that
+    still runs.
+  - `channel_up` and `channel_down` are simple commands too, so that the buttons of the Remote can use them.
   - `SUBWOOFER_ON`, `SUBWOOFER_OFF`, `SUBWOOFER_TOGGLE` and `MDAX_MEDIUM` send the form that the receiver
     reports on telnet: `CVSW` on some stereo receivers, `PSMDAX MED` on some Marantz receivers. Until the
     receiver has reported its form, they send `PSSWR` and `PSMDAX MID`. `SUBWOOFER_TOGGLE` sends nothing
@@ -135,7 +138,7 @@ answers OK and writes the reason to the log:
   without Dynamic EQ, the tone control with a Dirac filter, or the Auro settings outside the Auro sound modes.
 - These commands are not sent:
   - a select option that is not in the list;
-  - a select step past the end of the list without `cycle`;
+  - a select step past the end of the list with `cycle` set to false;
   - a switch toggle while the state of the switch is not known;
   - a bass or treble step above 1 while the level is not known.
 - A HEOS command that HEOS refuses because it is busy is sent once more after 0.25 seconds. If HEOS is still
@@ -143,6 +146,11 @@ answers OK and writes the reason to the log:
 - A command is not done when the receiver is not connected or does not answer in time. The log has a
   warning. The command can be sent again. After a timeout the receiver can still run the command. An activity
   does not see that such a command failed.
+
+The driver answers a command at once, before it is sent to the receiver. An error that comes after the answer is
+only written to the log. A command that the driver cannot read, for example an unknown command or a bad
+parameter, gets an error answer. `stop_send` of the remote entity is not supported: a repeat of a remote command
+ends by itself.
 
 ## Compared to the Python integration
 
@@ -192,14 +200,17 @@ answers OK and writes the reason to the log:
    - To keep the old setup, copy the `config.json` of the Python integration to the configuration folder of
      the driver. The driver then reads `CommApiVers` at the first connect. If the media player entity was
      added with the Python integration, add it again to get the position, length, repeat and shuffle.
-   - Otherwise start the setup. On the _Restore_ page, leave _Restore from backup_ off. Leave the address
-     empty to search the network. If the setup fails, run it again. The receiver must send its description.
+   - Otherwise start the setup. On the first page, leave _Advanced setup_ off. The setup searches the
+     network. When it finds nothing, a page says so: check the [requirements](#requirements) and choose _Next_
+     to search again. If the setup fails, run it again. The receiver must send its description.
 
-Run the setup again to add, remove or configure a receiver, make a backup, or restore one.
+Run the setup again to add, remove or configure a receiver. Tick _Advanced setup_ on the first page for more:
+enter the address of a receiver, back up, restore, or change the log level. _Reset the configuration and set up
+again_ starts a new setup.
 
 A first setup replaces the configured receivers when it adds a receiver or restores a backup, for example
-after the integration was removed from the Remote and added again. The _Restore_ page says how many receivers
-are configured. A setup that is cancelled keeps them.
+after the integration was removed from the Remote and added again. A setup that is canceled keeps them. The
+receivers are listed in the order in which they were added.
 
 ### Update
 
@@ -218,7 +229,7 @@ changed.
 After a change of the options, add the media player and remote entities again to get the new features, UI pages
 and simple commands.
 
-For each receiver, when you add it or choose _Configure selected device_:
+For each receiver, when you add it or choose _Configure a receiver_:
 
 - _Show all sources_: the source select and the source list of the media player also show the sources that are
   turned off (not in use) in the receiver.
@@ -232,7 +243,7 @@ For each receiver, when you add it or choose _Configure selected device_:
 - _Device supports Dirac_: the Dirac filter select, sensor, commands and buttons need it.
   - Its default comes from the receiver. If the receiver does not answer during the search, the default is
     off.
-  - _Configure selected device_ shows the saved value if the receiver does not answer.
+  - _Configure a receiver_ shows the saved value if the receiver does not answer.
 - _Receiver has an AM/FM tuner_: see [Which entities a receiver gets](#which-entities-a-receiver-gets).
 - _Volume step of the volume up and down commands_: 0.5 dB or 1 dB, for the media player and the remote.
   The default is 0.5 dB.
@@ -244,13 +255,10 @@ For each receiver, when you add it or choose _Configure selected device_:
   - While telnet is down, the signal is read over HTTP at this time, rounded up to a step of 10 seconds.
   - Older receivers have no such check, and the setup does not show the option for them.
 
-When the search gives more than one receiver to choose from, these options come on the page after the choice,
-with the defaults of the chosen receiver.
+These options come on the page after the choice of the receiver, with the defaults of the chosen receiver.
 
-For the driver, on the _Restore_ page of a new setup, or when you run the setup again (then choose
-_Save settings_):
-
-- _Debug log_ writes more lines to the log. See [Debug log](#debug-log).
+With _Advanced setup_ ticked on the first page, _Configure a receiver_ also has the IP address or host name of
+the receiver. See [Address and host name](#address-and-host-name).
 
 ### The probe
 
@@ -269,7 +277,7 @@ probe in HTTP mode.
 
 When a new probe runs:
 
-- _Check again which settings the receiver has_ (on the page of _Configure selected device_, off by default)
+- _Check again which settings the receiver has_ (on the page of _Configure a receiver_, off by default)
   probes the receiver again when you save the options, with the same steps.
 - The driver probes by itself when the main zone is on and it has read the values of the receiver after a
   connect or a telnet reconnect, in one of these cases:
@@ -330,21 +338,33 @@ After the driver starts, add it on the Remote:
 | Variable                   | Default           | Description                                                     |
 |----------------------------|-------------------|-----------------------------------------------------------------|
 | `UC_CONFIG_HOME`           | working directory | Folder for the configuration file.                              |
-| `UC_INTEGRATION_INTERFACE` | `0.0.0.0`         | Network interface to listen on.                                 |
+| `UC_INTEGRATION_INTERFACE` | `0.0.0.0`         | IP address of the network interface to listen on.               |
 | `UC_INTEGRATION_HTTP_PORT` | `9090`            | WebSocket port.                                                 |
 | `UC_DISABLE_MDNS_PUBLISH`  | `false`           | `true` or `1`: do not announce the driver with mDNS.            |
-| `UC_SETUP_TIMEOUT`         | `3600`            | Setup timeout in seconds. `0` disables it.                      |
-| `UC_API_MSG_TRACING`       | off               | Log text messages: `all`, `in` or `out`. No backup data.        |
-| `RUST_LOG`                 | `info`            | Log level, for example `info,denon_marantz=debug`.              |
+| `UC_MDNS_LOCAL_HOSTNAME`   | `denonavr-rs`     | Host name that mDNS announces. `.local` is added if missing.    |
+| `UC_SETUP_TIMEOUT`         | no limit          | Setup timeout in seconds. `0`: no limit.                        |
+| `UC_API_MSG_TRACING`       | off               | Log text messages at debug level: `all`, `in` or `out`.         |
+| `UC_LOG_LEVEL`             | `info`            | Log level: `trace`, `debug`, `info`, `warn` or `error`.         |
+| `RUST_LOG`                 | none              | Level and levels per target: `info,denon_marantz=debug`.        |
 
-The lines of `UC_API_MSG_TRACING` are debug lines. They show only with the debug log: the setup option or a
-`RUST_LOG` with `uc_intg_denonmarantz=debug`.
+`ucr-integration` reads the `UC_` variables. An empty variable counts as not set. The driver does not start when
+`UC_INTEGRATION_INTERFACE`, `UC_INTEGRATION_HTTP_PORT` or `UC_SETUP_TIMEOUT` has a value that cannot be used.
+Ctrl-C or SIGTERM stops the driver.
+
+A level in `RUST_LOG` replaces the level of `UC_LOG_LEVEL`. A `RUST_LOG` with a part that is not valid is ignored
+with a warning in the log. A `UC_LOG_LEVEL` that is not a level gives `info`, with no warning. A log level that was
+chosen in the setup replaces the level of both variables, see [Debug log](#debug-log). mDNS lines below info level
+are logged only when `RUST_LOG` has a level for `mdns_sd`.
+
+The messages of `UC_API_MSG_TRACING` are debug lines with the target `ucr_integration::msg`. Backup data is not in
+them. They are logged when the log level has them: with a debug level from the setup or from `UC_LOG_LEVEL`, or
+with `RUST_LOG=info,ucr_integration::msg=debug`.
 
 Files in the configuration folder:
 
 - `config.json`: the receivers.
-- `settings.json`: the settings of the driver: the debug log. A `settings.json` that cannot be read gives the
-  default settings; the next save writes a new file over it, if it can.
+- `log_level.json`: a log level that was chosen in the setup. A `log_level.json` that cannot be read is ignored
+  with a warning in the log.
 - `config.json.bad-<time>`: a `config.json` that could not be read is kept with this name (`<time>` is the Unix
   time in seconds).
 
@@ -373,7 +393,9 @@ docker run -d --network host -v uc-intg-denonmarantz:/data henrikwidlund/uc-intg
 ## Troubleshooting
 
 - **The setup does not find the receiver**: the search finds receivers only on the same network as the driver.
-  Enter the address of the receiver. If the setup fails, run it again. The receiver must send its description.
+  Tick _Advanced setup_ on the first page. In a later setup, choose _Add a new receiver_ next. Choose _Enter the
+  address_ and enter the address of the receiver. If the setup fails, run it again. The receiver must send its
+  description.
 - **Telnet does not work**: some old receivers allow only one telnet connection. Use the connection mode
   _Use HTTP connection_. See [HTTP connection mode](#http-connection-mode).
 - **No HEOS media info or no covers**: the driver must reach the receiver on TCP port 1255 (HEOS), and the
@@ -393,25 +415,35 @@ docker run -d --network host -v uc-intg-denonmarantz:/data henrikwidlund/uc-intg
 
 ## Debug log
 
-For an error report, turn on the debug log. Either:
+For an error report, turn on the debug log: run the setup again, tick _Advanced setup_ on the first page, choose
+_Change the log level_ and then _Debug for this driver only_.
 
-- Turn on _Debug log_ on the _Restore_ page of a new setup.
-- Or run the setup again, turn on _Debug log_ and choose _Save settings_. Any other action on this page also
-  saves it, unless the action is refused.
+The driver, the `denon-marantz` library and `ucr-integration` then write more lines to the log. It takes effect at
+once and stays on after a restart. When you are done, choose the first item, _Default (info)_, the same way. Debug
+and trace levels make the driver slower.
 
-The driver and the library then write more lines to the log. It takes effect at once and stays on after a
-restart. Turn it off the same way when you are done. `RUST_LOG` overrides this setting.
+The list also has the levels _error_, _warn_, _info_, _debug_ and _trace_ for the whole log, and _Trace for this
+driver only_. A chosen level replaces the level of `UC_LOG_LEVEL` and `RUST_LOG`. The levels per target in
+`RUST_LOG` stay, except for the targets that a _for this driver only_ item sets. A _for this driver only_ item sets
+the targets of the driver and keeps the level of the rest. A `debug_log` value in `settings.json` from an earlier
+version is not used: choose the level again. `settings.json` can be deleted.
 
 [Log format](#log-format) explains the log lines.
 
 ## Backup and restore
 
-- Backup: run the setup again and choose _Backup configuration_. Copy the text and keep it in a safe place.
-- Restore: run the setup again, choose _Restore configuration from backup_ and paste the text. Or turn on
-  _Restore from backup_ on the _Restore_ page of a new setup.
-- A restore replaces all configured receivers.
-- A restore refuses a backup with control characters, with a name, id or serial number over 100 characters, or with
-  an address that is too long or has white space.
+- Backup: run the setup again, tick _Advanced setup_ on the first page, and choose _Back up the
+  configuration_. Copy the text and keep it in a safe place.
+- Restore: tick _Advanced setup_ on the first page and choose _Restore a backup_, in the menu or on the next
+  page of a new setup. Paste the text.
+- A restore replaces all configured receivers. An empty list removes all receivers.
+- The log level is not in the backup.
+- A backup of an earlier version cannot be restored: make a new backup after the update.
+- A restore refuses a backup with an empty id, an id twice, an id over 100 characters or with control
+  characters, or an address or host name that is too long or has white space.
+- The texts that the driver learned from the receiver, for example its name and serial number, do not make a
+  restore fail: control characters are removed, and a name or serial number over 100 characters is cut.
+  `config.json` is read in the same way.
 - The driver never writes the backup data to the log.
 
 ## Details
@@ -548,8 +580,11 @@ Other rules:
 - The device id in the entity ids is the MAC address of the receiver. Receivers from about 2011 and older do not
   give it: they use the serial number. Receivers that are set up with the Python integration keep the serial
   number (`id_kind` in `config.json`).
-- A receiver with an empty `id`, or with the `id` of a receiver before it in the file, is skipped with a line
-  in the log. The next save writes the file without it.
+- A receiver with the `id` of a receiver before it in the file is left out, with a line in the log. The next
+  save does not write it again.
+- A receiver with an empty `id` is kept, and the driver skips it with a line in the log. A setup of the
+  receiver cannot configure it: add the receiver again with the search, and the setup stores it with a new id.
+  A backup that holds a receiver without an id cannot be restored: make a new backup after the setup.
 - A value that cannot be read in `host`, `is_dirac_supported`, `signal_poll_secs`, `missing`, `info`, `probe`
   or one of the tuner, favorite, receiver type, read method and `CommApiVers` values reads as not set, with a
   line in the log. A `probe` that reads as not set counts as no probe.
@@ -559,14 +594,10 @@ Other rules:
 ### Connections
 
 - The driver connects only to receivers that are in use: a Remote that is awake subscribed at least one of
-  their entities. A receiver that no awake Remote uses is disconnected.
-- A command to a receiver that is not in use connects it (the driver logs a warning), and the next change of
-  the subscriptions or of a Remote disconnects it again. When a Remote goes to standby, sends `disconnect` or
-  ends, the driver also stops the connect tries of such a receiver.
-- Only the Remote changes its subscriptions. A subscription without entity ids, or with an empty list, means all
-  entities, also entities that come later. An unsubscribe of some entities ends this: entities that come later
-  are not subscribed. An unsubscribe without entity ids means all entities; one with an empty list changes
-  nothing.
+  their entities. A receiver that no awake Remote uses is disconnected. `ucr-integration` tells the driver
+  which receivers are in use.
+- A command to a receiver that is not in use connects it. This connection, with its reconnects, stays until a
+  Remote uses the receiver and then stops using it.
 - The driver connects with the address and the values (`info`) of the last full connect. This sends no request:
   the start checks them. If the values changed, the driver saves them; if the type, the port or the read method
   changed, it connects again.
@@ -612,9 +643,8 @@ answer it saves the address: the receiver can be off.
 
 ### Commands while the driver connects
 
-- A command is answered at most 9 seconds after it came (the Remote waits 10 seconds). If it cannot be sent
-  before then, the answer is a timeout and nothing is sent. A send that still runs then gets a timeout answer
-  and ends later.
+- A command is sent at most 9 seconds after it came. If it cannot be sent before then, nothing is sent and the
+  log has a line. A send that still runs then ends later.
 - A command to a receiver that is not connected starts a connect. A command that comes while the first try of
   a connect runs waits until it ends, within these 9 seconds. It is not sent if the Remote goes to standby or
   the setup connects again during the wait.
@@ -630,8 +660,8 @@ answer it saves the address: the receiver can be off.
   connection was not open. It waits for a connect that runs, and the next try goes over HTTP if telnet is still
   down.
   - It is not sent again after standby, a disconnect or a setup change that connects again.
-  - When less than 1 second is left of the 9 seconds, or the connect still runs after the wait, the answer is a
-    timeout.
+  - When less than 1 second is left of the 9 seconds, or the connect still runs after the wait, it is not
+    sent, and the log has a line.
   - Remote commands with more than one step are not sent again.
 - HEOS commands:
   - A command that goes to HEOS is not sent again: HEOS may have received it.
@@ -641,25 +671,27 @@ answer it saves the address: the receiver can be off.
 
 ### Log format
 
-Log line layout: `[<UTC time> <level> <target>] <message> <fields> <spans>`. The spans name the receiver connection
-of the library, for example `avr{id=1 host=192.168.1.20}` or `heos{id=1 host=192.168.1.20}`. These spans are on
-at every level. A `RUST_LOG` without a global level that turns on only some library modules, for example
-`denon_marantz::telnet=debug`, turns them off: add `denon_marantz=info,denon_marantz_heos=info` to it.
+The log goes to the standard output. Log line layout: `<UTC time> <level> <spans>: <target>: <message> <fields>`,
+for example `2026-11-26T22:04:31.442817Z DEBUG avr{id=1 host=192.168.1.20}: denon_marantz::telnet: telnet
+connected host=192.168.1.20` (one line). A line without spans has no `<spans>: ` part. In a terminal, the lines
+have colors. The spans name the receiver connection of the library, for example `avr{id=1 host=192.168.1.20}` or
+`heos{id=1 host=192.168.1.20}`. These spans are on at every level. A `RUST_LOG` that has levels only for some
+targets, for example `denon_marantz::telnet=debug`, keeps the other targets at the default level, so these spans
+stay.
 
 ### systemd journal
 
-On Linux, the output can go to the systemd journal (`JOURNAL_STREAM` names the stderr of the driver). Then each log
-entry starts with a priority prefix such as `<4>`:
+On Linux, the output can go to the systemd journal. systemd then sets `JOURNAL_STREAM` for the driver. When
+`JOURNAL_STREAM` is set and not empty, each log line starts with a priority prefix such as `<4>`:
 
 - The journal gets the level of each entry, and `journalctl -p warning` shows only warnings and errors.
 - The log export of the Remote leaves out the debug priority. So info lines get the notice priority, and debug and
   trace lines get the info priority. `journalctl -p info` shows debug lines too.
-- The text of the line has no level name: the priority is the level.
-- The time in the line is UTC and has no date, for example `22:04:31.442Z`: the journal has the date
-  (`journalctl --utc` shows it in UTC). The time in the line is when the driver wrote the entry. The time of the
-  journal can be some milliseconds later.
-- Each line break or NUL character in a message, its fields or its spans becomes a space, so that a message stays one
-  entry.
+- The text of the line has no time and no level name: the journal has the time of each entry, and the priority is
+  the level. Layout: `<N><spans>: <target>: <message> <fields>`, for example
+  `<6>avr{id=1 host=192.168.1.20}: denon_marantz::telnet: telnet connected host=192.168.1.20` (one line).
+- Each line break or NUL character in a message, its fields or its spans becomes a space, so that a message stays
+  one entry.
 - The output of a panic gets the default priority of the journal.
 
 ## Build
@@ -724,7 +756,7 @@ cargo fmt --all --check --manifest-path tools/remote-sim/Cargo.toml
 cargo clippy --locked --all-targets --manifest-path tools/remote-sim/Cargo.toml -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items --manifest-path tools/remote-sim/Cargo.toml
 cargo test --locked --manifest-path tools/remote-sim/Cargo.toml --no-fail-fast
-cargo llvm-cov --locked --all-features --summary-only --ignore-filename-regex '(test_support|test_util|tests)\.rs' --fail-under-lines 89
+cargo llvm-cov --locked --all-features --summary-only --ignore-filename-regex '(test_support|tests)\.rs' --fail-under-lines 89
 cargo deny check
 cargo deny --manifest-path tools/remote-sim/Cargo.toml check
 cargo audit
@@ -740,10 +772,13 @@ command, and the HEOS debug logs show the text of JSON errors. Set
 `RUST_LOG=info,denon_marantz=trace,denon_marantz_heos=trace` to see them. These lines can hold titles and
 account names: use the feature only for tests, never in a release.
 
+Entity definitions: `src/entities/golden/*.json` hold the definitions that the Remote gets. Run
+`UPDATE_GOLDEN=1 cargo test --locked definitions_match_the_golden_definitions` to write them again after
+a change. This run always fails; check the diff and run the test again without `UPDATE_GOLDEN`.
+
 Allocation tests:
 
-- The tests are in `src/entities/alloc_tests.rs`, and `alloc_entity_change_text` and `alloc_command_ok_text`
-  are in `src/controller/devices.rs`.
+- The tests are in `src/entities/alloc_tests.rs`.
 - They count the allocations of the test thread, so they run with the other tests. Each test fails when the
   allocations or the bytes of one run are above its limits.
 - Run `cargo test --locked alloc_ -- --nocapture` to see the measured allocations and bytes.
@@ -777,8 +812,16 @@ Waits in tests:
 | | A delay of a fake or of the code under test, not a test step | `// Fake delay:` |
 | | A sleep in a loop with its own limit | `// Own limit:` |
 
-The test `waits_use_the_wait_limit` in `src/wait_limit_tests.rs` checks the forms that it can find and the labels
-of the sleeps. It does not check that the class is right.
+Tests that talk to the driver on `ucr-integration` as a Remote use `TestDriver` in `src/test_support.rs` and run
+in real time.
+
+- Only `TestDriver::remote` builds a Remote simulator. It gives the simulator `WAIT_LIMIT` for each wait for a
+  message.
+- `expect_silence` of the simulator waits a fixed time. It needs the label `// Time for ... that must not come`,
+  as a sleep of that class.
+
+The test `waits_use_the_wait_limit` in `src/wait_limit_tests.rs` checks the forms that it can find, the labels of
+the sleeps (not whether the class is right), and where a Remote simulator is built.
 
 ### Device tests
 
@@ -786,12 +829,11 @@ of the sleeps. It does not check that the class is right.
 real receiver. See [tools/remote-sim/README.md](tools/remote-sim/README.md).
 
 `tools/manual_test.sh` runs the tests that need a real Remote, one step at a time: the Remote finds the driver
-with mDNS, the setup pages, the entities on the Remote, the pages and buttons of the remote entity (also a held
-button), adding and removing a second receiver, AirPlay track restart and track change, the sleep and wake of the
-Remote, and, with the driver installed on the Remote, a log export from the Remote with the debug log on. The
-driver runs on the computer, in an IDE, or installed on the Remote (the script downloads the Remote package of
-HEAD with `gh`). It saves the results to `test-results/manual-test-results-<time>.md`. Run `tools/remote-sim`
-first: it tests everything else.
+with mDNS, the setup pages, the entities on the Remote, the pages of the remote entity and a held button, the
+sleep and wake of the Remote, and, with the driver installed on the Remote, a log export from the Remote. The driver runs on the
+computer, in an IDE, or installed on the Remote (the script downloads the Remote package of HEAD with `gh`). It
+saves the results to `test-results/manual-test-results-<time>.md`. Run `tools/remote-sim` first: it tests
+everything else.
 
 ## Links
 

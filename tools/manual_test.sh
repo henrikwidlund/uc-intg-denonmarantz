@@ -5,11 +5,10 @@
 # Guided manual test with a real Remote and receiver.
 #
 # This script covers only what needs a real Remote: the driver is found with mDNS, the setup
-# pages, the entities on the Remote, the pages and buttons of the remote entity (also a held
-# button), adding and removing a second receiver, AirPlay track restart and track change, the
-# sleep and wake of the Remote, and, with the driver installed on the Remote, a log export from
-# the Remote with the debug log on. The program tools/remote-sim tests everything else, also the
-# checks that ask the owner a question. Run it first.
+# pages, the entities on the Remote, the pages of the remote entity and a held button, the sleep
+# and wake of the Remote, and, with the driver installed on the Remote, a log export from the
+# Remote. The program tools/remote-sim tests everything else, also the checks that ask the
+# owner a question. Run it first.
 #
 # The script shows one numbered step at a time: what to prepare, what to do and what to watch
 # for. Enter runs the step command (if the step has one). You then type what happened. All
@@ -39,8 +38,8 @@ BIN="$PWD/target/release/uc-intg-denonmarantz"
 DRIVER_PID=""
 SELECTION="$*"
 STEP=0
-# Debug lines of the driver and the library.
-DRIVER_LOG_LEVEL="info,uc_intg_denonmarantz=debug,denon_marantz=debug"
+# Debug lines of the driver and the libraries.
+DRIVER_LOG_LEVEL="info,uc_intg_denonmarantz=debug,denon_marantz=debug,ucr_integration=debug"
 # Texts that many steps use.
 RECEIVER_ON="The receiver is on."
 LOG_PROBLEMS="recent_log 'WARN|ERROR'"
@@ -72,7 +71,7 @@ else
     LOG="$CONFIG_DIR/driver.log"
     mkdir -p "$CONFIG_DIR"
     # The driver runs as the current user and must be able to write these files.
-    for f in "$CONFIG_DIR" "$LOG" "$CONFIG_DIR"/config.json* "$CONFIG_DIR/settings.json"; do
+    for f in "$CONFIG_DIR" "$LOG" "$CONFIG_DIR"/config.json* "$CONFIG_DIR/log_level.json"; do
         if [[ -e "$f" ]] && [[ ! -w "$f" ]]; then
             echo "Cannot write $f. Check its owner (it may be root), fix it and run the script again."
             exit 1
@@ -137,7 +136,7 @@ start_driver() {
 
 
 recent_log() {
-    # Log lines of the driver from this run, without the HTTP server lines.
+    # Log lines of the driver from this run.
     if [[ "$MODE" = remote ]]; then
         echo "The driver runs on the Remote. Its log is checked in the step 'Log export from the Remote'."
         return
@@ -146,7 +145,7 @@ recent_log() {
         echo "No log file. Look in the RustRover console for lines with: ${1:-any text}"
         return
     fi
-    tail -c "+$((LOG_START + 1))" "$LOG" | grep -v "actix_server" | grep -E "${1:-.}" | tail -n "${2:-15}"
+    tail -c "+$((LOG_START + 1))" "$LOG" | grep -E "${1:-.}" | tail -n "${2:-15}"
 }
 
 trap stop_driver EXIT
@@ -195,7 +194,7 @@ check_export() {
     lines=$(awk -F'\t' -v t="$TEST_START_UTC" '$2 == "custom-intg-denonavr_rs" && $1 >= t' "$file")
     echo "Driver lines since $TEST_START_UTC UTC: $(grep -c . <<<"$lines")"
     echo "  from the driver:  $(grep -c 'uc_intg_denonmarantz' <<<"$lines")"
-    echo "  from the library: $(grep -cE 'denon_marantz(_[a-z]+)*(::|\])' <<<"$lines")"
+    echo "  from the library: $(grep -cE 'denon_marantz(_[a-z]+)*:' <<<"$lines")"
     echo "  'connected in' (info):         $(grep -c 'connected in' <<<"$lines")"
     echo "  'the start has ended' (debug): $(grep -c 'the start has ended' <<<"$lines")"
     echo "  'telnet connected' (debug):    $(grep -c 'telnet connected' <<<"$lines")"
@@ -375,95 +374,47 @@ fi
 
 step "Setup: discovery and options" \
 "The receiver is on or in network standby." \
-"Start the setup. On the page 'Restore': leave 'Restore from backup' unticked.
-On the page 'Setup mode': leave the address empty. Press Next.
-Pick the receiver. Keep the defaults. Press Next. With more than one receiver, also press Next on the page
-'Options for ...'.
-Then start the setup again: 'Configuration mode' > 'Configure selected device' > Next. Press Next on the
+"Start the setup. On the first page, leave 'Advanced setup' unticked. Press Next.
+Pick the receiver. Press Next. Keep the defaults on the page 'Options for ...'. Press Next.
+Then start the setup again: 'Configuration mode' > 'Configure a receiver' > Next. Press Next on the
 next page without a change.
-Then once more 'Configure selected device': write the host name of the receiver in the address field (for
-example the name that the router shows). Press Next. Open 'Configure selected device' again, then cancel." \
-"The page 'Setup mode' says that the address is optional and that the search finds receivers only on the
-same network as this integration (the Remote, or the computer it runs on). A page 'Please choose your Denon
-or Marantz AVR' has the receiver and these fields: show all sources, manufacturer, connection mode, Dirac,
-AM/FM tuner, signal check time (5 s; not on receivers from before about 2016) and a note. With more than one
-receiver to choose from, the fields come on the next page 'Options for <name> (<model> - <address>)', with the
-defaults of the chosen receiver.
+Then start the setup again with 'Advanced setup' ticked, and choose 'Configure a receiver': write the host
+name of the receiver in the address field (for example the name that the router shows). Press Next. Open
+'Configure a receiver' again, then cancel." \
+"A page 'Choose your Denon or Marantz AVR' has the receiver. The page 'Options for <name> (<model> -
+<address>)' has these fields, with the defaults of the chosen receiver: show all sources, manufacturer,
+connection mode, Dirac, AM/FM tuner, signal check time (5 s; not on receivers from before about 2016) and a
+note.
 'Device supports Dirac' shows the real value of the receiver.
 On each page, all notes and field labels show in full: no text is cut or ends with '...'.
 The setup ends with success in about a second.
-The page 'Configure your AVR' shows the address and the same fields with the saved values.
+The page 'Configure <name>' shows the same fields with the saved values. With 'Advanced setup' it also
+shows the address.
 With the host name the setup also ends with success, and the address field then shows the host name." \
-"recent_log 'discovering|adding|not found|host name|WARN|ERROR'"
+"recent_log 'discovering|added|not found|host name|WARN|ERROR'"
 
 step "Setup: entities" \
 "Setup is done." \
-"Add all entities of the receiver. Open the media player and the remote." \
+"Add all entities of the receiver. Open the media player and the remote. Open the sensors. Then turn
+the receiver off with the media player, look at the sensors again, and turn the receiver on again." \
 "All entities are available. The media player shows the source, the sound mode and the volume.
 With telnet the AVC-A10H (Dirac, no tuner, no picture mode) has 13 selects, 30 sensors, 6 switches and 2
 numbers, besides the media player and the remote. A tuner adds 2 selects and 1 sensor. Without Dirac there
-is 1 select and 1 sensor less." \
+is 1 select and 1 sensor less.
+A sensor with a whole number shows it without '.0', for example '20', not '20.0'.
+While the receiver is off, a sensor with a unit (for example dB) shows '--' without the unit, not
+'-- dB'." \
 "recent_log 'connected|WARN|ERROR'"
 
 # ---------------------------------------------------------------- remote entity and setup
 
-step "Simple commands and pages" \
+step "Pages and a held button" \
 "$RECEIVER_ON
-Select a source that plays nothing, or pause the playback: some page buttons (for example Pure
-Direct, MultiEQ Off or ECO Off) can make the sound louder.
-Buttons on these pages can make sound and change the volume. Press volume up only while the
-receiver shows -45 dB or lower. Do not press the 'Up' buttons on the page 'Channel Levels'. Do not
-press buttons on the pages 'Quick Select', 'Smart Select' and 'Zone Favorites': they can select a
-source and a volume, or overwrite a saved favorite. Do not press buttons on the pages 'Inputs' and
-'Tuner': they can change the source, and remote-sim checks the source changes. Do not press buttons
-on the page 'Triggers': they can switch other devices. Buttons on the pages 'Main', 'Sound Modes',
-'Channel Levels', 'Sound Tweaks', 'Standby', 'Dirac', 'Audyssey', 'ECO', 'Picture Mode' and 'Sleep
-Timer' change settings: set them back by hand, and set the sleep timer back to Off. The repeated
-command and the sequence must not use volume up or a source button." \
-"Open the pages of the remote entity (up to 15 pages). Press a few buttons on each page that the text
-above allows, also a repeated command and a sequence of two commands with a pause of 5 seconds (the
-longest pause that the driver allows). Press volume down while the sequence runs. Hold a button that
-does not change the volume or the source (for example cursor down) for about 2 seconds." \
-"The buttons work. A held button sends one command, not four. A long sequence is answered at once and
-the volume buttons still work while it runs." \
-"$LOG_PROBLEMS"
-
-step "Add and remove a second receiver" \
-"At least one receiver is configured. A second receiver is on the network. Skip this step if you
-do not have one." \
-"Start the setup. On 'Configuration mode' choose the action 'Add a new device' and add the second
-receiver. Add its entities. Then start the setup again, choose the second receiver in 'Configured
-devices' and the action 'Delete selected device'." \
-"The second receiver and its entities are added without a restart. After the delete, the first
-receiver still works. Note what the Remote shows for the entities of the second receiver." \
-"$LOG_PROBLEMS"
-
-# ---------------------------------------------------------------- AirPlay
-
-AIRPLAY_VOLUME="AirPlay makes sound. When AirPlay starts, it can set the receiver volume to the volume of
-the phone or the Mac. So before you choose the receiver for AirPlay, set that volume to the lowest
-step. After the start, check that the receiver shows -45 dB or lower. If it shows more, pause the
-playback at once and press volume down on the Remote until it shows -45 dB or lower. Do not turn up
-the volume on the phone or the Mac during the step: change the volume only with the Remote."
-
-step "AirPlay: track restart" \
-"$RECEIVER_ON
-$AIRPLAY_VOLUME
-Play a song with Apple Music over AirPlay to the receiver. Open the media player entity on the Remote." \
-"Wait until the song has played for at least 20 seconds. In the Apple Music app, press 'previous'
-once: the same song starts again." \
-"Within about 2 seconds the progress bar on the Remote goes back to 0 and counts up again. It does not
-stay at the old position or jump back to it." \
-"$LOG_PROBLEMS"
-
-step "AirPlay: track change" \
-"$RECEIVER_ON
-$AIRPLAY_VOLUME
-Apple Music plays over AirPlay to the receiver. The media player entity on the Remote is open." \
-"In the Apple Music app, press 'next' to go to the next song. Do it two more times, with about 10
-seconds between them." \
-"After each change, within about 2 seconds the Remote shows the title and artist of the new song, the
-position starts at 0, and the length is the length of the new song. No value of the old song stays." \
+remote-sim tests the commands. Press no button in this step except cursor down: buttons on the pages
+can make sound, change the volume or the source, or change settings." \
+"Open each page of the remote entity (up to 15 pages). On the page with the cursor buttons, hold
+cursor down for about 2 seconds." \
+"Each page shows its buttons with their labels. The held button sends one command, not four." \
 "$LOG_PROBLEMS"
 
 # ---------------------------------------------------------------- wake
@@ -483,16 +434,13 @@ The log shows 'connected in' and the time (with the driver on the Remote: see th
 if [[ "$MODE" = remote ]]; then
     step "Log export from the Remote" \
 "The steps above are done. Allow about 5 minutes." \
-"Start the setup. On the page 'Configuration mode' tick 'Debug log (for error reports, more log
-lines)', choose the action 'Save settings' and press Next. Press a few buttons that do not change the
-volume or the source. Let the Remote sleep for a minute and wake it, so that the driver connects
-again. Within a minute after the wake, export the log in the web configurator and save the file: the
-export can have only the newest lines. Press Enter and type the path. Then turn the debug log off
-the same way: untick it, 'Save settings', Next." \
-"The driver and library line counts are above 0. 'connected in' and 'the start has ended' are above 0.
-'telnet connected' is above 0 with the connection mode 'Use Telnet connection'. These counts show that
-the export has debug lines. Each line under 'Warnings and errors' is about a step above where
-something did not work." \
+"Start the setup with 'Advanced setup' ticked. On 'Configuration mode' choose 'Change the log level'
+and then 'Debug for this driver only'. Press a few buttons that do not change the volume or the source.
+Let the Remote sleep for a minute and wake it, so that the driver connects again. Within a minute after
+the wake, export the log in the web configurator and save the file: the export can have only the newest
+lines. Press Enter and type the path. At the end, choose the default on 'Change the log level' again." \
+"The driver line count, 'connected in' and the debug counts are above 0. Each line under 'Warnings and
+errors' is about a step above where something did not work." \
 "check_export"
 else
     step "Check the log for errors again" \

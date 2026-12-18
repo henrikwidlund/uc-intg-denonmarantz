@@ -4,50 +4,39 @@
 //! Sensor entities. Names, values and units are the ones of the Python integration.
 
 use crate::config_store::{BeforeRead, DeviceConfig, Feature};
-use crate::entities::{SelectKind, SensorKind, View, availability, is_off, select};
+use crate::entities::{
+    Attributes, EntityKind, SelectKind, SensorKind, View, drop_same, entity_name, is_off, select,
+    store, take_unknown,
+};
 use denon_marantz::proto::{InOut, SamplingRate, Sleep};
 use denon_marantz::{Query, Volume, Zone};
-use serde_json::{Map, Value, json};
-use uc_api::SensorDeviceClass;
-use uc_api::intg::AvailableIntgEntity;
+use lib::SensorValue;
+use ucr_integration::entity as lib;
 
 /// Shown for a value that is not known, and while the receiver is off.
 pub const EMPTY: &str = "--";
 
-pub fn definition(mut entity: AvailableIntgEntity, kind: SensorKind) -> AvailableIntgEntity {
+/// The sensor entity `kind` of a receiver. Mute is binary, the others are custom sensors.
+pub fn entity(cfg: &DeviceConfig, kind: SensorKind) -> lib::Entity<lib::Sensor> {
     let class = if kind == SensorKind::Mute {
-        SensorDeviceClass::Binary
+        lib::SensorDeviceClass::Binary
     } else {
-        SensorDeviceClass::Custom
+        lib::SensorDeviceClass::Custom
     };
-    entity.device_class = Some(class.as_ref().into());
-    let mut options = Map::new();
+    let id = EntityKind::Sensor(kind);
+    let entity = lib::Sensor::entity(id.entity_id(cfg.key()), entity_name(&cfg.name, id))
+        .with_device_class(class);
     match kind {
-        SensorKind::VolumeDb => {
-            options.insert("custom_unit".into(), "dB".into());
-            options.insert("decimals".into(), 1.into());
-        }
-        SensorKind::VolumeAbsolute => {
-            options.insert("decimals".into(), 1.into());
-        }
-        SensorKind::AudioDelay => {
-            options.insert("custom_unit".into(), "ms".into());
-            options.insert("decimals".into(), 0.into());
-        }
-        SensorKind::AudioSamplingRate => {
-            options.insert("custom_unit".into(), "kHz".into());
-        }
+        SensorKind::VolumeDb => entity.with_custom_unit("dB").with_decimals(1),
+        SensorKind::VolumeAbsolute => entity.with_decimals(1),
+        SensorKind::AudioDelay => entity.with_custom_unit("ms").with_decimals(0),
+        SensorKind::AudioSamplingRate => entity.with_custom_unit("kHz"),
         SensorKind::DialogLevel
         | SensorKind::StageWidth
         | SensorKind::StageHeight
-        | SensorKind::BluetoothLevel => {
-            options.insert("custom_unit".into(), "dB".into());
-            options.insert("decimals".into(), 0.into());
-        }
-        _ => {}
+        | SensorKind::BluetoothLevel => entity.with_custom_unit("dB").with_decimals(0),
+        _ => entity,
     }
-    entity.options = Some(options);
-    entity
 }
 
 pub const fn name(kind: SensorKind) -> &'static str {
@@ -200,13 +189,76 @@ const fn before_read(kind: SensorKind) -> BeforeRead {
     }
 }
 
-/// Insert the attributes of a sensor.
-pub fn attributes(v: &View<'_>, kind: SensorKind, out: &mut Map<String, Value>) {
-    out.insert("state".into(), availability(v).into());
+/// The attributes of a sensor. `None`: not in the send.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SensorAttrs {
+    pub state: Option<lib::SensorState>,
+    pub value: Option<SensorValue>,
+    /// `None` also for a value without a unit: the library cannot send a unit of null.
+    pub unit: Option<&'static str>,
+}
+
+impl Attributes for SensorAttrs {
+    type Update = lib::SensorUpdate;
+
+    /// An empty value ([`EMPTY`]) is taken out with its unit.
+    fn keep_known(&mut self, known: &Self) {
+        if self.state == Some(lib::SensorState::Unavailable) {
+            return;
+        }
+        if take_unknown(&mut self.value, known.value.as_ref(), is_empty_value) {
+            self.unit = None;
+        }
+    }
+
+    fn drop_same(&mut self, known: &Self) {
+        let Self { state, value, unit } = self;
+        drop_same(state, known.state.as_ref());
+        drop_same(value, known.value.as_ref());
+        drop_same(unit, known.unit.as_ref());
+    }
+
+    fn update(&self) -> lib::SensorUpdate {
+        let Self { state, value, unit } = self;
+        let mut update = lib::SensorUpdate::new();
+        if let Some(state) = *state {
+            update = update.state(state);
+        }
+        if let Some(value) = value {
+            update = update.value(value.clone());
+        }
+        if let Some(unit) = *unit {
+            update = update.unit(unit);
+        }
+        update
+    }
+
+    fn store(self, known: &mut Self) {
+        let Self { state, value, unit } = self;
+        store(state, &mut known.state);
+        store(value, &mut known.value);
+        store(unit, &mut known.unit);
+    }
+}
+
+/// The value is [`EMPTY`].
+fn is_empty_value(value: &SensorValue) -> bool {
+    matches!(value, SensorValue::Text(text) if text == EMPTY)
+}
+
+/// The attributes of a sensor.
+pub fn attributes(v: &View<'_>, kind: SensorKind) -> SensorAttrs {
+    let state = if v.connected {
+        lib::SensorState::On
+    } else {
+        lib::SensorState::Unavailable
+    };
     let (value, unit) = value(v, kind);
-    out.insert("value".into(), value);
-    // Null when the value has no unit, so the Remote does not keep an old one.
-    out.insert("unit".into(), unit.into());
+    SensorAttrs {
+        state: Some(state),
+        value: Some(value),
+        unit,
+    }
 }
 
 /// Volume of the Remote: the dB value plus 80, from 0 to 98.
@@ -215,21 +267,22 @@ pub fn absolute_volume(volume: Volume) -> f64 {
 }
 
 /// A text value, or [`EMPTY`] without one. A `String` is moved, not copied.
-fn text<T: Into<String>>(v: Option<T>) -> Value {
-    Value::String(v.map_or_else(|| EMPTY.to_owned(), Into::into))
+fn text<T: Into<String>>(v: Option<T>) -> SensorValue {
+    SensorValue::Text(v.map_or_else(|| EMPTY.to_owned(), Into::into))
+}
+
+/// A number, or [`EMPTY`] without one.
+fn number<T: Into<f64>>(v: Option<T>) -> SensorValue {
+    v.map_or_else(|| EMPTY.into(), |n| SensorValue::Number(n.into()))
 }
 
 /// The sampling rate in kHz, without a unit.
-fn khz(rate: Option<SamplingRate>) -> Value {
+fn khz(rate: Option<SamplingRate>) -> SensorValue {
     text(rate.map(|rate| rate.khz_text().to_string()))
 }
 
-fn on_off(v: Option<bool>) -> Value {
+fn on_off(v: Option<bool>) -> SensorValue {
     text(v.map(|on| if on { "ON" } else { "OFF" }))
-}
-
-fn decibels(v: Option<i8>) -> Value {
-    v.map_or_else(|| EMPTY.into(), |db| json!(db))
 }
 
 fn pick<T, R>(io: &InOut<T>, input: bool, f: impl FnOnce(&T) -> R) -> Option<R> {
@@ -237,8 +290,8 @@ fn pick<T, R>(io: &InOut<T>, input: bool, f: impl FnOnce(&T) -> R) -> Option<R> 
     value.as_ref().map(f)
 }
 
-/// Value and unit of a sensor. A unit of `None` is sent as null.
-fn value(v: &View<'_>, kind: SensorKind) -> (Value, Option<&'static str>) {
+/// Value and unit of a sensor. `None`: the value has no unit.
+fn value(v: &View<'_>, kind: SensorKind) -> (SensorValue, Option<&'static str>) {
     let zone = v.state.zone(Zone::Main);
     let device = v.state.device();
     let signal = &device.signal;
@@ -253,35 +306,30 @@ fn value(v: &View<'_>, kind: SensorKind) -> (Value, Option<&'static str>) {
         }
     }
     let value = match kind {
-        SensorKind::VolumeDb => zone
-            .volume
-            .map_or_else(|| EMPTY.into(), |x| json!(round1(f64::from(x.db())))),
-        SensorKind::VolumeAbsolute => zone
-            .volume
-            .map_or_else(|| EMPTY.into(), |x| json!(absolute_volume(x))),
+        SensorKind::VolumeDb => number(zone.volume.map(|x| round1(f64::from(x.db())))),
+        SensorKind::VolumeAbsolute => number(zone.volume.map(absolute_volume)),
         SensorKind::SoundMode => text(signal.audio_sound.as_deref().or(zone.sound_mode.as_deref())),
         SensorKind::InputSource => text(
             zone.source
                 .as_ref()
                 .map(|source| select::source_label(v, source)),
         ),
-        SensorKind::Mute => json!(if zone.muted == Some(true) {
+        SensorKind::Mute => if zone.muted == Some(true) {
             "on"
         } else {
             "off"
-        }),
+        }
+        .into(),
         SensorKind::Dimmer => text(device.dimmer.map(|x| x.label())),
         SensorKind::EcoMode => text(device.eco_mode.map(|x| x.label())),
         SensorKind::SleepTimer => {
             return match zone.sleep {
-                Some(Sleep::Minutes(m)) => (json!(m), Some("min")),
+                Some(Sleep::Minutes(m)) => (SensorValue::Number(m.into()), Some("min")),
                 // The empty unit clears the minutes.
                 _ => ("Off".into(), Some("")),
             };
         }
-        SensorKind::AudioDelay => sound
-            .audio_delay
-            .map_or_else(|| EMPTY.into(), |ms| json!(ms)),
+        SensorKind::AudioDelay => number(sound.audio_delay),
         SensorKind::AudioSignal => text(signal.audio_signal.as_deref()),
         SensorKind::AudioSamplingRate => khz(signal.sampling_rate),
         SensorKind::MonitorOutput => text(device.video_settings.hdmi_output.map(|x| x.label())),
@@ -316,13 +364,13 @@ fn value(v: &View<'_>, kind: SensorKind) -> (Value, Option<&'static str>) {
         SensorKind::DynamicCompression => text(sound.dynamic_compression.map(|x| x.label())),
         SensorKind::AutoFlagDetect => on_off(sound.auto_flag_detect),
         SensorKind::DialogLevelAdjust => on_off(sound.dialog_level_adjust),
-        SensorKind::DialogLevel => decibels(sound.dialog_level),
+        SensorKind::DialogLevel => number(sound.dialog_level),
         SensorKind::AudysseyDsx => text(sound.audyssey_dsx.map(|x| x.label())),
-        SensorKind::StageWidth => decibels(sound.stage_width),
-        SensorKind::StageHeight => decibels(sound.stage_height),
+        SensorKind::StageWidth => number(sound.stage_width),
+        SensorKind::StageHeight => number(sound.stage_height),
         SensorKind::HeightGain => text(sound.height_gain.map(|x| x.label())),
         SensorKind::InstaPrevue => on_off(device.insta_prevue),
-        SensorKind::BluetoothLevel => decibels(device.bluetooth_level_db()),
+        SensorKind::BluetoothLevel => number(device.bluetooth_level_db()),
         SensorKind::SoundModeCategory => text(zone.sound_mode_category.map(|x| x.label())),
     };
     let unit = match kind {
@@ -359,9 +407,9 @@ mod tests {
             (22_050, "22.05"),
         ] {
             let rate = Some(SamplingRate::from_hz(hz));
-            assert_eq!(super::khz(rate), json!(khz));
+            assert_eq!(super::khz(rate), SensorValue::from(khz));
         }
-        assert_eq!(khz(None), json!(EMPTY));
+        assert_eq!(khz(None), SensorValue::from(EMPTY));
     }
 
     #[test]

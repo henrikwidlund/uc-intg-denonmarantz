@@ -31,6 +31,17 @@
             }
           }
         }
+      },
+      {
+        "id": "uc.expert",
+        "label": {
+          "en": "Advanced setup"
+        },
+        "field": {
+          "checkbox": {
+            "value": false
+          }
+        }
       }
     ]
   },

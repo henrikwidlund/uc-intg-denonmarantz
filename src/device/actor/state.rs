@@ -3,21 +3,20 @@
 
 //! State changes of the receiver, entity updates, HTTP poll and signal reads.
 
+use super::DenonActor;
+use super::ctx::Ctx;
 use super::heos_player::{heos_source, position_now};
 use super::probe::ProbeEvent;
-use super::{Changed, DenonActor};
 use crate::config_store::DeviceConfig;
 use crate::device::DeviceEvent;
 use crate::device::discovery;
 use crate::entities::media_player::Action;
 use crate::entities::{self, EntityKind, SelectKind, SensorKind, View, media_player, select};
-use actix::prelude::*;
 use denon_marantz::heos::PlayerState;
 use denon_marantz::proto::Power;
 use denon_marantz::proto::telnet::query_for_text;
 use denon_marantz::{Ask, Change, Error as AvrError, Query, Setting, State, TelnetStatus};
 use log::{debug, info};
-use serde_json::Map;
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,10 +39,9 @@ const POLL_FAILURES_BEFORE_RECONNECT: u32 = 3;
 pub(super) const HTTP_POLL_INTERVAL: Duration = Duration::from_secs(10);
 
 /// The longest wait of the first send of a connection for HEOS, see
-/// [`DenonActor::start_first_emit`]. The connect and this wait together must end in `STATES_WAIT`
-/// of the controller: after it, a held `get_entity_states` request is answered without the
-/// values of the connection.
-pub(super) const FIRST_EMIT_LIMIT: Duration = Duration::from_secs(1);
+/// [`DenonActor::start_first_emit`]. The hold of the link ([`crate::driver::link::CONNECTED_HOLD`])
+/// must outlast this wait, so that the Remote never sees the old state as connected.
+pub(crate) const FIRST_EMIT_LIMIT: Duration = Duration::from_secs(1);
 /// The longest time that the sends of a connection are marked as not complete, see
 /// [`DenonActor::start_first_emit`]. It is longer than the longest wait for the telnet
 /// answers of the start. A probe can make the start wait longer.
@@ -56,7 +54,7 @@ pub(super) const START_PENDING: u8 = 1;
 pub(super) const HEOS_PENDING: u8 = 2;
 
 impl DenonActor {
-    /// Send the attributes of all entities to the controller. It sends only the changed ones on.
+    /// Send the attributes of all entities to the link. It sends only the changed ones on.
     /// Nothing is sent while the first send of a connection waits for HEOS: that send has all
     /// entities.
     pub(super) fn emit(&mut self) {
@@ -74,14 +72,14 @@ impl DenonActor {
     /// Start the wait for HEOS and the mark of a new connection, and send the first values.
     ///
     /// The answers of the start take some seconds. Until they are in, the sends are marked, see
-    /// [`Self::start_pending`]: the controller keeps a value that it has when the send has none,
+    /// [`Self::start_pending`]: the link keeps a value that it has when the send has none,
     /// and the value follows when the receiver gives it. All entities are sent at once. After
     /// [`START_ANSWER_LIMIT`], the sends are not marked.
     ///
     /// With HEOS on a network source, the first send waits until HEOS is ready, at most
     /// [`FIRST_EMIT_LIMIT`]. After a failed HEOS connect, the wait goes on only if the next try
     /// of the library comes before the limit.
-    pub(super) fn start_first_emit(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn start_first_emit(&mut self, ctx: &mut Ctx<Self>) {
         self.first_emit = START_PENDING;
         self.hold_play_state = self.player_state_sent;
         self.heos_wait_until = Some(tokio::time::Instant::now() + self.first_emit_limit);
@@ -100,7 +98,7 @@ impl DenonActor {
             }
         });
         if let Some(old) = self.timers.heos_limit.replace(limit) {
-            ctx.cancel_future(old);
+            ctx.cancel(old);
         }
         let limit = ctx.run_later(self.start_answer_limit, |act, ctx| {
             act.timers.start_limit = None;
@@ -113,7 +111,7 @@ impl DenonActor {
             }
         });
         if let Some(old) = self.timers.start_limit.replace(limit) {
-            ctx.cancel_future(old);
+            ctx.cancel(old);
         }
         if self.first_emit & HEOS_PENDING == 0 {
             self.first_send();
@@ -136,7 +134,7 @@ impl DenonActor {
     /// the mark. The source can come with these answers, so the wait for HEOS is checked before
     /// the send. Returns true if it sent all entities.
     #[must_use]
-    pub(super) fn start_answered(&mut self, ctx: &mut Context<Self>) -> bool {
+    pub(super) fn start_answered(&mut self, ctx: &mut Ctx<Self>) -> bool {
         if self.first_emit & START_PENDING == 0 {
             return false;
         }
@@ -144,7 +142,7 @@ impl DenonActor {
         // The sends below have the state.
         self.hold_play_state = false;
         if let Some(limit) = self.timers.start_limit.take() {
-            ctx.cancel_future(limit);
+            ctx.cancel(limit);
         }
         if let Some(at) = self.connected_at {
             debug!(
@@ -167,13 +165,13 @@ impl DenonActor {
 
     /// The wait for HEOS is over: send all entities. The time limit of the wait ends too: a
     /// later change does not start the wait again.
-    pub(super) fn end_heos_wait(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn end_heos_wait(&mut self, ctx: &mut Ctx<Self>) {
         if self.first_emit & HEOS_PENDING == 0 {
             return;
         }
         self.first_emit &= !HEOS_PENDING;
         if let Some(limit) = self.timers.heos_limit.take() {
-            ctx.cancel_future(limit);
+            ctx.cancel(limit);
         }
         self.first_send();
     }
@@ -243,17 +241,14 @@ impl DenonActor {
         }
         let others = |kind| !player(kind) && keep(kind);
         self.build(None, others, labels, levels, &mut changes);
-        if let Some((EntityKind::MediaPlayer, attrs)) = changes.first()
-            && let Some(state) = attrs.get("state")
+        if let Some(entities::Change::MediaPlayer(attrs)) = changes.first()
+            && let Some(state) = attrs.state
         {
+            use ucr_integration::entity::MediaPlayerState as S;
             self.hold_play_state = false;
-            self.player_state_sent = matches!(
-                state.as_str(),
-                Some("ON" | "PLAYING" | "PAUSED" | "BUFFERING")
-            );
+            self.player_state_sent = matches!(state, S::On | S::Playing | S::Paused | S::Buffering);
         }
-        self.controller.do_send(DeviceEvent::Changes {
-            key: self.key.clone(),
+        self.events.send_event(DeviceEvent::Changes {
             changes,
             start_pending: self.start_pending(),
         });
@@ -264,11 +259,11 @@ impl DenonActor {
         self.linked() || self.keep_state
     }
 
-    /// The values of a send are not complete: the answers of the start are not in, the entities
-    /// are available and the main zone is on. The controller then keeps a value that it has
-    /// when the send has none, see [`entities::keep_known`]. While the entities are not
-    /// available or the main zone is not on, most values are empty by rule and must go out. A
-    /// switch or a number that is not known then goes out too.
+    /// The values of a send are not complete: the answers of the start are not in, the entities are
+    /// available and the main zone is on. The link then keeps a value that it has when the send has
+    /// none, see [`entities::Attributes::keep_known`]. While the entities are not available or the
+    /// main zone is not on, most values are empty by rule and must go out. A switch or a number
+    /// that is not known then goes out too.
     fn start_pending(&self) -> bool {
         let main_on =
             |state: &State| state.zone(denon_marantz::Zone::Main).power == Some(Power::On);
@@ -287,7 +282,7 @@ impl DenonActor {
         keep: impl Fn(EntityKind) -> bool,
         labels: bool,
         levels: bool,
-        out: &mut Vec<(EntityKind, Map<String, serde_json::Value>)>,
+        out: &mut Vec<entities::Change>,
     ) {
         let connected = self.available();
         let artwork = self.last_artwork.as_deref();
@@ -373,7 +368,7 @@ impl DenonActor {
     /// more after `page_retry_delay`, see [`Self::reload_again`]. The library leaves a `DC?`
     /// that counts as not answered out of `unanswered`, so it is not asked again. A `DC?` that is
     /// still open at [`RELOAD_ANSWER_LIMIT`] is asked again.
-    fn schedule_reload(&mut self, ctx: &mut Context<Self>, queries: &[Query]) {
+    fn schedule_reload(&mut self, ctx: &mut Ctx<Self>, queries: &[Query]) {
         if !self.telnet_up {
             return;
         }
@@ -410,7 +405,7 @@ impl DenonActor {
                     _ = closed.changed() => None,
                 }
             };
-            ctx.spawn(read.into_actor(act).map(move |wait, act, ctx| {
+            ctx.spawn(read, move |wait, act: &mut Self, ctx| {
                 let unanswered = match wait {
                     Some(Ok(wait)) => wait.unanswered,
                     Some(Err(e)) => {
@@ -425,7 +420,7 @@ impl DenonActor {
                 ctx.run_later(act.page_retry_delay, move |act, _| {
                     act.reload_again(generation, &link, unanswered);
                 });
-            }));
+            });
         });
     }
 
@@ -459,7 +454,7 @@ impl DenonActor {
             cfg.name,
             unanswered.len()
         );
-        actix::spawn(async move {
+        tokio::task::spawn_local(async move {
             let asks: Vec<Ask<'_>> = unanswered.iter().map(|query| Ask::Raw(query)).collect();
             if let Err(e) = avr.ask(asks).await {
                 debug!("[{}] telnet queries not asked again: {e}", cfg.name);
@@ -468,14 +463,14 @@ impl DenonActor {
     }
 
     /// Send all entities soon.
-    pub(super) fn schedule_emit(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn schedule_emit(&mut self, ctx: &mut Ctx<Self>) {
         self.dirty_full = true;
         self.dirty_labels = true;
         self.arm_emit(ctx);
     }
 
     /// Send the entities of a changed setting soon.
-    fn schedule_emit_for(&mut self, change: Change, ctx: &mut Context<Self>) {
+    fn schedule_emit_for(&mut self, change: Change, ctx: &mut Ctx<Self>) {
         match setting_parts(change.setting) {
             Some(part) => self.dirty_part |= part,
             None => self.dirty_full = true,
@@ -488,7 +483,7 @@ impl DenonActor {
         self.arm_emit(ctx);
     }
 
-    pub(super) fn arm_emit(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn arm_emit(&mut self, ctx: &mut Ctx<Self>) {
         if !self.emit_due {
             self.emit_due = true;
             ctx.run_later(EMIT_DELAY, |act, _| {
@@ -501,7 +496,7 @@ impl DenonActor {
     /// Read the state over HTTP and show if the receiver answers. It does nothing while telnet
     /// reports the changes, or while an earlier read runs. The signal has its own timer, see
     /// `poll_signal`.
-    pub(super) fn poll_http(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn poll_http(&mut self, ctx: &mut Ctx<Self>) {
         if !self.needs_poll() || self.polling {
             return;
         }
@@ -509,7 +504,7 @@ impl DenonActor {
         self.polling = true;
         let generation = self.generation;
         let read = async move { avr.update().await };
-        let handle = ctx.spawn(read.into_actor(self).map(move |result, act, ctx| {
+        let handle = ctx.spawn(read, move |result, act: &mut Self, ctx| {
             // A result of an older connection must not clear the flag of the new one.
             if act.generation != generation {
                 return;
@@ -518,12 +513,12 @@ impl DenonActor {
                 debug!("[{}] read over HTTP failed: {e}", act.cfg.name);
             }
             act.poll_read_done(result.is_ok(), ctx);
-        }));
+        });
         self.timers.poll_read = Some(handle);
     }
 
     /// Take the result of the read of [`Self::poll_http`]: `ok` if the receiver answered.
-    pub(super) fn poll_read_done(&mut self, ok: bool, ctx: &mut Context<Self>) {
+    pub(super) fn poll_read_done(&mut self, ok: bool, ctx: &mut Ctx<Self>) {
         self.polling = false;
         self.timers.poll_read = None;
         self.note_http_reads();
@@ -574,7 +569,7 @@ impl DenonActor {
     /// them again after a reconnect. It reads only while the state read works; in telnet mode,
     /// only after a state read that worked since telnet went down. It runs on its own, so a web
     /// interface that does not answer does not delay the state. One read runs at a time.
-    pub(super) fn poll_signal(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn poll_signal(&mut self, ctx: &mut Ctx<Self>) {
         // A slow receiver must not get a new read before the old one is done.
         if self.signal_polling
             || !self.http_ok
@@ -586,29 +581,26 @@ impl DenonActor {
         self.signal_polling = true;
         let generation = self.generation;
         let pages = self.cfg.signal_secs() > 0;
-        let handle = ctx.spawn(
-            async move {
-                if pages {
-                    avr.refresh_signal_pages().await
-                } else {
-                    avr.update_signal_and_settings().await.map(|_| ())
-                }
+        let read = async move {
+            if pages {
+                avr.refresh_signal_pages().await
+            } else {
+                avr.update_signal_and_settings().await.map(|_| ())
             }
-            .into_actor(self)
-            .map(move |result, act, _| {
-                // `NothingRead`: no page gave values, for example all answered 404.
-                if let Err(e) = result
-                    && !matches!(e, AvrError::NothingRead)
-                {
-                    debug!("[{}] signal not read: {e}", act.cfg.name);
-                }
-                if act.generation == generation {
-                    act.signal_polling = false;
-                    act.timers.signal_read = None;
-                    act.note_http_reads();
-                }
-            }),
-        );
+        };
+        let handle = ctx.spawn(read, move |result, act: &mut Self, _| {
+            // `NothingRead`: no page gave values, for example all answered 404.
+            if let Err(e) = result
+                && !matches!(e, AvrError::NothingRead)
+            {
+                debug!("[{}] signal not read: {e}", act.cfg.name);
+            }
+            if act.generation == generation {
+                act.signal_polling = false;
+                act.timers.signal_read = None;
+                act.note_http_reads();
+            }
+        });
         self.timers.signal_read = Some(handle);
     }
 
@@ -630,6 +622,27 @@ impl DenonActor {
         })
     }
 
+    /// Log the size and the first names of the sound mode list. Nothing is read when debug is off.
+    fn log_sound_modes(&self) {
+        if !log::log_enabled!(log::Level::Debug) {
+            return;
+        }
+        let Some(avr) = &self.avr else { return };
+        avr.with_state(|state| {
+            let modes = state.device().sound_modes.as_slice();
+            let mut first = [""; 3];
+            for (name, mode) in first.iter_mut().zip(modes) {
+                *name = &mode.name;
+            }
+            let shown = &first[..modes.len().min(first.len())];
+            debug!(
+                "[{}] sound mode list: {} modes, first {shown:?}",
+                self.cfg.name,
+                modes.len()
+            );
+        });
+    }
+
     /// Remember the pause after a media command that worked, and end the hold of the play state.
     /// The receiver sends its own changes: only the media player is sent, and only if the pause
     /// changed or the state was held.
@@ -637,7 +650,7 @@ impl DenonActor {
         &mut self,
         change: PauseChange,
         was_playing: bool,
-        ctx: &mut Context<Self>,
+        ctx: &mut Ctx<Self>,
     ) {
         let paused = match change {
             PauseChange::Flip => !self.paused && was_playing,
@@ -667,7 +680,7 @@ pub(super) const PART_PLAYER: u8 = 1;
 const PART_VOLUME_DB: u8 = 2;
 const PART_VOLUME_ABSOLUTE: u8 = 4;
 const PART_MUTE: u8 = 8;
-/// The media player with its volume and mute only, see `media_player::level_attributes`.
+/// The media player with its volume and mute only, see [`media_player::level_attributes`].
 /// `PART_PLAYER` includes them.
 const PART_LEVELS: u8 = 16;
 
@@ -693,25 +706,23 @@ const fn has_many_options(kind: EntityKind) -> bool {
 
 /// Add the attributes of the entities that `keep` takes to `out`. Without `labels`, the selects
 /// with many options give only their current option. With `levels`, the media player gives only
-/// its volume and mute: the controller keeps its other attributes.
+/// its volume and mute: the link keeps its other attributes.
 fn build_changes(
     view: &View<'_>,
     keep: impl Fn(EntityKind) -> bool,
     labels: bool,
     levels: bool,
-    out: &mut Vec<(EntityKind, Map<String, serde_json::Value>)>,
+    out: &mut Vec<entities::Change>,
 ) {
     let kinds = EntityKind::all(view.cfg).filter(|kind| keep(*kind));
     out.extend(kinds.map(|kind| {
-        let mut attrs = Map::new();
         if levels && kind == EntityKind::MediaPlayer {
-            media_player::level_attributes(view, &mut attrs);
+            entities::Change::MediaPlayer(Box::new(media_player::level_attributes(view)))
         } else if labels || !has_many_options(kind) {
-            entities::attributes(view, kind, &mut attrs);
+            entities::attributes(view, kind)
         } else {
-            entities::current_attributes(view, kind, &mut attrs);
+            entities::current_attributes(view, kind)
         }
-        (kind, attrs)
     }));
 }
 
@@ -751,14 +762,14 @@ const fn ends_pause(setting: Setting, zone: Option<denon_marantz::Zone>, playing
     }
 }
 
-impl Handler<Changed> for DenonActor {
-    type Result = ();
-
-    fn handle(&mut self, msg: Changed, ctx: &mut Self::Context) {
-        if msg.0 != self.generation {
+impl DenonActor {
+    /// A state change of the receiver. The generation tells which connection sent it. `None` if
+    /// changes were lost.
+    pub(super) fn changed(&mut self, generation: u64, change: Option<Change>, ctx: &mut Ctx<Self>) {
+        if generation != self.generation {
             return;
         }
-        if let Some(change) = msg.1 {
+        if let Some(change) = change {
             let quiet = change.setting.quiet_changes(change.zone);
             if !quiet.is_empty() {
                 self.schedule_reload(ctx, quiet);
@@ -767,6 +778,7 @@ impl Handler<Changed> for DenonActor {
             // The kept sound mode can be missing from a new list.
             if change.setting == Setting::SoundModes {
                 self.sound_mode = None;
+                self.log_sound_modes();
             }
             match change.setting {
                 Setting::Tuner => {
@@ -902,8 +914,8 @@ mod tests {
         all(before)
             .into_iter()
             .zip(all(after))
-            .filter(|((_, a), (_, b))| a != b)
-            .map(|((kind, _), _)| kind)
+            .filter(|(a, b)| a != b)
+            .map(|(a, _)| a.kind())
             .collect()
     }
 
@@ -942,7 +954,7 @@ mod tests {
     }
 
     /// The media player of a volume or mute change has only the volume and the mute. They must be
-    /// all the attributes that such a change changes: the controller keeps the other ones.
+    /// all the attributes that such a change changes: the link keeps the other ones.
     #[test]
     fn a_volume_or_mute_change_changes_only_the_attributes_that_are_sent() {
         let cfg = DeviceConfig {
@@ -967,9 +979,9 @@ mod tests {
             let keep = |kind| kind == EntityKind::MediaPlayer;
             build_changes(&view, keep, false, levels, &mut changes);
             assert_eq!(1, changes.len());
-            let (kind, attrs) = changes.pop().expect("the media player");
-            assert_eq!(EntityKind::MediaPlayer, kind);
-            attrs
+            let change = changes.pop().expect("the media player");
+            assert_eq!(EntityKind::MediaPlayer, change.kind());
+            entities::tests::json(&change)
         };
         let base = ["PWON", "MV45", "MUOFF", "SINET"];
         for (setting, change) in [(Setting::Volume, "MV46"), (Setting::Muted, "MUON")] {

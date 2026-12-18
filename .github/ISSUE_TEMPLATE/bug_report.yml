@@ -91,7 +91,8 @@ body:
       label: Additional context and logs
       description: |
         Add any other context about the problem. Attach logs from when the issue happens.
-        Turn on _Debug log_ in the setup first, see the README.
+        Turn on the debug log in the setup first, see the README:
+        Advanced setup, Change the log level, Debug for this driver only.
         Logs are in the Remote UI under Settings/Development/Logs.
         Download the logs for Core and for the integration with Debug level.
 

@@ -4,8 +4,9 @@
 //! Entity commands against a fake receiver: the commands that the library sends.
 
 use super::Command;
-use super::commands::{Expected, Job, Parsed, run, run_steps};
+use super::commands::{Expected, Job, run, run_steps};
 use crate::config_store::DeviceConfig;
+use crate::entities::command::DeviceOp;
 use crate::entities::{
     EntityKind, NumberKind, SelectKind, SwitchKind, View, media_player, remote, select,
 };
@@ -23,6 +24,14 @@ fn params(value: &Value) -> Map<String, Value> {
     value.as_object().cloned().expect("object")
 }
 
+/// The run of a remote `send_cmd_sequence` with the parameters `p`.
+fn remote_run(p: &Value) -> remote::RemoteRun {
+    match Command::api(EntityKind::Remote, "send_cmd_sequence", Some(params(p))).op {
+        DeviceOp::Run(run) => run,
+        other => panic!("not a run: {other:?}"),
+    }
+}
+
 /// Run a command on a receiver that is on or in standby. Returns the result and the commands that
 /// the receiver got.
 async fn send(
@@ -33,7 +42,7 @@ async fn send(
 ) -> (Result<(), ServiceError>, Vec<String>) {
     let fake = Fake::start(power_on).await;
     let avr = crate::device::discovery::GatedAvr::from(fake.avr().await);
-    let msg = Command::new(kind, cmd_id.into(), params.cloned());
+    let msg = Command::api(kind, cmd_id, params.cloned());
     let result = run(&avr, None, &cfg(), &Expected::default(), &Job::single(msg)).await;
     (result, fake.commands())
 }
@@ -48,7 +57,7 @@ async fn sent(kind: EntityKind, cmd_id: &str, params: Option<&Map<String, Value>
 async fn sent_by_run(p: Value) -> Vec<String> {
     let fake = Fake::start(true).await;
     let avr = crate::device::discovery::GatedAvr::from(fake.avr().await);
-    let run = remote::command("send_cmd_sequence", Some(&params(&p))).expect("run");
+    let run = remote_run(&p);
     let lock = tokio::sync::Mutex::new(());
     let (_stop_tx, stop) = watch::channel(());
     let (cfg, expected) = (cfg(), Expected::default());
@@ -68,13 +77,9 @@ async fn stop_without_heos_is_sent_on_marantz() {
         is_denon: false,
         ..cfg()
     };
-    let stop = |kind| Command::new(kind, "stop".into(), None);
+    let stop = |kind| Command::api(kind, "stop", None);
     let simple = json!({ "command": "stop" });
-    let send_cmd = Command::new(
-        EntityKind::Remote,
-        "send_cmd".into(),
-        simple.as_object().cloned(),
-    );
+    let send_cmd = Command::api(EntityKind::Remote, "send_cmd", simple.as_object().cloned());
     for msg in [stop(EntityKind::MediaPlayer), send_cmd] {
         let known = fake.commands().len();
         let result = run(
@@ -284,6 +289,22 @@ async fn a_toggle_with_an_unknown_value_sends_nothing() {
     assert!(commands.is_empty(), "{commands:?}");
 }
 
+/// Text for the receiver goes to it as it is: as a simple command of the media player, with a
+/// remote `send_cmd`, and in a remote sequence.
+#[tokio::test]
+async fn text_for_the_receiver_is_sent_as_it_is() {
+    for text in ["MVUP", "SIGAME", "PWON"] {
+        let command = params(&json!({ "command": text }));
+        let remote = sent(EntityKind::Remote, "send_cmd", Some(&command)).await;
+        assert_eq!(vec![text], remote);
+        assert_eq!(vec![text], sent(EntityKind::MediaPlayer, text, None).await);
+    }
+    assert_eq!(
+        vec!["MVUP", "SIGAME", "PWON"],
+        sent_by_run(json!({ "sequence": ["MVUP", "SIGAME", "PWON"] })).await
+    );
+}
+
 /// A toggle in a run reads the power that an earlier step of the run set, also before the
 /// receiver reports it.
 #[tokio::test]
@@ -323,16 +344,6 @@ async fn a_repeated_toggle_in_a_run_flips_each_time() {
     );
 }
 
-#[test]
-fn a_sensor_has_no_commands() {
-    let kind = EntityKind::Sensor(crate::entities::SensorKind::DiracFilter);
-    let parsed = Job::parse(Command::new(kind, "on".into(), None));
-    assert!(
-        matches!(&parsed, Parsed::Invalid(ServiceError::NotSupported(text), _) if text == r#""on""#),
-        "{parsed:?}"
-    );
-}
-
 /// The quick selects have no current option on the fake receiver.
 #[tokio::test]
 async fn the_step_commands_of_a_select_send_an_option() {
@@ -366,7 +377,7 @@ async fn a_step_command_of_a_select_without_options_sends_nothing() {
         "select_next",
         "select_previous",
     ] {
-        let msg = Command::new(favorite, cmd.into(), None);
+        let msg = Command::api(favorite, cmd, None);
         let result = run(&avr, None, &cfg, &Expected::default(), &Job::single(msg)).await;
         assert_eq!(
             Err(ServiceError::Blocked("no option to select".into())),
@@ -408,11 +419,7 @@ async fn the_media_player_sends_power_on_before_the_source() {
     let source = choices.options.first().expect("a source");
     let source = params(&json!({ "source": source }));
     let known = fake.commands().len();
-    let msg = Command::new(
-        EntityKind::MediaPlayer,
-        "select_source".into(),
-        Some(source),
-    );
+    let msg = Command::api(EntityKind::MediaPlayer, "select_source", Some(source));
     let result = run(&avr, None, &cfg, &Expected::default(), &Job::single(msg)).await;
     assert!(result.is_ok(), "{result:?}");
     let commands = fake.commands().split_off(known);
@@ -452,11 +459,7 @@ async fn a_source_that_the_library_refuses_sends_no_power_on() {
         cfg.show_all_inputs = true;
         let source = params(&json!({ "source": "Game Box" }));
         let known = fake.commands().len();
-        let msg = Command::new(
-            EntityKind::MediaPlayer,
-            "select_source".into(),
-            Some(source),
-        );
+        let msg = Command::api(EntityKind::MediaPlayer, "select_source", Some(source));
         let result = run(&avr, None, &cfg, &Expected::default(), &Job::single(msg)).await;
         assert!(
             matches!(result, Err(ServiceError::BadRequest(_))),
@@ -489,12 +492,12 @@ async fn the_media_player_source_list_has_no_main_source() {
         play_state_pending: false,
         keep_position: false,
     };
-    let mut attrs = Map::new();
-    media_player::attributes(&view, &mut attrs);
-    let list = attrs["source_list"].as_array().expect("source list");
-    assert!(list.contains(&json!("CD")), "{list:?}");
-    assert!(!list.contains(&json!("Source")), "{list:?}");
-    assert!(!list.contains(&json!("SOURCE")), "{list:?}");
+    let list = media_player::attributes(&view)
+        .source_list
+        .expect("source list");
+    assert!(list.iter().any(|s| s == "CD"), "{list:?}");
+    assert!(!list.iter().any(|s| s == "Source"), "{list:?}");
+    assert!(!list.iter().any(|s| s == "SOURCE"), "{list:?}");
 }
 
 /// The fake receiver does not report the new mute: the second toggle uses the value that the
@@ -506,7 +509,7 @@ async fn a_second_mute_toggle_uses_the_value_of_the_first_one() {
     let (cfg, expected) = (cfg(), Expected::default());
     let known = fake.commands().len();
     for _ in 0..2 {
-        let msg = Command::new(EntityKind::MediaPlayer, "mute_toggle".into(), None);
+        let msg = Command::api(EntityKind::MediaPlayer, "mute_toggle", None);
         let result = run(&avr, None, &cfg, &expected, &Job::single(msg)).await;
         assert!(result.is_ok(), "{result:?}");
     }
@@ -522,7 +525,7 @@ async fn a_second_mute_toggle_uses_the_value_of_the_first_one() {
 /// A run of 3 `cursor_up` steps with `delay_ms` between them.
 fn cursor_up_run(delay_ms: u64) -> remote::RemoteRun {
     let p = json!({ "sequence": ["cursor_up"], "repeat": 3, "delay": delay_ms });
-    remote::command("send_cmd_sequence", Some(&params(&p))).expect("run")
+    remote_run(&p)
 }
 
 /// Run three steps while the lock is held by another command. `end` runs while the run waits for
@@ -618,6 +621,28 @@ async fn a_stop_during_the_delay_ends_the_run_at_once() {
     assert_eq!(1, fake.commands().len());
     // The delay after the first step is 5 s.
     assert!(first.elapsed() < Duration::from_secs(4));
+}
+
+/// A stop after the first step of a sequence ends the run before the next action, not only before
+/// the next repeat of the sequence.
+#[tokio::test]
+async fn a_stop_ends_a_repeated_sequence_before_the_next_action() {
+    let fake = Fake::start(true).await;
+    let avr = crate::device::discovery::GatedAvr::from(fake.avr().await);
+    let run = remote_run(&json!({
+        "sequence": ["cursor_up", "cursor_down"], "repeat": 2, "delay": 300
+    }));
+    let lock = tokio::sync::Mutex::new(());
+    let (stop_tx, stop) = watch::channel(());
+    let (cfg, expected) = (cfg(), Expected::default());
+    let steps = run_steps(&avr, None, &cfg, &expected, &run, &lock, stop);
+    let stopper = async {
+        crate::test_support::until("the first step", || !fake.commands().is_empty()).await;
+        stop_tx.send_replace(());
+    };
+    let (result, ()) = tokio::join!(steps, stopper);
+    assert_eq!(Some(1), result.expect("the run works"));
+    assert_eq!(vec!["MNCUP"], fake.commands());
 }
 
 /// The saved form of the tuner presets is used while the receiver has not shown its form.

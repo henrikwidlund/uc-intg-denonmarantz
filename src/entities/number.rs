@@ -4,31 +4,16 @@
 //! Number entities: the bass and treble levels of the main zone.
 
 use crate::config_store::{BeforeRead, DeviceConfig};
-use crate::entities::{NumberKind, View, availability, media_player};
+use crate::entities::{
+    Attributes, EntityKind, NumberKind, View, drop_same, entity_name, store, take_unknown,
+};
 use crate::errors::ServiceError;
-use crate::logging::RemoteText;
 use denon_marantz::{Avr, Query, State, ToneLevel, Zone};
-#[cfg(test)]
-use serde_json::json;
-use serde_json::{Map, Value};
-use std::str::FromStr;
-use uc_api::NumberCommand;
-use uc_api::intg::AvailableIntgEntity;
+use ucr_integration::entity as lib;
 
 /// Range of the main zone in dB.
 const MIN: i8 = ToneLevel::MAIN_MIN.db();
 const MAX: i8 = ToneLevel::MAIN_MAX.db();
-
-pub fn definition(mut entity: AvailableIntgEntity, _kind: NumberKind) -> AvailableIntgEntity {
-    let mut options = Map::new();
-    options.insert("min".into(), MIN.into());
-    options.insert("max".into(), MAX.into());
-    options.insert("step".into(), 1.into());
-    options.insert("decimals".into(), 0.into());
-    options.insert("unit".into(), "dB".into());
-    entity.options = Some(options);
-    entity
-}
 
 pub const fn name(kind: NumberKind) -> &'static str {
     match kind {
@@ -62,10 +47,63 @@ pub fn value(state: &State, kind: NumberKind) -> Option<i8> {
     .map(|level| level.db())
 }
 
-pub fn attributes(v: &View<'_>, kind: NumberKind, out: &mut Map<String, Value>) {
-    out.insert("state".into(), availability(v).into());
-    let value = value(v.state, kind).map_or(Value::Null, Value::from);
-    out.insert("value".into(), value);
+/// The attributes of a number. `None`: not in the send.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NumberAttrs {
+    pub state: Option<lib::NumberState>,
+    /// `Some(None)`: the number has no value.
+    #[expect(clippy::option_option, reason = "not in the send and no value differ")]
+    pub value: Option<Option<f64>>,
+}
+
+impl Attributes for NumberAttrs {
+    type Update = lib::NumberUpdate;
+
+    /// A number without a value is taken out.
+    fn keep_known(&mut self, known: &Self) {
+        if self.state == Some(lib::NumberState::Unavailable) {
+            return;
+        }
+        take_unknown(&mut self.value, known.value.as_ref(), Option::is_none);
+    }
+
+    fn drop_same(&mut self, known: &Self) {
+        let Self { state, value } = self;
+        drop_same(state, known.state.as_ref());
+        drop_same(value, known.value.as_ref());
+    }
+
+    fn update(&self) -> lib::NumberUpdate {
+        let Self { state, value } = *self;
+        let mut update = lib::NumberUpdate::new();
+        if let Some(state) = state {
+            update = update.state(state);
+        }
+        match value {
+            Some(Some(value)) => update.value(value),
+            Some(None) => update.no_value(),
+            None => update,
+        }
+    }
+
+    fn store(self, known: &mut Self) {
+        let Self { state, value } = self;
+        store(state, &mut known.state);
+        store(value, &mut known.value);
+    }
+}
+
+/// The attributes of a number.
+pub fn attributes(v: &View<'_>, kind: NumberKind) -> NumberAttrs {
+    let state = if v.connected {
+        lib::NumberState::On
+    } else {
+        lib::NumberState::Unavailable
+    };
+    NumberAttrs {
+        state: Some(state),
+        value: Some(value(v.state, kind).map(f64::from)),
+    }
 }
 
 /// What a number command does to the level.
@@ -79,30 +117,21 @@ enum Change {
     Down,
 }
 
-/// The change for a command: `set_value`, `increment` or `decrement`. A level outside the range
-/// is moved into it. A step of 1 needs no level. A larger step is counted from `current`: with
-/// an unknown level it is `Blocked`, and nothing is sent.
-fn change(
-    cmd_id: &str,
-    params: Option<&Map<String, Value>>,
-    current: Option<i8>,
-) -> Result<Change, ServiceError> {
-    let cmd = NumberCommand::from_str(cmd_id)
-        .map_err(|_| ServiceError::NotSupported(RemoteText(cmd_id).to_string()))?;
-    let up = match cmd {
-        NumberCommand::SetValue => {
-            let value = media_player::param_f64(params, "value")?;
+/// The change for an operation. A level outside the range is moved into it. A step of 1 needs no
+/// level. A larger step is counted from `current`: with an unknown level it is `Blocked`, and
+/// nothing is sent.
+fn change(op: NumberOp, current: Option<i8>) -> Result<Change, ServiceError> {
+    let (up, step) = match op {
+        NumberOp::Set(value) => {
             return Ok(Change::Set(
                 value.round().clamp(f64::from(MIN), f64::from(MAX)) as i8,
             ));
         }
-        NumberCommand::Increment => true,
-        NumberCommand::Decrement => false,
+        NumberOp::Increment(step) => (true, step),
+        NumberOp::Decrement(step) => (false, step),
     };
-    let step = params
-        .and_then(|p| p.get("step"))
-        .and_then(Value::as_f64)
-        .map_or(1, |s| s.round().max(1.0) as i8);
+    // The cast saturates.
+    let step = step.map_or(1, |s| s.round().max(1.0) as i8);
     if step == 1 {
         return Ok(if up { Change::Up } else { Change::Down });
     }
@@ -117,15 +146,10 @@ fn change(
 }
 
 /// Run a number command: `set_value`, `increment` or `decrement`.
-pub async fn command(
-    avr: &Avr,
-    kind: NumberKind,
-    cmd_id: &str,
-    params: Option<&Map<String, Value>>,
-) -> Result<(), ServiceError> {
+pub async fn command(avr: &Avr, kind: NumberKind, op: NumberOp) -> Result<(), ServiceError> {
     let current = avr.with_state(|state| value(state, kind));
     let tone = avr.tone();
-    match (kind, change(cmd_id, params, current)?) {
+    match (kind, change(op, current)?) {
         (NumberKind::Bass, Change::Set(db)) => tone.set_bass_db(db).await?,
         (NumberKind::Bass, Change::Up) => tone.bass_up().await?,
         (NumberKind::Bass, Change::Down) => tone.bass_down().await?,
@@ -136,106 +160,105 @@ pub async fn command(
     Ok(())
 }
 
+/// The number entity `kind` of a receiver: a level in dB in the range of the main zone.
+pub fn entity(cfg: &DeviceConfig, kind: NumberKind) -> lib::Entity<lib::Number> {
+    let kind = EntityKind::Number(kind);
+    lib::Number::entity(kind.entity_id(cfg.key()), entity_name(&cfg.name, kind))
+        .with_range(Some(f64::from(MIN)), Some(f64::from(MAX)))
+        .with_step(1.0)
+        .with_decimals(0)
+        .with_unit("dB")
+}
+
+/// What a number command does. The run rounds the value and keeps it in the range, see
+/// `change`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum NumberOp {
+    /// Set the level in dB.
+    Set(f64),
+    /// Step up, by the step if set, else by 1.
+    Increment(Option<f64>),
+    /// Step down, by the step if set, else by 1.
+    Decrement(Option<f64>),
+}
+
+/// Map a number command of the library to its name for the log and its operation. The library
+/// has checked the parameters. The name is the command id of the library, see
+/// [`lib::NumberCommand::name`], also for a command that this driver does not know: that command
+/// is not supported (501).
+pub fn parse(cmd: lib::NumberCommand) -> (&'static str, Result<NumberOp, ServiceError>) {
+    use lib::NumberCommand as C;
+    let name = cmd.name();
+    let op = match cmd {
+        C::SetValue { value, .. } => NumberOp::Set(value),
+        C::Increment { step, .. } => NumberOp::Increment(step),
+        C::Decrement { step, .. } => NumberOp::Decrement(step),
+        _ => return crate::entities::not_supported(name),
+    };
+    (name, Ok(op))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn definition_has_the_range_of_the_main_zone() {
-        let entity = AvailableIntgEntity {
-            entity_id: String::new(),
-            device_id: None,
-            entity_type: uc_api::EntityType::Number,
-            device_class: None,
-            name: std::collections::HashMap::default(),
-            icon: None,
-            description: None,
-            features: None,
-            area: None,
-            options: None,
-            attributes: None,
-        };
-        let options = definition(entity, NumberKind::Bass)
-            .options
-            .expect("options");
-        assert_eq!(serde_json::json!(-6), options["min"]);
-        assert_eq!(serde_json::json!(6), options["max"]);
-    }
-
-    fn params(value: &Value) -> Map<String, Value> {
-        value.as_object().cloned().expect("object")
+        let cfg = crate::entities::tests::cfg(true, true);
+        let options = entity(&cfg, NumberKind::Bass).definition()["options"].take();
+        assert_eq!(
+            serde_json::json!({ "min": -6.0, "max": 6.0, "step": 1.0, "decimals": 0, "unit": "dB" }),
+            options
+        );
     }
 
     #[test]
     fn set_value_rounds_and_stays_in_the_range() {
-        let set = |v: f64| change("set_value", Some(&params(&json!({ "value": v }))), Some(0));
+        let set = |v: f64| change(NumberOp::Set(v), Some(0));
         assert_eq!(Change::Set(3), set(3.0).expect("3"));
         assert_eq!(Change::Set(2), set(2.4).expect("2.4"));
         assert_eq!(Change::Set(6), set(10.0).expect("10"));
         assert_eq!(Change::Set(-6), set(-9.0).expect("-9"));
-        assert!(matches!(
-            change("set_value", None, Some(0)),
-            Err(ServiceError::BadRequest(_))
-        ));
-    }
-
-    #[test]
-    fn set_value_takes_a_number_or_a_number_as_text() {
-        let bad = |text: &str| Err(ServiceError::BadRequest(text.into()));
-        let set = |value: &Value| change("set_value", Some(&params(value)), Some(0));
-        assert_eq!(
-            bad("Missing parameter: value"),
-            change("set_value", None, Some(0))
-        );
-        assert_eq!(bad("Missing parameter: value"), set(&json!({})));
-        assert_eq!(Ok(Change::Set(3)), set(&json!({ "value": "3" })));
-        assert_eq!(
-            bad("Invalid parameter: value"),
-            set(&json!({ "value": "x" }))
-        );
-        assert_eq!(
-            bad("Invalid parameter: value"),
-            set(&json!({ "value": null }))
-        );
     }
 
     #[test]
     fn a_step_of_1_does_not_use_the_level() {
-        let one = params(&json!({ "step": 1 }));
         for current in [None, Some(0), Some(6), Some(-6)] {
-            assert_eq!(Ok(Change::Up), change("increment", None, current));
-            assert_eq!(Ok(Change::Down), change("decrement", None, current));
-            assert_eq!(Ok(Change::Up), change("increment", Some(&one), current));
-        }
-    }
-
-    #[test]
-    fn a_larger_step_is_counted_from_the_level() {
-        let two = params(&json!({ "step": 2 }));
-        let up = |current| change("increment", Some(&two), current);
-        let down = |current| change("decrement", Some(&two), current);
-        assert_eq!(Ok(Change::Set(5)), up(Some(3)));
-        assert_eq!(Ok(Change::Set(6)), up(Some(5)));
-        assert_eq!(Ok(Change::Set(1)), down(Some(3)));
-        assert_eq!(Ok(Change::Set(-6)), down(Some(-5)));
-    }
-
-    #[test]
-    fn a_larger_step_with_an_unknown_level_is_blocked() {
-        let two = params(&json!({ "step": 2 }));
-        for cmd in ["increment", "decrement"] {
-            assert!(
-                matches!(change(cmd, Some(&two), None), Err(ServiceError::Blocked(_))),
-                "{cmd}"
+            assert_eq!(Ok(Change::Up), change(NumberOp::Increment(None), current));
+            assert_eq!(Ok(Change::Down), change(NumberOp::Decrement(None), current));
+            assert_eq!(
+                Ok(Change::Up),
+                change(NumberOp::Increment(Some(1.0)), current)
+            );
+            assert_eq!(
+                Ok(Change::Up),
+                change(NumberOp::Increment(Some(0.2)), current)
             );
         }
     }
 
     #[test]
-    fn other_commands_are_not_supported() {
-        assert_eq!(
-            Some(ServiceError::NotSupported(r#""toggle""#.into())),
-            change("toggle", None, Some(0)).err()
-        );
+    fn a_larger_step_is_counted_from_the_level() {
+        let up = |current| change(NumberOp::Increment(Some(2.0)), current);
+        let down = |current| change(NumberOp::Decrement(Some(2.0)), current);
+        assert_eq!(Ok(Change::Set(5)), up(Some(3)));
+        assert_eq!(Ok(Change::Set(6)), up(Some(5)));
+        assert_eq!(Ok(Change::Set(1)), down(Some(3)));
+        assert_eq!(Ok(Change::Set(-6)), down(Some(-5)));
+        let far = change(NumberOp::Increment(Some(1e9)), Some(-6));
+        assert_eq!(Ok(Change::Set(6)), far);
+    }
+
+    #[test]
+    fn a_larger_step_with_an_unknown_level_is_blocked() {
+        for op in [
+            NumberOp::Increment(Some(2.0)),
+            NumberOp::Decrement(Some(2.0)),
+        ] {
+            assert!(
+                matches!(change(op, None), Err(ServiceError::Blocked(_))),
+                "{op:?}"
+            );
+        }
     }
 }

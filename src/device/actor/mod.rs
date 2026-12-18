@@ -12,6 +12,7 @@ mod config_tests;
 mod connect;
 #[cfg(test)]
 mod connect_tests;
+pub(crate) mod ctx;
 mod heos_player;
 #[cfg(test)]
 mod heos_player_tests;
@@ -27,23 +28,22 @@ pub(super) mod tests;
 use crate::config_store::DeviceConfig;
 use crate::device::commands::Expected;
 use crate::device::discovery;
-use crate::device::{DeviceEvent, DeviceStatus, ProbeAnswer, heos};
-use actix::WeakAddr;
-use actix::prelude::*;
+use crate::device::{
+    DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus, DeviceStopped, EventSink, ProbeAnswer, heos,
+};
 use connect::FailedPages;
+use ctx::{Ctx, SpawnHandle};
 use denon_marantz::heos::NowPlaying;
 use denon_marantz::{Avr, Change, Info, Query, StartStopper, Started, State};
 use log::debug;
 use probe::{PROBE_LINK_WAIT, SetupAsk};
-use state::{FIRST_EMIT_LIMIT, HTTP_POLL_INTERVAL, START_ANSWER_LIMIT};
+pub(crate) use state::FIRST_EMIT_LIMIT;
+use state::{HTTP_POLL_INTERVAL, START_ANSWER_LIMIT};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, oneshot, watch};
-
-/// A state change of the receiver. The generation tells which connection sent it.
-#[derive(Message)]
-#[rtype(result = "()")]
-struct Changed(u64, Option<Change>);
+use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::time::Instant;
 
 /// The telnet probe of the actor, see [`DenonActor::on_probe`].
 #[derive(Default)]
@@ -96,17 +96,61 @@ struct Connecting {
     attempt: watch::Receiver<u64>,
 }
 
-/// The start found other receiver values than the stored ones. It has the generation of the
-/// connection and the configuration version of the connect.
-#[derive(Message)]
-#[rtype(result = "()")]
-struct InfoChanged(u64, u64, Info);
+/// A message of the actor to itself, from one of its futures, see [`DeviceMsg::Internal`].
+pub struct Internal(InternalMsg);
 
-/// The absent values of the connection changed, see `Avr::watch_absent`. The generation tells
-/// which connection sent it.
-#[derive(Message)]
-#[rtype(result = "()")]
-struct AbsentChanged(u64);
+enum InternalMsg {
+    /// The start found other receiver values than the stored ones. It has the generation of the
+    /// connection and the configuration version of the connect.
+    InfoChanged(u64, u64, Box<Info>),
+    /// The start could not connect to the web interface. The generation tells which connection
+    /// sent it.
+    WebUnreachable(u64),
+    /// The answers of the start are in. The generation tells which connection sent it.
+    StartSynced(u64),
+    /// A running connect has a receiver that takes commands, before its start ends. It has the
+    /// attempt of the connect.
+    Early(u64, Arc<Avr>),
+    /// Asks for what a command needs to be sent again, see `command::send_again`.
+    SendAgain(command::SendAgain, oneshot::Sender<Option<command::Again>>),
+}
+
+/// The address of an actor for its own futures. It does not keep the actor running: a message
+/// to an actor that has stopped, or whose [`DeviceAddr`] are all dropped, is dropped. A clone
+/// costs no allocation.
+#[derive(Clone)]
+struct OwnAddr(mpsc::WeakUnboundedSender<DeviceMsg>);
+
+impl OwnAddr {
+    /// An address that reaches no actor.
+    fn none() -> Self {
+        Self(mpsc::unbounded_channel().0.downgrade())
+    }
+
+    /// `false` when all [`DeviceAddr`] of the actor are dropped: the actor takes no new messages
+    /// and ends when its futures end.
+    fn alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+
+    /// Queue `msg` in the mailbox of the actor. It is dropped if the actor has stopped.
+    fn send(&self, msg: InternalMsg) {
+        if let Some(tx) = self.0.upgrade() {
+            let _ = tx.send(DeviceMsg::Internal(Internal(msg)));
+        }
+    }
+
+    /// Queue `ask` and wait for its answer. `DeviceStopped` when all [`DeviceAddr`] are dropped
+    /// (the actor takes no new messages) or the actor has stopped.
+    async fn send_again(
+        &self,
+        ask: command::SendAgain,
+    ) -> Result<Option<command::Again>, DeviceStopped> {
+        let (reply, answer) = oneshot::channel();
+        self.send(InternalMsg::SendAgain(ask, reply));
+        answer.await.map_err(|_| DeviceStopped)
+    }
+}
 
 /// Result of a connect: the receiver, its changes and its address.
 struct Connected {
@@ -156,7 +200,8 @@ pub struct DenonActor {
     /// Incremented on each `UpdateConfig`.
     cfg_version: u64,
     key: Arc<str>,
-    controller: Recipient<DeviceEvent>,
+    /// The events go to the link and the device manager, see [`EventSink`].
+    events: EventSink,
     avr: Option<Arc<Avr>>,
     /// The web interface port of `avr` at the connect, see `forget_web_interface_port`.
     connect_web_port: Option<u16>,
@@ -176,7 +221,7 @@ pub struct DenonActor {
     /// it. It stays after the connection is closed. See `View::keep_position`.
     sent_item: Option<Arc<NowPlaying<'static>>>,
     /// The last media player send with a state had the state of a main zone that is on (`ON`,
-    /// `PLAYING`, `PAUSED` or `BUFFERING`): the controller has such a state. It stays after the
+    /// `PLAYING`, `PAUSED` or `BUFFERING`): the link has such a state. It stays after the
     /// connection is closed. See `hold_play_state`.
     player_state_sent: bool,
     /// The media player sends of this connection may leave out the state, see
@@ -202,11 +247,11 @@ pub struct DenonActor {
     /// The receiver of a running connect, before its start ends. Commands that do not read the
     /// state use it and wait on it.
     early_tx: watch::Sender<Option<Arc<Avr>>>,
-    /// The controller or a command wants a connection. While connected, it is false only in the
-    /// wait of a [`Disconnect`].
-    ///
-    /// [`Disconnect`]: crate::device::Disconnect
+    /// The link or a command wants a connection. While connected, it is false only in the wait of a
+    /// [`DeviceMsg::Disconnect`].
     want: bool,
+    /// The `wanted` value of the last [`DeviceEvent::Status`].
+    shown_want: bool,
     /// The receiver answers: telnet is connected, or the last HTTP read worked.
     telnet_up: bool,
     /// The last read over HTTP worked.
@@ -226,10 +271,8 @@ pub struct DenonActor {
     names_asked: u8,
     /// The names that changed and are not saved yet, as bits of `Names::bit`.
     names_pending: u8,
-    /// A [`Disconnect`] came while the receiver answered: the entities keep their state while not
-    /// connected.
-    ///
-    /// [`Disconnect`]: crate::device::Disconnect
+    /// A [`DeviceMsg::Disconnect`] came while the receiver answered: the entities keep their
+    /// state while not connected.
     keep_state: bool,
     attempts: u32,
     /// The connects look the receiver up and do not use the stored values, until one succeeds.
@@ -242,17 +285,15 @@ pub struct DenonActor {
     attempt: watch::Sender<u64>,
     /// The address of this actor, set when it starts. A weak address costs no allocation per
     /// command.
-    me: Option<WeakAddr<Self>>,
-    /// Incremented on each [`Disconnect`] and on each reconnect after a setup change. A command is
-    /// not sent again after one, see also [`stale`].
+    me: OwnAddr,
+    /// Incremented on each [`DeviceMsg::Disconnect`] and on each reconnect after a setup change.
+    /// A command is not sent again after one, see also [`stale`].
     ///
-    /// [`Disconnect`]: crate::device::Disconnect
     /// [`stale`]: DenonActor::stale
     disconnects: u64,
-    /// Set when a setup change needs a new connection during the wait of a [`Disconnect`]. A
-    /// connect or command in the wait then connects again with the new values.
-    ///
-    /// [`Disconnect`]: crate::device::Disconnect
+    /// Set when a setup change needs a new connection during the wait of a
+    /// [`DeviceMsg::Disconnect`]. A connect or command in the wait then connects again with the
+    /// new values.
     stale_config: bool,
     /// How long the last connects took. They set the time limit of the connect tries, see
     /// [`discovery::Stall`].
@@ -267,7 +308,7 @@ pub struct DenonActor {
     first_emit_limit: Duration,
     /// The end of the wait of the first send of the last connection for HEOS, see
     /// `start_first_emit`.
-    heos_wait_until: Option<tokio::time::Instant>,
+    heos_wait_until: Option<Instant>,
     /// The longest time that the sends of a connection are marked as not complete.
     start_answer_limit: Duration,
     /// An emit is scheduled.
@@ -293,8 +334,8 @@ pub struct DenonActor {
     signal_interval: Option<Duration>,
     /// Commands run one after the other.
     cmd_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Gets a new value on `stop_send`, on a new remote run and when the connection is closed. A
-    /// remote run stops when it gets one after its command was received.
+    /// Gets a new value on each new command that can be sent (see `stop_runs`) and when the
+    /// connection is closed. A remote run stops when it gets one after its command was received.
     run_stop: watch::Sender<()>,
     expected: Arc<Expected>,
     timers: Timers,
@@ -312,15 +353,16 @@ pub struct DenonActor {
 }
 
 impl DenonActor {
-    /// `key` is shared with the controller, which uses it to tell this actor from an older one.
-    pub fn new(key: Arc<str>, cfg: DeviceConfig, controller: Recipient<DeviceEvent>) -> Self {
+    /// `key` is shared with the device manager, which uses it to tell this actor from an older one.
+    /// The events go to `events`, see [`EventSink`].
+    pub fn new(key: Arc<str>, cfg: DeviceConfig, events: EventSink) -> Self {
         let gate = discovery::ReadGate::new();
         gate.set_absent(cfg.absent());
         Self {
             key,
             cfg: Arc::new(cfg),
             cfg_version: 0,
-            controller,
+            events,
             avr: None,
             connect_web_port: None,
             failed_pages: FailedPages::default(),
@@ -338,6 +380,7 @@ impl DenonActor {
             status_tx: watch::Sender::new(DeviceStatus::Disconnected),
             early_tx: watch::Sender::new(None),
             want: false,
+            shown_want: false,
             telnet_up: false,
             http_ok: false,
             http_checked: false,
@@ -351,7 +394,7 @@ impl DenonActor {
             attempts: 0,
             look_up: false,
             attempt: watch::Sender::new(0),
-            me: None,
+            me: OwnAddr::none(),
             disconnects: 0,
             stale_config: false,
             connect_times: discovery::ConnectTimes::default(),
@@ -388,30 +431,148 @@ impl DenonActor {
         self.http_ok || (self.cfg.use_telnet && self.telnet_up)
     }
 
-    /// Set the status and show it, if the shown status is different.
+    /// Set the status and show it, if the shown status is different. `Disconnected` is shown
+    /// again when [`Self::want`] changed, so that a disconnect that is asked for after a lost
+    /// connection is seen.
     fn set_status(&mut self, status: DeviceStatus) {
         self.status = status;
-        if *self.status_tx.borrow() != status {
+        let changed = *self.status_tx.borrow() != status;
+        if changed {
             let old = self.status_tx.send_replace(status);
             debug!("[{}] status {old:?} -> {status:?}", self.cfg.name);
-            self.controller.do_send(DeviceEvent::Status {
-                key: self.key.clone(),
+        }
+        if changed || (status == DeviceStatus::Disconnected && self.shown_want != self.want) {
+            self.shown_want = self.want;
+            self.events.send_event(DeviceEvent::Status {
                 status,
+                wanted: self.want,
             });
         }
     }
 }
 
-impl Actor for DenonActor {
-    type Context = Context<Self>;
+/// Messages that the actor loop handles in a row before it polls the futures, also when more
+/// messages are queued. The same limit as in actix 0.13.
+const MAX_MESSAGES_IN_A_ROW: usize = 256;
 
-    fn started(&mut self, ctx: &mut Self::Context) {
-        self.me = Some(ctx.address().downgrade());
+/// Receive a message without the coop budget of the task, as the actix mailbox does. The actor
+/// loop limits the messages in a row.
+fn recv(
+    rx: &mut mpsc::UnboundedReceiver<DeviceMsg>,
+    cx: &mut Context<'_>,
+) -> Poll<Option<DeviceMsg>> {
+    std::pin::pin!(tokio::task::unconstrained(rx.recv())).poll(cx)
+}
+
+impl DenonActor {
+    /// Start the actor as a task on the current thread. Needs a [`tokio::task::LocalSet`]: `main`
+    /// runs the driver on one.
+    pub fn start(mut self) -> DeviceAddr {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.me = OwnAddr(tx.downgrade());
+        tokio::task::spawn_local(self.run(rx));
+        DeviceAddr::new(tx)
+    }
+
+    /// The actor loop. It schedules as actix 0.13 does, see the table in the `ctx` module. It
+    /// handles one message or one callback at a time, with `&mut self`. No future runs while
+    /// it does. It handles up to [`MAX_MESSAGES_IN_A_ROW`] queued messages, then polls each
+    /// future and stream once and runs the callbacks of the ended futures and of each ready
+    /// stream item. After a full batch the task yields to other tasks. The loop ends after
+    /// [`DeviceMsg::Stop`], or when all addresses are dropped and no future is left.
+    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<DeviceMsg>) {
+        let mut ctx = Ctx::new();
+        self.started();
+        let mut open = true;
+        std::future::poll_fn(|cx| {
+            loop {
+                let mut batch = 0;
+                while open && batch < MAX_MESSAGES_IN_A_ROW && !ctx.stopping() {
+                    match recv(&mut rx, cx) {
+                        Poll::Ready(Some(msg)) => {
+                            self.dispatch(msg, &mut ctx);
+                            batch += 1;
+                        }
+                        // All addresses are dropped.
+                        Poll::Ready(None) => open = false,
+                        Poll::Pending => break,
+                    }
+                }
+                if ctx.stopping() {
+                    return Poll::Ready(());
+                }
+                let changed = ctx.poll_pass(&mut self, cx);
+                if ctx.stopping() {
+                    return Poll::Ready(());
+                }
+                if batch == MAX_MESSAGES_IN_A_ROW {
+                    // More messages can be queued. Other tasks run first.
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                // Without a start or cancel, the wakers of the futures and of the channel run
+                // the next pass.
+                if !changed {
+                    return if !open && ctx.is_idle() {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    };
+                }
+            }
+        })
+        .await;
+        self.stopped(&mut ctx);
+        // The receiver goes last, so `DeviceAddr::connected` is `false` only after the actor and
+        // its futures are dropped. The answer channels in the futures and in the queued messages
+        // are dropped: the callers that wait for an answer get `DeviceStopped`.
+        drop(ctx);
+        drop(self);
+        drop(rx);
+    }
+
+    /// Handle a message. A request gets its answer here, or from a future of the actor.
+    fn dispatch(&mut self, msg: DeviceMsg, ctx: &mut Ctx<Self>) {
+        match msg {
+            DeviceMsg::Connect => self.start_connect(ctx),
+            DeviceMsg::Disconnect => self.disconnect(ctx),
+            DeviceMsg::RefreshPosition => self.refresh_position(ctx),
+            DeviceMsg::Stop => {
+                self.want = false;
+                ctx.stop();
+            }
+            DeviceMsg::UpdateConfig(cfg) => self.update_config(*cfg, ctx),
+            DeviceMsg::ProbeNow(reply) => self.on_probe(probe::ProbeEvent::Asked(reply), ctx),
+            DeviceMsg::Command(msg, reply) => self.command(msg, reply, ctx),
+            DeviceMsg::Internal(Internal(msg)) => self.internal(msg, ctx),
+            #[cfg(test)]
+            DeviceMsg::Run(f) => f(self, ctx),
+        }
+    }
+
+    /// Handle a message of the actor to itself.
+    fn internal(&mut self, msg: InternalMsg, ctx: &mut Ctx<Self>) {
+        match msg {
+            InternalMsg::InfoChanged(generation, version, info) => {
+                if generation == self.generation {
+                    self.info_changed(*info, version, ctx);
+                }
+            }
+            InternalMsg::WebUnreachable(generation) => self.web_unreachable(generation, ctx),
+            InternalMsg::StartSynced(generation) => self.start_synced(generation, ctx),
+            InternalMsg::Early(attempt, avr) => self.early(attempt, avr),
+            InternalMsg::SendAgain(ask, reply) => {
+                let _ = reply.send(self.send_again_target(&ask));
+            }
+        }
+    }
+
+    fn started(&mut self) {
         self.keep_state = false;
         self.emit();
     }
 
-    fn stopped(&mut self, ctx: &mut Self::Context) {
+    fn stopped(&mut self, ctx: &mut Ctx<Self>) {
         self.close(ctx);
     }
 }

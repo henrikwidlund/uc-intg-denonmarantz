@@ -1,0 +1,43 @@
+{
+  "setup": {
+    "devices": {
+      "address": {
+        "missing": "Enter the address of the receiver.",
+        "note": "Enter the IP address or the host name of the receiver, for example when it is on another network.",
+        "title": "Address of the receiver"
+      },
+      "backup": {
+        "config": "Configured receivers",
+        "note": "Copy the text below to keep a backup of the configured receivers."
+      },
+      "choice": {
+        "label": "Receiver",
+        "title": "Choose your Denon or Marantz AVR"
+      },
+      "configured": {
+        "note": "The receivers found are set up already. Turn on the receiver you want to add and select Next to search again.",
+        "title": "No new receiver found"
+      },
+      "error": {
+        "all_configured": "The receivers found are configured already.",
+        "configured_as": "This receiver is configured already as {name}.",
+        "empty_id": "A receiver in the backup has no id.",
+        "id_twice": "A receiver is in the backup more than once.",
+        "none_found": "No receiver was found.",
+        "not_a_backup": "This is not a backup of the receivers of this integration (line {line}, column {column}). A backup from an older version of this integration cannot be restored: make a new backup."
+      },
+      "menu": {
+        "add": "Add a new receiver",
+        "devices": "Configured receivers",
+        "remove": "Remove a receiver"
+      },
+      "not_found": {
+        "note": "Turn the receiver on and make sure it is in the same network as the Remote. Select Next to search again.",
+        "title": "No receiver found"
+      },
+      "restore": {
+        "note": "Paste the text of a backup of the receivers of this integration and continue. It replaces all configured receivers."
+      }
+    }
+  }
+}

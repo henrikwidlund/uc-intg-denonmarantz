@@ -125,7 +125,7 @@ After a signal, the exit code is the code of the signal, also if a check failed.
   - the mute guard does not hold its mute (see step 6 of the [mute guard](#mute-guard));
   - the mute state is known and the receiver is not muted;
   - the receiver volume is at or below -40 dB;
-  - the driver shows the same volume as the receiver.
+  - the driver shows the receiver volume rounded down (the player shows whole numbers, 27.5 shows as 27).
 - An unmute comes only after the volume is at or below the volume before the change and at or below -40 dB (the
   volume of the receiver, or of the driver without the second connection).
 - While the mute guard holds its mute, the `volume` and `power` checks skip too: a volume command or a power on
@@ -520,15 +520,16 @@ Volume during the set back:
 The steps run in this order: `metadata`, `setup`, `entities`, `states`, `position_sends`, `values`, `signal`, `heos`,
 `media_info`, `remote_ui`, `standby`, `remote_wake`, `quick_wake`, `unused_receiver`, `selects`,
 `remote_commands`, `media_keys`, `mute`, `source`, `sound_mode`, `volume`, `power`, `abort_setup`, `http_mode`,
-`configure_options`, `volume_step`, `probe_again`, `backup_restore`, `ws_keepalive`, `ws_idle`, `ws_close`,
-`ws_driver_restart`, `unreachable`, `config_file`, `address_lookup`, `driver_restart`, `debug_log`,
-`python_config`, `broken_config`, `select_sweep`, `extra_entities`, `settings_restore`, `simple_commands`,
-`receiver_restart`, `restore_power`, `log`.
+`configure_options`, `volume_step`, `probe_again`, `backup_restore`, `unreachable`, `config_file`,
+`address_lookup`, `driver_restart`, `debug_log`, `python_config`, `broken_config`, `select_sweep`,
+`extra_entities`, `settings_restore`, `simple_commands`, `receiver_restart`, `restore_power`, `log`.
 
 - `metadata` asks the driver for its version and metadata. The driver id must be `denonavr_rs` and the metadata
   must have a setup schema.
 - `setup` adds the receiver with a new setup. It waits up to 330 s for the end of the setup.
+  - It ticks the advanced setup on the intro page and chooses the address on the advanced page.
   - An address that is not valid must be refused: the address page must come again.
+  - The receiver at the address gets the options page; the check keeps its defaults.
   - With telnet, the setup ends with the probe of the values that the receiver has. The report shows the absent
     and unknown values.
   - If the main zone is off, the driver shows a page; the check asks you to turn the receiver on (Enter probes
@@ -563,7 +564,7 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
 - `values` compares the selects, sensors, switches and numbers with the second connection, also the HDR input and
   output sensors. An HDR sensor without a value on the second connection is compared only on a receiver with
   HEOS, which gives the signal on telnet; the other values that come from a web page are not compared without a
-  value.
+  value. The media player volume must be the absolute volume sensor rounded down.
 - `signal` (after `values`) asks you to play an HDR10 or Dolby Vision source, then an SDR source. Each question
   lists the sources in `--avoid-sources`: do not use them. With `--avoid-sources`, the check is skipped if the
   source names page cannot be read, or if the input levels of the current source do not pass (see
@@ -754,15 +755,17 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
     without `--host-name`, or if the name does not resolve to the receiver address on this computer.
   - Search: without a host name, the driver must find the receiver by its MAC address or serial number within
     20 s. While the driver still connects, the dimmer is set to the option it already has: the command must wait
-    for the connect and work. An OK answer with a "not done" line for the command in the driver log fails the
-    part. The part is skipped if the connect ended before the dimmer command was sent.
+    for the connect and work. The check waits for the line in the driver log that says how the command ended:
+    an OK answer with a "not done" line (not sent, ignored, not run, failed or stopped), or with no end line
+    within 11 s, fails the part. The part is skipped if the connect ended before the dimmer command was sent.
   - The note has one text for each part. If both parts are skipped, the check is skipped, and the note gives
     the reason of each part: "host name skipped: ...; search skipped: ...".
 - `unreachable` configures the documentation address `192.0.2.1`, where nothing answers.
   - The receiver must become unavailable.
-  - Then the Dim dimmer command is sent: the driver must answer OK in less than 10 s and write the line
-    "command for ... not done, the answer is OK" to its log, unless the driver finds the receiver again by its
-    id. An error answer fails the check.
+  - Then the Dim dimmer command is sent: the driver must answer OK in less than 10 s. Within 11 s it must write a
+    line that the `select_option` command was not sent (or ignored, not run, failed or stopped) to its log. A
+    "done" line passes only if the driver found the receiver again by its id and saved its address. An error
+    answer or no end line fails the check.
   - Then the address is configured again and the dimmer is set back to its start option. If the start option
     is not known, no dimmer command is sent.
 - `configure_options` (after `http_mode`) changes "Show all sources", sets it back and checks the source list
@@ -770,7 +773,8 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
   have more sources with the option on. Else it must have at least as many, and the note says "not tested: no
   hidden source".
 - `volume_step` (after `configure_options`) sets the setup option for the volume step to 1 dB and to 0.5 dB.
-  For each, it checks `config.json` and the size of one `volume_up` step. The volume starts 2 dB below the
+  For each, it checks `config.json` and the size of one `volume_up` step on the `volume_db` sensor. The
+  player must show the receiver volume rounded down (27.5 shows as 27). The volume starts 2 dB below the
   start value and stays below it. The option and the volume are set back. It skips like the `volume` check.
 - `remote_commands` sends `DIMMER_TOGGLE` with the remote entity and sets the dimmer back after each part, also
   after a failure. The check is skipped if the start dimmer option is not known: the toggles could not be set
@@ -781,18 +785,20 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
     between the two steps (0.3 s in the sequence, 1 s in the repeat) plus 0.5 s.
   - If two toggles do not give a clear result (the dimmer is back at its start value, or the value did not
     change again), these two values are not checked, and the note says so.
-  - Stop: a run with repeat 20 and 2 s between the steps is stopped with `stop_send` after 0.5 s. The driver
-    log must have the line "stopped, steps sent" for it, and the dimmer must not change in the next 2.5 s.
-  - After a failure, a run that can still be open (its stop was not seen) gets a `stop_send` before the dimmer
+  - Stop: a run with repeat 20 and 2 s between the steps is ended after 0.5 s by a new run of two `DIM ?`
+    queries. The driver log must have the line "stopped, steps sent" for it, and the dimmer must not change in
+    the next 2.5 s.
+  - After a failure, a run that can still be open (its stop was not seen) gets such a new run before the dimmer
     is set back.
-- `debug_log` checks the debug log option of the setup with a driver that is started without `RUST_LOG`. It
-  changes only the `debug_log` value of `settings.json` and sets the file back at the end.
-  - With the option off, the log must have no debug lines.
-  - After the option is turned on, the Remote goes to standby and wakes up, so that the driver connects to the
-    receiver again. After that the log must have debug lines of the driver and of the library.
+- `debug_log` checks the log level page of the advanced setup with a driver that is started without
+  `RUST_LOG` and `UC_LOG_LEVEL`. It sets `log_level.json` back at the end, also after a failure.
+  - The driver is started with no chosen level (no `log_level.json`): the log must have no debug lines.
+  - In the setup it chooses _Debug for this driver only_ (`driver:debug`). Then the Remote goes to standby
+    and wakes up, so that the driver connects to the receiver again. After that the log must have debug
+    lines of the driver and of `ucr-integration`, and of the library: the driver names these targets.
   - If the driver did not connect again, the library lines are not needed and the note says "library debug
     lines not tested".
-  - Then the option is turned off, and the driver is started with the option on.
+  - The driver is started again with debug chosen: the log must have debug lines of the driver.
 - `extra_entities` changes the tone control switch and the bass level and sets them back.
   - Tone control: it is switched off and on again only if it is on at the start. If it is off, nothing is sent
     for it and the note says "tone control is off, not toggled".
@@ -808,22 +814,11 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
     `config.json` must get a probe with a higher `number` than before within 10 s after the setup.
 - `quick_wake` sends standby and wake-up events with short gaps.
   - No connect may fail in the step.
-  - After the last standby the driver must stay disconnected until the driver line of the last wake-up event
-    (`Got event: exit_standby`).
-  - From this line on, the driver must connect once, not drop the connection, log no driver line at level WARN
+  - After the last standby the driver must stay disconnected until the last wake-up event: the line of
+    `ucr-integration` that traces the received `exit_standby` event, or the time the sim sends the event when the
+    log has no such line.
+  - From then on, the driver must connect once, not drop the connection, log no driver line at level WARN
     or ERROR, and keep the telnet link open (with telnet, it must open).
-- `ws_keepalive` and `ws_close` use another, plain WebSocket connection to the driver, because they send ping
-  and close frames themselves.
-  - `ws_keepalive` sends a ping every second for 5 s and needs each pong within 1 s.
-  - `ws_close` closes with code 4001 and reason `bye`, needs the same code and reason back, and the driver log
-    must show within 3 s that the session ended.
-- `ws_driver_restart` (after `ws_close`) opens another WebSocket connection, stops the driver and starts it
-  again, like a driver update. The client must see the end of its connection within 5 s, connect again within
-  10 s (it tries every 0.5 s) and get the entity states. On macOS and Linux, the driver must stop by itself
-  after SIGTERM: close code 1001 on the connection and exit code 0. The driver is started again also when the
-  check fails, and the main connection is opened again.
-- The tool stops the driver with SIGTERM on macOS and Linux and waits up to 6 s for its end. A driver that
-  still runs is killed. On other systems the driver is killed at once.
 - `remote_ui` checks the remote entity: more than 300 simple commands, the number of pages, a button mapping
   and the `send_cmd` feature. It must offer no tuner, Dirac or picture mode commands for a receiver without
   them, and the number of quick select buttons must fit the receiver.
@@ -836,23 +831,32 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
 - `remote_wake` connects a new Remote. The first state of the media player must be known and not unavailable.
 - `unused_receiver` adds a second receiver to `config.json`, with an address where nothing answers. The driver
   must not try to connect it without subscribed entities. It must try once an entity is subscribed, and stop
-  when the last one is unsubscribed. It writes the saved `config.json` back at the end.
+  when the last one is unsubscribed: the driver line "not used by an awake Remote, disconnecting". It writes the saved `config.json` back at the end.
 - `selects` changes the dimmer and the ECO mode select, checks the sensor of each and sets them back.
 - `mute` mutes and unmutes. See [Safety rules for the volume](#safety-rules-for-the-volume) for when it runs.
 - `sound_mode` selects another sound mode and sets it back. The change is watched (see the
   [volume watch](#volume-watch)).
-- `volume` lowers the volume by 2, sends one volume up and sets the volume back. The volume never goes above
-  its start value. It is skipped without the second connection, if the driver does not show the volume of the
-  receiver, if the volume is above -40 dB, or if it is below 3 or not a whole number.
+- `volume` lowers the volume by 2, sends one volume up and sets the volume back. It reads the step on the
+  `volume_db` sensor; the player must show the receiver volume rounded down. The volume never goes above
+  its start value. It is skipped without the second connection, if the driver does not show the receiver
+  volume rounded down, if the volume is above -40 dB, or if it is below 3 or not a whole number.
 - `power` switches the receiver off and on. `--no-power` skips it.
-- `abort_setup` aborts a setup flow. The configuration and the entities must stay, the media player must be
-  available after it, and a new setup flow must start.
-- `backup_restore` makes a backup in the setup and restores it. A wrong restore text must be refused. After
-  the restore, the entities must be the same and the receiver must be available.
+- `abort_setup` aborts a setup flow at its menu, two times. While the first flow is open, it sends the current
+  dimmer option again (no change on the receiver). Within 11 s the driver must write a line that the
+  `select_option` command was done; any other end line or no line fails the check. If the dimmer option is not
+  known, no command is sent and the note says so. The configuration and the entities must stay, and the media
+  player must be available after it.
+- `backup_restore` makes a backup with the menu of the advanced setup and restores it. The backup must have the
+  receiver of the checks. After the restore, the entities must be the same and the receiver must be available.
+  The backup is the same as the stored receivers, so the restore changes nothing.
 - `config_file` checks that `config.json` has the fields of the Python integration, the receiver type, the
   update method and the serial number, and that the id is the MAC address or the serial number.
-- `driver_restart` starts the driver again with the same `config.json`. The driver must offer the same
-  entities right after the start, show the power of the main zone, and then show the values of the receiver.
+- `driver_restart` stops the driver and starts it again with the same `config.json`. On macOS and Linux, the
+  driver must stop by itself after SIGTERM, with the line "Stopped" and exit code 0. The driver must offer the
+  same entities right after the start, show the power of the main zone, and then show the values of the
+  receiver.
+  - The tool stops the driver with SIGTERM on macOS and Linux and waits up to 6 s for its end. A driver
+    that still runs is killed. On other systems the driver is killed at once.
 - `python_config` starts the driver with a `config.json` of the Python integration, with the serial number as
   the id. The driver must keep the serial number as the key and add the MAC address and the serial number.
   It writes the saved `config.json` back at the end. It is skipped in HTTP mode: the driver does not probe.
@@ -861,6 +865,9 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
 - `select_sweep` selects every option of the selects (see `--kinds` in [Options](#options)), checks the
   entities after each change and sets the selects back. The sweep is watched (see the
   [volume watch](#volume-watch)).
+  Before the next option, it waits for the driver line that says how `select_option` ended. A "not sent",
+  "failed" or "stopped" line fails the option, and so does no end line within 11 s; an "ignored" or "not run"
+  line counts as refused.
 - `settings_restore` checks the save and the set back of `simple_commands`: it saves the settings, changes the
   sleep timer, sets the settings back and checks that all came back. See [Restore file](#restore-file).
 - `simple_commands` sends the simple commands of the remote entity and sets the settings back. See
@@ -872,9 +879,6 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
   expected: n + Enter fails the check.
 - `receiver_restart` runs only with `--only receiver_restart`. It sends `NETWORK_RESTART` to the receiver and
   checks that the driver connects again (at most 3 minutes) and shows the values of the receiver.
-- `ws_idle` runs only with `--only ws_idle`. Another WebSocket connection to the driver sends nothing for 45 s,
-  not even pings, and must then still get an answer to a request. The driver closes a connection after 40 s
-  without a message, so only the answers to the pings of the driver keep it open.
 
 ## Source set back after a question
 
@@ -941,7 +945,7 @@ Only one receiver address is allowed. An unknown option is refused.
 - A check that is in both lists does not run.
 - `restore_power` and `log` always run at the end, also with `--only` and `--skip`.
 - If `metadata`, `setup`, `entities` or `states` fails, only `restore_power` and `log` run after it.
-- `ws_idle` and `receiver_restart` run only if `--only` names them.
+- `receiver_restart` runs only if `--only` names it.
 
 `--kinds` and `--avoid-sources`:
 
@@ -1029,15 +1033,23 @@ steps run in HTTP mode. `setup` fails if `config.json` still has telnet. Skipped
 - `RUST_LOG` is added after the default driver log filter. A level in it replaces the default level for the same
   name, for example `denon_marantz=trace,denon_marantz_heos=trace`.
 - The checks read debug lines of the driver, so do not set `uc_intg_denonmarantz` or `denon_marantz` below
-  `debug`.
-- The checks read the driver log by lines: `[<time> <level> <target>] <message>`. A text only counts in the message
+  `debug`. The default filter also has `ucr_integration::msg=debug`, and the tool sets `UC_API_MSG_TRACING=in`:
+  `ucr-integration` then logs each message that the driver gets at debug level, with the secrets left out.
+  `quick_wake` reads the line of the wake-up event.
+- A level chosen on the log level page of the setup is kept in `log_level.json` in the configuration folder
+  and is laid over `RUST_LOG`. `debug_log` removes the file while it runs and sets it back at the end.
+- The driver writes its log lines to standard output. The tool writes standard output and standard error
+  (for example a panic) to `driver.log` in the configuration folder.
+- The checks read the driver log by lines: `<time> <level> <spans>: <target>: <message>`, the layout of the log
+  output of `ucr-integration`. Only a line with spans has the `<spans>: ` part. A text only counts in the message
   of a line, and only for the targets that the check needs. Most checks read only the lines of the driver (target
   `uc_intg_denonmarantz`). The lines for an open or lost telnet link in `quick_wake` and `receiver_restart` come
-  only from the library (target `denon_marantz`). The `log` check, the count of debug lines in `debug_log` and the
-  connect lines of the other receiver in `unused_receiver` read the lines of all targets. A line without this
-  start, for example the second line of a message, only counts for the panic in `log`.
-- Only the `debug_log` check starts the driver without `RUST_LOG`, because `RUST_LOG` overrides the debug log
-  option of the setup. It sets `settings.json` back at the end.
+  only from the library (target `denon_marantz`). The lines of the received messages come from `ucr-integration`
+  (target `ucr_integration::msg`). The `log` check, the count of debug lines in `debug_log` and the connect lines
+  of the other receiver in `unused_receiver` read the lines of all targets. A line without this start, for
+  example the second line of a message, only counts for the panic in `log`.
+- Only the `debug_log` check starts the driver without `RUST_LOG`, so that its level is info or the level
+  chosen in the setup. The tool always starts the driver without `UC_LOG_LEVEL`.
 - The trace shows the full telnet and HEOS lines only if the driver is built with
   `cargo build --release --features sensitive-logs`. Start the tool with `--no-build` then, else its own build
   replaces that binary. These lines can hold titles and account names: do not share such a log.

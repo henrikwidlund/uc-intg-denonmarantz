@@ -45,7 +45,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets
 
-      # The fallback code of src/server/mod.rs builds only without mDNS.
+      # The build without the mDNS publisher of ucr-integration.
       - name: Clippy without default features
         run: cargo clippy --locked --all-targets --no-default-features
 
@@ -214,5 +214,5 @@ jobs:
       - name: Coverage
         run: >-
           cargo llvm-cov --locked --all-features --summary-only
-          --ignore-filename-regex '(test_support|test_util|tests)\.rs'
+          --ignore-filename-regex '(test_support|tests)\.rs'
           --fail-under-lines 89
