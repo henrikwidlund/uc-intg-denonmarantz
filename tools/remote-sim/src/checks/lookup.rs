@@ -11,6 +11,7 @@ use super::{
 use crate::driver::LogMark;
 use crate::driver::log::LogText;
 use crate::{Check, Ctx, Fail};
+use denon_marantz::{DiscoveryConfig, ReceiverIds, discover_all_until};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
@@ -26,15 +27,23 @@ pub(super) const ADDRESS_LINE: &str = "] address changed: ";
 pub(super) const HOST_LINE: &str = "] host name ";
 pub(super) const RESOLVED_LINE: &str = " resolved to ";
 
+/// Why the search part is skipped when the search of [`receiver_answers`] does not find the
+/// receiver.
+const NO_MDNS: &str = "the receiver does not answer mDNS here (other subnet or no mDNS reflector)";
+
 /// The stored address does not answer: the driver must find the receiver by the host name of
 /// `--host-name` (part "host name") and by a search for its MAC address or serial number (part
-/// "search"). In the search part, a dimmer command with the current option is sent while the
+/// "search"). The search part is skipped if the receiver does not answer a search of the tool, see
+/// [`receiver_answers`]. In the search part, a dimmer command with the current option is sent while the
 /// connect still runs: it must wait for the connect and work. At the end the saved `config.json`
 /// is written back and the driver is started again.
 pub async fn address_lookup(ctx: &mut Ctx) -> Check {
     let good = tokio::fs::read_to_string(ctx.driver.config_file()).await?;
     let config = read_config(ctx).await?;
-    let address = config_device(ctx, &config)?["address"]
+    let device = config_device(ctx, &config)?;
+    let mac = device["mac"].as_str().map(str::to_owned);
+    let serial = device["serial"].as_str().map(str::to_owned);
+    let address = device["address"]
         .as_str()
         .filter(|a| !a.is_empty() && *a != UNUSED_ADDRESS)
         .ok_or_else(|| Fail::new("config.json has no address"))?
@@ -47,7 +56,10 @@ pub async fn address_lookup(ctx: &mut Ctx) -> Check {
             Some(host) => host_part(ctx, &config, &address, &host).await,
             None => Err(Fail::skip("no --host-name")),
         };
-        let search = search_part(ctx, &config, &address, option.as_deref()).await;
+        let search = match receiver_answers(mac.as_deref(), serial.as_deref()).await {
+            Ok(()) => search_part(ctx, &config, &address, option.as_deref()).await,
+            Err(e) => Err(e),
+        };
         combine(&[("host name", host.into()), ("search", search.into())])
     }
     .await;
@@ -74,6 +86,28 @@ async fn host_part(ctx: &mut Ctx, config: &Value, address: &str, host: &str) -> 
         return Err(Fail::new("no host name line in the driver log"));
     }
     Ok(format!("connected in {ms} ms"))
+}
+
+/// Search the network for the receiver with the MAC address `mac` or the serial number `serial`,
+/// with SSDP and mDNS as the driver does. A skip if it is not found or the search fails. Nothing
+/// is searched without ids: the search part then fails on its own.
+async fn receiver_answers(mac: Option<&str>, serial: Option<&str>) -> Result<(), Fail> {
+    if mac.is_none() && serial.is_none() {
+        return Ok(());
+    }
+    let ids = ReceiverIds {
+        mac_address: mac,
+        serial_number: serial,
+    };
+    let is_it = |r: &denon_marantz::DiscoveredReceiver| ids.same(r.ids()) == Some(true);
+    let found = discover_all_until(&DiscoveryConfig::default(), is_it)
+        .await
+        .map_err(|e| Fail::skip(format!("the search of the tool failed: {e}")))?;
+    if found.iter().any(is_it) {
+        Ok(())
+    } else {
+        Err(Fail::skip(NO_MDNS))
+    }
 }
 
 /// The driver must find the receiver with a search, store the address again and keep no host

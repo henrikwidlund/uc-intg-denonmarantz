@@ -758,6 +758,9 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
     for the connect and work. The check waits for the line in the driver log that says how the command ended:
     an OK answer with a "not done" line (not sent, ignored, not run, failed or stopped), or with no end line
     within 11 s, fails the part. The part is skipped if the connect ended before the dimmer command was sent.
+    Before the part, the tool searches the network itself, as the driver does (SSDP and mDNS, about 3 s). The
+    part is skipped if this search does not find the receiver by its MAC address or serial number: the receiver
+    does not answer mDNS here, for example on another subnet with no mDNS reflector.
   - The note has one text for each part. If both parts are skipped, the check is skipped, and the note gives
     the reason of each part: "host name skipped: ...; search skipped: ...".
 - `unreachable` configures the documentation address `192.0.2.1`, where nothing answers.
