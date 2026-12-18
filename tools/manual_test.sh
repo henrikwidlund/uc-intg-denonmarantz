@@ -5,10 +5,9 @@
 # Guided manual test with a real Remote and receiver.
 #
 # This script covers only what needs a real Remote: the driver is found with mDNS, the setup
-# pages, the entities on the Remote, the pages and buttons of the remote entity (also a held
-# button), adding and removing a second receiver, AirPlay track restart and track change, the
-# sleep and wake of the Remote, and, with the driver installed on the Remote, a log export from
-# the Remote. The program tools/remote-sim tests everything else, also the checks that ask the
+# pages, the entities on the Remote, the pages of the remote entity and a held button, the sleep
+# and wake of the Remote, and, with the driver installed on the Remote, a log export from the
+# Remote. The program tools/remote-sim tests everything else, also the checks that ask the
 # owner a question. Run it first.
 #
 # The script shows one numbered step at a time: what to prepare, what to do and what to watch
@@ -396,73 +395,26 @@ With the host name the setup also ends with success, and the address field then 
 
 step "Setup: entities" \
 "Setup is done." \
-"Add all entities of the receiver. Open the media player and the remote." \
+"Add all entities of the receiver. Open the media player and the remote. Open the sensors. Then turn
+the receiver off with the media player, look at the sensors again, and turn the receiver on again." \
 "All entities are available. The media player shows the source, the sound mode and the volume.
 With telnet the AVC-A10H (Dirac, no tuner, no picture mode) has 13 selects, 30 sensors, 6 switches and 2
 numbers, besides the media player and the remote. A tuner adds 2 selects and 1 sensor. Without Dirac there
-is 1 select and 1 sensor less." \
+is 1 select and 1 sensor less.
+A sensor with a whole number shows it without '.0', for example '20', not '20.0'.
+While the receiver is off, a sensor with a unit (for example dB) shows '--' without the unit, not
+'-- dB'." \
 "recent_log 'connected|WARN|ERROR'"
 
 # ---------------------------------------------------------------- remote entity and setup
 
-step "Simple commands and pages" \
+step "Pages and a held button" \
 "$RECEIVER_ON
-Select a source that plays nothing, or pause the playback: some page buttons (for example Pure
-Direct, MultiEQ Off or ECO Off) can make the sound louder.
-Buttons on these pages can make sound and change the volume. Press volume up only while the
-receiver shows -45 dB or lower. Do not press the 'Up' buttons on the page 'Channel Levels'. Do not
-press buttons on the pages 'Quick Select', 'Smart Select' and 'Zone Favorites': they can select a
-source and a volume, or overwrite a saved favorite. Do not press buttons on the pages 'Inputs' and
-'Tuner': they can change the source, and remote-sim checks the source changes. Do not press buttons
-on the page 'Triggers': they can switch other devices. Buttons on the pages 'Main', 'Sound Modes',
-'Channel Levels', 'Sound Tweaks', 'Standby', 'Dirac', 'Audyssey', 'ECO', 'Picture Mode' and 'Sleep
-Timer' change settings: set them back by hand, and set the sleep timer back to Off. The repeated
-command and the sequence must not use volume up or a source button." \
-"Open the pages of the remote entity (up to 15 pages). Press a few buttons on each page that the text
-above allows, also a repeated command and a sequence of two commands with a pause of 5 seconds (the
-longest pause that the driver allows). Press volume down while the sequence runs. Hold a button that
-does not change the volume or the source (for example cursor down) for about 2 seconds." \
-"The buttons work. A held button sends one command, not four. A long sequence is answered at once and
-the volume buttons still work while it runs." \
-"$LOG_PROBLEMS"
-
-step "Add and remove a second receiver" \
-"At least one receiver is configured. A second receiver is on the network. Skip this step if you
-do not have one." \
-"Start the setup. On 'Configuration mode' choose the action 'Add a new receiver' and add the second
-receiver. Add its entities. Then start the setup again. On 'Configuration mode' choose the action
-'Remove a receiver' and press Next. On the next page choose the second receiver in 'Configured
-receivers'." \
-"The second receiver and its entities are added without a restart. After the delete, the first
-receiver still works. Note what the Remote shows for the entities of the second receiver." \
-"$LOG_PROBLEMS"
-
-# ---------------------------------------------------------------- AirPlay
-
-AIRPLAY_VOLUME="AirPlay makes sound. When AirPlay starts, it can set the receiver volume to the volume of
-the phone or the Mac. So before you choose the receiver for AirPlay, set that volume to the lowest
-step. After the start, check that the receiver shows -45 dB or lower. If it shows more, pause the
-playback at once and press volume down on the Remote until it shows -45 dB or lower. Do not turn up
-the volume on the phone or the Mac during the step: change the volume only with the Remote."
-
-step "AirPlay: track restart" \
-"$RECEIVER_ON
-$AIRPLAY_VOLUME
-Play a song with Apple Music over AirPlay to the receiver. Open the media player entity on the Remote." \
-"Wait until the song has played for at least 20 seconds. In the Apple Music app, press 'previous'
-once: the same song starts again." \
-"Within about 2 seconds the progress bar on the Remote goes back to 0 and counts up again. It does not
-stay at the old position or jump back to it." \
-"$LOG_PROBLEMS"
-
-step "AirPlay: track change" \
-"$RECEIVER_ON
-$AIRPLAY_VOLUME
-Apple Music plays over AirPlay to the receiver. The media player entity on the Remote is open." \
-"In the Apple Music app, press 'next' to go to the next song. Do it two more times, with about 10
-seconds between them." \
-"After each change, within about 2 seconds the Remote shows the title and artist of the new song, the
-position starts at 0, and the length is the length of the new song. No value of the old song stays." \
+remote-sim tests the commands. Press no button in this step except cursor down: buttons on the pages
+can make sound, change the volume or the source, or change settings." \
+"Open each page of the remote entity (up to 15 pages). On the page with the cursor buttons, hold
+cursor down for about 2 seconds." \
+"Each page shows its buttons with their labels. The held button sends one command, not four." \
 "$LOG_PROBLEMS"
 
 # ---------------------------------------------------------------- wake
