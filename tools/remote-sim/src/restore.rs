@@ -1634,7 +1634,8 @@ const SOURCE_NOT_TAKEN: &str = "the receiver did not take the saved source";
 const SOURCE_LEVELS: &str = "the saved source did not pass the mute guard (input levels above 0 \
      dB, not known, or not read), so the source before was selected again";
 const GUARD_NOT_STARTED: &str = "the mute guard could not start (mute state or source not known, \
-     the mute failed, or the guard holds its mute), so no source was selected";
+     the mute failed, or the guard holds its mute), so no source was selected. The settings stay \
+     changed until the next remote-sim run: it sets them back at its start";
 const PRESET_NOT_TAKEN: &str = "the receiver did not take the saved speaker preset";
 const SOURCE_LOST: &str = "the receiver lost the saved source again, or did not report it";
 const MIXED_SOURCES: &str = "the lines have a marked and an unmarked source line with a code";

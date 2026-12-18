@@ -189,13 +189,48 @@ pub async fn read_pages<T>(avr: &Avr, read: impl FnOnce(&State) -> T) -> Result<
     Ok(avr.with_state(read))
 }
 
+/// The longest time that [`confirm_mute`] asks the mute state again.
+const MUTE_LIMIT: Duration = Duration::from_secs(3);
+
+/// Time between two mute queries in [`confirm_mute`].
+const MUTE_POLL: Duration = Duration::from_millis(500);
+
+/// Send the mute state `muted` with `send` and ask it with `ask` until the receiver reports it, at
+/// most [`MUTE_LIMIT`]. The receiver sends each answer to every telnet client, so an answer can
+/// belong to another client or be late. After the first answer with another state, the mute is
+/// sent once more.
+async fn confirm_mute(
+    muted: bool,
+    send: impl AsyncFn() -> Result<(), Fail>,
+    ask: impl AsyncFn() -> Result<Option<bool>, Fail>,
+) -> Result<(), Fail> {
+    send().await?;
+    let deadline = Instant::now() + MUTE_LIMIT;
+    let mut sent_again = false;
+    loop {
+        if ask().await? == Some(muted) {
+            return Ok(());
+        }
+        if Instant::now() + MUTE_POLL > deadline {
+            let state = if muted { "muted" } else { "unmuted" };
+            return Err(Fail::new(format!("the receiver did not report {state}")));
+        }
+        if !sent_again {
+            send().await?;
+            sent_again = true;
+        }
+        sleep(MUTE_POLL).await;
+    }
+}
+
 /// The receiver as the guard uses it. Each value comes from a question that the receiver answered
 /// now, see [`oracle::ask_fresh`]. [`Avr`] is the real receiver and reads the receiver only with
 /// that function and [`read_pages`]; the tests use a fake.
 pub trait Receiver {
     /// The mute state and the source of the main zone.
     async fn mute_and_source(&self) -> Result<(Option<bool>, Option<Source>), Fail>;
-    /// Send the mute state `muted` and ask it again. Error if the receiver does not report it.
+    /// Send the mute state `muted` and ask it again, see [`confirm_mute`]. Error if the receiver
+    /// does not report it.
     async fn set_mute(&self, muted: bool) -> Result<(), Fail>;
     /// The volume of the main zone, on the scale of the Remote (dB plus 80).
     async fn volume(&self) -> Result<f64, Fail>;
@@ -220,17 +255,21 @@ impl Receiver for Avr {
     }
 
     async fn set_mute(&self, muted: bool) -> Result<(), Fail> {
-        self.telnet_send(Zone::Main, Command::Mute(muted)).await?;
-        let asks = [Ask::Query(Query::Mute)];
-        let now = ask_fresh(self, &asks, ANSWER_LIMIT, |state| {
-            state.zone(Zone::Main).muted
-        })
-        .await?;
-        if now == Some(muted) {
-            return Ok(());
-        }
-        let state = if muted { "muted" } else { "unmuted" };
-        Err(Fail::new(format!("the receiver did not report {state}")))
+        confirm_mute(
+            muted,
+            async || {
+                self.telnet_send(Zone::Main, Command::Mute(muted)).await?;
+                Ok(())
+            },
+            async || {
+                let asks = [Ask::Query(Query::Mute)];
+                ask_fresh(self, &asks, ANSWER_LIMIT, |state| {
+                    state.zone(Zone::Main).muted
+                })
+                .await
+            },
+        )
+        .await
     }
 
     async fn volume(&self) -> Result<f64, Fail> {
@@ -819,6 +858,48 @@ mod tests {
             levels_ok(&levels(None, Some(5), None)).is_err_and(|e| e.contains("above 0 dB")),
             "a level above 0 dB is named also if the page is not complete"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mute_is_asked_again_and_sent_once_more() {
+        // The first answer is stale, the second shows the mute.
+        let sends = Cell::new(0);
+        let answers = RefCell::new(vec![Some(true), Some(false)]);
+        let done = confirm_mute(
+            true,
+            async || {
+                sends.set(sends.get() + 1);
+                Ok(())
+            },
+            async || Ok(answers.borrow_mut().pop().flatten()),
+        )
+        .await;
+        assert!(done.is_ok());
+        assert_eq!(sends.get(), 2, "sent once more after the first miss");
+
+        // The receiver never reports the unmute: the error comes after the limit.
+        let sends = Cell::new(0);
+        let asks = Cell::new(0);
+        let start = Instant::now();
+        let done = confirm_mute(
+            false,
+            async || {
+                sends.set(sends.get() + 1);
+                Ok(())
+            },
+            async || {
+                asks.set(asks.get() + 1);
+                Ok(Some(true))
+            },
+        )
+        .await;
+        assert_eq!(
+            done.map_err(|e| e.msg),
+            Err("the receiver did not report unmuted".to_owned())
+        );
+        assert_eq!(sends.get(), 2, "sent once more only");
+        assert_eq!(asks.get(), 7, "asked at 0 s and every 500 ms until 3 s");
+        assert_eq!(start.elapsed(), MUTE_LIMIT);
     }
 
     #[tokio::test]
