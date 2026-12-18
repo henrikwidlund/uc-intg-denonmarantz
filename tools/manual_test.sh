@@ -6,9 +6,10 @@
 #
 # This script covers only what needs a real Remote: the driver is found with mDNS, the setup
 # pages, the entities on the Remote, the pages of the remote entity and a held button, the sleep
-# and wake of the Remote, and, with the driver installed on the Remote, a log export from the
-# Remote. The program tools/remote-sim tests everything else, also the checks that ask the
-# owner a question. Run it first.
+# and wake of the Remote, press-and-hold (UC_PRESS_AND_HOLD=1, not with the driver installed on
+# the Remote) and, with the driver installed on the Remote, a log export from the Remote. The
+# program tools/remote-sim tests everything else, also the checks that ask the owner a question.
+# Run it first.
 #
 # The script shows one numbered step at a time: what to prepare, what to do and what to watch
 # for. Enter runs the step command (if the step has one). You then type what happened. All
@@ -36,6 +37,9 @@ mkdir -p test-results || exit 1
 RESULTS="$PWD/test-results/manual-test-results-$(date +%Y%m%d-%H%M%S).md"
 BIN="$PWD/target/release/uc-intg-denonmarantz"
 DRIVER_PID=""
+# Value of UC_PRESS_AND_HOLD for the driver that the script starts. Empty: not set, also when the
+# caller has set it. Only the press-and-hold step sets it.
+PRESS_AND_HOLD=""
 SELECTION="$*"
 STEP=0
 # Debug lines of the driver and the libraries.
@@ -58,6 +62,7 @@ elif [[ "$mode" = "2" ]]; then
     echo
     echo "In the RustRover run configuration:"
     echo "  - Environment variables: RUST_LOG=$DRIVER_LOG_LEVEL"
+    echo "    Do not set UC_PRESS_AND_HOLD. Only the press-and-hold step asks for it."
     echo "  - Logs tab: turn on 'Save console output to file' and choose a file."
     echo "  - The working directory is UC_CONFIG_HOME if it is not set."
     read -r -p "Config folder of the driver (UC_CONFIG_HOME), Enter = $PWD: " CONFIG_DIR
@@ -81,10 +86,13 @@ else
 fi
 # check_export uses only lines of the Remote export from this time on (UTC, as in the export).
 TEST_START_UTC=$(date -u '+%Y-%m-%d %H:%M:%S')
-# recent_log shows only lines written after this point.
+# recent_log shows only lines written after this point. LOG_HEAD is the first line of the file
+# then: another first line means that the file was written again from its start.
 LOG_START=0
+LOG_HEAD=""
 if [[ -n "$LOG" ]] && [[ -f "$LOG" ]]; then
     LOG_START=$(wc -c <"$LOG" | tr -d ' ')
+    LOG_HEAD=$(head -n 1 "$LOG")
 fi
 
 # True if step $1 is in the selection.
@@ -119,9 +127,10 @@ start_driver() {
         return
     fi
     stop_driver
-    # A RUST_LOG of the caller is added after the default filter.
-    UC_CONFIG_HOME="$CONFIG_DIR" RUST_LOG="$DRIVER_LOG_LEVEL${RUST_LOG:+,$RUST_LOG}" "$BIN" \
-        </dev/null >>"$LOG" 2>&1 &
+    # A RUST_LOG of the caller is added after the default filter. UC_PRESS_AND_HOLD of the caller
+    # is not used: the script sets it.
+    UC_CONFIG_HOME="$CONFIG_DIR" RUST_LOG="$DRIVER_LOG_LEVEL${RUST_LOG:+,$RUST_LOG}" \
+        UC_PRESS_AND_HOLD="$PRESS_AND_HOLD" "$BIN" </dev/null >>"$LOG" 2>&1 &
     DRIVER_PID=$!
     sleep 1
     if kill -0 "$DRIVER_PID" 2>/dev/null; then
@@ -145,7 +154,13 @@ recent_log() {
         echo "No log file. Look in the RustRover console for lines with: ${1:-any text}"
         return
     fi
-    tail -c "+$((LOG_START + 1))" "$LOG" | grep -E "${1:-.}" | tail -n "${2:-15}"
+    # The IDE can empty the log file at each start of the driver: the file is then read from
+    # its start.
+    local start=$LOG_START
+    if (($(wc -c <"$LOG") < start)) || [[ "$(head -n 1 "$LOG")" != "$LOG_HEAD" ]]; then
+        start=0
+    fi
+    tail -c "+$((start + 1))" "$LOG" | grep -E "${1:-.}" | tail -n "${2:-15}"
 }
 
 trap stop_driver EXIT
@@ -410,6 +425,8 @@ While the receiver is off, a sensor with a unit (for example dB) shows '--' with
 
 step "Pages and a held button" \
 "$RECEIVER_ON
+The driver runs without UC_PRESS_AND_HOLD: a held button is then a tap. The script and the Remote
+start the driver without it. In RustRover the run configuration must not set it.
 remote-sim tests the commands. Press no button in this step except cursor down: buttons on the pages
 can make sound, change the volume or the source, or change settings." \
 "Open each page of the remote entity (up to 15 pages). On the page with the cursor buttons, hold
@@ -430,6 +447,47 @@ becomes empty or unknown. A value that was empty before the sleep (for example a
 a video signal) can stay empty. The digital codec can stay empty until the next source change.
 The log shows 'connected in' and the time (with the driver on the Remote: see the log export step)." \
 "recent_log 'connected in|network not ready|WARN|ERROR'"
+
+# ---------------------------------------------------------------- press-and-hold
+
+if [[ "$MODE" != remote ]]; then
+    hold_log="read -r -p 'Do the steps above, then press Enter to show the log: ' _"
+    hold_log+=" && recent_log 'Press-and-hold|hold ended|not repeated|WARN|ERROR'"
+    if [[ "$MODE" = script ]]; then
+        hold_prepare="Press Enter: the script starts the driver again with UC_PRESS_AND_HOLD=1. Then do
+the steps below, and press Enter again to show the log."
+        hold_command="PRESS_AND_HOLD=1 && start_driver && $hold_log"
+    else
+        hold_prepare="In RustRover, add UC_PRESS_AND_HOLD=1 to the environment variables of the run
+configuration and restart the driver. Remove it again after this step. Press Enter, do the steps
+below, and press Enter again to show the log."
+        hold_command="$hold_log"
+    fi
+    step "Press-and-hold (optional)" \
+"$RECEIVER_ON The volume is at or below -40 dB, for example -50 dB. Optional: s + Enter skips it.
+$hold_prepare
+The cursor part needs a TV that shows the menu of the receiver. Without it, do only the volume part." \
+"Wait until the entities are available again. Open the remote entity.
+Volume: hold the physical volume down button for about 2 seconds, then release it.
+Cursor: open the menu of the receiver with a button of the remote entity, hold cursor down for about
+2 seconds, then release it. Close the menu." \
+"The volume only goes down, never up. While the button is held it goes down step by step: about 10
+steps per second with the 0.5 dB step, about 5 per second with the 1 dB step. After the release it
+moves at most one more step and then stays.
+The menu selection moves down several lines while cursor down is held, about 5 per second, and stops at
+the release, at most one line later.
+At the press of a physical button the Remote firmware sends one tap before the hold (remote-ui#127):
+one step at the press, a short pause (about 0.6 s), then the repeats. This extra step is expected.
+The log shows 'Press-and-hold of the remote entity is on' and one line 'hold ended, repeats sent'
+for each hold." \
+"$hold_command"
+else
+    # Keep the step numbers the same in all modes. The driver on the Remote cannot get the variable.
+    STEP=$((STEP + 1))
+    if [[ -n "$SELECTION" ]] && selected "$STEP"; then
+        echo "Step $STEP (Press-and-hold) is not used when the driver is installed on the Remote."
+    fi
+fi
 
 if [[ "$MODE" = remote ]]; then
     step "Log export from the Remote" \
