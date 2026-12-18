@@ -9,12 +9,12 @@
 //! commands. A command that the parse refuses is answered with its error and is not queued. A
 //! refusal that the user can send again (see [`ServiceError::answers_ok`]) is answered OK. The
 //! actor logs each error of a queued command. A command for an actor that has stopped is answered
-//! with `ServiceUnavailable`. This answer does not go through `answers_ok`: it is always 503.
+//! with [`device_stopped`]: always 503.
 
 use crate::device::{Command, DeviceAddr, DeviceMsg};
 use crate::entities::command::{EntityCommand, log_refused};
 use crate::entities::{NumberKind, SelectKind, SwitchKind};
-use crate::errors::ServiceError;
+use crate::errors::{ServiceError, device_stopped};
 use crate::logging::RemoteText;
 use log::warn;
 use ucr_integration::entity::{
@@ -130,18 +130,18 @@ fn send<K: LibKind>(
     }
 }
 
-/// Queue `msg` to the actor. The actor of a removed receiver has stopped: the command is dropped
-/// with a warning and answered with `ServiceUnavailable`. The device manager removes the entities
-/// before it stops the actor, so this is rare.
+/// Queue `msg` to the actor. A command for an actor that has stopped is dropped with a warning,
+/// and the answer is [`device_stopped`]. The actor stops when the receiver is removed (the device
+/// manager removes the entities first, so this is rare) or after a panic, see [`crate::panics`].
 fn queue(actor: &DeviceAddr, msg: Command, entity_id: &str) -> Result<(), CommandError> {
     actor.try_send(msg).map_err(|msg| {
         if let DeviceMsg::Command(msg, _) = msg {
             warn!(
-                "{} for {entity_id} not sent: the receiver was removed",
+                "{} for {entity_id} not sent: the device actor has stopped",
                 RemoteText(&msg.name)
             );
         }
-        CommandError::ServiceUnavailable("the receiver was removed".into())
+        device_stopped()
     })
 }
 

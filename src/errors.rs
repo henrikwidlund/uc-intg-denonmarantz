@@ -5,6 +5,7 @@
 //! Errors of a command. A command handler answers the Remote with them through [`CommandError`].
 //! An error that comes after the answer is only logged.
 
+use crate::device::DEVICE_STOPPED;
 use crate::logging::{RemoteError, error_text};
 use ucr_integration::entity::CommandError;
 
@@ -74,6 +75,13 @@ impl ServiceError {
             | Self::InternalServerError(_) => false,
         }
     }
+}
+
+/// The answer to a command for a device actor that has stopped, see [`crate::panics`]:
+/// `ServiceUnavailable` (503) with [`DEVICE_STOPPED`]. It is a [`CommandError`], so it never goes
+/// through [`ServiceError::answers_ok`].
+pub fn device_stopped() -> CommandError {
+    CommandError::ServiceUnavailable(DEVICE_STOPPED.into())
 }
 
 /// The answer to the Remote from a command handler of `ucr-integration`. Each text goes through
@@ -171,6 +179,14 @@ mod tests {
     use denon_marantz::Error;
     use std::io::ErrorKind;
     use std::time::Duration;
+
+    #[test]
+    fn device_stopped_error() {
+        assert_eq!(
+            CommandError::ServiceUnavailable("the receiver is not available".into()),
+            device_stopped()
+        );
+    }
 
     #[test]
     fn a_refused_config_is_a_driver_fault() {

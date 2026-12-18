@@ -37,6 +37,7 @@ use crate::device::{
 };
 use crate::entities::EntityKind;
 use crate::entities::tests::json;
+use crate::panics::{PanicReport, Part};
 pub(super) use crate::test_support::local;
 use crate::test_support::{
     Fake, FakeTelnet, FakeWeb, HEOS_VERSION, Hold, WAIT_LIMIT, quick_http, quick_http_with_timeout,
@@ -71,6 +72,10 @@ pub(super) enum Event {
     },
 }
 
+#[expect(
+    clippy::fallible_impl_from,
+    reason = "an actor never sends `DeviceEvent::Panic`"
+)]
 impl From<DeviceEvent> for Event {
     fn from(event: DeviceEvent) -> Self {
         match event {
@@ -85,6 +90,8 @@ impl From<DeviceEvent> for Event {
                 start_pending,
             },
             DeviceEvent::Status { status, wanted } => Self::Status { status, wanted },
+            // Only tests send it to a link.
+            DeviceEvent::Panic => panic!("an actor sent a Panic event"),
         }
     }
 }
@@ -808,7 +815,7 @@ pub(super) async fn wants(rig: &Rig) -> WantState {
 
 /// The address that the futures of `actor` use to send to it. It does not keep the actor alive.
 pub(super) fn own_addr(actor: &DeviceAddr) -> OwnAddr {
-    OwnAddr(actor.tx.downgrade())
+    OwnAddr(actor.downgrade())
 }
 
 /// An actor that is not started. Its events go to a [`collector`] that no test reads.
@@ -834,7 +841,7 @@ fn statuses(events: &mut mpsc::UnboundedReceiver<DeviceEvent>) -> Vec<(DeviceSta
     std::iter::from_fn(|| events.try_recv().ok())
         .filter_map(|event| match event {
             DeviceEvent::Status { status, wanted } => Some((status, wanted)),
-            DeviceEvent::Changes { .. } => None,
+            DeviceEvent::Changes { .. } | DeviceEvent::Panic => None,
         })
         .collect()
 }
@@ -1131,6 +1138,40 @@ async fn a_started_actor_ends_after_its_entries_when_the_addresses_are_dropped()
         drop(actor);
         until("the end of the actor", || Arc::strong_count(&events) == 1).await;
         assert_eq!(vec!["later"], *order.lock().expect("lock"));
+    })
+    .await;
+}
+
+/// Makes the actor panic, see [`Run`].
+fn panic_now(_: &mut DenonActor) {
+    panic!("test panic of the actor");
+}
+
+/// A panic of the actor ends its task and is reported with its key. Its address then sends
+/// nothing, and a message that waits for an answer gets an error.
+#[tokio::test]
+async fn a_panic_of_the_actor_is_reported() {
+    local(async {
+        let key: Arc<str> = "SERIAL0000001".into();
+        let actor = DenonActor::new(key.clone(), cfg(), collector(&Arc::default()));
+        let (tx, mut panics) = mpsc::unbounded_channel();
+        let (addr_tx, rx) = mpsc::unbounded_channel();
+        let addr = DeviceAddr::new(addr_tx);
+        let task = actor.into_task(addr.downgrade(), rx);
+        PanicReport::new(key.clone(), tx).spawn_local(Part::Actor, task);
+        let answer = addr.send(Run(panic_now));
+        assert_eq!(
+            Err(DeviceStopped),
+            answer.await,
+            "no answer after the panic"
+        );
+        let panicked = tokio::time::timeout(WAIT_LIMIT, panics.recv())
+            .await
+            .expect("a report in time")
+            .expect("a report");
+        assert!(Arc::ptr_eq(&key, &panicked.key));
+        assert_eq!(Part::Actor, panicked.part);
+        assert!(!addr.connected(), "the actor has ended");
     })
     .await;
 }

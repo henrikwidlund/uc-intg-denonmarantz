@@ -193,19 +193,62 @@ fn found(name: &str, address: &str, mac: &str) -> Found {
 #[derive(Default)]
 struct FakeManager {
     answers: Mutex<VecDeque<HostProbe>>,
+    /// The requests, in the order they came.
+    events: Mutex<Vec<HostEvent>>,
+}
+
+/// A request to the [`FakeManager`], with the key of the receiver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HostEvent {
+    Probe(String),
+    StartAgain(String),
+}
+
+impl FakeManager {
+    /// The requests, in the order they came.
+    fn events(&self) -> Vec<HostEvent> {
+        self.events.lock().expect("lock").clone()
+    }
+
     /// The keys of the probes.
-    asked: Mutex<Vec<String>>,
+    fn probes(&self) -> Vec<String> {
+        let events = self.events.lock().expect("lock");
+        let probes = events.iter().filter_map(|e| match e {
+            HostEvent::Probe(key) => Some(key.clone()),
+            HostEvent::StartAgain(_) => None,
+        });
+        probes.collect()
+    }
+
+    /// The keys of the start requests.
+    fn starts(&self) -> Vec<String> {
+        let events = self.events.lock().expect("lock");
+        let starts = events.iter().filter_map(|e| match e {
+            HostEvent::StartAgain(key) => Some(key.clone()),
+            HostEvent::Probe(_) => None,
+        });
+        starts.collect()
+    }
 }
 
 /// Answers the requests of the setup like the device manager. A probe of the device actor is
-/// stored, as the actor does.
+/// stored, as the actor does. A start request is kept.
 async fn run_manager(
     manager: Arc<FakeManager>,
     mut requests: HostRequests,
     store: DeviceStore<DeviceConfig>,
 ) {
-    while let Some(HostRequest::Probe(key, reply)) = requests.next().await {
-        manager.asked.lock().expect("lock").push(key.clone());
+    while let Some(request) = requests.next().await {
+        let (key, reply) = match request {
+            HostRequest::Probe(key, reply) => (key, reply),
+            HostRequest::StartAgain(key) => {
+                let start = HostEvent::StartAgain(key);
+                manager.events.lock().expect("lock").push(start);
+                continue;
+            }
+        };
+        let probe = HostEvent::Probe(key.clone());
+        manager.events.lock().expect("lock").push(probe);
         let answer = manager.answers.lock().expect("lock").pop_front();
         let answer = answer.unwrap_or(HostProbe::NoLink);
         if let HostProbe::Probed(Ok(probe)) = &answer {
@@ -663,9 +706,11 @@ async fn a_first_setup_adds_the_one_found_receiver() {
     assert_eq!(1, probe.number);
     assert_eq!(Some("1.02"), probe.firmware.description.as_deref());
     assert_eq!(1, setup.network.own_probes.load(Ordering::Relaxed));
+    // The setup asks the manager to start the receiver if it has no actor, after the probe.
+    let id = String::from("0005CD000001");
     assert_eq!(
-        ["0005CD000001"],
-        setup.manager.asked.lock().expect("lock").as_slice()
+        vec![HostEvent::Probe(id.clone()), HostEvent::StartAgain(id)],
+        setup.manager.events()
     );
 }
 
@@ -762,7 +807,7 @@ async fn a_first_setup_with_several_receivers_uses_the_chosen_one() {
     assert_eq!("0005CD000002", stored[0].id);
     assert_eq!(Some(true), stored[0].is_dirac_supported);
     assert!(!stored[0].use_telnet && stored[0].probe().is_none());
-    assert!(setup.manager.asked.lock().expect("lock").is_empty());
+    assert_eq!(Vec::<String>::new(), setup.manager.probes());
 
     // The configured receiver again, at a new address: it keeps its id and the names it
     // reported, and the search address ends its host name.
@@ -944,6 +989,9 @@ async fn configure_asks_the_receiver_for_dirac_and_the_tuner() {
         [true, false],
         setup.network.asked_tuner.lock().expect("lock").as_slice()
     );
+    // Each save asks for a start of a receiver without an actor, also one with the same values.
+    let id = configured().id;
+    assert_eq!(vec![id.clone(), id], setup.manager.starts());
 }
 
 /// In the advanced setup the configure page has the address. Another receiver at a new IP
@@ -1188,6 +1236,8 @@ async fn a_restore_refuses_a_bad_receiver_and_cleans_a_name() {
         ..configured()
     };
     assert_eq!(vec![expected], setup.stored());
+    // Only the restore that passes the checks asks for a start.
+    assert_eq!(vec![configured().id], setup.manager.starts());
 }
 
 /// A refused address is echoed on one line and cut to its start. An IPv6 address keeps its zone,
@@ -1510,7 +1560,13 @@ async fn configure_asks_to_turn_the_receiver_on_for_the_probe() {
     let cfg = &setup.stored()[0];
     assert!(cfg.use_telnet, "{cfg:?}");
     assert!(cfg.probe().is_some_and(|p| p.complete), "{cfg:?}");
-    assert_eq!(2, setup.manager.asked.lock().expect("lock").len());
+    // The start request comes after the probes.
+    let id = configured().id;
+    let probe = HostEvent::Probe(id.clone());
+    assert_eq!(
+        vec![probe.clone(), probe, HostEvent::StartAgain(id)],
+        setup.manager.events()
+    );
     assert_eq!(0, setup.network.own_probes.load(Ordering::Relaxed));
 }
 
@@ -1537,11 +1593,7 @@ async fn configure_probes_only_with_telnet_and_the_box_ticked() {
             SetupResult::Completed,
             last(&mut session, values.clone()).await
         );
-        assert_eq!(
-            Vec::<String>::new(),
-            *setup.manager.asked.lock().expect("lock"),
-            "{values}"
-        );
+        assert_eq!(Vec::<String>::new(), setup.manager.probes(), "{values}");
         assert_eq!(
             0,
             setup.network.own_probes.load(Ordering::Relaxed),
@@ -1901,7 +1953,8 @@ async fn a_receiver_without_an_id_is_refused() {
     assert!(matches!(result, SetupResult::Failed(_)), "{result:?}");
     assert_eq!(Vec::<DeviceConfig>::new(), setup.stored());
     assert_eq!(0, setup.network.own_probes.load(Ordering::Relaxed));
-    assert!(setup.manager.asked.lock().expect("lock").is_empty());
+    assert_eq!(Vec::<String>::new(), setup.manager.probes());
+    assert_eq!(Vec::<String>::new(), setup.manager.starts());
 }
 
 /// What the device actor stores while the probe waits stays: a first setup of a configured

@@ -3,12 +3,14 @@
 
 use super::*;
 use crate::config_store::{ProbeResult, open_devices};
+use crate::device::{DEVICE_STOPPED, DeviceEvent};
 use crate::entities::{EntityKind, entity_name};
 use crate::setup::host::{ManagerHost, host};
 use crate::test_support::{TestDriver, WAIT_LIMIT, local, test_cfg, until, until_async};
 use denon_marantz::MissingSources;
 use serde_json::{Value, json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::convert::Infallible;
 use std::path::PathBuf;
 use std::rc::Rc;
 use ucr_integration::Wanted;
@@ -70,13 +72,29 @@ impl Reader {
         .await
         .flatten()
     }
+
+    /// The address of the actor of receiver `key`, as its handlers have it.
+    async fn actor(&self, key: &str) -> Option<DeviceAddr> {
+        let key = key.to_owned();
+        let read =
+            self.read(move |manager| manager.devices.get(key.as_str()).map(|d| d.actor.clone()));
+        read.await.flatten()
+    }
 }
 
 /// A fake actor that the manager started.
 struct Started {
     key: Arc<str>,
+    /// The configuration that the actor got at its start.
+    cfg: DeviceConfig,
+    /// The own address that the actor got at its start.
+    me: mpsc::WeakUnboundedSender<DeviceMsg>,
     rx: mpsc::UnboundedReceiver<DeviceMsg>,
     sink: EventSink,
+    /// Makes the task of the fake actor panic, see [`fake_panic`].
+    trigger: Option<oneshot::Sender<()>>,
+    /// Ends when the task of the fake actor has ended.
+    ended: Option<oneshot::Receiver<Infallible>>,
 }
 
 impl Started {
@@ -117,20 +135,54 @@ impl Started {
 
 type Actors = Rc<RefCell<Vec<Started>>>;
 
-/// Starts fake actors and keeps them in the returned list.
-fn fake_actors() -> (Actors, StartActor) {
+/// Makes fake actors and keeps them in the returned list.
+fn fake_actors() -> (Actors, MakeActor) {
     let actors = Actors::default();
     let list = actors.clone();
-    let start: StartActor = Box::new(move |start: ActorStart| {
-        let (tx, rx) = mpsc::unbounded_channel();
+    let make: MakeActor = Box::new(move |start: ActorStart, rx| {
+        let (trigger, triggered) = oneshot::channel::<()>();
+        let (done, ended) = oneshot::channel::<Infallible>();
         list.borrow_mut().push(Started {
             key: start.key,
+            cfg: start.cfg,
+            me: start.me,
             rx,
             sink: start.sink,
+            trigger: Some(trigger),
+            ended: Some(ended),
         });
-        DeviceAddr::new(tx)
+        // Ends without a panic when the test drops `trigger`.
+        Box::pin(async move {
+            let _done = done;
+            assert!(triggered.await.is_err(), "test panic of the actor");
+        })
     });
-    (actors, start)
+    (actors, make)
+}
+
+/// Makes the task of the fake actor `index` of `actors` panic. The returned future ends after
+/// the task has ended and the panic was reported.
+fn fake_panic(actors: &Actors, index: usize) -> impl Future<Output = ()> + use<> {
+    let mut actors = actors.borrow_mut();
+    let fake = &mut actors[index];
+    let trigger = fake.trigger.take().expect("the actor did not panic before");
+    let ended = fake.ended.take().expect("the actor did not panic before");
+    async move {
+        let _ = trigger.send(());
+        // The report is sent in the same poll of the task as the end.
+        let _ = ended.await;
+    }
+}
+
+/// Makes real device actors and counts them.
+fn real_actors() -> (Rc<Cell<usize>>, MakeActor) {
+    let count = Rc::new(Cell::new(0));
+    let counter = count.clone();
+    let make: MakeActor = Box::new(move |start: ActorStart, rx| {
+        counter.set(counter.get() + 1);
+        make_denon(start, rx)
+    });
+    (count, make)
 }
 
 /// The first receiver.
@@ -160,7 +212,7 @@ struct Running {
 
 impl Running {
     /// Like [`Self::start_hooked`], without a hook.
-    async fn start(name: &str, devices: &[&DeviceConfig], start: StartActor) -> Self {
+    async fn start(name: &str, devices: &[&DeviceConfig], start: MakeActor) -> Self {
         Self::start_hooked(name, devices, start, async |_| {}).await
     }
 
@@ -170,7 +222,7 @@ impl Running {
     async fn start_hooked(
         name: &str,
         devices: &[&DeviceConfig],
-        start: StartActor,
+        start: MakeActor,
         hook: impl AsyncFnOnce(&DeviceStore<DeviceConfig>),
     ) -> Self {
         let dir = std::env::temp_dir().join(format!(
@@ -460,14 +512,9 @@ async fn a_receiver_added_again_gets_a_new_actor() {
             .add_or_update(a.clone())
             .await
             .expect("added");
-        // Wait for the entities: the manager starts the actor before it adds them.
-        until_async(
-            "the entities of the added receiver",
-            async || available(&mut remote).await,
-            |entities| *entities == entities_of(&a),
-        )
-        .await;
-        assert_eq!(2, actors.borrow().len());
+        // Wait for the actor: the manager starts it after it adds the entities.
+        until("the new actor", || actors.borrow().len() == 2).await;
+        assert_eq!(entities_of(&a), available(&mut remote).await);
         let moved = DeviceConfig {
             address: "192.0.2.9".into(),
             ..a.clone()
@@ -497,10 +544,9 @@ async fn a_removed_receiver_leaves_the_library_before_its_actor_stops() {
         let removed: Rc<RefCell<Option<bool>>> = Rc::default();
         let wanted: Rc<RefCell<Option<Wanted>>> = Rc::default();
         let (seen, slot) = (removed.clone(), wanted.clone());
-        let start: StartActor = Box::new(move |start: ActorStart| {
-            let (tx, mut rx) = mpsc::unbounded_channel();
+        let start: MakeActor = Box::new(move |start: ActorStart, mut rx| {
             let (seen, slot) = (seen.clone(), slot.clone());
-            tokio::task::spawn_local(async move {
+            Box::pin(async move {
                 let _sink = start.sink;
                 while let Some(msg) = rx.recv().await {
                     if matches!(msg, DeviceMsg::Stop) {
@@ -512,8 +558,7 @@ async fn a_removed_receiver_leaves_the_library_before_its_actor_stops() {
                         break;
                     }
                 }
-            });
-            DeviceAddr::new(tx)
+            })
         });
         let a = receiver();
         let running = Running::start("remove-order", &[&a], start).await;
@@ -878,7 +923,8 @@ async fn an_older_higher_quick_select_changes_the_entities() {
 }
 
 /// A probe of the setup goes through the actor of the receiver, and the manager does not wait
-/// for its answer. A receiver without an actor, or an actor without a connection, is `NoLink`.
+/// for its answer. A receiver that is not configured, or an actor without a connection, is
+/// `NoLink`.
 /// A probe that the actor ends is `NotConnected`.
 #[tokio::test]
 async fn a_probe_goes_through_the_actor() {
@@ -937,13 +983,7 @@ async fn a_probe_goes_through_the_actor() {
 #[tokio::test]
 async fn a_removed_receiver_stops_its_real_actor() {
     local(async {
-        let started: Rc<RefCell<Vec<DeviceAddr>>> = Rc::default();
-        let list = started.clone();
-        let start: StartActor = Box::new(move |start: ActorStart| {
-            let addr = start_denon(start);
-            list.borrow_mut().push(addr.clone());
-            addr
-        });
+        let (made, start) = real_actors();
         let a = receiver();
         let dir = std::env::temp_dir().join(format!(
             "uc-intg-denonmarantz-manager-real-{}",
@@ -958,8 +998,10 @@ async fn a_removed_receiver_stops_its_real_actor() {
             .await
             .expect("load the receivers");
         let (_host, requests) = host();
-        tokio::task::spawn_local(manager.run(requests));
-        let actor = started.borrow()[0].clone();
+        let (reader, reads) = reader();
+        tokio::task::spawn_local(manager.run_read(requests, reads));
+        assert_eq!(1, made.get());
+        let actor = reader.actor(&a.id).await.expect("the receiver");
         assert!(actor.connected());
 
         store.remove(&a.id).await.expect("removed");
@@ -1008,6 +1050,694 @@ async fn the_manager_ends_when_the_driver_stops() {
         let keys: Vec<String> = reopened.all().into_iter().map(|d| d.id).collect();
         assert_eq!(vec![a.id, c.id], keys);
         let _ = std::fs::remove_dir_all(&dir);
+    })
+    .await;
+}
+
+/// [`Manager::run`], as `main` runs it, ends without a panic when a library call fails after
+/// the stop of the driver.
+#[tokio::test]
+async fn the_running_manager_ends_after_the_stop_of_the_driver() {
+    local(async {
+        let (_actors, start) = fake_actors();
+        let a = receiver();
+        let dir = std::env::temp_dir().join(format!(
+            "uc-intg-denonmarantz-manager-run-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let store = open_devices(&dir).await.expect("open");
+        store.add_or_update(a.clone()).await.expect("stored");
+        let driver = TestDriver::start().await;
+        let manager = Manager::new(driver.handle().clone(), store.clone(), start)
+            .await
+            .expect("load the receivers");
+        let (_host, requests) = host();
+        let handle = tokio::task::spawn_local(manager.run(requests));
+        driver.stop().await.expect("a clean stop");
+        // The removal from the library fails: the manager ends.
+        store.remove(&a.id).await.expect("removed");
+        let ended = tokio::time::timeout(WAIT_LIMIT, handle).await;
+        assert!(matches!(ended, Ok(Ok(()))), "{ended:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    })
+    .await;
+}
+
+/// The state of the media player of receiver `key` in the entity states of the library.
+async fn player_state(remote: &mut RemoteSimulator, key: &str) -> Value {
+    let player = EntityKind::MediaPlayer.entity_id(key);
+    let data = request(remote, "get_entity_states", None).await;
+    data.as_array()
+        .expect("list")
+        .iter()
+        .find(|e| e["entity_id"] == player)
+        .map_or_default(|e| e["attributes"]["state"].clone())
+}
+
+/// Subscribe the Remote to the media player of `key`: the receiver is wanted.
+async fn subscribe(remote: &mut RemoteSimulator, key: &str) {
+    let player = EntityKind::MediaPlayer.entity_id(key);
+    let data = json!({ "entity_ids": [player] });
+    request(remote, "subscribe_events", Some(data)).await;
+}
+
+/// The fake actor `index` connects, and the media player is on.
+fn connected_and_on(actors: &Actors, index: usize) {
+    let actors = actors.borrow();
+    let sink = &actors[index].sink;
+    sink.send_event(DeviceEvent::Status {
+        status: DeviceStatus::Connected,
+        wanted: true,
+    });
+    let on = crate::entities::media_player::PlayerAttrs {
+        state: Some(ucr_integration::entity::MediaPlayerState::On),
+        ..Default::default()
+    };
+    sink.send_event(DeviceEvent::Changes {
+        changes: vec![crate::entities::Change::MediaPlayer(Box::new(on))],
+        start_pending: false,
+    });
+}
+
+/// Fake actor 0 of `actors` connects and shows the media player of `a` on to `remote`. Then
+/// the Remote asks the driver to disconnect, so no Remote uses the receiver. A Remote in
+/// standby does not work here: the library ends the standby at its next request, for example
+/// `get_entity_states`, and the receiver is used again.
+async fn on_and_unused(
+    running: &Running,
+    actors: &Actors,
+    remote: &mut RemoteSimulator,
+    a: &DeviceConfig,
+) {
+    // The library sends the states of subscribed entities only.
+    subscribe(remote, &a.id).await;
+    connected_and_on(actors, 0);
+    until_async(
+        "the state on",
+        async || player_state(remote, &a.id).await,
+        |s| *s == "ON",
+    )
+    .await;
+    remote
+        .send_event("disconnect", None)
+        .await
+        .expect("send the event");
+    let key = a.id.clone();
+    until_async(
+        "the receiver is not wanted",
+        async || {
+            let key = key.clone();
+            let read = running.reader.read(move |manager| {
+                manager
+                    .devices
+                    .get(key.as_str())
+                    .map(|d| d.handle.wanted().get())
+            });
+            read.await.flatten()
+        },
+        |wanted| *wanted == Some(false),
+    )
+    .await;
+}
+
+/// A restart of a receiver that no Remote uses shows its connection as `Disconnected`,
+/// not `Unreachable`. The fake actors send no state, so the shown state stays `ON`, as
+/// `Disconnected` keeps it.
+#[tokio::test]
+async fn a_restart_of_an_unused_receiver_shows_it_disconnected() {
+    local(async {
+        let (actors, start) = fake_actors();
+        let a = receiver();
+        let running = Running::start("unused-restart", &[&a], start).await;
+        let mut remote = running.driver.remote().await;
+        on_and_unused(&running, &actors, &mut remote, &a).await;
+        fake_panic(&actors, 0).await;
+        // The manager handles the panic before this read.
+        running.reader.devices().await;
+        assert_eq!(2, actors.borrow().len(), "a restart");
+        assert_eq!("ON", player_state(&mut remote, &a.id).await);
+        running.stop([remote]).await;
+    })
+    .await;
+}
+
+/// After a restart of a receiver that no Remote uses, the media player is unavailable:
+/// the new real actor sends its empty state at its start. The first actor is a fake one that
+/// shows the media player on.
+#[tokio::test]
+async fn an_unused_receiver_is_unavailable_after_a_restart() {
+    local(async {
+        let (actors, fake) = fake_actors();
+        let (made, real) = real_actors();
+        let first = Cell::new(true);
+        let start: MakeActor = Box::new(move |start, rx| {
+            if first.replace(false) {
+                fake(start, rx)
+            } else {
+                real(start, rx)
+            }
+        });
+        let a = receiver();
+        let running = Running::start("unused-real-restart", &[&a], start).await;
+        let mut remote = running.driver.remote().await;
+        on_and_unused(&running, &actors, &mut remote, &a).await;
+        fake_panic(&actors, 0).await;
+        until("the real actor", || made.get() == 1).await;
+        until_async(
+            "the unavailable state",
+            async || player_state(&mut remote, &a.id).await,
+            |s| *s == "UNAVAILABLE",
+        )
+        .await;
+        running.stop([remote]).await;
+    })
+    .await;
+}
+
+/// A setup of a receiver without an actor starts it before its entities change. The restart
+/// shows the entities again, as the Remote does not use the receiver: the shown state of an
+/// entity that the setup removes comes before its removal. So a command during the change
+/// waits in the queue of the new actor.
+#[tokio::test]
+async fn a_setup_starts_a_receiver_before_its_entities_change() {
+    local(async {
+        let (actors, start) = fake_actors();
+        let a = receiver();
+        let changed = DeviceConfig {
+            is_dirac_supported: Some(false),
+            ..a.clone()
+        };
+        let removed = EntityKind::all(&a)
+            .find(|kind| !kind.has(&changed))
+            .expect("the test needs a removed entity");
+        let removed = removed.entity_id(a.key());
+        let running = Running::start("start-before-sync", &[&a], start).await;
+        let mut remote = running.driver.remote().await;
+        let data = json!({ "entity_ids": [removed] });
+        request(&mut remote, "subscribe_events", Some(data)).await;
+        on_and_unused(&running, &actors, &mut remote, &a).await;
+        past_the_limit(&actors, &running, 0).await;
+        // The receiver is unreachable: the library hides the entities.
+        until_async(
+            "the hidden entity",
+            async || entity_change(&mut remote, &removed).await,
+            |state| *state == "UNAVAILABLE",
+        )
+        .await;
+        running
+            .devices
+            .add_or_update(changed.clone())
+            .await
+            .expect("stored");
+        // The library sends the changes in the order of the calls of the manager.
+        let shown = entity_change(&mut remote, &removed).await;
+        assert_ne!("UNAVAILABLE", shown);
+        until_async(
+            "the removal",
+            async || running.device(&a.id).await,
+            |d| d.as_ref() == Some(&changed),
+        )
+        .await;
+        assert_eq!(entities_of(&changed), available(&mut remote).await);
+        running.stop([remote]).await;
+    })
+    .await;
+}
+
+/// The state in the next `entity_change` of entity `id` that has a state.
+async fn entity_change(remote: &mut RemoteSimulator, id: &str) -> Value {
+    loop {
+        let event = remote
+            .expect_event("entity_change")
+            .await
+            .expect("an event");
+        let data = &event["msg_data"];
+        if data["entity_id"] == id
+            && let Some(state) = data["attributes"].get("state")
+        {
+            return state.clone();
+        }
+    }
+}
+
+/// A panic of the actor restarts the receiver: the old actor gets `Stop`, a new actor starts
+/// with a new key instance, and a new link connects it. The entities show the lost connection,
+/// and the commands of the Remote reach the new actor. Values that the old actor found are not
+/// used.
+#[tokio::test]
+async fn a_panic_of_the_actor_restarts_the_receiver() {
+    local(async {
+        let (actors, start) = fake_actors();
+        let a = receiver();
+        let running = Running::start("actor-panic", &[&a], start).await;
+        let mut remote = running.driver.remote().await;
+        subscribe(&mut remote, &a.id).await;
+        until("the connect", || {
+            actors.borrow_mut()[0].messages() == ["Connect"]
+        })
+        .await;
+        connected_and_on(&actors, 0);
+        until_async(
+            "the state on",
+            async || player_state(&mut remote, &a.id).await,
+            |s| *s == "ON",
+        )
+        .await;
+
+        fake_panic(&actors, 0).await;
+        until("the new actor", || actors.borrow().len() == 2).await;
+        assert_eq!(vec!["Stop"], actors.borrow_mut()[0].messages());
+        assert!(!Arc::ptr_eq(
+            &actors.borrow()[0].key,
+            &actors.borrow()[1].key
+        ));
+        until("the connect of the new actor", || {
+            actors.borrow_mut()[1].messages() == ["Connect"]
+        })
+        .await;
+        until_async(
+            "the unavailable state",
+            async || player_state(&mut remote, &a.id).await,
+            |s| *s == "UNAVAILABLE",
+        )
+        .await;
+        command_on(&mut remote, &a.id).await;
+        until("the command at the new actor", || {
+            let messages = actors.borrow_mut()[1].messages();
+            messages.len() == 1 && messages[0].starts_with("Command(")
+        })
+        .await;
+
+        // The values of the old actor are dropped, the ones of the new actor are taken.
+        let found = |address: &str| DeviceConfig {
+            address: address.into(),
+            ..a.clone()
+        };
+        actors.borrow()[1].found(found("192.0.2.9"));
+        until("the stored address", || {
+            running.stored(&a.id).address == "192.0.2.9"
+        })
+        .await;
+        actors.borrow()[0].found(found("192.0.2.8"));
+        // The manager handles the values before this read.
+        let memory = running.device(&a.id).await.expect("the receiver");
+        assert_eq!("192.0.2.9", memory.address);
+        running.stop([remote]).await;
+    })
+    .await;
+}
+
+/// A panic of a real actor restarts the receiver. The address that the manager and the
+/// handlers hold sends to the new actor.
+#[tokio::test]
+async fn a_panic_of_a_real_actor_restarts_the_receiver() {
+    local(async {
+        let (made, start) = real_actors();
+        let a = receiver();
+        let running = Running::start("real-panic", &[&a], start).await;
+        let shared = running.reader.actor(&a.id).await.expect("the receiver");
+        shared.do_send(DeviceMsg::Run(Box::new(|_, _| {
+            panic!("test panic of the actor")
+        })));
+        until("the new actor", || made.get() == 2).await;
+        shared
+            .send(DeviceMsg::Run(Box::new(|_, _| {})))
+            .await
+            .expect("the new actor answers");
+        assert!(shared.connected());
+        running.stop([]).await;
+    })
+    .await;
+}
+
+/// A real actor that panics past the restart limit leaves the receiver unreachable: no new
+/// actor, a command answers 503 with [`DEVICE_STOPPED`], and a probe is `NoLink`.
+#[tokio::test]
+async fn a_real_actor_past_the_limit_leaves_the_receiver_unreachable() {
+    local(async {
+        let (made, start) = real_actors();
+        let a = receiver();
+        let running = Running::start("real-limit", &[&a], start).await;
+        let shared = running.reader.actor(&a.id).await.expect("the receiver");
+        let panic = || DeviceMsg::Run(Box::new(|_, _| panic!("test panic of the actor")));
+        for count in 1..=RESTARTS {
+            shared.do_send(panic());
+            until("the new actor", || made.get() == count + 1).await;
+        }
+        shared.do_send(panic());
+        // The queue closes when the task of the actor ends, and the report follows in the same
+        // poll: the manager handles the panic before this read.
+        until("the end of the actor", || !shared.connected()).await;
+        running.reader.devices().await;
+        assert_eq!(RESTARTS + 1, made.get(), "no restart");
+        let mut remote = running.driver.remote().await;
+        let player = EntityKind::MediaPlayer.entity_id(&a.id);
+        let data = json!({ "entity_id": player, "cmd_id": "on" });
+        let answer = remote.request("entity_command", Some(data)).await;
+        let answer = answer.expect("an answer");
+        assert_eq!(503, answer["code"], "{answer}");
+        assert!(answer.to_string().contains(DEVICE_STOPPED), "{answer}");
+        let probe = tokio::time::timeout(WAIT_LIMIT, running.host.probe(&a.id)).await;
+        assert!(matches!(probe, Ok(HostProbe::NoLink)), "{probe:?}");
+        running.stop([remote]).await;
+    })
+    .await;
+}
+
+/// A panic of the actor is handled before the values that the same actor found: they are
+/// neither stored nor kept in memory.
+#[tokio::test]
+async fn a_panic_comes_before_the_found_values_of_the_actor() {
+    local(async {
+        let (actors, start) = fake_actors();
+        let a = receiver();
+        let running = Running::start("panic-first", &[&a], start).await;
+        let found = DeviceConfig {
+            address: "192.0.2.9".into(),
+            has_tuner: Some(false),
+            ..a.clone()
+        };
+        let list = actors.clone();
+        // Both messages are queued while the manager runs this read, so its next select sees
+        // both at once.
+        running
+            .reader
+            .read(move |manager| {
+                let fake = &list.borrow()[0];
+                fake.found(found);
+                let panicked = Panicked {
+                    key: fake.key.clone(),
+                    part: Part::Actor,
+                };
+                manager.panics.send(panicked).expect("the manager runs");
+            })
+            .await
+            .expect("the manager runs");
+        // The manager handles both before this read.
+        assert_eq!(vec![a.clone()], running.reader.devices().await);
+        assert_eq!(2, actors.borrow().len(), "a restart");
+        assert_eq!(a, running.stored(&a.id));
+        running.stop([]).await;
+    })
+    .await;
+}
+
+/// The own address of each actor, also after a restart, sends to the queue that the actor
+/// reads, as the shared address does.
+#[tokio::test]
+async fn the_own_address_of_an_actor_sends_to_its_queue() {
+    local(async {
+        let (actors, start) = fake_actors();
+        let a = receiver();
+        let running = Running::start("own-address", &[&a], start).await;
+        let shared = running.reader.actor(&a.id).await.expect("the receiver");
+        for index in 0..2 {
+            if index > 0 {
+                fake_panic(&actors, index - 1).await;
+                until("the new actor", || actors.borrow().len() == index + 1).await;
+            }
+            let me = actors.borrow()[index]
+                .me
+                .upgrade()
+                .expect("the address is kept");
+            me.send(DeviceMsg::Connect).expect("the queue is open");
+            shared.do_send(DeviceMsg::Disconnect);
+            assert_eq!(
+                vec!["Connect", "Disconnect"],
+                actors.borrow_mut()[index].messages()
+            );
+        }
+        running.stop([]).await;
+    })
+    .await;
+}
+
+/// A panic of the link also restarts the receiver, and a later panic of the old actor is
+/// ignored. After [`RESTARTS`] restarts in [`RESTART_WINDOW`], the next panic leaves the
+/// receiver unreachable: no new actor, a command answers 503, and a panic of the stopped actor
+/// is ignored. A setup that changes the receiver starts it again, with new restarts.
+#[tokio::test]
+async fn the_fourth_panic_in_the_window_leaves_the_receiver_unreachable() {
+    local(async {
+        let (actors, start) = fake_actors();
+        let a = receiver();
+        let running = Running::start("panic-limit", &[&a], start).await;
+        let mut remote = running.driver.remote().await;
+        subscribe(&mut remote, &a.id).await;
+        for index in 0..RESTARTS {
+            until("the connect", || {
+                actors.borrow_mut()[index].messages() == ["Connect"]
+            })
+            .await;
+            if index == 1 {
+                let actors = actors.borrow();
+                actors[index].sink.send_event(DeviceEvent::Panic);
+            } else {
+                fake_panic(&actors, index).await;
+            }
+            until("the new actor", || actors.borrow().len() == index + 2).await;
+            assert_eq!(vec!["Stop"], actors.borrow_mut()[index].messages());
+        }
+        let last = RESTARTS;
+        until("the connect", || {
+            actors.borrow_mut()[last].messages() == ["Connect"]
+        })
+        .await;
+        // A late panic of the old actor after the restart for its link is ignored.
+        fake_panic(&actors, 1).await;
+        // The manager handles the panic before this read.
+        running.reader.devices().await;
+        assert_eq!(RESTARTS + 1, actors.borrow().len(), "no restart");
+        assert_eq!(Vec::<String>::new(), actors.borrow_mut()[last].messages());
+
+        // The last actor connects: the panic after the limit makes the entities unavailable.
+        connected_and_on(&actors, last);
+        until_async(
+            "the state on",
+            async || player_state(&mut remote, &a.id).await,
+            |s| *s == "ON",
+        )
+        .await;
+        actors.borrow()[last].sink.send_event(DeviceEvent::Panic);
+        until("the stop of the last actor", || {
+            actors.borrow_mut()[last].messages() == ["Stop"]
+        })
+        .await;
+        assert_eq!(RESTARTS + 1, actors.borrow().len(), "no restart");
+        // A panic of the actor at its stop is ignored: no second stop.
+        fake_panic(&actors, last).await;
+        running.reader.devices().await;
+        assert_eq!(Vec::<String>::new(), actors.borrow_mut()[last].messages());
+        until_async(
+            "the unavailable state",
+            async || player_state(&mut remote, &a.id).await,
+            |s| *s == "UNAVAILABLE",
+        )
+        .await;
+        // A real actor has ended after the stop.
+        actors.borrow_mut()[last].rx.close();
+        let player = EntityKind::MediaPlayer.entity_id(&a.id);
+        let data = json!({ "entity_id": player, "cmd_id": "on" });
+        let answer = remote.request("entity_command", Some(data)).await;
+        let answer = answer.expect("an answer");
+        assert_eq!(503, answer["code"], "{answer}");
+        assert!(answer.to_string().contains(DEVICE_STOPPED), "{answer}");
+
+        let renamed = DeviceConfig {
+            name: "Kitchen".into(),
+            ..a.clone()
+        };
+        running
+            .devices
+            .add_or_update(renamed)
+            .await
+            .expect("stored");
+        until("the started receiver", || {
+            actors.borrow().len() == RESTARTS + 2
+        })
+        .await;
+        until("the connect of the started receiver", || {
+            actors.borrow_mut()[RESTARTS + 1].messages() == ["Connect"]
+        })
+        .await;
+        command_on(&mut remote, &a.id).await;
+        until("the command at the started receiver", || {
+            let messages = actors.borrow_mut()[RESTARTS + 1].messages();
+            messages.len() == 1 && messages[0].starts_with("Command(")
+        })
+        .await;
+        // The restarts start again.
+        fake_panic(&actors, RESTARTS + 1).await;
+        until("a restart", || actors.borrow().len() == RESTARTS + 3).await;
+        running.stop([remote]).await;
+    })
+    .await;
+}
+
+/// A probe of an unreachable receiver is `NoLink`: the setup opens its own connection. The
+/// stopped actor gets no message.
+#[tokio::test]
+async fn a_probe_of_an_unreachable_receiver_is_no_link() {
+    local(async {
+        let (actors, start) = fake_actors();
+        let a = receiver();
+        let running = Running::start("unreachable-probe", &[&a], start).await;
+        past_the_limit(&actors, &running, 0).await;
+        assert_eq!(vec!["Stop"], actors.borrow_mut()[RESTARTS].messages());
+        let probe = tokio::time::timeout(WAIT_LIMIT, running.host.probe(&a.id)).await;
+        assert!(matches!(probe, Ok(HostProbe::NoLink)), "{probe:?}");
+        assert_eq!(
+            Vec::<String>::new(),
+            actors.borrow_mut()[RESTARTS].messages()
+        );
+        running.stop([]).await;
+    })
+    .await;
+}
+
+/// Makes the fake actors from `first` on panic until the receiver is past the restart limit.
+async fn past_the_limit(actors: &Actors, running: &Running, first: usize) {
+    for index in first..=first + RESTARTS {
+        fake_panic(actors, index).await;
+        running.reader.devices().await;
+    }
+    assert_eq!(first + RESTARTS + 1, actors.borrow().len(), "no restart");
+}
+
+/// A saved setup with the same values starts an unreachable receiver again, with new restarts.
+/// A start request for a key that is not configured changes nothing.
+#[tokio::test]
+async fn an_unchanged_setup_starts_an_unreachable_receiver_again() {
+    local(async {
+        let (actors, start) = fake_actors();
+        let a = receiver();
+        let running = Running::start("unchanged-setup", &[&a], start).await;
+        past_the_limit(&actors, &running, 0).await;
+        running.host.start_again("unknown");
+        running.host.start_again(&a.id);
+        until("the started receiver", || {
+            actors.borrow().len() == RESTARTS + 2
+        })
+        .await;
+        assert_eq!(vec![a.clone()], running.reader.devices().await);
+        // The restarts start again.
+        fake_panic(&actors, RESTARTS + 1).await;
+        until("a restart", || actors.borrow().len() == RESTARTS + 3).await;
+        running.stop([]).await;
+    })
+    .await;
+}
+
+/// A start request for a receiver with a running actor changes nothing.
+#[tokio::test]
+async fn a_start_request_for_a_running_receiver_does_nothing() {
+    local(async {
+        let (actors, start) = fake_actors();
+        let a = receiver();
+        let running = Running::start("running-start-again", &[&a], start).await;
+        running.host.start_again(&a.id);
+        // The manager handles the request before this read, and still runs.
+        assert_eq!(vec![a.clone()], running.reader.devices().await);
+        assert_eq!(1, actors.borrow().len(), "no restart");
+        assert_eq!(Vec::<String>::new(), actors.borrow_mut()[0].messages());
+        running.stop([]).await;
+    })
+    .await;
+}
+
+/// A setup that comes as a start request and as a store change starts an unreachable
+/// receiver once, in either order.
+#[tokio::test]
+async fn a_start_request_and_a_store_change_start_the_receiver_once() {
+    local(async {
+        let (actors, start) = fake_actors();
+        let a = receiver();
+        let running = Running::start("start-again-once", &[&a], start).await;
+        let renamed = DeviceConfig {
+            name: "Kitchen".into(),
+            ..a.clone()
+        };
+        // The request first, as the setup sends it. The select takes a request before a read, so
+        // the manager handles the request before this read. The test writes the store only
+        // after the read: else the select could take the store change first.
+        past_the_limit(&actors, &running, 0).await;
+        running.host.start_again(&a.id);
+        assert_eq!(vec![a.clone()], running.reader.devices().await);
+        assert_eq!(RESTARTS + 2, actors.borrow().len(), "the start");
+        running
+            .devices
+            .add_or_update(renamed.clone())
+            .await
+            .expect("stored");
+        until_async(
+            "the new name",
+            async || running.device(&a.id).await,
+            |d| d.as_ref() == Some(&renamed),
+        )
+        .await;
+        assert_eq!(RESTARTS + 2, actors.borrow().len(), "one start");
+        let started = RESTARTS + 1;
+        assert_eq!(a, actors.borrow()[started].cfg);
+        assert_eq!(
+            vec!["UpdateConfig(Kitchen)"],
+            actors.borrow_mut()[started].messages()
+        );
+
+        // The store change first: the manager handled it before the request is sent.
+        let first = RESTARTS + 1;
+        past_the_limit(&actors, &running, first).await;
+        running
+            .devices
+            .add_or_update(a.clone())
+            .await
+            .expect("stored");
+        until_async(
+            "the old name",
+            async || running.device(&a.id).await,
+            |d| d.as_ref() == Some(&a),
+        )
+        .await;
+        assert_eq!(
+            first + RESTARTS + 2,
+            actors.borrow().len(),
+            "the start by the store change"
+        );
+        running.host.start_again(&a.id);
+        // The manager handles the request before this read, and still runs.
+        assert_eq!(vec![a.clone()], running.reader.devices().await);
+        assert_eq!(first + RESTARTS + 2, actors.borrow().len(), "one start");
+        let started = first + RESTARTS + 1;
+        assert_eq!(a, actors.borrow()[started].cfg);
+        assert_eq!(
+            Vec::<String>::new(),
+            actors.borrow_mut()[started].messages()
+        );
+        running.stop([]).await;
+    })
+    .await;
+}
+
+/// An unreachable receiver can be removed: its entities leave the library.
+#[tokio::test]
+async fn an_unreachable_receiver_can_be_removed() {
+    local(async {
+        let (actors, start) = fake_actors();
+        let a = receiver();
+        let running = Running::start("unreachable-remove", &[&a], start).await;
+        past_the_limit(&actors, &running, 0).await;
+        assert_eq!(vec!["Stop"], actors.borrow_mut()[RESTARTS].messages());
+        running.devices.remove(&a.id).await.expect("removed");
+        until_async(
+            "the removal",
+            async || running.reader.devices().await.len(),
+            |n| *n == 0,
+        )
+        .await;
+        let mut remote = running.driver.remote().await;
+        assert_eq!(Vec::<(String, String)>::new(), available(&mut remote).await);
+        running.stop([remote]).await;
     })
     .await;
 }

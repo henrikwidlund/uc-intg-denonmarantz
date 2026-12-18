@@ -19,6 +19,10 @@ A section without text stops the release.
 
 ### Changed
 
+- A failure in the driver for one receiver ends only the connection to that receiver, and the driver starts
+  it again, at most 3 times in 10 minutes. Then it stays unavailable until its setup is saved again or the
+  driver restarts. A failure in a command or a setup page gives an error on the Remote, and the driver keeps
+  running.
 - A repeat of a remote sequence sends the whole sequence again: `A B A B`, not `A A B B`.
 - A sound mode name that is not in the receiver list, for example from an activity, selects its group if
   the driver knows the name.

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::config_store::DeviceConfig;
-use crate::device::DeviceMsg;
+use crate::device::{DEVICE_STOPPED, DeviceMsg};
 use crate::entities::EntityKind;
 use crate::entities::command::DeviceOp;
 use crate::entities::media_player::Action;
@@ -286,6 +286,7 @@ async fn a_command_for_a_stopped_actor_is_refused() {
     drop(actor);
     let answer = command(&mut remote, EntityKind::MediaPlayer, "on", json!({})).await;
     assert_eq!(503, answer["code"], "{answer}");
+    assert!(answer.to_string().contains(DEVICE_STOPPED), "{answer}");
     stop(driver, remote).await;
 }
 

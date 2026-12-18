@@ -26,10 +26,12 @@ mod state_tests;
 pub(super) mod tests;
 
 use crate::config_store::DeviceConfig;
+#[cfg(test)]
+use crate::device::DeviceAddr;
 use crate::device::commands::Expected;
 use crate::device::discovery;
 use crate::device::{
-    DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus, DeviceStopped, EventSink, ProbeAnswer, heos,
+    DeviceEvent, DeviceMsg, DeviceStatus, DeviceStopped, EventSink, ProbeAnswer, heos,
 };
 use connect::FailedPages;
 use ctx::{Ctx, SpawnHandle};
@@ -116,8 +118,11 @@ enum InternalMsg {
 }
 
 /// The address of an actor for its own futures. It does not keep the actor running: a message
-/// to an actor that has stopped, or whose [`DeviceAddr`] are all dropped, is dropped. A clone
-/// costs no allocation.
+/// to an actor that has stopped, or that no [`DeviceAddr`] sends to anymore, is dropped. No
+/// [`DeviceAddr`] sends to the actor when all are dropped, or when the device manager pointed
+/// them to a new actor. A clone costs no allocation.
+///
+/// [`DeviceAddr`]: crate::device::DeviceAddr
 #[derive(Clone)]
 struct OwnAddr(mpsc::WeakUnboundedSender<DeviceMsg>);
 
@@ -127,8 +132,10 @@ impl OwnAddr {
         Self(mpsc::unbounded_channel().0.downgrade())
     }
 
-    /// `false` when all [`DeviceAddr`] of the actor are dropped: the actor takes no new messages
-    /// and ends when its futures end.
+    /// `false` when no [`DeviceAddr`] sends to the actor: the actor takes no new messages and
+    /// ends when its futures end.
+    ///
+    /// [`DeviceAddr`]: crate::device::DeviceAddr
     fn alive(&self) -> bool {
         self.0.strong_count() > 0
     }
@@ -140,8 +147,10 @@ impl OwnAddr {
         }
     }
 
-    /// Queue `ask` and wait for its answer. `DeviceStopped` when all [`DeviceAddr`] are dropped
-    /// (the actor takes no new messages) or the actor has stopped.
+    /// Queue `ask` and wait for its answer. `DeviceStopped` when no [`DeviceAddr`] sends to the
+    /// actor (it takes no new messages) or the actor has stopped.
+    ///
+    /// [`DeviceAddr`]: crate::device::DeviceAddr
     async fn send_again(
         &self,
         ask: command::SendAgain,
@@ -471,12 +480,23 @@ fn recv(
 }
 
 impl DenonActor {
-    /// Start the actor as a task on the current thread. Needs a [`tokio::task::LocalSet`]: `main`
-    /// runs the driver on one.
-    pub fn start(mut self) -> DeviceAddr {
+    /// The future of the actor loop, which reads the messages of `rx`. `me` is a weak sender of
+    /// the channel of `rx`: the address of the actor for its own futures. Run it as a task on the
+    /// current thread, see [`PanicReport::spawn_local`](crate::panics::PanicReport::spawn_local).
+    pub fn into_task(
+        mut self,
+        me: mpsc::WeakUnboundedSender<DeviceMsg>,
+        rx: mpsc::UnboundedReceiver<DeviceMsg>,
+    ) -> impl Future<Output = ()> + 'static {
+        self.me = OwnAddr(me);
+        self.run(rx)
+    }
+
+    /// Start the actor as a task on the current thread. Needs a [`tokio::task::LocalSet`].
+    #[cfg(test)]
+    pub fn start(self) -> DeviceAddr {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.me = OwnAddr(tx.downgrade());
-        tokio::task::spawn_local(self.run(rx));
+        tokio::task::spawn_local(self.into_task(tx.downgrade(), rx));
         DeviceAddr::new(tx)
     }
 
@@ -485,7 +505,9 @@ impl DenonActor {
     /// it does. It handles up to [`MAX_MESSAGES_IN_A_ROW`] queued messages, then polls each
     /// future and stream once and runs the callbacks of the ended futures and of each ready
     /// stream item. After a full batch the task yields to other tasks. The loop ends after
-    /// [`DeviceMsg::Stop`], or when all addresses are dropped and no future is left.
+    /// [`DeviceMsg::Stop`], or when no [`DeviceAddr`] sends to the actor and no future is left.
+    ///
+    /// [`DeviceAddr`]: crate::device::DeviceAddr
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<DeviceMsg>) {
         let mut ctx = Ctx::new();
         self.started();
@@ -499,7 +521,7 @@ impl DenonActor {
                             self.dispatch(msg, &mut ctx);
                             batch += 1;
                         }
-                        // All addresses are dropped.
+                        // No address sends to the actor.
                         Poll::Ready(None) => open = false,
                         Poll::Pending => break,
                     }

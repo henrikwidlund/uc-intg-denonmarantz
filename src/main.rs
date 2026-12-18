@@ -14,6 +14,7 @@ mod driver;
 mod entities;
 mod errors;
 mod logging;
+mod panics;
 mod setup;
 mod startup;
 #[cfg(test)]
@@ -77,7 +78,7 @@ async fn run() -> io::Result<()> {
         .map_err(io::Error::other)?;
     info!("Listening on: {}", integration.local_addr());
 
-    let manager = Manager::new(integration.handle(), store, Box::new(manager::start_denon))
+    let manager = Manager::new(integration.handle(), store, Box::new(manager::make_denon))
         .await
         .inspect_err(|e| error!("Cannot add the receivers: {e}"))
         .map_err(io::Error::other)?;

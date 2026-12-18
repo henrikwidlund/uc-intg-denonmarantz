@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! The way from the setup flow to the device manager: a probe through the device actor of a
-//! configured receiver.
+//! configured receiver, and the start of a receiver without an actor after a setup.
 
 use crate::config_store::ProbeResult;
 use denon_marantz::Error as AvrError;
@@ -26,6 +26,8 @@ pub enum HostProbe {
 pub enum HostRequest {
     /// Probe the receiver with this key through its device actor.
     Probe(String, oneshot::Sender<HostProbe>),
+    /// Start the receiver with this key again if it has no actor, see [`ManagerHost::start_again`].
+    StartAgain(String),
 }
 
 /// The handle of the setup flow to the device manager.
@@ -69,6 +71,15 @@ impl ManagerHost {
         self.ask(|reply| HostRequest::Probe(key, reply))
             .await
             .unwrap_or(HostProbe::NoLink)
+    }
+
+    /// Ask the device manager to start the receiver with `key` again if it has no actor, see
+    /// [`crate::panics`]. The setup sends it before the library stores the receiver: a running
+    /// receiver ignores it, and a changed configuration comes later from the store. The receiver
+    /// also starts when nothing is stored after it, for example when the library refuses a paired
+    /// receiver as configured already. Does not wait. Nothing happens if the manager has stopped.
+    pub fn start_again(&self, key: &str) {
+        let _ = self.requests.send(HostRequest::StartAgain(key.to_owned()));
     }
 }
 

@@ -288,7 +288,8 @@ fn checked(mut cfg: DeviceConfig) -> Result<DeviceConfig, SetupError> {
 impl<N: Network> DenonSetup<N> {
     /// Probe the receiver once. A configured receiver is probed through its device actor first,
     /// as some old receivers allow only one telnet connection. Only when the actor has no telnet
-    /// connection and none comes, the setup opens its own, with the receiver values of `cfg`.
+    /// connection and none comes, or when the receiver has no actor (see [`crate::panics`]), the
+    /// setup opens its own, with the receiver values of `cfg`.
     /// `None`: no probe, as the own connection needs the receiver values.
     async fn probe_once(&self, cfg: &DeviceConfig) -> Option<Result<ProbeResult, AvrError>> {
         if let HostProbe::Probed(result) = self.host.probe(&cfg.id).await {
@@ -334,8 +335,20 @@ impl<N: Network> DenonSetup<N> {
         }
     }
 
+    /// `cfg` as [`checked`] gives it, for the library to store. Then ask the device manager to
+    /// start the receiver again if it has no actor, see [`ManagerHost::start_again`]. Call it
+    /// after the probe: a receiver without an actor is probed on an own connection of the setup,
+    /// with the values of this setup. A new actor would take the probe, with the values that the
+    /// manager has in memory.
+    fn to_store(&self, cfg: DeviceConfig) -> Result<DeviceConfig, SetupError> {
+        let cfg = checked(cfg)?;
+        self.host.start_again(&cfg.id);
+        Ok(cfg)
+    }
+
     /// Ask the receiver for its defaults, then show the options of a configured receiver. A new
-    /// address of another receiver shows the page again.
+    /// address of another receiver shows the page again. A receiver without an actor starts
+    /// again, see [`ManagerHost::start_again`].
     async fn configure_device(
         &self,
         ui: &mut SetupUi,
@@ -397,7 +410,7 @@ impl<N: Network> DenonSetup<N> {
         if probe {
             self.probe(ui, &mut cfg).await?;
         }
-        checked(cfg)
+        self.to_store(cfg)
     }
 
     /// The receiver at the address that the user entered. An empty list if no receiver answers.
@@ -452,6 +465,7 @@ impl<N: Network> DeviceSetup for DenonSetup<N> {
 
     /// Ask for the options of the chosen receiver, read it, and probe it with telnet. A
     /// configured receiver of the same receiver keeps its id and what the receiver showed to it.
+    /// A configured receiver without an actor starts again, see [`ManagerHost::start_again`].
     async fn pair(&self, ui: &mut SetupUi, found: Found) -> Result<DeviceConfig, SetupError> {
         let defaults = Options::for_found(&found);
         let values = ui.ask(pages::options(&found, defaults)).await?;
@@ -490,7 +504,7 @@ impl<N: Network> DeviceSetup for DenonSetup<N> {
                 keep_stored(&mut cfg, fresh);
             }
         }
-        checked(cfg)
+        self.to_store(cfg)
     }
 
     fn menu_actions(&self) -> Vec<MenuAction> {
@@ -510,6 +524,19 @@ impl<N: Network> DeviceSetup for DenonSetup<N> {
             (CONFIGURE_DEVICE, Some(cfg)) => self.configure_device(ui, cfg).await.map(Some),
             _ => Err(SetupError::not_supported()),
         }
+    }
+
+    /// Checks nothing and always accepts the backup: the library calls it only after its own
+    /// checks, and only for a backup that differs from the configured receivers. A restored
+    /// receiver without an actor starts again, see [`ManagerHost::start_again`].
+    fn check_restore(
+        &self,
+        devices: &[DeviceConfig],
+    ) -> impl Future<Output = Result<(), SetupError>> + Send {
+        for cfg in devices {
+            self.host.start_again(&cfg.id);
+        }
+        std::future::ready(Ok(()))
     }
 
     /// See [`merge`].

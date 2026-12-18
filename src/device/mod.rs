@@ -22,7 +22,7 @@ use crate::errors::ServiceError;
 #[cfg(test)]
 use serde_json::{Map, Value};
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
@@ -30,6 +30,9 @@ use tokio::time::Instant;
 /// An entity command is answered at most this long after it came. The core waits 10 s for the
 /// answer.
 pub const COMMAND_LIMIT: Duration = Duration::from_secs(9);
+
+/// Text of the error for a command to a device actor that has stopped. See [`crate::panics`].
+pub const DEVICE_STOPPED: &str = "the receiver is not available";
 
 /// Connection status of a receiver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +62,9 @@ pub enum DeviceEvent {
         /// was lost, could not be made, or is made again for a new configuration.
         wanted: bool,
     },
+    /// Makes the link panic.
+    #[cfg(test)]
+    Panic,
 }
 
 /// The receiver found new values: the configuration changed and must be saved. For the device
@@ -175,16 +181,20 @@ impl Request for ProbeNow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceStopped;
 
-/// Address of a device actor. Clones send to the same actor. The channel has no limit, so a
-/// message is queued at once.
+/// Address of a device actor. Clones share the address: when the device manager restarts the
+/// receiver, after a panic or for a setup of a receiver without an actor, it points the
+/// address to the new actor, see [`Self::repoint`]. The channel has no limit, so a message
+/// is queued at once.
 #[derive(Clone)]
 pub struct DeviceAddr {
-    tx: mpsc::UnboundedSender<DeviceMsg>,
+    tx: Arc<Mutex<mpsc::UnboundedSender<DeviceMsg>>>,
 }
 
 impl DeviceAddr {
-    pub(crate) const fn new(tx: mpsc::UnboundedSender<DeviceMsg>) -> Self {
-        Self { tx }
+    pub(crate) fn new(tx: mpsc::UnboundedSender<DeviceMsg>) -> Self {
+        Self {
+            tx: Arc::new(Mutex::new(tx)),
+        }
     }
 
     /// Queue a message. It is dropped if the actor has stopped.
@@ -194,7 +204,8 @@ impl DeviceAddr {
 
     /// Queue a message. Gives the message back if the actor has stopped.
     pub fn try_send(&self, msg: impl Into<DeviceMsg>) -> Result<(), DeviceMsg> {
-        self.tx.send(msg.into()).map_err(|e| e.0)
+        let msg = msg.into();
+        self.sender().send(msg).map_err(|e| e.0)
     }
 
     /// Queue a message now and return its answer. The message is queued before the returned
@@ -204,15 +215,34 @@ impl DeviceAddr {
         msg: M,
     ) -> impl Future<Output = Result<M::Reply, DeviceStopped>> + use<M> {
         let (reply, answer) = oneshot::channel();
+        let msg = msg.into_msg(reply);
         // A stopped actor drops the message, and with it the reply channel.
-        let _ = self.tx.send(msg.into_msg(reply));
+        let _ = self.sender().send(msg);
         async move { answer.await.map_err(|_| DeviceStopped) }
+    }
+
+    /// Send the messages of this address and of each clone to `tx`. Messages that were sent
+    /// before stay in the queue of the old actor.
+    pub(crate) fn repoint(&self, tx: mpsc::UnboundedSender<DeviceMsg>) {
+        *self.sender() = tx;
+    }
+
+    /// The address of the actor for its own futures: it does not keep the actor running.
+    #[cfg(test)]
+    pub(crate) fn downgrade(&self) -> mpsc::WeakUnboundedSender<DeviceMsg> {
+        self.sender().downgrade()
+    }
+
+    /// The sender of the actor. A panic while the lock is held leaves the sender valid: it is
+    /// only read or replaced as a whole. So a poisoned lock is used as it is.
+    fn sender(&self) -> MutexGuard<'_, mpsc::UnboundedSender<DeviceMsg>> {
+        self.tx.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// `false` when the actor has stopped.
     #[cfg(test)]
     pub(crate) fn connected(&self) -> bool {
-        !self.tx.is_closed()
+        !self.sender().is_closed()
     }
 }
 

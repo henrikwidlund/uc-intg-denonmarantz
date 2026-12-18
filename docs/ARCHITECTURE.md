@@ -25,10 +25,11 @@ flowchart LR
     lib_intg <--> store
     lib_intg -- "setup pages" --> setup
     setup -- "find, identify, probe" --> disc
-    setup -- "probe of a configured receiver" --> mgr
+    setup -- "probe of a configured receiver,<br/>StartAgain" --> mgr
     store -- "changes" --> mgr
     mgr -- "UpdateConfig, Stop, ProbeNow" --> dev
-    dev -- "ConfigChanged" --> mgr
+    dev -- "ConfigChanged, Panicked" --> mgr
+    link -- "Panicked" --> mgr
     lib_intg -- "entity command" --> handlers
     handlers -- "Command" --> dev
     link -- "Connect, Disconnect,<br/>RefreshPosition" --> dev
@@ -69,11 +70,14 @@ connections to the receivers are not closed: they end with the process.
 
 ## Device manager and link
 
-- `Manager` (`driver/manager.rs`) follows the `DeviceStore`. Each receiver gets one
-  `DenonActor`, one device in the library with its entities, and one `DeviceLink`, from when it
-  is added until it is removed. A receiver with an empty id is skipped.
-- A changed receiver keeps its actor: the actor gets `UpdateConfig`, and `entity_set::sync`
-  adds, removes and redefines entities to match the new configuration.
+- `Manager` (`driver/manager.rs`) follows the `DeviceStore`. Each receiver gets one device in
+  the library with its entities, and at most one running `DenonActor` and one `DeviceLink` at a
+  time, from when it is added until it is removed. After a panic of the link, the old actor can
+  still be stopping. See [Panics](#panics). A receiver with an empty id is skipped.
+- A changed receiver keeps its actor, if it has one: the actor gets `UpdateConfig`, and
+  `entity_set::sync` adds, removes and redefines entities to match the new configuration. A
+  receiver without an actor (see [Panics](#panics)) starts again with the new configuration
+  first, then its entities change.
 - A removed receiver leaves the library first, then its link and its actor stop. So a command
   handler rarely meets a stopped actor; it answers 503.
 - The actor sends found values (`ConfigChanged`) to the manager. The manager takes them, syncs
@@ -86,13 +90,24 @@ connections to the receivers are not closed: they end with the process.
   stored only when the actor finds it again, for example at the next start. A setup write or a
   later write of found values replaces it in memory.
 - The manager answers the probes of the setup flow (`setup/host.rs`) through the actor, on a
-  local task, so the manager does not wait.
+  local task, so the manager does not wait. A receiver without an actor answers `NoLink`.
+- Before the library stores a receiver of a setup or a restore, the setup sends `StartAgain`. The
+  manager starts a receiver without an actor again (see [Panics](#panics)); it ignores the
+  request for a running receiver. The start also happens when the library then stores nothing:
+  an aborted setup, a failed write, or a paired receiver that the library refuses as
+  configured already.
 - `DeviceLink` (`driver/link.rs`) connects the actor when a Remote starts to use the receiver,
   and disconnects it when no Remote uses it. It sends the changes of the actor to the entities
   and the status of the actor as the connection of the device.
 - If the receiver can have other entities, the manager syncs them. The Remote keeps the
   definitions of the media player and the remote entity that it got when they were added: they
   must be added again.
+
+### Panics
+
+A panic in a handler, in the actor or link of a receiver, or in the device manager has its own
+rules: what is restarted, how often, and when the driver stops. They are in the module docs of
+`src/panics.rs`.
 
 ## Setup
 
@@ -116,8 +131,8 @@ log level (`log_level`, in the advanced setup), and writes the receivers to the
   which settings the receiver has_ is on.
 - A configured receiver is probed through its device actor (`ProbeNow`, through the manager).
   The setup opens its own connection only when the actor has no telnet connection and none
-  comes. The result goes to the store with the receiver, and the actor gets it with
-  `UpdateConfig`.
+  comes, or when the receiver has no actor (see [Panics](#panics)). The result goes to the
+  store with the receiver, and the actor gets it with `UpdateConfig`.
 - With the main zone off, a page asks to turn the receiver on. Then the setup probes again, or
   saves without a probe when the user skips it.
 - Another probe error saves without a probe: the actor probes later.

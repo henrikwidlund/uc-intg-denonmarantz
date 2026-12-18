@@ -122,7 +122,8 @@ enum Hold {
 /// The link of one receiver, see the module docs. [`Self::run`] runs it.
 pub struct DeviceLink {
     device: DeviceHandle,
-    /// Taken right after the device was added, so that no wake is missed.
+    /// Whether a Remote uses the device. A wake from before the start is dropped, and the start
+    /// reads the value, see [`Self::new`].
     wanted: Wanted,
     /// The device manager changes the entities when the configuration changes.
     entities: watch::Receiver<Entities>,
@@ -141,8 +142,9 @@ pub struct DeviceLink {
 }
 
 impl DeviceLink {
-    /// A link for `device`. Take `wanted` with [`DeviceHandle::wanted`] right after the device was
-    /// added, before its entities. Needs a Tokio runtime with time.
+    /// A link for `device`, with `wanted` from its [`DeviceHandle::wanted`]. At its start the link
+    /// drops a wake that came before, reads [`Wanted::get`] and sends [`DeviceMsg::Connect`] if
+    /// the device is wanted, see [`Self::run`]. Needs a Tokio runtime with time.
     pub fn new(
         device: DeviceHandle,
         wanted: Wanted,
@@ -272,6 +274,8 @@ impl DeviceLink {
                     self.device.set_connection(connection).await?;
                 }
             }
+            #[cfg(test)]
+            DeviceEvent::Panic => panic!("test panic of the link"),
         }
         Ok(())
     }
@@ -368,11 +372,13 @@ mod tests {
     use crate::driver::position::{PlayerChange, Position};
     use crate::entities::tests::cfg;
     use crate::entities::{EntityKind, SensorKind};
+    use crate::panics::{PanicReport, Part};
     use crate::test_support::{ALLOC_RUNS, TestDriver, WAIT_LIMIT, alloc_count, local, until};
     use jiff::Timestamp;
     use serde_json::{Value, json};
     use std::cell::Cell;
     use std::rc::Rc;
+    use std::sync::Arc;
     use ucr_integration::entity::{
         MediaPlayer, MediaPlayerState as S, MediaPlayerUpdate, NumberState, RemoteState,
         SensorState, SensorUpdate, SensorValue, SwitchState,
@@ -1257,6 +1263,37 @@ mod tests {
             let (driver, link) = linked(&cfg).await;
             driver.stop().await.expect("a clean stop");
             link.ended().await;
+        })
+        .await;
+    }
+
+    /// A panic of the link ends its task and is reported with the key of the device.
+    #[tokio::test]
+    async fn a_panic_of_the_link_is_reported() {
+        local(async {
+            let cfg = device();
+            let driver = TestDriver::start().await;
+            let Added {
+                device,
+                wanted,
+                entities,
+                addr,
+                ..
+            } = add_device(&driver, &cfg).await;
+            let (events, events_rx) = mpsc::unbounded_channel();
+            let (_entities, entities_rx) = watch::channel(entities);
+            let link = DeviceLink::new(device, wanted, entities_rx, addr, events_rx);
+            let key: Arc<str> = cfg.key().into();
+            let (tx, mut panics) = mpsc::unbounded_channel();
+            PanicReport::new(key.clone(), tx).spawn_local(Part::Link, link.run());
+            events.send(DeviceEvent::Panic).expect("the link runs");
+            let panicked = tokio::time::timeout(WAIT_LIMIT, panics.recv())
+                .await
+                .expect("a report in time")
+                .expect("a report");
+            assert!(Arc::ptr_eq(&key, &panicked.key));
+            assert_eq!(Part::Link, panicked.part);
+            driver.stop().await.expect("a clean stop");
         })
         .await;
     }
