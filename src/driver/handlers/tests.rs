@@ -241,7 +241,7 @@ async fn a_refused_command_is_not_sent() {
             json!({ "sequence": vec!["back"; 101] }),
             400,
         ),
-        // Not a command of the typed remote (library).
+        // The remote has no press-and-hold feature: the driver answers 501.
         (EntityKind::Remote, "stop_send", json!({}), 501),
         (EntityKind::Select(SELECT), "select_all", json!({}), 501),
         (EntityKind::Sensor(SENSOR), "on", json!({}), 501),

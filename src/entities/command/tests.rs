@@ -502,12 +502,17 @@ fn a_remote_command_without_a_receiver_command_is_blocked() {
     assert!(matches!(upper.actions.as_slice(), [Action::Raw(_)]));
 }
 
-/// `stop_send` is not a command of the typed remote: the library answers 501, and the handler does
-/// not get it.
+/// `stop_send` is not supported: the remote has no press-and-hold feature, so the Remote does not
+/// send it. If it comes anyway, the answer is 501.
 #[test]
-fn stop_send_is_not_implemented_by_the_library() {
-    let e = lib::Remote::parse_command("stop_send", Map::new()).expect_err("stop_send");
-    assert_eq!(501, e.status());
+fn stop_send_is_not_supported() {
+    for params in [json!({}), json!({ "command": "VOLUME_UP" })] {
+        let stop = run(EntityKind::Remote, "stop_send", params);
+        assert!(
+            matches!(stop, Err(ServiceError::NotSupported(ref t)) if t == "stop_send"),
+            "{stop:?}"
+        );
+    }
 }
 
 /// Text that is not a simple command and not valid text for the receiver is not supported, also
