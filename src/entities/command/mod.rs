@@ -5,7 +5,7 @@
 //! actor. A command that the parse refuses does not reach the actor.
 
 use crate::entities::number::{self, NumberOp};
-use crate::entities::remote::{self, RemoteRun};
+use crate::entities::remote::{self, PressAndHold, RemoteRun};
 use crate::entities::select::{self, SelectOp};
 use crate::entities::switch::{self, SwitchOp};
 use crate::entities::{
@@ -25,6 +25,9 @@ pub enum EntityCommand {
     MediaPlayer(lib::MediaPlayerCommand),
     /// A command of the remote entity.
     Remote(lib::RemoteCommand),
+    /// A command of a remote entity with the press-and-hold feature: a hold, a release and a stop
+    /// go to [`remote::parse_held`], each other command as [`Self::Remote`].
+    PressAndHold(lib::RemoteCommand),
     /// A command of the select entity of this kind.
     Select(SelectKind, lib::SelectCommand),
     /// A command of the switch entity of this kind.
@@ -45,6 +48,9 @@ pub enum DeviceOp {
     Switch(SwitchOp),
     /// A command of a number entity.
     Number(NumberOp),
+    /// The release of a held button or a stop of the remote entity: end the repeat of a hold and
+    /// the remote runs that run or wait. Always answered OK.
+    EndRuns,
 }
 
 impl EntityCommand {
@@ -84,7 +90,7 @@ impl EntityCommand {
     pub const fn kind(&self) -> EntityKind {
         match self {
             Self::MediaPlayer(_) => EntityKind::MediaPlayer,
-            Self::Remote(_) => EntityKind::Remote,
+            Self::Remote(_) | Self::PressAndHold(_) => EntityKind::Remote,
             Self::Select(kind, _) => EntityKind::Select(*kind),
             Self::Switch(kind, _) => EntityKind::Switch(*kind),
             Self::Number(kind, _) => EntityKind::Number(*kind),
@@ -94,11 +100,15 @@ impl EntityCommand {
     /// The name for the log and the parse of the command. It needs no receiver.
     ///
     /// The name is the text of a simple media player command and the command of a remote
-    /// `send_cmd` (see [`text_name`]), else the name that the parse of the entity gives.
+    /// `send_cmd` or hold (see [`text_name`]), else the name that the parse of the entity gives.
     pub fn parse(self) -> (Cow<'static, str>, Result<DeviceOp, ServiceError>) {
         let text = match &self {
             Self::MediaPlayer(lib::MediaPlayerCommand::Simple(text))
-            | Self::Remote(lib::RemoteCommand::Send { command: text, .. }) => Some(text_name(text)),
+            | Self::Remote(lib::RemoteCommand::Send { command: text, .. })
+            | Self::PressAndHold(
+                lib::RemoteCommand::Send { command: text, .. }
+                | lib::RemoteCommand::Hold { command: text, .. },
+            ) => Some(text_name(text)),
             _ => None,
         };
         let (name, op) = match self {
@@ -109,6 +119,22 @@ impl EntityCommand {
             Self::Remote(cmd) => {
                 let (name, run) = remote::parse(cmd);
                 (Cow::Borrowed(name), run.map(DeviceOp::Run))
+            }
+            Self::PressAndHold(cmd) => {
+                let (name, op) = match remote::parse_held(cmd) {
+                    Ok((name, held)) => (
+                        name,
+                        held.map(|held| match held {
+                            PressAndHold::Hold(run) => DeviceOp::Run(run),
+                            PressAndHold::Release | PressAndHold::Stop => DeviceOp::EndRuns,
+                        }),
+                    ),
+                    Err(cmd) => {
+                        let (name, run) = remote::parse(cmd);
+                        (name, run.map(DeviceOp::Run))
+                    }
+                };
+                (Cow::Borrowed(name), op)
             }
             Self::Select(_, cmd) => {
                 let (name, op) = select::parse(cmd);

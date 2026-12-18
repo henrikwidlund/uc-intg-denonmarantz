@@ -132,7 +132,7 @@ impl DenonActor {
         self.names_asked = 0;
         // The live receiver goes to `self.avr`. An early receiver of a start that failed closes
         // when it is dropped.
-        self.early_tx.send_replace(None);
+        self.set_early(None, Some(&avr));
         self.paused = false;
         // The list of the receiver can be another one now. With telnet, the list can still come.
         self.sound_mode = None;
@@ -249,7 +249,7 @@ impl DenonActor {
         self.generation += 1;
         self.attempt.send_modify(|a| *a += 1);
         // A remote run holds the old `Avr`: it ends before its next step.
-        self.run_stop.send_replace(());
+        self.stop_runs();
         self.stale_config = false;
         // A connection that drops at once keeps the reconnect delay growing.
         if self
@@ -308,7 +308,7 @@ impl DenonActor {
         {
             ctx.cancel(handle);
         }
-        self.early_tx.send_replace(None);
+        self.set_early(None, None);
         if let Some(avr) = self.avr.take() {
             // Keep the last state for the entities.
             self.last = avr.snapshot();
@@ -733,7 +733,25 @@ impl DenonActor {
         // receiver of the same attempt replaces the one of a start that failed.
         if attempt == *self.attempt.borrow() && self.want && self.status == DeviceStatus::Connecting
         {
-            self.early_tx.send_replace(Some(avr));
+            self.set_early(Some(avr), None);
+        }
+    }
+
+    /// Set the receiver of the running connect to `early`. When the one before is another
+    /// receiver and not `live` either, it is not used anymore: `early_end` gets a new value.
+    pub(super) fn set_early(&self, early: Option<Arc<Avr>>, live: Option<&Arc<Avr>>) {
+        let kept = |old: &Arc<Avr>| {
+            early.as_ref().is_some_and(|e| Arc::ptr_eq(e, old))
+                || live.is_some_and(|l| Arc::ptr_eq(l, old))
+        };
+        let ends = self
+            .early_tx
+            .borrow()
+            .as_ref()
+            .is_some_and(|old| !kept(old));
+        self.early_tx.send_replace(early);
+        if ends {
+            self.early_end.send_replace(());
         }
     }
 
@@ -779,6 +797,9 @@ impl DenonActor {
     /// [`DeviceMsg::Disconnect`]: crate::device::DeviceMsg::Disconnect
     pub(super) fn disconnect(&mut self, ctx: &mut Ctx<Self>) {
         self.disconnects += 1;
+        // The repeat of a held button and the remote runs end at once, also when a connect or
+        // command that comes during the wait below keeps the connection.
+        self.stop_runs();
         // Not connected and not asked to connect: nothing to end. The entities keep their shown
         // state.
         if !self.want && self.avr.is_none() && self.status == DeviceStatus::Disconnected {

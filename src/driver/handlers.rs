@@ -45,6 +45,10 @@ impl CommandHandler<MediaPlayer> for MediaPlayerHandler {
 /// The command handler of the remote entity.
 pub struct RemoteHandler {
     pub actor: DeviceAddr,
+    /// The entity has the press-and-hold feature: the hold, release and stop commands of the
+    /// library go to the device actor. Without it they are not supported (501), as each command
+    /// that this driver does not know.
+    pub press_and_hold: bool,
 }
 
 impl CommandHandler<Remote> for RemoteHandler {
@@ -53,7 +57,12 @@ impl CommandHandler<Remote> for RemoteHandler {
         entity: &EntityHandle<Remote>,
         command: RemoteCommand,
     ) -> impl Future<Output = Result<(), CommandError>> + Send {
-        std::future::ready(send(&self.actor, entity, EntityCommand::Remote(command)))
+        let command = if self.press_and_hold {
+            EntityCommand::PressAndHold(command)
+        } else {
+            EntityCommand::Remote(command)
+        };
+        std::future::ready(send(&self.actor, entity, command))
     }
 }
 

@@ -127,6 +127,13 @@ impl Entry {
     pub const fn toggle(&self) -> Option<Toggle> {
         self.toggle
     }
+
+    /// The command steps a level of the receiver up or down: its text ends with ` UP` or ` DOWN`,
+    /// for example `CVFL UP`, `PSBAS DOWN` or `PSDIL UP`. A held button repeats it, see
+    /// `remote::hold_pace`. The tuner, page, network and surround mode steps have other texts.
+    pub fn is_level_step(&self) -> bool {
+        self.toggle.is_none() && (self.text.ends_with(" UP") || self.text.ends_with(" DOWN"))
+    }
 }
 
 /// The slot of a quick select or smart select command, for example 2 for `QUICK_SELECT_MEMORY_2`.
@@ -605,5 +612,148 @@ mod tests {
             .write_line(denon_marantz::Brand::Denon, toggle.zone(), &mut sent)
             .expect("line");
         assert_eq!("PSIMAX OFF", sent.trim_end());
+    }
+
+    /// The commands of the table that a held button repeats: the up and down steps of the channel
+    /// levels, the tone, the dialog, subwoofer and LFE levels, the delays and the other levels.
+    const LEVEL_STEPS: [&str; 108] = [
+        "AUROMATIC_3D_STRENGTH_DOWN",
+        "AUROMATIC_3D_STRENGTH_UP",
+        "BACK_DOLBY_LEFT_DOWN",
+        "BACK_DOLBY_LEFT_UP",
+        "BACK_DOLBY_RIGHT_DOWN",
+        "BACK_DOLBY_RIGHT_UP",
+        "BASS_DOWN",
+        "BASS_SYNC_DOWN",
+        "BASS_SYNC_UP",
+        "BASS_UP",
+        "BT_LEVEL_DOWN",
+        "BT_LEVEL_UP",
+        "CENTER_DOWN",
+        "CENTER_HEIGHT_DOWN",
+        "CENTER_HEIGHT_UP",
+        "CENTER_UP",
+        "CENTER_WIDTH_DOWN",
+        "CENTER_WIDTH_UP",
+        "CONTAINMENT_AMOUNT_DOWN",
+        "CONTAINMENT_AMOUNT_UP",
+        "DELAY_DOWN",
+        "DELAY_TIME_DOWN",
+        "DELAY_TIME_UP",
+        "DELAY_UP",
+        "DIALOG_CONTROL_DOWN",
+        "DIALOG_CONTROL_UP",
+        "DIALOG_LEVEL_DOWN",
+        "DIALOG_LEVEL_UP",
+        "DIMENSION_DOWN",
+        "DIMENSION_UP",
+        "FRONT_DOLBY_LEFT_DOWN",
+        "FRONT_DOLBY_LEFT_UP",
+        "FRONT_DOLBY_RIGHT_DOWN",
+        "FRONT_DOLBY_RIGHT_UP",
+        "FRONT_HEIGHT_LEFT_DOWN",
+        "FRONT_HEIGHT_LEFT_UP",
+        "FRONT_HEIGHT_RIGHT_DOWN",
+        "FRONT_HEIGHT_RIGHT_UP",
+        "FRONT_LEFT_DOWN",
+        "FRONT_LEFT_UP",
+        "FRONT_RIGHT_DOWN",
+        "FRONT_RIGHT_UP",
+        "FRONT_WIDE_LEFT_DOWN",
+        "FRONT_WIDE_LEFT_UP",
+        "FRONT_WIDE_RIGHT_DOWN",
+        "FRONT_WIDE_RIGHT_UP",
+        "LFE_DOWN",
+        "LFE_UP",
+        "REAR_HEIGHT_LEFT_DOWN",
+        "REAR_HEIGHT_LEFT_UP",
+        "REAR_HEIGHT_RIGHT_DOWN",
+        "REAR_HEIGHT_RIGHT_UP",
+        "STAGE_HEIGHT_DOWN",
+        "STAGE_HEIGHT_UP",
+        "STAGE_WIDTH_DOWN",
+        "STAGE_WIDTH_UP",
+        "SUB1_DOWN",
+        "SUB1_UP",
+        "SUB2_DOWN",
+        "SUB2_UP",
+        "SUB3_DOWN",
+        "SUB3_UP",
+        "SUB4_DOWN",
+        "SUB4_UP",
+        "SUBWOOFER1_LEVEL_DOWN",
+        "SUBWOOFER1_LEVEL_UP",
+        "SUBWOOFER2_LEVEL_DOWN",
+        "SUBWOOFER2_LEVEL_UP",
+        "SUBWOOFER3_LEVEL_DOWN",
+        "SUBWOOFER3_LEVEL_UP",
+        "SUBWOOFER4_LEVEL_DOWN",
+        "SUBWOOFER4_LEVEL_UP",
+        "SURROUND_BACK_LEFT_DOWN",
+        "SURROUND_BACK_LEFT_UP",
+        "SURROUND_BACK_RIGHT_DOWN",
+        "SURROUND_BACK_RIGHT_UP",
+        "SURROUND_DOLBY_LEFT_DOWN",
+        "SURROUND_DOLBY_LEFT_UP",
+        "SURROUND_DOLBY_RIGHT_DOWN",
+        "SURROUND_DOLBY_RIGHT_UP",
+        "SURROUND_HEIGHT_LEFT_DOWN",
+        "SURROUND_HEIGHT_LEFT_UP",
+        "SURROUND_HEIGHT_RIGHT_DOWN",
+        "SURROUND_HEIGHT_RIGHT_UP",
+        "SURROUND_LEFT_DOWN",
+        "SURROUND_LEFT_UP",
+        "SURROUND_RIGHT_DOWN",
+        "SURROUND_RIGHT_UP",
+        "TACTILE_CHANNEL_LEVEL_DOWN",
+        "TACTILE_CHANNEL_LEVEL_UP",
+        "TACTILE_TRANSDUCER_LEVEL_DOWN",
+        "TACTILE_TRANSDUCER_LEVEL_UP",
+        "TOP_FRONT_LEFT_DOWN",
+        "TOP_FRONT_LEFT_UP",
+        "TOP_FRONT_RIGHT_DOWN",
+        "TOP_FRONT_RIGHT_UP",
+        "TOP_MIDDLE_LEFT_DOWN",
+        "TOP_MIDDLE_LEFT_UP",
+        "TOP_MIDDLE_RIGHT_DOWN",
+        "TOP_MIDDLE_RIGHT_UP",
+        "TOP_REAR_LEFT_DOWN",
+        "TOP_REAR_LEFT_UP",
+        "TOP_REAR_RIGHT_DOWN",
+        "TOP_REAR_RIGHT_UP",
+        "TOP_SURROUND_DOWN",
+        "TOP_SURROUND_UP",
+        "TREBLE_DOWN",
+        "TREBLE_UP",
+    ];
+
+    #[test]
+    fn a_held_button_repeats_only_the_level_steps() {
+        let mut steps: Vec<&str> = ENTRIES
+            .iter()
+            .filter(|e| e.is_level_step())
+            .map(|e| e.name)
+            .collect();
+        steps.sort_unstable();
+        assert_eq!(LEVEL_STEPS.as_slice(), steps.as_slice());
+        // Steps of other kinds are taps at a hold.
+        for name in [
+            "TUNER_FREQUENCY_UP",
+            "TUNER_FREQUENCY_DOWN",
+            "TUNER_PRESET_UP",
+            "TUNER_PRESET_DOWN",
+            "PAGE_UP",
+            "PAGE_DOWN",
+            "NETWORK_NEXT",
+            "NETWORK_PREVIOUS",
+            "NETWORK_PAGE_NEXT",
+            "NETWORK_PAGE_PREVIOUS",
+            "SURROUND_MODE_NEXT",
+            "SURROUND_MODE_PREVIOUS",
+            "DIALOG_LEVEL_ADJUST_TOGGLE",
+        ] {
+            let entry = get(name).unwrap_or_else(|| panic!("{name}"));
+            assert!(!entry.is_level_step(), "{name}");
+        }
     }
 }

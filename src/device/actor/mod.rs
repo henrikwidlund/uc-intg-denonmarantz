@@ -247,6 +247,10 @@ pub struct DenonActor {
     /// The receiver of a running connect, before its start ends. Commands that do not read the
     /// state use it and wait on it.
     early_tx: watch::Sender<Option<Arc<Avr>>>,
+    /// Gets a new value when the receiver in `early_tx` stops being used: another receiver
+    /// replaces it, the start ends with another live receiver, or a close. The repeat of a hold
+    /// that uses it stops then. See `DenonActor::set_early`.
+    early_end: watch::Sender<()>,
     /// The link or a command wants a connection. While connected, it is false only in the wait of a
     /// [`DeviceMsg::Disconnect`].
     want: bool,
@@ -334,8 +338,9 @@ pub struct DenonActor {
     signal_interval: Option<Duration>,
     /// Commands run one after the other.
     cmd_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Gets a new value on each new command that can be sent (see `stop_runs`) and when the
-    /// connection is closed. A remote run stops when it gets one after its command was received.
+    /// Gets a new value at each `stop_runs`: a new command that can be sent, the release of a
+    /// hold, a stop of the Remote, a `Disconnect` and a close of the connection. A remote run and
+    /// the repeat of a hold stop when they get one after their command was received.
     run_stop: watch::Sender<()>,
     expected: Arc<Expected>,
     timers: Timers,
@@ -379,6 +384,7 @@ impl DenonActor {
             status: DeviceStatus::Disconnected,
             status_tx: watch::Sender::new(DeviceStatus::Disconnected),
             early_tx: watch::Sender::new(None),
+            early_end: watch::Sender::new(()),
             want: false,
             shown_want: false,
             telnet_up: false,

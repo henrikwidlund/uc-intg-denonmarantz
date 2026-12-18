@@ -121,6 +121,9 @@ pub struct RemoteRun {
     pub repeat: u64,
     /// Pause between commands.
     pub delay: Duration,
+    /// The run of a held button that repeats, see [`hold_pace`]: after the run, its last action is
+    /// sent again and again at this pace until the hold ends. `None` for every other run.
+    pub hold_pace: Option<HoldPace>,
 }
 
 impl RemoteRun {
@@ -130,6 +133,7 @@ impl RemoteRun {
             actions: vec![action],
             repeat: 1,
             delay: Duration::ZERO,
+            hold_pace: None,
         }
     }
 
@@ -149,8 +153,9 @@ static BUTTONS: LazyLock<Vec<lib::ui::ButtonMapping>> =
 /// simple commands and commands of the remote entity as commands of a button.
 const BUTTON_COMMANDS: [&str; 2] = ["channel_up", "channel_down"];
 
-/// The remote entity of a receiver.
-pub fn entity(cfg: &DeviceConfig) -> lib::Entity<lib::Remote> {
+/// The remote entity of a receiver. With `press_and_hold`, it has the press-and-hold feature of
+/// the library: a held button comes as one hold and one release, see [`parse_held`].
+pub fn entity(cfg: &DeviceConfig, press_and_hold: bool) -> lib::Entity<lib::Remote> {
     let kind = EntityKind::Remote;
     let simple = media_player::BASE_COMMANDS
         .iter()
@@ -159,7 +164,7 @@ pub fn entity(cfg: &DeviceConfig) -> lib::Entity<lib::Remote> {
         .chain(simple_commands::supported(cfg));
     let pages = if cfg.is_denon { &UI.denon } else { &UI.marantz };
     let ui = serde_json::from_value(json!({ "pages": pages_for(pages, cfg) })).unwrap_or_default();
-    lib::Remote::entity(kind.entity_id(cfg.key()), entity_name(&cfg.name, kind))
+    let entity = lib::Remote::entity(kind.entity_id(cfg.key()), entity_name(&cfg.name, kind))
         .with_features([
             lib::RemoteFeature::SendCmd,
             lib::RemoteFeature::OnOff,
@@ -167,13 +172,96 @@ pub fn entity(cfg: &DeviceConfig) -> lib::Entity<lib::Remote> {
         ])
         .with_simple_commands(simple)
         .with_button_mapping(BUTTONS.iter().cloned())
-        .with_user_interface(ui)
+        .with_user_interface(ui);
+    // After `with_features`, which replaces the features.
+    if press_and_hold {
+        entity.with_press_and_hold()
+    } else {
+        entity
+    }
+}
+
+/// Time from the start of one send to the start of the next while a volume, channel level, tone
+/// or other level button is held. With 50 ms, the receiver queues the steps and goes on after the
+/// release.
+pub const HOLD_LEVEL_PACE: Duration = Duration::from_millis(100);
+/// Time from the start of one send to the start of the next while a cursor button is held.
+pub const HOLD_CURSOR_PACE: Duration = Duration::from_millis(200);
+
+/// The pace of a held button that repeats. One byte, so that a run stays small.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldPace {
+    /// A volume or other level step: [`HOLD_LEVEL_PACE`].
+    Level,
+    /// A cursor key: [`HOLD_CURSOR_PACE`].
+    Cursor,
+}
+
+impl HoldPace {
+    /// The time from the start of one send to the start of the next.
+    pub const fn time(self) -> Duration {
+        match self {
+            Self::Level => HOLD_LEVEL_PACE,
+            Self::Cursor => HOLD_CURSOR_PACE,
+        }
+    }
+}
+
+/// The pace of a held button whose action repeats until the release: volume up and down, the
+/// level steps of the command table (see [`simple_commands::Entry::is_level_step`]) and the
+/// cursor keys. `None`: the action runs once at the hold, as a tap, and the release does nothing.
+pub fn hold_pace(action: &Action) -> Option<HoldPace> {
+    match action {
+        Action::VolumeUp | Action::VolumeDown => Some(HoldPace::Level),
+        Action::Simple(entry) if entry.is_level_step() => Some(HoldPace::Level),
+        Action::CursorUp | Action::CursorDown | Action::CursorLeft | Action::CursorRight => {
+            Some(HoldPace::Cursor)
+        }
+        _ => None,
+    }
+}
+
+/// A command of the remote entity that the library sends only to an entity with the
+/// press-and-hold feature.
+#[derive(Debug, Clone)]
+pub enum PressAndHold {
+    /// A button is held: the run of its command, with a [`RemoteRun::hold_pace`] if it repeats.
+    /// One [`Self::Release`] follows.
+    Hold(RemoteRun),
+    /// The hold ended, for any reason: end the repeat of the hold and the remote runs, see
+    /// [`DeviceOp::EndRuns`](crate::entities::command::DeviceOp::EndRuns).
+    Release,
+    /// The Remote asks to stop sending while no button is held: end the runs that run or wait.
+    Stop,
+}
+
+/// Map a press-and-hold command of the library to its name for the log and its
+/// [`PressAndHold`]. Another command is given back in `Err`: [`parse`] maps it.
+///
+/// The command of a hold is mapped as the command of `send_cmd`, with the same error for an
+/// unknown name. The release and the stop do not use their command name: the device actor knows
+/// what runs.
+pub fn parse_held(
+    cmd: lib::RemoteCommand,
+) -> Result<(&'static str, Result<PressAndHold, ServiceError>), lib::RemoteCommand> {
+    use lib::RemoteCommand as C;
+    let name = cmd.name();
+    let held = match cmd {
+        C::Hold { command, .. } => send(&command, 1, None).map(|mut run| {
+            run.hold_pace = run.actions.last().and_then(hold_pace);
+            PressAndHold::Hold(run)
+        }),
+        C::Release { .. } => Ok(PressAndHold::Release),
+        C::Stop { .. } => Ok(PressAndHold::Stop),
+        cmd => return Err(cmd),
+    };
+    Ok((name, held))
 }
 
 /// Map a remote command of the library to its name for the log and its run. The library has
 /// checked the parameters and limits them to its own maximums. This applies the limits of this
-/// driver and the `repeat: 4` rule, see [`limit_repeat`]. The hold time is not used: a receiver
-/// command has no hold. The name is the command id of the library, see
+/// driver and the `repeat: 4` rule, see [`limit_repeat`]. The `hold` time of `send_cmd` is not used: a
+/// receiver command has no long press. The name is the command id of the library, see
 /// [`lib::RemoteCommand::name`], also for a command that this driver does not know: that command
 /// is not supported (501).
 pub fn parse(cmd: lib::RemoteCommand) -> (&'static str, Result<RemoteRun, ServiceError>) {
@@ -209,6 +297,7 @@ fn send(command: &str, repeat: u32, delay: Option<Duration>) -> Result<RemoteRun
         actions: vec![named_command(command)?],
         repeat: limit_repeat(repeat),
         delay: limit_delay(delay),
+        hold_pace: None,
     })
 }
 
@@ -240,6 +329,7 @@ fn send_sequence(
         actions,
         repeat: limit_repeat(repeat),
         delay: limit_delay(delay),
+        hold_pace: None,
     })
 }
 
@@ -359,7 +449,7 @@ mod tests {
             cfg.is_denon = is_denon;
             cfg.comm_api_version = CommApiVersion::parse(version);
             cfg.receiver_type = generation;
-            entity(&cfg).definition()["options"]["simple_commands"]
+            entity(&cfg, false).definition()["options"]["simple_commands"]
                 .as_array()
                 .expect("simple_commands")
                 .contains(&json!("stop"))

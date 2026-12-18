@@ -515,6 +515,132 @@ fn stop_send_is_not_supported() {
     }
 }
 
+/// The hold of `command`, as the library gives it to an entity with press-and-hold.
+fn hold(command: &str) -> lib::RemoteCommand {
+    lib::Remote::held(command.into(), None).expect("a hold")
+}
+
+/// The release of the hold of `command`.
+fn release(command: &str, reason: lib::ReleaseReason) -> lib::RemoteCommand {
+    lib::Remote::held(command.into(), Some(reason)).expect("a release")
+}
+
+/// `stop_send` while nothing is held.
+fn stop_send() -> lib::RemoteCommand {
+    lib::Remote::parse_command("stop_send", Map::new()).expect("a stop")
+}
+
+/// The parse of a remote command, with the press-and-hold switch on or off.
+fn held_parse(
+    cmd: lib::RemoteCommand,
+    press_and_hold: bool,
+) -> (Cow<'static, str>, Result<DeviceOp, ServiceError>) {
+    if press_and_hold {
+        EntityCommand::PressAndHold(cmd).parse()
+    } else {
+        EntityCommand::Remote(cmd).parse()
+    }
+}
+
+/// With press-and-hold, a hold is the run of its command, once, with the pace of a button that
+/// repeats. A release, for any reason, and a stop end the runs. Other commands parse as without
+/// press-and-hold.
+#[test]
+fn press_and_hold_parses_the_hold_the_release_and_the_stop() {
+    use lib::ReleaseReason as R;
+    for (command, action, pace) in [
+        ("volume_up", Action::VolumeUp, Some(remote::HoldPace::Level)),
+        (
+            "cursor_down",
+            Action::CursorDown,
+            Some(remote::HoldPace::Cursor),
+        ),
+        ("mute_toggle", Action::MuteToggle, None),
+        (
+            "TUNER_PRESET_UP",
+            Action::Simple(
+                crate::entities::simple_commands::get("TUNER_PRESET_UP").expect("entry"),
+            ),
+            None,
+        ),
+    ] {
+        let (name, op) = held_parse(hold(command), true);
+        assert_eq!(command, name);
+        let expected = RemoteRun {
+            hold_pace: pace,
+            ..RemoteRun::once(action)
+        };
+        assert_eq!(
+            format!("{:?}", Ok::<_, ServiceError>(DeviceOp::Run(expected))),
+            format!("{op:?}"),
+            "{command}"
+        );
+    }
+    for reason in [
+        R::Released,
+        R::KeepAliveTimeout,
+        R::RemoteGone,
+        R::Replaced,
+        R::Removed,
+        R::Shutdown,
+    ] {
+        let (name, op) = held_parse(release("volume_up", reason), true);
+        assert_eq!("stop_send", name);
+        assert!(matches!(op, Ok(DeviceOp::EndRuns)), "{reason:?}: {op:?}");
+    }
+    let (name, op) = held_parse(stop_send(), true);
+    assert_eq!("stop_send", name);
+    assert!(matches!(op, Ok(DeviceOp::EndRuns)), "{op:?}");
+    // A tap and the other commands keep their parse.
+    let send = lib::Remote::parse_command(
+        "send_cmd",
+        json!({ "command": "volume_up", "repeat": 4 })
+            .as_object()
+            .cloned()
+            .expect("params"),
+    )
+    .expect("send");
+    let (name, op) = held_parse(send, true);
+    assert_eq!("volume_up", name);
+    assert_eq!(
+        format!(
+            "{:?}",
+            Ok::<_, ServiceError>(DeviceOp::Run(RemoteRun::once(Action::VolumeUp)))
+        ),
+        format!("{op:?}")
+    );
+    let (name, op) = held_parse(lib::RemoteCommand::On, true);
+    assert_eq!("on", name);
+    assert!(matches!(op, Ok(DeviceOp::Run(_))), "{op:?}");
+}
+
+/// A hold of a command that `send_cmd` refuses gets the same error: it does not reach the actor.
+#[test]
+fn a_hold_is_refused_as_its_tap() {
+    for command in ["remote.on", "caf\u{e9}", "send_cmd", "fast_forward"] {
+        let tap = send_cmd(json!({ "command": command })).map(drop);
+        let (_, held) = held_parse(hold(command), true);
+        assert_eq!(tap.err(), held.err(), "{command}");
+    }
+}
+
+/// Without press-and-hold, a hold, a release and a stop are not supported (501): the library does
+/// not send them to an entity without the feature.
+#[test]
+fn without_press_and_hold_the_hold_commands_are_not_supported() {
+    for cmd in [
+        hold("volume_up"),
+        release("volume_up", lib::ReleaseReason::Released),
+        stop_send(),
+    ] {
+        let (name, op) = held_parse(cmd, false);
+        assert!(
+            matches!(op, Err(ServiceError::NotSupported(ref t)) if *t == name),
+            "{name}: {op:?}"
+        );
+    }
+}
+
 /// Text that is not a simple command and not valid text for the receiver is not supported, also
 /// in a sequence: too long, not ASCII, or a control character.
 #[test]
@@ -597,7 +723,7 @@ fn switch_and_number_commands_map_to_operations() {
 /// The command ids of the remote entity of `cfg`: its simple commands, the buttons and the items
 /// of the pages.
 fn remote_command_ids(cfg: &DeviceConfig) -> Vec<String> {
-    let def = remote::entity(cfg).definition();
+    let def = remote::entity(cfg, false).definition();
     let options = &def["options"];
     let simple = options["simple_commands"]
         .as_array()
@@ -637,7 +763,7 @@ fn all_commands_of_the_typed_remote_are_known() {
         for cmd in &ids {
             assert!(known(cmd), "{cmd}");
         }
-        let def = remote::entity(&cfg).definition();
+        let def = remote::entity(&cfg, false).definition();
         let mut simple: Vec<&str> = def["options"]["simple_commands"]
             .as_array()
             .expect("simple commands")
@@ -698,7 +824,7 @@ fn assert_all_kinds_covered() {
 fn typed_definition(cfg: &DeviceConfig, kind: EntityKind) -> Value {
     match kind {
         EntityKind::MediaPlayer => media_player::entity(cfg).definition(),
-        EntityKind::Remote => remote::entity(cfg).definition(),
+        EntityKind::Remote => remote::entity(cfg, false).definition(),
         EntityKind::Select(k) => select::entity(cfg, k).definition(),
         EntityKind::Sensor(k) => sensor::entity(cfg, k).definition(),
         EntityKind::Switch(k) => switch::entity(cfg, k).definition(),
@@ -752,12 +878,15 @@ fn in_bounds(op: &DeviceOp) -> bool {
                 && run.delay <= Duration::from_millis(remote::MAX_DELAY_MS)
                 && run.actions.len() <= remote::MAX_SEQUENCE
                 && run.actions.iter().all(action_in_bounds)
+                && (run.hold_pace.is_none() || (run.actions.len() == 1 && run.repeat == 1))
+                && (run.hold_pace.is_none()
+                    || run.actions.last().and_then(remote::hold_pace) == run.hold_pace)
         }
         DeviceOp::Number(NumberOp::Set(value)) => value.is_finite(),
         DeviceOp::Number(NumberOp::Increment(step) | NumberOp::Decrement(step)) => {
             step.is_none_or(f64::is_finite)
         }
-        DeviceOp::Select(_) | DeviceOp::Switch(_) => true,
+        DeviceOp::Select(_) | DeviceOp::Switch(_) | DeviceOp::EndRuns => true,
     }
 }
 
@@ -786,6 +915,10 @@ mod props {
         "previous",
         "seek",
         "volume",
+        "volume_up",
+        "cursor_up",
+        "BASS_UP",
+        "TUNER_PRESET_UP",
         "mute_toggle",
         "select_source",
         "select_sound_mode",
@@ -881,22 +1014,47 @@ mod props {
             })
     }
 
+    /// The hold of a button (`None`) or the release of the hold for each reason.
+    const RELEASES: [Option<lib::ReleaseReason>; 7] = [
+        None,
+        Some(lib::ReleaseReason::Released),
+        Some(lib::ReleaseReason::KeepAliveTimeout),
+        Some(lib::ReleaseReason::RemoteGone),
+        Some(lib::ReleaseReason::Replaced),
+        Some(lib::ReleaseReason::Removed),
+        Some(lib::ReleaseReason::Shutdown),
+    ];
+
     /// Known and unknown command ids with known and unknown parameters, for each entity kind
-    /// with commands: no panic for the commands that the library takes.
+    /// with commands, also for a remote with press-and-hold, and a hold or release of the id:
+    /// no panic for the commands that the library takes.
     #[proptest]
     fn parse_never_panics(
         #[strategy(cmd_id())] cmd_id: String,
         #[strategy(params())] map: Map<String, Value>,
+        #[strategy(prop::sample::select(RELEASES.to_vec()))] release: Option<lib::ReleaseReason>,
     ) {
+        let held = lib::Remote::held(cmd_id.clone(), release).ok_or(());
         let commands = [
-            lib::MediaPlayer::parse_command(&cmd_id, map.clone()).map(EntityCommand::MediaPlayer),
-            lib::Remote::parse_command(&cmd_id, map.clone()).map(EntityCommand::Remote),
+            held.map(EntityCommand::PressAndHold).map_err(drop),
+            lib::MediaPlayer::parse_command(&cmd_id, map.clone())
+                .map(EntityCommand::MediaPlayer)
+                .map_err(drop),
+            lib::Remote::parse_command(&cmd_id, map.clone())
+                .map(EntityCommand::PressAndHold)
+                .map_err(drop),
+            lib::Remote::parse_command(&cmd_id, map.clone())
+                .map(EntityCommand::Remote)
+                .map_err(drop),
             lib::Select::parse_command(&cmd_id, map.clone())
-                .map(|c| EntityCommand::Select(SelectKind::InputSource, c)),
+                .map(|c| EntityCommand::Select(SelectKind::InputSource, c))
+                .map_err(drop),
             lib::Switch::parse_command(&cmd_id, map.clone())
-                .map(|c| EntityCommand::Switch(SwitchKind::Trigger1, c)),
+                .map(|c| EntityCommand::Switch(SwitchKind::Trigger1, c))
+                .map_err(drop),
             lib::Number::parse_command(&cmd_id, map)
-                .map(|c| EntityCommand::Number(NumberKind::Bass, c)),
+                .map(|c| EntityCommand::Number(NumberKind::Bass, c))
+                .map_err(drop),
         ];
         for cmd in commands.into_iter().flatten() {
             if let (_, Ok(op)) = cmd.parse() {

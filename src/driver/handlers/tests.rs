@@ -26,12 +26,14 @@ const SWITCH: SwitchKind = SwitchKind::ToneControl;
 const NUMBER: NumberKind = NumberKind::Bass;
 const SENSOR: SensorKind = SensorKind::VolumeDb;
 
-/// Adds the entity `kind` of `cfg` to `device`, with the handlers that send to `actor`.
+/// Adds the entity `kind` of `cfg` to `device`, with the handlers that send to `actor`. A remote
+/// entity has the press-and-hold feature if `press_and_hold` is set.
 async fn add_entity(
     device: &DeviceHandle,
     cfg: &DeviceConfig,
     kind: EntityKind,
     actor: &DeviceAddr,
+    press_and_hold: bool,
 ) -> Result<(), ucr_integration::Error> {
     let actor = actor.clone();
     match kind {
@@ -40,7 +42,13 @@ async fn add_entity(
             .await
             .map(drop),
         EntityKind::Remote => device
-            .add_entity(remote::entity(cfg), RemoteHandler { actor })
+            .add_entity(
+                remote::entity(cfg, press_and_hold),
+                RemoteHandler {
+                    actor,
+                    press_and_hold,
+                },
+            )
             .await
             .map(drop),
         EntityKind::Select(kind) => device
@@ -63,8 +71,13 @@ async fn add_entity(
 }
 
 /// A driver with one entity of each kind of the test receiver, with handlers that send to
-/// `actor`, and a Remote.
+/// `actor`, and a Remote. The remote entity has no press-and-hold feature.
 async fn driver(actor: DeviceAddr) -> (TestDriver, RemoteSimulator) {
+    driver_with(actor, false).await
+}
+
+/// [`driver`], with a remote entity that has press-and-hold if `press_and_hold` is set.
+async fn driver_with(actor: DeviceAddr, press_and_hold: bool) -> (TestDriver, RemoteSimulator) {
     let driver = TestDriver::start().await;
     let cfg = cfg(true, true);
     let device = driver
@@ -80,7 +93,7 @@ async fn driver(actor: DeviceAddr) -> (TestDriver, RemoteSimulator) {
         EntityKind::Number(NUMBER),
         EntityKind::Sensor(SENSOR),
     ] {
-        add_entity(&device, &cfg, kind, &actor)
+        add_entity(&device, &cfg, kind, &actor, press_and_hold)
             .await
             .unwrap_or_else(|e| panic!("{kind:?}: {e}"));
     }
@@ -138,6 +151,7 @@ async fn a_command_is_queued_without_an_answer_channel() {
             actions,
             repeat,
             delay: Duration::from_millis(delay),
+            hold_pace: None,
         })
     };
     let once = |action| DeviceOp::Run(RemoteRun::once(action));
@@ -294,7 +308,7 @@ async fn the_library_accepts_the_typed_entities() {
             .expect("add the device");
         let kinds: Vec<EntityKind> = EntityKind::all(&cfg).collect();
         for kind in &kinds {
-            add_entity(&device, &cfg, *kind, &actor)
+            add_entity(&device, &cfg, *kind, &actor, false)
                 .await
                 .unwrap_or_else(|e| panic!("{kind:?} is refused: {e}"));
         }
@@ -317,4 +331,157 @@ async fn the_library_accepts_the_typed_entities() {
         }
         stop(driver, remote).await;
     }
+}
+
+/// The request of a held button, as the Remote sends it.
+fn held(command: &str) -> Value {
+    json!({ "command": command, "repeat": 4, "press": true })
+}
+
+/// The commands that reach the actor until it is quiet for a short time.
+async fn drain(actor: &mut mpsc::UnboundedReceiver<DeviceMsg>) -> Vec<Command> {
+    let mut got = Vec::new();
+    // Own limit: the quiet time that ends the list. Longer than the 300 ms after which the
+    // library ends a hold itself.
+    while let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(500), actor.recv()).await {
+        match msg {
+            DeviceMsg::Command(cmd, None) => got.push(cmd),
+            _ => panic!("not a command without an answer channel"),
+        }
+    }
+    got
+}
+
+/// Without press-and-hold, the request of a held button is a tap, and `stop_send` is not
+/// supported and does not reach the actor.
+#[tokio::test]
+async fn without_press_and_hold_a_held_button_is_a_tap() {
+    let (tx, mut actor) = mpsc::unbounded_channel();
+    let (driver, mut remote) = driver(DeviceAddr::new(tx)).await;
+    for _ in 0..2 {
+        let answer = command(
+            &mut remote,
+            EntityKind::Remote,
+            "send_cmd",
+            held("volume_up"),
+        )
+        .await;
+        assert_eq!(200, answer["code"], "{answer}");
+        let cmd = next(&mut actor).await;
+        assert_eq!("volume_up", cmd.name);
+        let once = DeviceOp::Run(RemoteRun::once(Action::VolumeUp));
+        assert_eq!(format!("{once:?}"), format!("{:?}", cmd.op));
+    }
+    let answer = command(&mut remote, EntityKind::Remote, "stop_send", json!({})).await;
+    assert_eq!(501, answer["code"], "{answer}");
+    assert!(drain(&mut actor).await.is_empty());
+    stop(driver, remote).await;
+}
+
+/// With press-and-hold, a held button reaches the actor as one run with its pace, and the end of
+/// the hold as an end of the runs. A `stop_send` while nothing is held ends the runs too. A
+/// button that does not repeat is a tap at the hold. A tap is a command.
+///
+/// The library ends a hold itself 300 ms after the last request of the button: the `stop_send`
+/// is then a stop, which also ends the runs.
+#[tokio::test]
+async fn press_and_hold_commands_go_to_the_actor() {
+    let (tx, mut actor) = mpsc::unbounded_channel();
+    let (driver, mut remote) = driver_with(DeviceAddr::new(tx), true).await;
+    let kind = EntityKind::Remote;
+    let run = |action, hold_pace| {
+        let run = RemoteRun {
+            hold_pace,
+            ..RemoteRun::once(action)
+        };
+        format!("{:?}", DeviceOp::Run(run))
+    };
+    let end = format!("{:?}", DeviceOp::EndRuns);
+    for (cmd_id, action, pace) in [
+        (
+            "volume_down",
+            Action::VolumeDown,
+            Some(remote::HoldPace::Level),
+        ),
+        (
+            "cursor_left",
+            Action::CursorLeft,
+            Some(remote::HoldPace::Cursor),
+        ),
+        ("mute_toggle", Action::MuteToggle, None),
+    ] {
+        for _ in 0..3 {
+            let answer = command(&mut remote, kind, "send_cmd", held(cmd_id)).await;
+            assert_eq!(200, answer["code"], "{answer}");
+        }
+        let answer = command(&mut remote, kind, "stop_send", json!({})).await;
+        assert_eq!(200, answer["code"], "{answer}");
+        let got = drain(&mut actor).await;
+        assert!(got.len() >= 2, "{cmd_id}: {got:?}");
+        // On a busy machine the gap between two requests can pass the 300 ms of the library: the
+        // hold then ends, and the next request is a new hold. Each hold is the run of the button
+        // and has one end of the runs after it.
+        let run = run(action, pace);
+        let mut holds = 0;
+        let mut held = false;
+        for cmd in &got {
+            let op = format!("{:?}", cmd.op);
+            if op == end {
+                held = false;
+            } else {
+                assert!(
+                    !held,
+                    "{cmd_id}: a hold before the end of the one before: {got:?}"
+                );
+                assert_eq!((cmd_id, run.as_str()), (cmd.name.as_ref(), op.as_str()));
+                holds += 1;
+                held = true;
+            }
+        }
+        assert!(!held, "{cmd_id}: a hold without an end: {got:?}");
+        // At most one hold for each request.
+        assert!((1..=3).contains(&holds), "{cmd_id}: {got:?}");
+        assert_eq!(run, format!("{:?}", got[0].op), "{cmd_id}");
+    }
+    // Nothing is held now: a stop.
+    let answer = command(&mut remote, kind, "stop_send", json!({})).await;
+    assert_eq!(200, answer["code"], "{answer}");
+    let cmd = next(&mut actor).await;
+    assert_eq!(end, format!("{:?}", cmd.op));
+    // A tap.
+    let tap = json!({ "command": "volume_down" });
+    let answer = command(&mut remote, kind, "send_cmd", tap).await;
+    assert_eq!(200, answer["code"], "{answer}");
+    let cmd = next(&mut actor).await;
+    assert_eq!(run(Action::VolumeDown, None), format!("{:?}", cmd.op));
+    assert!(drain(&mut actor).await.is_empty());
+    stop(driver, remote).await;
+}
+
+/// A hold of a command that the driver refuses gets the answer of its tap and does not reach the
+/// actor. The release that the library sends for it is answered OK and ends the runs.
+#[tokio::test]
+async fn a_refused_hold_is_not_sent_and_its_release_ends_the_runs() {
+    let (tx, mut actor) = mpsc::unbounded_channel();
+    let (driver, mut remote) = driver_with(DeviceAddr::new(tx), true).await;
+    let kind = EntityKind::Remote;
+    let end = format!("{:?}", DeviceOp::EndRuns);
+    for (name, code) in [("remote.on", 400), ("caf\u{e9}", 501), ("send_cmd", 200)] {
+        let tap = command(&mut remote, kind, "send_cmd", json!({ "command": name })).await;
+        assert_eq!(code, tap["code"], "{name}: {tap}");
+        let hold = command(&mut remote, kind, "send_cmd", held(name)).await;
+        assert_eq!(
+            (&tap["code"], &tap["msg_data"]),
+            (&hold["code"], &hold["msg_data"]),
+            "{name}"
+        );
+        let answer = command(&mut remote, kind, "stop_send", json!({})).await;
+        assert_eq!(200, answer["code"], "{answer}");
+        let got = drain(&mut actor).await;
+        assert!(!got.is_empty(), "{name}: the release");
+        for cmd in got {
+            assert_eq!(end, format!("{:?}", cmd.op), "{name}");
+        }
+    }
+    stop(driver, remote).await;
 }

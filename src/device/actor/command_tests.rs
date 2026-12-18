@@ -290,6 +290,281 @@ async fn a_late_command_does_not_stop_the_run() {
     .await;
 }
 
+/// A press-and-hold command of the remote entity, as the handler sends it.
+fn held(cmd: ucr_integration::entity::RemoteCommand) -> Command {
+    let cmd = crate::entities::command::EntityCommand::PressAndHold(cmd);
+    Command::from_entity(cmd).unwrap_or_else(|(name, e)| panic!("{name}: {e}"))
+}
+
+/// The hold of the button of `command`.
+fn hold(command: &str) -> Command {
+    use ucr_integration::entity::{EntityKind as _, Remote};
+    held(Remote::held(command.into(), None).expect("a hold"))
+}
+
+/// The release of a hold, and a stop while nothing is held: both end the runs.
+fn hold_ends() -> [Command; 2] {
+    use ucr_integration::entity::{EntityKind as _, ReleaseReason, Remote};
+    let release = Remote::held("volume_down".into(), Some(ReleaseReason::Released));
+    let stop = Remote::parse_command("stop_send", serde_json::Map::new());
+    [
+        held(release.expect("a release")),
+        held(stop.expect("a stop")),
+    ]
+}
+
+/// A rig with the receiver on and a hold of `volume_down` that has sent its first repeats.
+async fn hold_in_progress() -> Rig {
+    let rig = rig(answers_all, QUICK).await;
+    until("the first read", || rig.telnet.count("SLP?") >= 1).await;
+    rig.telnet.send("PWON");
+    let before = rig.telnet.count("MVDOWN");
+    rig.actor
+        .send(hold("volume_down"))
+        .await
+        .expect("send")
+        .expect("hold");
+    until("the first send and 3 repeats", || {
+        rig.telnet.count("MVDOWN") >= before + 4
+    })
+    .await;
+    rig
+}
+
+/// The hold of [`hold_in_progress`] sends no more steps. One send can be on its way.
+async fn the_hold_has_ended(rig: &Rig) {
+    let stopped = rig.telnet.count("MVDOWN");
+    // Time for repeats that must not come.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        rig.telnet.count("MVDOWN") <= stopped + 1,
+        "the hold goes on"
+    );
+}
+
+/// A held volume button repeats until its release, and until a stop of the Remote.
+#[tokio::test]
+async fn a_held_button_repeats_until_the_release_or_a_stop() {
+    local(async {
+        for end in hold_ends() {
+            let rig = hold_in_progress().await;
+            let answer = rig.actor.send(end).await.expect("send");
+            assert_eq!(Ok(()), answer);
+            the_hold_has_ended(&rig).await;
+        }
+    })
+    .await;
+}
+
+/// A new command, a `Disconnect` and a lost connection end the hold.
+#[tokio::test]
+async fn a_new_command_or_a_disconnect_ends_the_hold() {
+    local(async {
+        let rig = hold_in_progress().await;
+        rig.actor.do_send(media_command("cursor_up"));
+        until("the new command", || rig.telnet.count("MNCUP") == 1).await;
+        the_hold_has_ended(&rig).await;
+
+        let rig = hold_in_progress().await;
+        let disconnected = status_count(&rig.events, DeviceStatus::Disconnected);
+        rig.actor.do_send(DeviceMsg::Disconnect);
+        until("disconnected", || {
+            status_count(&rig.events, DeviceStatus::Disconnected) > disconnected
+        })
+        .await;
+        the_hold_has_ended(&rig).await;
+
+        let rig = hold_in_progress().await;
+        rig.actor.send(LoseConnection).await.expect("send");
+        the_hold_has_ended(&rig).await;
+
+        // A connect right after the `Disconnect` keeps the connection: no close ends the hold,
+        // the `Disconnect` itself does.
+        let rig = hold_in_progress().await;
+        let disconnected = status_count(&rig.events, DeviceStatus::Disconnected);
+        rig.actor.do_send(DeviceMsg::Disconnect);
+        rig.actor.send(DeviceMsg::Connect).await.expect("connect");
+        the_hold_has_ended(&rig).await;
+        assert_eq!(
+            disconnected,
+            status_count(&rig.events, DeviceStatus::Disconnected),
+            "the connection was kept"
+        );
+    })
+    .await;
+}
+
+/// A hold right after a wake-up, while the start still runs, repeats on the receiver of the
+/// running connect, as its first send. A close during the start ends the repeat.
+#[tokio::test]
+async fn a_hold_during_the_start_repeats_until_a_close() {
+    local(async {
+        // Longer than the hold below.
+        let (rig, connected) =
+            slow_start_rig_with(Duration::from_millis(600), quick_http().request_timeout).await;
+        let mvup = || {
+            rig.telnet.count("MVUP") + rig.http.commands().iter().filter(|c| *c == "MVUP").count()
+        };
+        rig.actor
+            .send(hold("volume_up"))
+            .await
+            .expect("send")
+            .expect("hold");
+        until("the first send and 3 repeats", || mvup() >= 4).await;
+        assert_eq!(
+            connected,
+            status_count(&rig.events, DeviceStatus::Connected),
+            "the start still runs"
+        );
+        rig.actor.send(LoseConnection).await.expect("send");
+        let stopped = mvup();
+        // Time for repeats that must not come.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(mvup() <= stopped + 1, "the hold goes on");
+    })
+    .await;
+}
+
+/// A hold during the start whose receiver is replaced by another one of the same connect, as
+/// after a start that failed: the repeat ends, and the start goes on.
+#[tokio::test]
+async fn a_hold_during_the_start_ends_when_its_receiver_is_replaced() {
+    local(async {
+        let (rig, connected) = reads_held_start_rig().await;
+        let disconnected = status_count(&rig.events, DeviceStatus::Disconnected);
+        let mvup = || {
+            rig.telnet.count("MVUP") + rig.http.commands().iter().filter(|c| *c == "MVUP").count()
+        };
+        rig.actor
+            .send(hold("volume_up"))
+            .await
+            .expect("send")
+            .expect("hold");
+        until("the first send and 2 repeats", || mvup() >= 3).await;
+        let second = Fake::start(true).await;
+        let other = Arc::new(avr_on(&second, second.port(), Duration::ZERO).await);
+        rig.actor
+            .send(RunCtx(move |act: &mut DenonActor, _: &mut Ctx<_>| {
+                act.early(*act.attempt.borrow(), other);
+            }))
+            .await
+            .expect("send");
+        let stopped = mvup();
+        // Time for repeats that must not come.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(mvup() <= stopped + 1, "the hold goes on");
+        // No close and no end of the start ended the repeat.
+        assert_eq!(
+            (connected, disconnected),
+            (
+                status_count(&rig.events, DeviceStatus::Connected),
+                status_count(&rig.events, DeviceStatus::Disconnected)
+            ),
+            "the start still runs"
+        );
+    })
+    .await;
+}
+
+/// `early_end` gets a new value only when the early receiver is not used anymore: another one
+/// replaces it, the start ends with another live receiver, or a close clears it.
+#[tokio::test]
+async fn the_early_end_comes_when_the_early_receiver_is_not_used_anymore() {
+    local(async {
+        let fake = Fake::start(true).await;
+        let first = Arc::new(avr_on(&fake, fake.port(), Duration::ZERO).await);
+        let other = Arc::new(avr_on(&fake, fake.port(), Duration::ZERO).await);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let act = DenonActor::new("SERIAL0000001".into(), cfg(), collector(&events));
+        let mut end = act.early_end.subscribe();
+        let mut ended = || {
+            let changed = end.has_changed().expect("sender");
+            end.mark_unchanged();
+            changed
+        };
+        act.set_early(Some(first.clone()), None);
+        assert!(!ended(), "the first early receiver");
+        act.set_early(Some(first.clone()), None);
+        assert!(!ended(), "the same early receiver again");
+        act.set_early(Some(other.clone()), None);
+        assert!(ended(), "another early receiver");
+        act.set_early(None, Some(&other));
+        assert!(!ended(), "the early receiver becomes the live one");
+        act.set_early(Some(first.clone()), None);
+        assert!(!ended(), "an early receiver after none");
+        act.set_early(None, Some(&other));
+        assert!(ended(), "another live receiver");
+        act.set_early(Some(first), None);
+        act.set_early(None, None);
+        assert!(ended(), "a close");
+        act.set_early(None, None);
+        assert!(!ended(), "a close without an early receiver");
+    })
+    .await;
+}
+
+/// A hold during the start goes on when the start ends with its receiver as the live one.
+#[tokio::test]
+async fn a_hold_during_the_start_goes_on_after_the_start() {
+    local(async {
+        let (rig, connected) = reads_held_start_rig().await;
+        let mvup = || {
+            rig.telnet.count("MVUP") + rig.http.commands().iter().filter(|c| *c == "MVUP").count()
+        };
+        rig.actor
+            .send(hold("volume_up"))
+            .await
+            .expect("send")
+            .expect("hold");
+        until("the first send and a repeat", || mvup() >= 2).await;
+        assert_eq!(
+            connected,
+            status_count(&rig.events, DeviceStatus::Connected),
+            "the start still runs"
+        );
+        rig.http.reads().release();
+        until("connected", || {
+            status_count(&rig.events, DeviceStatus::Connected) > connected
+        })
+        .await;
+        let promoted = mvup();
+        until("3 repeats after the start", || mvup() >= promoted + 3).await;
+        let [release, _] = hold_ends();
+        rig.actor
+            .send(release)
+            .await
+            .expect("send")
+            .expect("release");
+        let stopped = mvup();
+        // Time for repeats that must not come.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(mvup() <= stopped + 1, "the hold goes on");
+    })
+    .await;
+}
+
+/// A hold whose release comes before its first send ends sends its command once, without a
+/// repeat. A hold of a command that does not repeat is a tap.
+#[tokio::test]
+async fn a_hold_sends_its_command_once_before_the_release() {
+    local(async {
+        let rig = rig(answers_all, QUICK).await;
+        until("the first read", || rig.telnet.count("SLP?") >= 1).await;
+        rig.telnet.send("PWON");
+        for (command, line) in [("volume_down", "MVDOWN"), ("info", "MNINF")] {
+            let before = rig.telnet.count(line);
+            let [release, _] = hold_ends();
+            rig.actor.do_send(hold(command));
+            rig.actor.do_send(release);
+            until("the first send", || rig.telnet.count(line) == before + 1).await;
+            // Time for repeats that must not come.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(before + 1, rig.telnet.count(line), "{command}");
+        }
+    })
+    .await;
+}
+
 /// An operation that does not fit the entity of the command is answered without a connect.
 #[tokio::test]
 async fn an_operation_of_another_entity_does_not_connect() {
@@ -570,6 +845,20 @@ async fn slow_start_rig() -> (Rig, usize) {
 /// As [`slow_start_rig`], with `delay` for each HTTP read of the start and the request timeout
 /// `timeout`.
 async fn slow_start_rig_with(delay: Duration, timeout: Duration) -> (Rig, usize) {
+    start_rig_after(|http| http.set_read_delay(delay), timeout).await
+}
+
+/// A rig whose start is held: the fake receiver holds back its answers to the reads of the
+/// state, which the start waits for, until the test releases them. The request timeout is long
+/// enough for the tests that use it. Returns the rig and the count of connected statuses before
+/// the start.
+async fn reads_held_start_rig() -> (Rig, usize) {
+    start_rig_after(|http| http.reads().hold(), Duration::from_secs(5)).await
+}
+
+/// A rig with the request timeout `timeout` that is disconnected, then gets `prepare` and a
+/// connect. Returns the rig and the count of connected statuses before the connect.
+async fn start_rig_after(prepare: impl FnOnce(&Fake), timeout: Duration) -> (Rig, usize) {
     let http = Fake::start(true).await;
     let rig = rig_on_timeout(http, |_| cfg(), answers_all, QUICK, timeout).await;
     until("the stored values", || stored_info(&rig.events).is_some()).await;
@@ -583,7 +872,7 @@ async fn slow_start_rig_with(delay: Duration, timeout: Duration) -> (Rig, usize)
         status_count(&rig.events, DeviceStatus::Disconnected) > before
     })
     .await;
-    rig.http.set_read_delay(delay);
+    prepare(&rig.http);
     let connected = status_count(&rig.events, DeviceStatus::Connected);
     rig.actor.send(DeviceMsg::Connect).await.expect("connect");
     (rig, connected)

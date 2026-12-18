@@ -11,6 +11,7 @@ use super::handlers::{
     MediaPlayerHandler, NumberHandler, RemoteHandler, SelectHandler, SwitchHandler,
 };
 use crate::config_store::DeviceConfig;
+use crate::configuration;
 use crate::device::DeviceAddr;
 use crate::entities::{
     EntityKind, NumberKind, SelectKind, SensorKind, SwitchKind, media_player, number, remote,
@@ -84,11 +85,13 @@ pub async fn add_entities(
             },
         )
         .await?;
+    let press_and_hold = configuration::press_and_hold();
     let remote = device
         .add_entity(
-            remote::entity(cfg),
+            remote::entity(cfg, press_and_hold),
             RemoteHandler {
                 actor: actor.clone(),
+                press_and_hold,
             },
         )
         .await?;
@@ -234,7 +237,12 @@ async fn redefine_kind(
             redefine(Some(&e.media_player), old, new).await
         }
         EntityKind::Remote => {
-            redefine(Some(&e.remote), remote::entity(old), remote::entity(new)).await
+            let press_and_hold = configuration::press_and_hold();
+            let (old, new) = (
+                remote::entity(old, press_and_hold),
+                remote::entity(new, press_and_hold),
+            );
+            redefine(Some(&e.remote), old, new).await
         }
         EntityKind::Select(k) => {
             let slot = e.selects[k as usize].as_ref();

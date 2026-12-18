@@ -21,7 +21,7 @@ use serde_json::{Map, Value};
 fn definition(cfg: &DeviceConfig, kind: EntityKind) -> Value {
     match kind {
         EntityKind::MediaPlayer => media_player::entity(cfg).definition(),
-        EntityKind::Remote => remote::entity(cfg).definition(),
+        EntityKind::Remote => remote::entity(cfg, false).definition(),
         EntityKind::Select(k) => select::entity(cfg, k).definition(),
         EntityKind::Sensor(k) => sensor::entity(cfg, k).definition(),
         EntityKind::Switch(k) => switch::entity(cfg, k).definition(),

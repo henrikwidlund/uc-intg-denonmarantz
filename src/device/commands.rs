@@ -20,7 +20,7 @@ use log::warn;
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::watch;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, sleep_until};
 
 /// A mute value from a command is used for the next toggle for this long.
 const EXPECTED_MAX_AGE: Duration = Duration::from_secs(3);
@@ -105,6 +105,69 @@ pub async fn run_steps(
 }
 
 const MAIN_POWER: Toggle = Toggle::Power(Zone::Main);
+
+/// Send `action` again and again while its button is held: the repeat of a hold, see
+/// [`remote::RemoteRun::hold_pace`], at the pace of [`repeat_pace`]. See [`repeat_hold`].
+pub async fn repeat_action(
+    target: &GatedAvr,
+    cfg: &DeviceConfig,
+    expected: &Expected,
+    (action, pace): (&Action, Duration),
+    last: Instant,
+    lock: &tokio::sync::Mutex<()>,
+    stop: impl Future<Output = ()>,
+) -> Result<u64, ServiceError> {
+    // The actions that repeat are volume, level and cursor steps: none of them is a HEOS
+    // transport action (`is_heos_action`), so no HEOS link is needed.
+    let send = || action_run(target, None, cfg, expected, action, None);
+    repeat_hold(send, repeat_pace(cfg, action, pace), last, lock, stop).await
+}
+
+/// The time between the repeats of a held `action` with the `pace` of its hold. A volume step
+/// sends one receiver step per 0.5 dB (see `volume_steps`): its pace is per receiver step, so
+/// the receiver gets on average one receiver step per `pace`. The steps of one command go back
+/// to back. Other actions send one receiver command.
+pub fn repeat_pace(cfg: &DeviceConfig, action: &Action, pace: Duration) -> Duration {
+    match action {
+        Action::VolumeUp | Action::VolumeDown => pace * u32::from(cfg.volume_step.receiver_steps()),
+        _ => pace,
+    }
+}
+
+/// Call `send` again and again. `last` is the start of the send before the first call. Each call
+/// starts `pace` after the start of the one before, and only after that one has ended, so at
+/// most one send is in flight. The lock is taken for each call only. The repeat ends before the
+/// next call when `stop` ends, also while it waits for the time or the lock, and after the first
+/// call that fails. A call that runs is not cut. Returns the number of calls.
+pub async fn repeat_hold<F>(
+    mut send: impl FnMut() -> F,
+    pace: Duration,
+    mut last: Instant,
+    lock: &tokio::sync::Mutex<()>,
+    stop: impl Future<Output = ()>,
+) -> Result<u64, ServiceError>
+where
+    F: Future<Output = Result<(), ServiceError>>,
+{
+    let mut stop = std::pin::pin!(stop);
+    let mut count: u64 = 0;
+    loop {
+        // `stop` is not polled again after it ended: the repeat returns at once.
+        tokio::select! {
+            biased;
+            () = &mut stop => return Ok(count),
+            () = sleep_until(last + pace) => {}
+        }
+        let _guard = tokio::select! {
+            biased;
+            () = &mut stop => return Ok(count),
+            guard = lock.lock() => guard,
+        };
+        last = Instant::now();
+        send().await?;
+        count += 1;
+    }
+}
 
 /// The values that a run of steps has sent, as the last command of each toggle. The receiver can
 /// answer after the next step: a toggle step reads the state with these commands applied, so that
@@ -224,6 +287,15 @@ impl Job {
     /// The entity command.
     pub const fn msg(&self) -> &EntityCommand {
         &self.msg
+    }
+
+    /// The action and the pace of a remote command that repeats while its button is held, see
+    /// [`remote::RemoteRun::hold_pace`].
+    pub fn hold_repeat(&self) -> Option<(&Action, Duration)> {
+        match &self.msg.op {
+            DeviceOp::Run(run) => Some((run.actions.last()?, run.hold_pace?.time())),
+            _ => None,
+        }
     }
 
     /// The action of a media player command, or of a remote command with one step.
@@ -652,6 +724,144 @@ mod tests {
         (result, tried.get())
     }
 
+    /// The stop of a repeat: the next value of `stop`, or the drop of its sender.
+    async fn changed(mut stop: watch::Receiver<()>) {
+        let _ = stop.changed().await;
+    }
+
+    /// The start times of the sends of [`repeat_hold`], from `first`, the start of the send
+    /// before. Each send takes `took`, and the send number `fails` fails (0: none). The repeat is
+    /// stopped at the start of the send number `stop_at`. Returns the result and the times after
+    /// `first`.
+    async fn repeat_times(
+        took: Duration,
+        fails: usize,
+        stop_at: usize,
+    ) -> (Result<u64, ServiceError>, Vec<Duration>) {
+        let (stop_tx, stop) = watch::channel(());
+        let lock = tokio::sync::Mutex::new(());
+        let first = Instant::now();
+        let starts = std::cell::RefCell::new(Vec::new());
+        let send = || {
+            let mut starts = starts.borrow_mut();
+            starts.push(first.elapsed());
+            let n = starts.len();
+            if n == stop_at {
+                stop_tx.send_replace(());
+            }
+            async move {
+                // Fake delay: the time that one send takes.
+                sleep(took).await;
+                if n == fails {
+                    Err(ServiceError::NotConnected)
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        let result = repeat_hold(
+            send,
+            Duration::from_millis(100),
+            first,
+            &lock,
+            changed(stop),
+        )
+        .await;
+        (result, starts.into_inner())
+    }
+
+    /// The repeat of a hold sends at its pace from the start of the send before. A send that takes
+    /// longer than the pace is not overtaken: the next one starts when it ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_hold_repeats_at_its_pace_with_one_send_at_a_time() {
+        let ms = Duration::from_millis;
+        let (result, starts) = repeat_times(ms(10), 0, 4).await;
+        // The stop came during the fourth send: it ends, and no fifth one starts.
+        assert_eq!(Ok(4), result);
+        assert_eq!(vec![ms(100), ms(200), ms(300), ms(400)], starts);
+        let (result, starts) = repeat_times(ms(250), 0, 3).await;
+        assert_eq!(Ok(3), result);
+        assert_eq!(vec![ms(100), ms(350), ms(600)], starts);
+        // A failed send ends the repeat.
+        let (result, starts) = repeat_times(ms(10), 2, 0).await;
+        assert_eq!(Err(ServiceError::NotConnected), result);
+        assert_eq!(2, starts.len());
+    }
+
+    /// A held volume button keeps the pace per receiver step: with a volume step of 1 dB each
+    /// repeat sends two receiver steps, so the repeats are twice the pace apart. Other actions keep
+    /// the pace of their hold.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_volume_button_keeps_the_pace_per_receiver_step() {
+        let ms = Duration::from_millis;
+        let level = remote::HOLD_LEVEL_PACE;
+        let bass = Action::Simple(simple_commands::get("BASS_UP").expect("entry"));
+        for (volume_step, between, steps) in [
+            (VolumeStep::Half, 100, vec![100, 200, 300]),
+            (VolumeStep::One, 200, vec![200, 200, 400, 400, 600, 600]),
+        ] {
+            let cfg = DeviceConfig {
+                volume_step,
+                ..crate::test_support::test_cfg()
+            };
+            for action in [Action::VolumeUp, Action::VolumeDown] {
+                assert_eq!(ms(between), repeat_pace(&cfg, &action, level), "{action:?}");
+            }
+            assert_eq!(level, repeat_pace(&cfg, &bass, level));
+            let cursor = remote::HOLD_CURSOR_PACE;
+            assert_eq!(cursor, repeat_pace(&cfg, &Action::CursorUp, cursor));
+            // The receiver steps of three repeats, as a volume command sends them.
+            let (stop_tx, stop) = watch::channel(());
+            let lock = tokio::sync::Mutex::new(());
+            let first = Instant::now();
+            let times = std::cell::RefCell::new(Vec::new());
+            let receiver_step = || {
+                let mut times = times.borrow_mut();
+                times.push(first.elapsed().as_millis());
+                if times.len() == steps.len() {
+                    stop_tx.send_replace(());
+                }
+                std::future::ready(Ok::<(), ServiceError>(()))
+            };
+            let command = || volume_steps(&cfg, receiver_step);
+            let pace = repeat_pace(&cfg, &Action::VolumeUp, level);
+            let result = repeat_hold(command, pace, first, &lock, changed(stop)).await;
+            assert_eq!(Ok(3), result, "{volume_step:?}");
+            assert_eq!(steps, times.into_inner(), "{volume_step:?}");
+        }
+    }
+
+    /// A stop ends the repeat while it waits for its time or for the lock: nothing more is sent.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_the_wait_of_a_hold() {
+        let lock = tokio::sync::Mutex::new(());
+        for hold_lock in [false, true] {
+            let (stop_tx, stop) = watch::channel(());
+            let _held = hold_lock.then(|| lock.try_lock().expect("free"));
+            let sends = std::cell::Cell::new(0);
+            let send = || {
+                sends.set(sends.get() + 1);
+                async { Ok(()) }
+            };
+            let pace = Duration::from_millis(100);
+            let repeat = repeat_hold(send, pace, Instant::now(), &lock, changed(stop));
+            let end = async {
+                // Part of the time check: the stop comes before the time of the first send, or
+                // after it while the lock is held.
+                let at = if hold_lock { 150 } else { 50 };
+                sleep(Duration::from_millis(at)).await;
+                stop_tx.send_replace(());
+            };
+            // A repeat that does not see the stop waits for the lock forever.
+            let both = async { tokio::join!(repeat, end) };
+            let (result, ()) = tokio::time::timeout(crate::test_support::WAIT_LIMIT, both)
+                .await
+                .expect("the stop ends the repeat");
+            assert_eq!(Ok(0), result, "lock held: {hold_lock}");
+            assert_eq!(0, sends.get(), "lock held: {hold_lock}");
+        }
+    }
+
     #[tokio::test]
     async fn only_an_error_of_the_first_volume_step_is_returned() {
         assert_eq!((Ok(()), 1), volume_steps_with(VolumeStep::Half, 0).await);
@@ -770,6 +980,7 @@ mod tests {
             actions: vec![Action::On, Action::Off],
             repeat: 1,
             delay: Duration::ZERO,
+            hold_pace: None,
         };
         let player = EntityCommand {
             kind: EntityKind::MediaPlayer,

@@ -47,6 +47,12 @@ async fn run() -> io::Result<()> {
     // that a failure to listen for a signal is logged.
     let signal = ShutdownSignal::new();
     info!("Starting {} {APP_VERSION}", built_info::PKG_NAME);
+    if configuration::read_press_and_hold() {
+        info!(
+            "Press-and-hold of the remote entity is on ({})",
+            configuration::ENV_PRESS_AND_HOLD
+        );
+    }
     let config_home = ucr_integration::config::config_dir();
     let metadata = configuration::driver_metadata()
         .inspect_err(|e| error!("Cannot read the driver metadata: {e}"))

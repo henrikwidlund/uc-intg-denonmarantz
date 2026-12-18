@@ -10,11 +10,14 @@ use crate::config_store::DeviceConfig;
 use crate::device::commands::{self, Expected};
 use crate::device::discovery::GatedAvr;
 use crate::device::{Command, CommandReply, DeviceStatus, heos};
+use crate::entities::command::DeviceOp;
+use crate::entities::media_player::Action;
 use crate::entities::remote;
 use crate::errors::ServiceError;
 use crate::logging::{RemoteError, RemoteText};
 use denon_marantz::Avr;
 use log::{debug, info, warn};
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -31,6 +34,20 @@ fn send_end(deadline: Instant) -> Option<Instant> {
     deadline
         .checked_sub(SEND_TIME)
         .filter(|end| Instant::now() < *end)
+}
+
+/// The repeat of a held button that waits for its first send, see
+/// [`DenonActor::spawn_repeat`].
+struct HeldRepeat {
+    /// The name of the hold for the log.
+    name: Cow<'static, str>,
+    action: Action,
+    pace: Duration,
+    /// See [`commands::Job::without_state`]: before the start ends, the repeat goes to the
+    /// receiver of the running connect, as the first send did.
+    without_state: bool,
+    /// Subscribed after the `stop_runs` of the hold: a later end of the runs ends the repeat.
+    stop: watch::Receiver<()>,
 }
 
 /// Asks for what a command needs to be sent again, see [`send_again`]. The answer is `None` after
@@ -617,10 +634,91 @@ fn log_sending(name: &str, msg: &Command, received: Instant, early: bool) {
 }
 
 impl DenonActor {
-    /// The end of the remote runs that run or wait, for a new command. Each run stops before its
-    /// next step, so the new command does not wait for the rest of the run.
-    fn stop_runs(&self) {
+    /// The end of the remote runs that run or wait, and of the repeat of a held button. Each run
+    /// stops before its next step, so the next command does not wait for the rest of the run.
+    /// Called for a new command that can be sent, the release of a hold and a stop of the Remote
+    /// ([`DeviceOp::EndRuns`]), a `Disconnect` (also at standby) and a close of the connection.
+    /// A run or a repeat also ends by itself when a send fails, and a repeat before the end of the
+    /// start ends when its receiver is not used anymore (see [`Self::spawn_repeat`]).
+    pub(super) fn stop_runs(&self) {
         self.run_stop.send_replace(());
+    }
+
+    /// The repeat of the hold in `job`, if its button repeats, for [`Self::spawn_repeat`]. Called
+    /// after [`Self::stop_runs`] of the hold: a later end of the runs ends the repeat.
+    fn held_repeat(&self, job: &commands::Job) -> Option<HeldRepeat> {
+        let (action, pace) = job.hold_repeat()?;
+        Some(HeldRepeat {
+            // Static for each action that repeats: the copy does not allocate.
+            name: job.msg().name.clone(),
+            // The actions that repeat hold no text: the copy does not allocate.
+            action: action.clone(),
+            pace,
+            without_state: job.without_state(&self.cfg),
+            stop: self.run_stop.subscribe(),
+        })
+    }
+
+    /// Start the repeat of a held button after its first send, see
+    /// [`commands::repeat_action`]. `started` is the start of the first send. Nothing repeats
+    /// when the hold ended before: `stop` has a new value, for example from the release.
+    ///
+    /// The repeat goes to the receiver that [`Self::target`] gives when the first send ends:
+    /// before the start ends, an action that does not read the state goes to the receiver of the
+    /// running connect. That receiver becomes the live one when the start works, and the repeat
+    /// goes on. The repeat ends at each [`Self::stop_runs`], which includes a close. Before the
+    /// start ends, it also ends when that receiver is not used anymore, see `early_end`.
+    fn spawn_repeat(&self, hold: HeldRepeat, started: Instant, ctx: &mut Ctx<Self>) {
+        let HeldRepeat {
+            name,
+            action,
+            pace,
+            without_state,
+            mut stop,
+        } = hold;
+        if stop.has_changed().unwrap_or(true) {
+            return;
+        }
+        let early = self.avr.is_none();
+        let Some(avr) = self.target(without_state).avr else {
+            debug!(
+                "[{}] {} not repeated: no receiver takes commands now",
+                self.cfg.name,
+                RemoteText(&name)
+            );
+            return;
+        };
+        // Subscribed in this pass of the actor: each later change of the early receiver is seen.
+        let mut early_end = early.then(|| self.early_end.subscribe());
+        let ended = async move {
+            match early_end.as_mut() {
+                Some(early_end) => {
+                    tokio::select! {
+                        _ = stop.changed() => {}
+                        _ = early_end.changed() => {}
+                    }
+                }
+                None => {
+                    let _ = stop.changed().await;
+                }
+            }
+        };
+        let lock = self.cmd_lock.clone();
+        let cfg = Arc::clone(&self.cfg);
+        let expected = self.expected.clone();
+        let repeat = async move {
+            let hold = (&action, pace);
+            let result =
+                commands::repeat_action(&avr, &cfg, &expected, hold, started, &lock, ended).await;
+            let cmd = RemoteText(&name);
+            match result {
+                Ok(count) => debug!("[{}] {cmd} hold ended, repeats sent: {count}", cfg.name),
+                Err(e) => {
+                    let _ = sent(Err(e), &cfg.name, cmd, false);
+                }
+            }
+        };
+        ctx.spawn(repeat, |(), _, _| {});
     }
 
     /// Start a remote command with more than one step. It is answered at once, as the Python
@@ -653,13 +751,24 @@ impl DenonActor {
 
     /// Run an entity command. The answer goes to `reply` if there is one, at once or from a future
     /// of the actor. Each error is logged, see [`sent`]. A command that can be sent first ends the
-    /// remote runs before it, see [`Self::stop_runs`].
+    /// remote runs before it, see [`Self::stop_runs`]. The hold of a button that repeats runs as
+    /// one command, and its repeat starts after the send, see [`Self::spawn_repeat`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the two steps of a command share their values"
+    )]
     pub(super) fn command(
         &mut self,
         msg: Command,
         reply: Option<CommandReply>,
         ctx: &mut Ctx<Self>,
     ) {
+        if matches!(msg.op, DeviceOp::EndRuns) {
+            debug!("[{}] {} ends the runs", self.cfg.name, command_name(&msg));
+            self.stop_runs();
+            answer_to(reply, Ok(()));
+            return;
+        }
         if let Some(answer) = self.answer_at_once(&msg) {
             answer_to(reply, answer);
             return;
@@ -683,6 +792,7 @@ impl DenonActor {
             self.heos_command(link, action, job, reply, ctx);
             return;
         }
+        let hold = self.held_repeat(&job);
         let msg = job.msg();
         let lock = self.cmd_lock.clone();
         let cfg = Arc::clone(&self.cfg);
@@ -722,16 +832,18 @@ impl DenonActor {
                 let no_time = NotSent::NoTime(Some(received));
                 let guard = match guard {
                     Ok(guard) => guard,
-                    Err(ServiceError::Timeout) => return not_sent(ServiceError::Timeout, no_time),
-                    Err(e) => return sent(Err(e), name, command_name(job.msg()), false),
+                    Err(ServiceError::Timeout) => {
+                        return (not_sent(ServiceError::Timeout, no_time), None);
+                    }
+                    Err(e) => return (sent(Err(e), name, command_name(job.msg()), false), None),
                 };
                 if stale {
-                    return not_sent(ServiceError::NotConnected, NotSent::Stale);
+                    return (not_sent(ServiceError::NotConnected, NotSent::Stale), None);
                 }
                 // The wait can end late when the actor is busy. The send needs `SEND_TIME` before
                 // the deadline, as in `wait_turn`.
                 if send_end(deadline).is_none() {
-                    return not_sent(ServiceError::Timeout, no_time);
+                    return (not_sent(ServiceError::Timeout, no_time), None);
                 }
                 // The connection was closed or replaced after the first step.
                 if target.attempt.is_none() && link.has_changed().unwrap_or(true) {
@@ -760,15 +872,22 @@ impl DenonActor {
                               late| {
                     sent(result, &cfg.name, command_name(job.msg()), late)
                 };
-                answer_by(send, deadline, log_timeout, finish).await
+                let started = Instant::now();
+                let answer = answer_by(send, deadline, log_timeout, finish).await;
+                (answer, Some(started))
             };
-            ctx.spawn(send, move |result, act: &mut Self, ctx| {
+            ctx.spawn(send, move |(result, started), act: &mut Self, ctx| {
                 // The receiver does not tell a pause from a stop: the pause is remembered here, as
                 // the Python integration does.
                 if result.is_ok()
                     && let Some(change) = pause
                 {
                     act.track_pause(change, was_playing, ctx);
+                }
+                if result.is_ok()
+                    && let (Some(hold), Some(started)) = (hold, started)
+                {
+                    act.spawn_repeat(hold, started, ctx);
                 }
                 answer_to(reply, result);
             });

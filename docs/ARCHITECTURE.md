@@ -216,8 +216,43 @@ sequenceDiagram
 - A refusal that the user can send again (`ServiceError::answers_ok`) answers OK: blocked, not
   connected, service unavailable or timeout. The log has the reason.
 - A remote command with more than one step runs in the background. Any new command that can be
-  sent, or a closed connection, ends it. A command past its deadline does not. `stop_send` is not
-  supported.
+  sent, a `Disconnect` (standby of the Remote) or a closed connection ends it. A command past its
+  deadline does not. Without press-and-hold, `stop_send` is not supported.
+- Press-and-hold is off by default. `UC_PRESS_AND_HOLD` (`1` or `true`), read once at the start,
+  turns it on: the remote entity then has the feature `stop_send`, and the library sends a held
+  button as one hold and, when the hold ends, one release. A `stop_send` while nothing is held
+  is a stop. The handler sends the three to the device actor.
+- A hold is a command of one step. Its run has a pace (`hold_pace`) when the command repeats:
+  volume up and down, the cursor keys and each entry of the command table whose receiver text
+  ends with ` UP` or ` DOWN` and that is not a toggle (`Entry::is_level_step`, 108 entries).
+  Each other command is a tap, and its release does nothing. A hold that the parse refuses
+  gets the error of its tap and does not reach the actor.
+- The release of a refused hold still reaches the actor and ends the runs that started before
+  the hold, as a new command does. A refused tap does not end them.
+- The first send of a hold runs as any other command. When it worked, the actor starts the
+  repeat (`commands::repeat_action`): it sends the action again, each send one pace after the
+  start of the one before and only after that one ended, with the command lock for each send
+  only. The pace is `hold_pace` per receiver step (`repeat_pace`): a volume command with the
+  1 dB step sends two receiver steps, so its repeats are twice `hold_pace` apart.
+- The repeat goes to the receiver that `target` gives when the first send ends. Before the start
+  ends, volume and cursor steps go to the receiver of the running connect. When the start works
+  with that receiver, it becomes the live receiver and the repeat goes on. When another receiver
+  replaces it, or the start ends with another receiver, the actor sends `early_end` and the
+  repeat ends.
+- While a hold repeats, the reads of the library wait. An HTTP read waits while an HTTP command
+  waits or runs, and for `background_pause` (250 ms) after it. A telnet query waits the same
+  pause after a telnet command. Each pace of a hold is shorter than 250 ms, so these reads wait
+  until the hold ends.
+  - `start_with` opens telnet only after its first HTTP read, so the sends before go over HTTP.
+    That read, and with it the connect, waits until the hold ends. A connect with a `Stall`
+    limit starts again on the same receiver, which does not end the repeat.
+  - After the connect, the sends go over telnet when it is open. With telnet, the queries of the
+    start wait (`all_synced` in `after_start`), and `TELNET_WAIT` bounds that wait. In HTTP mode,
+    the HTTP reads of the start wait (`basic_synced`), until the hold ends.
+- The release and the stop are answered OK at once. `stop_runs` ends the runs and the repeat at
+  a new command, the release, the stop, a `Disconnect` (also at standby) and a close of the
+  connection. A run or a repeat also ends after a send that fails. A hold that ends before its
+  first send ended sends no repeat.
 - Play, pause, stop, next, previous, repeat and shuffle go to HEOS while the media player shows
   HEOS.
 

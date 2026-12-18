@@ -14,14 +14,16 @@ A section without text stops the release.
 
 - The remote entity has `channel_up` and `channel_down` as simple commands.
 - `UC_MDNS_LOCAL_HOSTNAME` sets the host name that mDNS announces.
+- `UC_PRESS_AND_HOLD` (`1` or `true`) turns on press-and-hold for the remote entity: a held volume, level,
+  tone or cursor button repeats until the release. Each other command is sent once. Off by default.
 
 ### Changed
 
 - A repeat of a remote sequence sends the whole sequence again: `A B A B`, not `A A B B`.
 - A sound mode name that is not in the receiver list, for example from an activity, selects its group if
   the driver knows the name.
-- A new command ends a remote sequence or repeat that still runs. `stop_send` is not supported and answers
-  with an error (501).
+- A new command or standby of the Remote ends a remote sequence or repeat that still runs. Without
+  `UC_PRESS_AND_HOLD`, `stop_send` is not supported and answers with an error (501).
 - A select step past the end of the list starts at the other end when the command has no `cycle`
   parameter.
 - These commands answer with an error (400): a volume, number, repeat, delay or step that is a fraction,

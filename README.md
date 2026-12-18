@@ -71,8 +71,10 @@ Audyssey. Please report problems as [issues](https://github.com/henrikwidlund/uc
   - Up to 15 UI pages, button mapping, repeat and button sequences.
   - A command repeats up to 20 times, a sequence has up to 100 commands, and the delay between commands is
     up to 5 seconds. A repeat of 4 counts as 1: the Remote sends 4 for a held button.
-  - A repeat of a sequence sends the whole sequence again. A new command ends a sequence or a repeat that
-    still runs.
+  - A repeat of a sequence sends the whole sequence again. A new command or standby of the Remote ends a
+    sequence or a repeat that still runs.
+  - Press-and-hold is off by default. `UC_PRESS_AND_HOLD` (`1` or `true`) turns it on, see
+    [Press-and-hold](#press-and-hold).
   - `channel_up` and `channel_down` are simple commands too, so that the buttons of the Remote can use them.
   - `SUBWOOFER_ON`, `SUBWOOFER_OFF`, `SUBWOOFER_TOGGLE` and `MDAX_MEDIUM` send the form that the receiver
     reports on telnet: `CVSW` on some stereo receivers, `PSMDAX MED` on some Marantz receivers. Until the
@@ -149,8 +151,31 @@ answers OK and writes the reason to the log:
 
 The driver answers a command at once, before it is sent to the receiver. An error that comes after the answer is
 only written to the log. A command that the driver cannot read, for example an unknown command or a bad
-parameter, gets an error answer. `stop_send` of the remote entity is not supported: a repeat of a remote command
-ends by itself.
+parameter, gets an error answer. Without press-and-hold, `stop_send` of the remote entity is not supported: a
+repeat of a remote command ends by itself.
+
+### Press-and-hold
+
+With `UC_PRESS_AND_HOLD` set to `1` or `true`, the remote entity has the feature `stop_send`. A held button then
+repeats its command until you release it:
+
+- These commands repeat: volume up and down, the cursor keys, and each simple command whose receiver command
+  ends with ` UP` or ` DOWN` (108 commands). These are the level steps: the channel levels (for example
+  `FRONT_LEFT_UP`, `SUB1_UP`, `SUBWOOFER1_LEVEL_UP`), bass and treble, the dialog, LFE and Bluetooth levels, the
+  delays, and the other sound settings with steps, such as `DIMENSION_UP` or `STAGE_WIDTH_UP`.
+- The next send starts 100 ms after the start of the one before, 200 ms for the cursor keys, and only after the
+  one before was sent. The time is per receiver step: with the volume step at 1 dB, one volume command is two
+  receiver steps, so the next one starts after 200 ms. At 50 ms per step the receiver queues the steps, and the
+  volume goes on after the release.
+- Each other command is sent once when the hold starts, for example the tuner frequency and preset, page up
+  and down, the network and surround mode steps, and channel up and down.
+- The release, a `stop_send`, a new command, standby of the Remote and a lost connection end the repeat.
+- A `stop_send` while no button is held ends a remote sequence or repeat that still runs.
+- While a held button repeats, the driver reads no values from the receiver. With HTTP only, the shown volume
+  changes after the release. A start after a wake-up of the Remote ends after the release.
+
+It is off by default: the Remote firmware sends a tap at the press of a physical button before the hold
+(remote-ui#127), so a held button gives one extra step.
 
 ## Compared to the Python integration
 
@@ -345,11 +370,14 @@ After the driver starts, add it on the Remote:
 | `UC_SETUP_TIMEOUT`         | no limit          | Setup timeout in seconds. `0`: no limit.                        |
 | `UC_API_MSG_TRACING`       | off               | Log text messages at debug level: `all`, `in` or `out`.         |
 | `UC_LOG_LEVEL`             | `info`            | Log level: `trace`, `debug`, `info`, `warn` or `error`.         |
+| `UC_PRESS_AND_HOLD`        | off               | `1` or `true`: [press-and-hold](#press-and-hold) of the remote. |
 | `RUST_LOG`                 | none              | Level and levels per target: `info,denon_marantz=debug`.        |
 
-`ucr-integration` reads the `UC_` variables. An empty variable counts as not set. The driver does not start when
-`UC_INTEGRATION_INTERFACE`, `UC_INTEGRATION_HTTP_PORT` or `UC_SETUP_TIMEOUT` has a value that cannot be used.
-Ctrl-C or SIGTERM stops the driver.
+`ucr-integration` reads the `UC_` variables, except `UC_PRESS_AND_HOLD`, which the driver reads once at the start.
+An empty variable counts as not set. The driver does not start when `UC_INTEGRATION_INTERFACE`,
+`UC_INTEGRATION_HTTP_PORT` or `UC_SETUP_TIMEOUT` has a value that cannot be used. A `UC_PRESS_AND_HOLD` other than
+`1`, `true`, `0` or `false` leaves press-and-hold off, with a warning in the log. Ctrl-C or SIGTERM stops the
+driver.
 
 A level in `RUST_LOG` replaces the level of `UC_LOG_LEVEL`. A `RUST_LOG` with a part that is not valid is ignored
 with a warning in the log. A `UC_LOG_LEVEL` that is not a level gives `info`, with no warning. A log level that was
@@ -830,10 +858,10 @@ real receiver. See [tools/remote-sim/README.md](tools/remote-sim/README.md).
 
 `tools/manual_test.sh` runs the tests that need a real Remote, one step at a time: the Remote finds the driver
 with mDNS, the setup pages, the entities on the Remote, the pages of the remote entity and a held button, the
-sleep and wake of the Remote, and, with the driver installed on the Remote, a log export from the Remote. The driver runs on the
-computer, in an IDE, or installed on the Remote (the script downloads the Remote package of HEAD with `gh`). It
-saves the results to `test-results/manual-test-results-<time>.md`. Run `tools/remote-sim` first: it tests
-everything else.
+sleep and wake of the Remote, press-and-hold (optional, not with the driver on the Remote), and, with the driver
+installed on the Remote, a log export from the Remote. The driver runs on the computer, in an IDE, or installed
+on the Remote (the script downloads the Remote package of HEAD with `gh`). It saves the results to
+`test-results/manual-test-results-<time>.md`. Run `tools/remote-sim` first: it tests everything else.
 
 ## Links
 
