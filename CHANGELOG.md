@@ -59,6 +59,7 @@ A section without text stops the release.
 - A connect that a command starts, with its reconnects, stays until a Remote uses the receiver and then stops
   using it.
 - The cargo feature `mdns-sd` is now `mdns`.
+- The driver for the Remote is one static program. It does not depend on the system libraries of the Remote.
 
 ### Fixed
 

@@ -730,13 +730,10 @@ Needs Rust 1.100 or later.
 cargo build --release
 ```
 
-On an arm64 Linux host, set `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc` for a plain `cargo build`:
-`.cargo/config.toml` sets the linker of the Remote toolchain for that target. The same file sets
-`-C target-cpu=cortex-a55` for that target. On an older arm64 CPU, build with
-`--target aarch64-unknown-linux-musl`, as CI does.
-
-The release build for the Remote uses the [UCR2 toolchain](https://github.com/unfoldedcircle/ucr2-toolchain).
-See `.github/workflows/build.yml`.
+The release build for the Remote is a static binary for `aarch64-unknown-linux-musl`. It is built on an arm64
+Linux host with `RUSTFLAGS="-C target-cpu=cortex-a55"`, the CPU of the Remote Two and Remote 3. The C compiler is
+`musl-gcc` (`CC_aarch64_unknown_linux_musl=musl-gcc`). It needs no toolchain download. See
+`.github/workflows/build.yml`.
 
 - A version tag, for example `v1.2.0`, creates a GitHub release with the archive for the Remote and binaries for
   Linux and Windows, for amd64 and arm64.
