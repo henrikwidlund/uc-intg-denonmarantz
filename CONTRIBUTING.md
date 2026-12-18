@@ -76,6 +76,12 @@ crate must be in at least one lock file, else the script fails. The script
 accepts only a few `cargo update` options; the comment at the top of the
 script lists them.
 
+`THIRD-PARTY-LICENSES.md` lists the licenses of the crates in the driver. The
+release archives and the Docker image contain it, and CI fails when it is not
+up to date. `tools/third-party-licenses.sh` writes it. The comment at the top
+of the script says when to run it and how to install
+[cargo-about](https://github.com/EmbarkStudios/cargo-about).
+
 ## Testing with real devices
 
 Some changes need a real receiver. [`tools/remote-sim`](tools/remote-sim/README.md) acts as the Remote and runs most tests with a real receiver. `tools/manual_test.sh` runs the tests that need a real Remote, step by step. In your PR, say which devices and software versions you tested with.

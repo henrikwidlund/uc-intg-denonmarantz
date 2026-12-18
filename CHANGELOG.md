@@ -12,6 +12,8 @@ A section without text stops the release.
 
 ### Added
 
+- The release archives and the Docker image contain the licenses of the third-party software in the
+  driver.
 - The remote entity has `channel_up` and `channel_down` as simple commands.
 - `UC_MDNS_LOCAL_HOSTNAME` sets the host name that mDNS announces.
 - `UC_PRESS_AND_HOLD` (`1` or `true`) turns on press-and-hold for the remote entity: a held volume, level,

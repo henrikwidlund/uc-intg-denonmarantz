@@ -3,6 +3,7 @@ target/
 .github/
 .idea/
 *.md
+!THIRD-PARTY-LICENSES.md
 Dockerfile
 .dockerignore
 test-config/

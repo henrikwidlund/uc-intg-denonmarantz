@@ -25,7 +25,7 @@ env:
   APP_NAME: uc-intg-denonmarantz
   ARTIFACT_PREFIX: uc-intg-denonmarantz-rs
   # The Remote build is a static musl binary: it does not depend on the C library of the
-  # firmware and needs no toolchain download.
+  # firmware and needs no toolchain download. about.toml lists this target too.
   TARGET: aarch64-unknown-linux-musl
 
 jobs:
@@ -171,7 +171,7 @@ jobs:
           jq --arg version "${VERSION#v}" --arg date "$UC_RELEASE_DATE" \
             '.version = $version | .release_date = $date' \
             resources/driver.json > $GITHUB_WORKSPACE/artifacts/driver.json
-          cp LICENSE $GITHUB_WORKSPACE/artifacts/
+          cp LICENSE THIRD-PARTY-LICENSES.md $GITHUB_WORKSPACE/artifacts/
           echo "$VERSION" > $GITHUB_WORKSPACE/artifacts/version.txt
           tar czvf "$GITHUB_WORKSPACE/$ARTIFACT_NAME.tar.gz" -C "$GITHUB_WORKSPACE/artifacts" .
 
@@ -193,6 +193,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # about.toml lists these targets too.
         include:
           # Linux uses musl: the binary has no libc dependency and runs on any distribution.
           - os: linux
@@ -279,7 +280,7 @@ jobs:
           BIN_EXT: ${{ matrix.bin_ext }}
         run: |
           mkdir pack
-          cp "${RELEASE_DIR}/${{ env.APP_NAME }}${BIN_EXT}" LICENSE pack/
+          cp "${RELEASE_DIR}/${{ env.APP_NAME }}${BIN_EXT}" LICENSE THIRD-PARTY-LICENSES.md pack/
           if [ "${{ matrix.os }}" = "windows" ]; then
             (cd pack && 7z a -tzip "../${NAME}.zip" .)
           else

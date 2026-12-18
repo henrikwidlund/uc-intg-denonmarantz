@@ -880,3 +880,7 @@ are trademarks of their owners.
 ## License
 
 [MPL-2.0](LICENSE).
+
+The licenses of the third-party software in the driver are in
+[THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md). The release archives contain this file, and
+the Docker image has it in `/licenses/`.

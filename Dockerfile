@@ -24,6 +24,7 @@ FROM scratch
 USER 65532:65532
 COPY --from=build /uc-intg-denonmarantz /uc-intg-denonmarantz
 COPY --from=build --chown=65532:65532 /data /data
+COPY LICENSE THIRD-PARTY-LICENSES.md /licenses/
 ENV UC_CONFIG_HOME=/data
 VOLUME /data
 EXPOSE 9090
