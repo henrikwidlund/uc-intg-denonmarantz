@@ -36,6 +36,16 @@ fn send_end(deadline: Instant) -> Option<Instant> {
         .filter(|end| Instant::now() < *end)
 }
 
+/// The most entity commands of one receiver that wait for the connect or for the command before
+/// them. A further command is refused, so that the receiver does not get many old key presses
+/// late, for example volume steps. HEOS commands do not wait for the receiver. Remote runs with
+/// more than one step and the end of the runs ([`DeviceOp::EndRuns`]) are answered at once. These
+/// are not counted and never refused.
+pub(super) const MAX_WAITING_CMDS: usize = 8;
+
+/// The text of a command that is refused because [`MAX_WAITING_CMDS`] commands wait.
+pub(super) const QUEUE_FULL: &str = "Too many commands are waiting for the receiver";
+
 /// The repeat of a held button that waits for its first send, see
 /// [`DenonActor::spawn_repeat`].
 struct HeldRepeat {
@@ -741,6 +751,13 @@ impl DenonActor {
         }
     }
 
+    /// Whether `job` must be refused because [`MAX_WAITING_CMDS`] commands wait. A command for
+    /// HEOS does not wait, so it is never refused. The answer to the Remote is OK, see
+    /// [`ServiceError::answers_ok`], and [`sent`] logs the refusal as a warning.
+    fn queue_full(&self, job: &commands::Job) -> bool {
+        self.waiting_cmds >= MAX_WAITING_CMDS && self.heos_target(job).is_none()
+    }
+
     /// Log the error of a command that does not run and answer it, see [`sent`].
     fn answer_error(&self, msg: &Command, e: impl Into<Failure>, reply: Option<CommandReply>) {
         answer_to(
@@ -775,13 +792,20 @@ impl DenonActor {
         }
         // An operation that does not fit the entity starts no connect.
         let (job, connecting) = match commands::Job::sort(msg) {
-            commands::Sorted::Single(job) => match self.command_link(ctx) {
-                Ok(connecting) => {
-                    self.stop_runs();
-                    (job, connecting)
+            commands::Sorted::Single(job) => {
+                // Before the connect and the end of the runs: a refused command changes nothing.
+                if self.queue_full(&job) {
+                    let e = ServiceError::ServiceUnavailable(QUEUE_FULL.into());
+                    return self.answer_error(job.msg(), e, reply);
                 }
-                Err(e) => return self.answer_error(job.msg(), e, reply),
-            },
+                match self.command_link(ctx) {
+                    Ok(connecting) => {
+                        self.stop_runs();
+                        (job, connecting)
+                    }
+                    Err(e) => return self.answer_error(job.msg(), e, reply),
+                }
+            }
             commands::Sorted::Steps(run, msg) => {
                 self.start_steps(run, msg, reply, ctx);
                 return;
@@ -810,6 +834,7 @@ impl DenonActor {
         let pause = job.action().and_then(pause_change);
         let deadline = msg.deadline;
         let wait = wait_turn(lock, connecting, early, without_state, deadline);
+        self.waiting_cmds += 1;
         // Two steps: the send below is polled in the next pass, so messages can come between the
         // steps. The send holds the command lock from the end of the wait, so a `Disconnect`
         // waits for it. At its first poll it checks that `SEND_TIME` is left before the
@@ -818,6 +843,8 @@ impl DenonActor {
         // change) between the steps changes `link`: the send then drops the receiver of `target`
         // and asks the actor again (see `send_again`), so it never sends on a closed connection.
         ctx.spawn(wait, move |guard, act: &mut Self, ctx| {
+            // The wait has ended: the command has the lock, or its time is over.
+            act.waiting_cmds -= 1;
             let mut target = act.target(without_state);
             let link = act.attempt.subscribe();
             let addr = act.me.clone();

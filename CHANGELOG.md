@@ -37,6 +37,9 @@ A section without text stops the release.
   the driver knows the name.
 - A new command or standby of the Remote ends a remote sequence or repeat that still runs. Without
   `UC_PRESS_AND_HOLD`, `stop_send` is not supported and answers with an error (501).
+- When 8 commands of a receiver still wait, for example during a connect, a new command or the start of a
+  held button is not sent. It answers OK, and the log has a warning. The end of a held button always works.
+  HEOS commands and remote sequences with more than one step are not limited.
 - A select step past the end of the list starts at the other end when the command has no `cycle`
   parameter.
 - These commands answer with an error (400): a volume, number, repeat, delay or step that is a fraction,

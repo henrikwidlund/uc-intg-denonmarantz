@@ -1425,6 +1425,11 @@ pub(in crate::device) mod test_hooks {
 
     hook!(CommandLockFree => bool, |_, act, _| act.cmd_lock.try_lock().is_ok());
 
+    /// Asks how many entity commands wait for the connect or for the command lock, for the tests.
+    pub struct WaitingCommands;
+
+    hook!(WaitingCommands => usize, |_, act, _| act.waiting_cmds);
+
     /// Asks for [`WantState`], for the tests.
     pub struct Wants;
 

@@ -241,6 +241,11 @@ sequenceDiagram
   receiver share one command lane in the library. The actor logs each error.
 - The wait for the connect and the commands before it ends 1 s before the deadline. Then
   nothing is sent, and the log has a line.
+- At most 8 commands of a receiver wait for the connect or the commands before them
+  (`MAX_WAITING_CMDS`), so that a burst of key presses is not sent late. A further command or
+  the start of a hold is refused before a connect starts and does not end the runs. It answers
+  OK, and the log has a warning. HEOS commands, remote commands with more than one step and the
+  release or stop of a hold are not counted and never refused.
 - A command that does not read the receiver state does not wait for the end of the connect. It
   is sent when the running connect has a receiver that takes commands.
 - A command that was surely not sent (no receiver yet, or the library answers `NotConnected`)

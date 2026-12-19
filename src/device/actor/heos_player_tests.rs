@@ -3,8 +3,11 @@
 
 //! Tests of the HEOS link against a fake receiver and a fake HEOS port.
 
+use super::command::MAX_WAITING_CMDS;
 use super::tests::Event;
-use super::tests::test_hooks::{FailPollRead, LoseConnection, ShiftHeosWallTime};
+use super::tests::test_hooks::{
+    FailPollRead, HoldCommandLock, LoseConnection, ShiftHeosWallTime, WaitingCommands,
+};
 use super::tests::{
     QUICK, Rig, answers_all, assert_all_entities, attrs_of, cfg, changes_of_connection, configs,
     entity_state, first_states, held_start_rig, kinds_of, local, marked_changes_of_connection,
@@ -142,6 +145,48 @@ async fn a_heos_command_stops_the_run_in_progress() {
         // Time for steps that must not come.
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert!(rig.telnet.count("MNCUP") <= stopped + 1, "the run goes on");
+    })
+    .await;
+}
+
+/// A command that goes to HEOS does not wait for the receiver: it is sent while
+/// [`MAX_WAITING_CMDS`] commands wait, and it is not counted.
+#[tokio::test]
+async fn a_heos_command_is_sent_while_the_queue_is_full() {
+    local(async {
+        let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+        TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
+        let rig = rig(answers_all, QUICK).await;
+        until("HEOS asked", || heos.count("player/get_players") > 0).await;
+        rig.telnet.send("PWON");
+        rig.telnet.send("SINET");
+        let attr = |name| entity_state(&rig.events, EntityKind::MediaPlayer, name);
+        until("the HEOS title", || {
+            attr("media_title") == Some("A Song".into())
+        })
+        .await;
+        // Own limit: the taps wait this long, less than their 9 s limit.
+        rig.actor
+            .send(HoldCommandLock(Duration::from_millis(1500)))
+            .await
+            .expect("hold");
+        let volume_up = || Command::api(EntityKind::MediaPlayer, "volume_up", None);
+        for _ in 0..MAX_WAITING_CMDS {
+            rig.actor.do_send(volume_up());
+        }
+        let waiting = || rig.actor.send(WaitingCommands);
+        assert_eq!(MAX_WAITING_CMDS, waiting().await.expect("send"));
+        let pause = Command::api(EntityKind::MediaPlayer, "play_pause", None);
+        let answer = rig.actor.send(pause).await.expect("send");
+        assert_eq!(Ok(()), answer);
+        assert!(heos.count("player/set_play_state") >= 1);
+        assert_eq!(MAX_WAITING_CMDS, waiting().await.expect("send"));
+        // The lock is still held: the taps wait.
+        assert_eq!(0, rig.telnet.count("MVUP"));
+        until("the waiting taps", || {
+            rig.telnet.count("MVUP") == MAX_WAITING_CMDS
+        })
+        .await;
     })
     .await;
 }

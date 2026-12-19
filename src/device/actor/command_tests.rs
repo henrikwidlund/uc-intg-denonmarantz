@@ -4,12 +4,12 @@
 //! Tests of commands and remote runs against a fake receiver.
 
 use super::DenonActor;
-use super::command::{Resend, send_again, send_command};
+use super::command::{MAX_WAITING_CMDS, QUEUE_FULL, Resend, send_again, send_command};
 use super::ctx::Ctx;
 use super::ctx::tests::ready_rx;
 use super::tests::Event;
 use super::tests::test_hooks::{
-    CommandLockFree, CurrentAvr, HoldCommandLock, LoseConnection, Wants,
+    CommandLockFree, CurrentAvr, HoldCommandLock, LoseConnection, WaitingCommands, Wants,
 };
 use super::tests::{
     QUICK, Rig, RunCtx, after_the_extra_values, answers_all, avr_on, cfg, changes_count,
@@ -1838,6 +1838,52 @@ async fn a_close_between_the_steps_of_a_remote_run_sends_no_step() {
         // Time for steps that must not come.
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(0, mncup_sent(&rig));
+    })
+    .await;
+}
+
+/// When [`MAX_WAITING_CMDS`] commands wait, a tap and the hold of a button are refused, and the
+/// answer to the Remote is OK. The refusal does not end a remote run. The end of the runs still
+/// answers OK. The waiting commands are sent, and a later command passes again.
+#[tokio::test]
+async fn a_full_queue_refuses_a_command_until_the_waiting_ones_are_sent() {
+    local(async {
+        let rig = rig(answers_all, QUICK).await;
+        until("the first read", || rig.telnet.count("SLP?") >= 1).await;
+        rig.telnet.send("PWON");
+        // Own limit: the taps wait this long, less than their 9 s limit.
+        rig.actor
+            .send(HoldCommandLock(Duration::from_millis(1500)))
+            .await
+            .expect("hold");
+        for _ in 0..MAX_WAITING_CMDS {
+            rig.actor.do_send(media_command("volume_up"));
+        }
+        let waiting = || rig.actor.send(WaitingCommands);
+        assert_eq!(MAX_WAITING_CMDS, waiting().await.expect("send"));
+        for end in hold_ends() {
+            assert_eq!(Ok(()), rig.actor.send(end).await.expect("send"));
+        }
+        // Answered at once. Its steps wait for the lock behind the taps.
+        let run = rig.actor.send(cursor_up_sequence()).await.expect("send");
+        assert_eq!(Ok(()), run);
+        let refused = ServiceError::ServiceUnavailable(QUEUE_FULL.into());
+        assert!(refused.answers_ok());
+        for command in [media_command("volume_down"), hold("volume_down")] {
+            let answer = rig.actor.send(command).await.expect("send");
+            assert_eq!(Err(refused.clone()), answer);
+        }
+        assert_eq!(MAX_WAITING_CMDS, waiting().await.expect("send"));
+        until("the waiting taps", || {
+            rig.telnet.count("MVUP") == MAX_WAITING_CMDS
+        })
+        .await;
+        until("all steps of the run", || mncup_sent(&rig) == 3).await;
+        assert_eq!(0, waiting().await.expect("send"));
+        assert_eq!(0, rig.telnet.count("MVDOWN"), "a refused command was sent");
+        let answer = rig.actor.send(media_command("volume_down")).await;
+        assert_eq!(Ok(()), answer.expect("send"));
+        until("the later command", || rig.telnet.count("MVDOWN") == 1).await;
     })
     .await;
 }

@@ -355,6 +355,9 @@ pub struct DenonActor {
     signal_interval: Option<Duration>,
     /// Commands run one after the other.
     cmd_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Single entity commands, not for HEOS, that wait for the connect or for `cmd_lock`. A new
+    /// one is refused at `command::MAX_WAITING_CMDS`.
+    waiting_cmds: usize,
     /// Gets a new value at each `stop_runs`: a new command that can be sent, the release of a
     /// hold, a stop of the Remote, a `Disconnect` and a close of the connection. A remote run and
     /// the repeat of a hold stop when they get one after their command was received.
@@ -439,6 +442,7 @@ impl DenonActor {
             poll_interval: HTTP_POLL_INTERVAL,
             signal_interval: None,
             cmd_lock: Arc::default(),
+            waiting_cmds: 0,
             run_stop: watch::Sender::new(()),
             expected: Arc::default(),
             timers: Timers::default(),
