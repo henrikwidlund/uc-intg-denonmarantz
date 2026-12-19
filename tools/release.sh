@@ -208,12 +208,14 @@ cp "$tmp" "$changelog"
 
 "${VISUAL:-${EDITOR:-vi}}" "$changelog" || die "editor exited with an error"
 
-# The same check as the release notes step in .github/workflows/build.yml.
+# The same check as the release notes step in .github/workflows/build.yml and the
+# changelog step in .github/workflows/docker.yml.
 awk -v head="## [$version]" '
     /^## \[/ { if (found) exit; if (index($0, head) == 1) { found = 1; next } }
     /^\[[^]]+\]: / { next }
     found
-' "$changelog" | grep -q '[^[:space:]]' || die "the section for $version is empty"
+' "$changelog" >"$tmp"
+grep -q '[^[:space:]]' "$tmp" || die "the section for $version is empty"
 
 git --no-pager diff --stat -- "$changelog"
 git add -- "$changelog"

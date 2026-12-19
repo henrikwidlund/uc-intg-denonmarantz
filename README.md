@@ -408,7 +408,7 @@ and read the backup. Run the driver only on a network that you trust.
 ### Docker
 
 Tags publish the image `henrikwidlund/uc-intg-denonmarantz` on Docker Hub, for amd64 and arm64. The tag commit
-must be on `main`.
+must be on `main`, and `CHANGELOG.md` must have a section with text for the tag.
 
 ```shell
 docker run -d --network host -v uc-intg-denonmarantz:/data henrikwidlund/uc-intg-denonmarantz

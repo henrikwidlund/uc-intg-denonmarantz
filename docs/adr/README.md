@@ -56,7 +56,7 @@ what is currently in force. See [docs/workflow.md](../workflow.md) and
 | [0027](0027-press-and-hold-is-off-by-default-with-a-measured-pace.md) | Press-and-hold is off by default and repeats at a measured pace | Accepted |
 | [0028](0028-entities-go-out-media-player-first.md) | The entities of a receiver go out media player first | Accepted |
 | [0029](0029-the-remote-build-is-a-static-musl-binary.md) | The Remote build is a static musl binary | Accepted |
-| [0030](0030-releases-come-from-tags-and-the-changelog.md) | Releases come from tags and the changelog | Accepted |
+| [0030](0030-releases-come-from-tags-and-the-changelog.md) | Releases come from tags and the changelog | Superseded by 0049 |
 | [0031](0031-ship-a-checked-third-party-license-list.md) | Ship a checked third-party license list | Accepted |
 | [0032](0032-libraries-are-pinned-to-git-revisions.md) | The receiver library and the SDK are pinned to git revisions | Accepted |
 | [0033](0033-ci-runs-on-every-release-target-with-time-limits.md) | CI runs on every release target, with time limits | Accepted |
@@ -75,3 +75,4 @@ what is currently in force. See [docs/workflow.md](../workflow.md) and
 | [0046](0046-the-dev-version-fits-20-characters.md) | The dev version fits 20 characters | Accepted |
 | [0047](0047-ci-and-the-build-both-run-on-main.md) | CI and the build both run on main | Accepted |
 | [0048](0048-the-build-reads-each-archive-back-before-the-upload.md) | The build reads each archive back before the upload | Accepted |
+| [0049](0049-releases-and-docker-images-need-a-changelog-section.md) | Releases and Docker images need a changelog section | Accepted, supersedes 0030 |
