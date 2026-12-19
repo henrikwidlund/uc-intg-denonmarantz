@@ -222,8 +222,8 @@ A section without text stops the release.
 ### Fixed
 
 - Quick select (smart select on Marantz) 5 is offered on receivers that list 1 to 4 quick selects, for
-  example the Denon AVC-A10H and the Marantz CINEMA 30 (they list 4). With telnet, a receiver that an older
-  version probed is probed again once to find quick select 6.
+  example the Marantz CINEMA 30 (it lists 4). With telnet, a receiver that an older version probed is
+  probed again once to find quick select 6.
 
 ## [0.0.7] - 2026-12-06
 
