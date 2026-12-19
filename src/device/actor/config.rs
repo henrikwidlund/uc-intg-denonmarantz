@@ -299,9 +299,10 @@ impl DenonActor {
     }
 
     /// The receiver gave other values than the stored ones. Another receiver at the address is
-    /// not used: the receiver is looked up until it is found. Otherwise the values and the receiver
+    /// not used: the entities become unavailable at once, as they show values of that receiver,
+    /// and the receiver is looked up until it is found. Otherwise the values and the receiver
     /// kind are stored. A new type, `AppCommand` port or update method changes how the receiver is
-    /// read: it is connected again with them.
+    /// read: it is connected again at once with them, see [`Self::reconnect_now`].
     pub(super) fn info_changed(&mut self, info: Info, version: u64, ctx: &mut Ctx<Self>) {
         if let Some(e) = other_receiver(&self.cfg, &info) {
             info!("[{}] {e}", self.cfg.name);
@@ -336,8 +337,7 @@ impl DenonActor {
             self.send_config();
         }
         if reconnect {
-            self.lost_connection(ctx);
-            self.connect(ctx);
+            self.reconnect_now(ctx);
         }
     }
 

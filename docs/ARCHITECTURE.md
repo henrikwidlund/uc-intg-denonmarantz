@@ -153,20 +153,33 @@ stateDiagram-v2
     Disconnected --> Connecting: Connect, command, reconnect timer
     Connecting --> Connected: started (on_connected)
     Connecting --> Disconnected: failed, not found [reconnect timer]
+    Connecting --> Connecting: failed, not found after a Connect while it ran [unavailable, connect starts again]
     Connecting --> Disconnected: Disconnect
     Connected --> Disconnected: Disconnect [waits up to 2 s for a running command]
     Connected --> Connecting: 3 failed HTTP reads (HTTP mode, or telnet down)
     Connected --> Connecting: setup change (address, telnet, signal time) or missing sources cleared
-    Connected --> Connecting: type, AppCommand port or read method changed, another receiver answers
+    Connected --> Connecting: type, AppCommand port or read method changed
+    Connected --> Disconnected: another receiver answers [unavailable, look-up starts at once]
     Connected --> Connecting: start cannot connect to the web interface on the stored port
 ```
 
-- Each change from `Connected` to `Connecting` closes the connection first: the status is
-  `Disconnected` for a moment.
-- Reconnect timer: 2 s times the number of tries, at most 30 s. The timer runs only while the
-  receiver is wanted.
-- These reset the number of tries: a `Connect` or a command that starts a connect, a reconnect
-  after a setup change or after failed HTTP reads, and a connection that stayed up for 60 s.
+- Each change from `Connected` to `Connecting` closes the connection and connects again at once
+  (`reconnect_now`). The status goes to `Connecting`, so the link keeps the shown connection. If
+  the receiver answered, the entities keep their state through this connect. Only if it fails do
+  they become unavailable. The next connect then waits for the reconnect timer, unless a
+  `Connect` came during this one (see below). After failed HTTP reads, the entities are
+  unavailable already.
+- Reconnect timer: the `RetryPolicy` of `ucr-integration`. 0.5 s after the first failed try,
+  doubled for each further one, at most 30 s, shortened at random by up to a fifth. The wait
+  counts from the start of the connect that failed, and is at least 50 ms. The timer runs only
+  while the receiver is wanted.
+- These reset the number of tries: a `Connect` or a command that starts a connect, a `Connect`
+  while a connect runs, a connect that works, and each connect at once (`reconnect_now`), also
+  without a connection: a setup change during the reconnect wait or during a running connect.
+- A `Connect` while a connect runs, for example after the Remote woke: commands wait for this
+  connect. If it fails or does not find the receiver, the entities become unavailable and the
+  next connect starts at once. The Remote wants the receiver now, so it does not wait for the
+  timer. A command does not do this.
 - After a failed connect, a command fails at once and does not start a connect. This holds
   during the reconnect wait and during the next tries. A connect that a command started gets
   reconnect tries too. They end only at a `Disconnect`.
@@ -175,8 +188,8 @@ stateDiagram-v2
 - A connect with a stored address and stored receiver values uses them. If that fails, the
   receiver is looked up: first at the stored address, then at the addresses of its host name,
   then on the network by its ids.
-- When another receiver answers at the address, the connects look the receiver up until one
-  works.
+- When another receiver answers at the address, the entities become unavailable at once: they
+  show values of that receiver. The connects look the receiver up until one works.
 - When missing sources are stored, new receiver values with a proven receiver type clear them,
   and the actor connects again.
 - In HTTP mode the actor reads the state over HTTP every 10 s.
@@ -189,7 +202,8 @@ stateDiagram-v2
   actor and for the own connection of the setup probe.
 - At driver exit, open connections to the receiver are not closed gracefully.
 - After a `Disconnect` that came while the receiver answered, the entities keep their state
-  until the next connect.
+  until the next connect. A change from `Connected` to `Connecting` keeps it the same way, until
+  that connect ends.
 - Otherwise the entities become unavailable when the receiver does not answer on telnet or
   HTTP, or the connection is lost.
 

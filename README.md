@@ -672,7 +672,14 @@ answer it saves the address: the receiver can be off.
 ### Wake-up and lost connections
 
 - After the Remote wakes up, the network of the Remote can be down for a short time. The driver tries again
-  for up to 3 seconds.
+  for up to 3 seconds. If the Remote wakes while a connect runs and that connect fails, the driver tries again
+  at once.
+- After a failed connect, the next try starts 0.5 seconds after the start of the failed one, or 0.05 seconds after
+  its end if it took longer. Each further wait is twice as long, at most 30 seconds. Each wait is up to a fifth
+  shorter at random.
+- When the driver connects again for a setup change, new receiver values or a web interface port that does not
+  answer, the entities keep their state during this connect. They become unavailable only if it fails. When
+  another receiver answers at the address, the entities become unavailable at once.
 - A connection to the receiver that does not open in 0.25 seconds is tried again. A connection to the web
   interface has 1 second, and 3 seconds on Windows.
 - A start or lookup of the receiver that takes more than 3 times as long as the fastest of the last 5 starts
@@ -690,7 +697,8 @@ answer it saves the address: the receiver can be off.
 - A command to a receiver that is not connected starts a connect. A command that comes while the first try of
   a connect runs waits until it ends, within these 9 seconds. It is not sent if the Remote goes to standby or
   the setup connects again during the wait.
-- While the driver tries again after a failed connect, a command fails at once.
+- While the driver tries again after a failed connect, a command fails at once. When the Remote wakes during
+  such a try, commands wait for it.
 - Commands that do not need the state of the receiver are sent when the receiver is known, before the start
   ends: power on and off, volume, mute on and off, cursor keys and enter, back, context menu, info, raw text,
   and next, previous and stop on receivers that cannot have HEOS. Toggles need the state.

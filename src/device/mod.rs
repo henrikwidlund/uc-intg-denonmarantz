@@ -59,7 +59,7 @@ pub enum DeviceEvent {
         status: DeviceStatus,
         /// A connection is wanted: a connect or a command asked for it, and no disconnect was
         /// asked for since. With [`DeviceStatus::Disconnected`], `true` means that the connection
-        /// was lost, could not be made, or is made again for a new configuration.
+        /// was lost or could not be made.
         wanted: bool,
     },
     /// Makes the link panic.
@@ -107,7 +107,8 @@ impl EventSink {
 
 /// Message to a device actor. The actor handles one message at a time, in the order they came.
 pub enum DeviceMsg {
-    /// Connect, and stay connected.
+    /// Connect, and stay connected. If a connect runs and fails, the next one starts without the
+    /// reconnect delay.
     Connect,
     /// Disconnect, and stay disconnected.
     Disconnect,

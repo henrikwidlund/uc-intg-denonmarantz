@@ -5351,12 +5351,14 @@ pub async fn backup_restore(ctx: &mut Ctx) -> Check {
     Ok(format!("backup of {} characters restored", backup.len()))
 }
 
-/// Configure an address that does not answer: the receiver must become unavailable. Then a dimmer
-/// command is sent. The driver must answer OK in less than 10 s and log that the command was not
-/// done (see [`wait_command_end`]). A done command passes only if the driver found the receiver
-/// again by its id and saved its address. An error answer or no end line fails the check. Then the
-/// address is configured again, and the dimmer is set back to its start option. Without a known start option no dimmer command is sent, so nothing needs a
-/// set back.
+/// Configure an address that does not answer. The look-up of the driver often finds the receiver
+/// again by its ids: if the receiver does not become unavailable in 20 s, the check passes when
+/// the driver saved the old address again. Else a dimmer command is sent. The driver must answer
+/// OK in less than 10 s and log that the command was not done (see [`wait_command_end`]). A done
+/// command passes only if the driver found the receiver again by its id and saved its address. An
+/// error answer or no end line fails the check. Then the address is configured again, and the
+/// dimmer is set back to its start option. Without a known start option no dimmer command is
+/// sent, so nothing needs a set back.
 pub async fn unreachable(ctx: &mut Ctx) -> Check {
     ensure_on(ctx).await?;
     let mp = ctx.mp();

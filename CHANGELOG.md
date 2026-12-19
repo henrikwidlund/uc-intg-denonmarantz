@@ -21,6 +21,12 @@ A section without text stops the release.
 
 ### Changed
 
+- When the driver connects again for a setup change, new receiver values or a web interface port that does not
+  answer, the entities keep their state on the Remote. They become unavailable only if that connect fails.
+- After a failed connect, the next try starts 0.5 seconds after the start of the failed one, or 0.05 seconds after
+  its end if it took longer. Each further wait is twice as long, at most 30 seconds. Each wait is up to a fifth
+  shorter at random.
+- When the Remote wakes while the driver connects and that connect fails, the driver tries again at once.
 - A failure in the driver for one receiver ends only the connection to that receiver, and the driver starts
   it again, at most 3 times in 10 minutes. Then it stays unavailable until its setup is saved again or the
   driver restarts. A failure in a command or a setup page gives an error on the Remote, and the driver keeps

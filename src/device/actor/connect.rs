@@ -12,21 +12,23 @@ use crate::device::DeviceStatus;
 use crate::device::discovery::{self, GatedAvr};
 use denon_marantz::{Avr, Error as AvrError, Info, TelnetStatus, WebPages};
 use log::{debug, info, warn};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_stream::wrappers::{BroadcastStream, WatchStream};
+use ucr_integration::supervisor::RetryPolicy;
 
-const MAX_BACKOFF: Duration = Duration::from_secs(30);
-/// A connection that stayed up this long resets the reconnect delay.
-const STABLE_CONNECTION: Duration = Duration::from_secs(60);
 /// A disconnect waits at most this long for a command that is running.
 const DISCONNECT_WAIT: Duration = Duration::from_secs(2);
 
 impl DenonActor {
-    /// The status and the attempt of the first connect after a connect request, while it runs.
-    /// Commands wait for it. A retry after a failure does not count: the receiver is not reachable,
-    /// so a command fails at once and does not wait.
+    /// The status and the attempt of a running connect that starts a new count of attempts: the
+    /// first connect after a connect request, a connect at once (see [`Self::reconnect_now`]), or
+    /// a connect that a Remote asked for while it ran. Commands wait for it. A retry after a
+    /// failure does not count: the receiver is not reachable, so a command fails at once and does
+    /// not wait.
     pub(super) fn running_connect(&self) -> Option<Connecting> {
         (self.avr.is_none()
             && self.attempts == 0
@@ -37,6 +39,7 @@ impl DenonActor {
             })
     }
 
+    /// Start a connect, if the receiver is wanted and is not connected or connecting.
     pub(super) fn connect(&mut self, ctx: &mut Ctx<Self>) {
         if !self.want
             || matches!(
@@ -46,7 +49,15 @@ impl DenonActor {
         {
             return;
         }
+        self.connect_now(ctx);
+    }
+
+    /// Start a connect. The caller has checked that there is no connection and that no connect
+    /// runs.
+    fn connect_now(&mut self, ctx: &mut Ctx<Self>) {
+        debug_assert!(self.avr.is_none() && self.timers.connect.is_none());
         self.set_status(DeviceStatus::Connecting);
+        self.retry_at_once = false;
         self.attempt.send_modify(|a| *a += 1);
         let attempt = *self.attempt.borrow();
         // Values from before the connect are not valid anymore. Commands can run before the start
@@ -86,12 +97,28 @@ impl DenonActor {
                         Some(e) => warn!("[{}] connect failed: {e}", act.cfg.name),
                         None => info!("[{}] not found on the network", act.cfg.name),
                     }
-                    act.lost_connection(ctx);
-                    act.schedule_reconnect(ctx);
+                    act.connect_failed(start, ctx);
                 }
             }
         });
         self.timers.connect = Some(handle);
+    }
+
+    /// A connect failed or did not find the receiver. While wanted, the entities become
+    /// unavailable. After a [`Self::start_connect_for_remote`] while it ran, a new count of
+    /// attempts starts at once, see [`Self::connect_anew`]: a Remote wants the receiver now. Else
+    /// the next connect waits for the reconnect timer. `start` is the start of the connect.
+    pub(super) fn connect_failed(&mut self, start: Instant, ctx: &mut Ctx<Self>) {
+        self.lost_connection(ctx);
+        if self.retry_at_once && self.want {
+            info!(
+                "[{}] connect asked during the failed connect, connecting again",
+                self.cfg.name
+            );
+            self.connect_anew(ctx);
+        } else {
+            self.schedule_reconnect(start, ctx);
+        }
     }
 
     /// Stop a running connect.
@@ -124,6 +151,8 @@ impl DenonActor {
             start.elapsed().as_millis()
         );
         self.connected_at = Some(Instant::now());
+        // A connect that works starts a new count of failed attempts.
+        self.attempts = 0;
         self.look_up = false;
         self.keep_state = false;
         self.http_ok = true;
@@ -251,14 +280,7 @@ impl DenonActor {
         // A remote run holds the old `Avr`: it ends before its next step.
         self.stop_runs();
         self.stale_config = false;
-        // A connection that drops at once keeps the reconnect delay growing.
-        if self
-            .connected_at
-            .take()
-            .is_some_and(|t| t.elapsed() >= STABLE_CONNECTION)
-        {
-            self.attempts = 0;
-        }
+        self.connected_at = None;
         // The `Avr` owns the HEOS connection.
         self.drop_heos();
         self.telnet_up = false;
@@ -359,18 +381,47 @@ impl DenonActor {
         }
     }
 
-    fn schedule_reconnect(&mut self, ctx: &mut Ctx<Self>) {
+    /// Connect again after the [`RetryPolicy`] delay for the failed attempts in a row, counted
+    /// with this one. The delay counts from `since`, the start of the connect that failed. The
+    /// wait is at least [`RetryPolicy::min_gap`].
+    fn schedule_reconnect(&mut self, since: Instant, ctx: &mut Ctx<Self>) {
         if !self.want {
             return;
         }
         self.cancel_timers(ctx);
         self.attempts = self.attempts.saturating_add(1);
-        let delay = Duration::from_secs(u64::from(self.attempts) * 2).min(MAX_BACKOFF);
-        debug!("[{}] reconnect in {}s", self.cfg.name, delay.as_secs());
-        self.timers.reconnect = Some(ctx.run_later(delay, |act, ctx| {
+        let wait = reconnect_wait(self.attempts, since.elapsed(), jitter());
+        debug!("[{}] reconnect in {} ms", self.cfg.name, wait.as_millis());
+        self.timers.reconnect = Some(ctx.run_later(wait, |act, ctx| {
             act.timers.reconnect = None;
             act.connect(ctx);
         }));
+    }
+
+    /// Close the connection and connect again at once, with a new count of attempts, see
+    /// [`Self::connect_anew`]. The status goes to `Connecting`, not `Disconnected`. If the
+    /// receiver answered, the entities keep their state through this connect (`keep_state`).
+    /// Only a failed connect makes them unavailable, see [`Self::connect_failed`]. Without
+    /// `want`, it closes the connection: that is the disconnect.
+    pub(super) fn reconnect_now(&mut self, ctx: &mut Ctx<Self>) {
+        // Before `close`: it clears `http_ok` and `telnet_up`.
+        self.keep_state |= self.linked();
+        self.close(ctx);
+        if !self.want {
+            self.set_status(DeviceStatus::Disconnected);
+            return;
+        }
+        self.connect_anew(ctx);
+    }
+
+    /// Start a new count of attempts: stop the reconnect timer, reset the count and connect. The
+    /// caller has checked that there is no connection and that no connect runs.
+    fn connect_anew(&mut self, ctx: &mut Ctx<Self>) {
+        if let Some(handle) = self.timers.reconnect.take() {
+            ctx.cancel(handle);
+        }
+        self.attempts = 0;
+        self.connect_now(ctx);
     }
 
     /// Start a connect if none runs. During the wait of a `Disconnect`, see
@@ -382,12 +433,19 @@ impl DenonActor {
         }
         self.want = true;
         if self.status == DeviceStatus::Disconnected {
-            if let Some(handle) = self.timers.reconnect.take() {
-                ctx.cancel(handle);
-            }
-            self.attempts = 0;
-            self.connect(ctx);
+            self.connect_anew(ctx);
         }
+    }
+
+    /// [`Self::start_connect`] for a Remote that wants the receiver now, for example after it
+    /// woke. If a connect runs, the count of failed attempts starts again, and if that connect
+    /// fails, the next one starts at once, see [`Self::connect_failed`].
+    pub(super) fn start_connect_for_remote(&mut self, ctx: &mut Ctx<Self>) {
+        if self.timers.connect.is_some() {
+            self.retry_at_once = true;
+            self.attempts = 0;
+        }
+        self.start_connect(ctx);
     }
 
     /// Start a connect for a command if there is no connection. While a `Disconnect` waits for
@@ -452,15 +510,32 @@ impl DenonActor {
         self.setup_step(ctx);
     }
 
-    /// Connect again after a setup change.
+    /// Connect again at once after a setup change, see [`Self::reconnect_now`].
     pub(super) fn reconnect_for_config(&mut self, ctx: &mut Ctx<Self>) {
         info!("[{}] configuration changed, reconnecting", self.cfg.name);
         // A command from before the change is not sent again on the new connection.
         self.disconnects += 1;
-        self.lost_connection(ctx);
-        self.attempts = 0;
-        self.connect(ctx);
+        self.reconnect_now(ctx);
     }
+}
+
+/// The wait before the next connect after `failed` attempts in a row. `elapsed` is the time since
+/// the start of the connect that failed. `sample` is a random number in `0.0..1.0` for the jitter,
+/// see [`RetryPolicy::delay`].
+pub(super) fn reconnect_wait(failed: u32, elapsed: Duration, sample: f64) -> Duration {
+    let policy = RetryPolicy::default();
+    policy
+        .delay(failed, sample)
+        .saturating_sub(elapsed)
+        .max(policy.min_gap())
+}
+
+/// A random number in `0.0..1.0` for [`RetryPolicy::delay`]. The standard library seeds each
+/// `RandomState` anew.
+pub(super) fn jitter() -> f64 {
+    let random = RandomState::new().build_hasher().finish();
+    // The upper 53 bits: what a float holds exactly.
+    (random >> 11) as f64 / (1_u64 << 53) as f64
 }
 
 /// The events of `discovery::after_start` for the connection `generation`, as messages of the
@@ -700,12 +775,12 @@ pub(super) fn other_receiver(cfg: &DeviceConfig, info: &Info) -> Option<AvrError
 }
 
 impl DenonActor {
-    /// The connection cannot read the web interface: connect again, so that the library looks for
-    /// the port. The generation tells which connection sent it.
+    /// The connection cannot read the web interface: connect again at once, so that the library
+    /// looks for the port, see [`Self::reconnect_now`]. The generation tells which connection
+    /// sent it.
     pub(super) fn web_unreachable(&mut self, generation: u64, ctx: &mut Ctx<Self>) {
         if generation == self.generation && self.forget_web_interface_port() {
-            self.lost_connection(ctx);
-            self.connect(ctx);
+            self.reconnect_now(ctx);
         }
     }
 

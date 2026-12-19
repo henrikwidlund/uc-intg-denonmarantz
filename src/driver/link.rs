@@ -52,9 +52,10 @@ pub const CONNECTED_HOLD: Duration = FIRST_EMIT_LIMIT.saturating_add(Duration::f
 
 /// The connection that the library shows for a status of the actor. `None`: keep the last one.
 ///
-/// [`DeviceStatus::Connecting`] keeps the last connection. A connection that was lost or could
-/// not be made, or a reconnect for a new configuration, is `Disconnected` with `wanted`, and
-/// shows the entities as unavailable. A disconnect that was asked for keeps their state.
+/// [`DeviceStatus::Connecting`] keeps the last connection. A connect at once of the actor is
+/// `Connecting`, so the entities keep what they show until it ends. A connect that failed, or
+/// another receiver at the address, is `Disconnected` with `wanted`, and shows the entities as
+/// unavailable. A disconnect that was asked for keeps their state.
 pub const fn connection(status: DeviceStatus, wanted: bool) -> Option<DeviceConnection> {
     match status {
         DeviceStatus::Connected => Some(DeviceConnection::Connected),

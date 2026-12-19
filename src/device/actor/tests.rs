@@ -830,7 +830,7 @@ pub(super) fn idle_actor() -> DeviceAddr {
 
 /// An actor that is not connected, with a channel sink. Returns its address and the receiver of
 /// its events.
-fn channel_actor() -> (DeviceAddr, mpsc::UnboundedReceiver<DeviceEvent>) {
+pub(super) fn channel_actor() -> (DeviceAddr, mpsc::UnboundedReceiver<DeviceEvent>) {
     let (sink, events) = EventSink::channel(mpsc::unbounded_channel().0);
     let actor = DenonActor::new("SERIAL0000001".into(), cfg(), sink).start();
     (actor, events)
@@ -1435,6 +1435,7 @@ pub(in crate::device) mod test_hooks {
         keep_state: act.keep_state,
         poll_failures: act.poll_failures,
         telnet_up: act.telnet_up,
+        attempts: act.attempts,
     });
 
     /// The connection state of the actor, for the tests.
@@ -1453,6 +1454,8 @@ pub(in crate::device) mod test_hooks {
         pub poll_failures: u32,
         /// Telnet is connected.
         pub telnet_up: bool,
+        /// Reconnects scheduled since the count started again, see `DenonActor::attempts`.
+        pub attempts: u32,
     }
 
     /// End the read over HTTP as failed, like a receiver that does not answer. A running read is
@@ -1486,7 +1489,8 @@ pub(in crate::device) mod test_hooks {
         }
     });
 
-    /// Handle the connection as lost, like a check that finds another receiver. For tests.
+    /// Handle the connection as lost, with no reconnect: while wanted, the entities become
+    /// unavailable. For tests.
     pub struct LoseConnection;
 
     hook!(LoseConnection => (), |_, act, ctx| act.lost_connection(ctx));

@@ -284,10 +284,18 @@ pub struct DenonActor {
     names_asked: u8,
     /// The names that changed and are not saved yet, as bits of `Names::bit`.
     names_pending: u8,
-    /// A [`DeviceMsg::Disconnect`] came while the receiver answered: the entities keep their
-    /// state while not connected.
+    /// A [`DeviceMsg::Disconnect`] came while the receiver answered, or a connect at once runs
+    /// after a connection that answered (see `connect::DenonActor::reconnect_now`): the entities
+    /// keep their state while not connected.
     keep_state: bool,
+    /// Number of reconnects scheduled since the count started again: at a connect request, a
+    /// connect at once, a `Connect` while a connect runs, or a connect that works. Sets the
+    /// reconnect delay, see `connect::DenonActor::schedule_reconnect`.
     attempts: u32,
+    /// A Remote asked for the receiver while a connect ran, for example after it woke. If that
+    /// connect fails, the next one starts at once with a new count, see
+    /// `connect::DenonActor::connect_failed`. Cleared at the start of each connect.
+    retry_at_once: bool,
     /// The connects look the receiver up and do not use the stored values, until one succeeds.
     look_up: bool,
     /// Incremented on each connect attempt and on close. Results of older attempts are ignored,
@@ -407,6 +415,7 @@ impl DenonActor {
             names_pending: 0,
             keep_state: false,
             attempts: 0,
+            retry_at_once: false,
             look_up: false,
             attempt: watch::Sender::new(0),
             me: OwnAddr::none(),
@@ -562,7 +571,7 @@ impl DenonActor {
     /// Handle a message. A request gets its answer here, or from a future of the actor.
     fn dispatch(&mut self, msg: DeviceMsg, ctx: &mut Ctx<Self>) {
         match msg {
-            DeviceMsg::Connect => self.start_connect(ctx),
+            DeviceMsg::Connect => self.start_connect_for_remote(ctx),
             DeviceMsg::Disconnect => self.disconnect(ctx),
             DeviceMsg::RefreshPosition => self.refresh_position(ctx),
             DeviceMsg::Stop => {

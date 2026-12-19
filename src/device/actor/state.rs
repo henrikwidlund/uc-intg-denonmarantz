@@ -539,9 +539,7 @@ impl DenonActor {
                     "[{}] the receiver does not answer, searching it again",
                     self.cfg.name
                 );
-                self.lost_connection(ctx);
-                self.attempts = 0;
-                self.connect(ctx);
+                self.reconnect_now(ctx);
                 return;
             }
         }
