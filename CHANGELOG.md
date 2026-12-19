@@ -26,6 +26,7 @@ A section without text stops the release.
   driver restarts. A failure in a command or a setup page gives an error on the Remote, and the driver keeps
   running.
 - A repeat of a remote sequence sends the whole sequence again: `A B A B`, not `A A B B`.
+- A failed setup says what went wrong, for example a receiver that does not answer or a failed search.
 - A sound mode name that is not in the receiver list, for example from an activity, selects its group if
   the driver knows the name.
 - A new command or standby of the Remote ends a remote sequence or repeat that still runs. Without

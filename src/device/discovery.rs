@@ -1080,27 +1080,54 @@ pub struct Identified {
     pub info: Info,
 }
 
+/// Why [`Identified::new`] cannot use a receiver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotUsed {
+    /// The answers do not prove the receiver type.
+    TypeNotProven,
+    /// The receiver did not send its description.
+    NoDescription,
+    /// The receiver gave no MAC address.
+    NoMac,
+    /// The old receiver gave no serial number.
+    NoSerial,
+    /// The receiver gave no id for another reason.
+    NoId,
+}
+
+impl NotUsed {
+    /// The reason, for the log.
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::TypeNotProven => "the answers do not prove the receiver type",
+            Self::NoDescription => "the receiver did not send its description",
+            Self::NoMac => "the receiver gave no MAC address",
+            Self::NoSerial => "the receiver gave no serial number",
+            Self::NoId => "the receiver gave no id",
+        }
+    }
+}
+
 impl Identified {
-    /// Fails with the reason if the answers do not prove the receiver type, if the description
-    /// was not read, or if the receiver gives no MAC address and is not an old receiver with a
-    /// serial number.
-    pub fn new(avr: &Avr) -> Result<Self, &'static str> {
+    /// Fails if the answers do not prove the receiver type, if the description was not read, or
+    /// if the receiver gives no MAC address and is not an old receiver with a serial number.
+    pub fn new(avr: &Avr) -> Result<Self, NotUsed> {
         let info = avr.info();
         let id = info.stable_id();
         if matches!(id, Err(MissingId::TypeNotProven)) {
-            return Err("the answers do not prove the receiver type");
+            return Err(NotUsed::TypeNotProven);
         }
         // The library reads no description without a manufacturer. The name, model and brand
         // come from the description and are not read again.
         if info.manufacturer.is_none() {
-            return Err("the receiver did not send its description");
+            return Err(NotUsed::NoDescription);
         }
         let (id, id_kind) = match id {
             Ok(StableId::Mac(mac)) => (mac.to_string(), config_store::IdKind::Mac),
             Ok(StableId::Serial(serial)) => (serial.into_owned(), config_store::IdKind::Serial),
-            Err(MissingId::MacAddress) => return Err("the receiver gave no MAC address"),
-            Err(MissingId::SerialNumber) => return Err("the receiver gave no serial number"),
-            Err(_) => return Err("the receiver gave no id"),
+            Err(MissingId::MacAddress) => return Err(NotUsed::NoMac),
+            Err(MissingId::SerialNumber) => return Err(NotUsed::NoSerial),
+            Err(_) => return Err(NotUsed::NoId),
         };
         Ok(Self {
             id,

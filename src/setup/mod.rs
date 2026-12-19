@@ -19,11 +19,12 @@ pub mod pages;
 use crate::config_store::{
     AddressField, DeviceConfig, ProbeResult, clean_serial, cleaned_serial, is_ip, merge,
 };
+use crate::device::discovery::NotUsed;
 use crate::logging;
 use denon_marantz::{Error as AvrError, ReceiverIds};
 use host::{HostProbe, ManagerHost};
 use log::{info, warn};
-use network::{Entered, Found, Network, Receivers, StoredIds, setup_error};
+use network::{Entered, Found, Network, Receivers, StoredIds};
 use pages::Options;
 use std::borrow::Cow;
 use ucr_integration::config::DeviceStore;
@@ -38,6 +39,64 @@ const TEXTS: &str = include_str!("../../locales/en_US.json");
 
 /// The own actions of the menu.
 const CONFIGURE_DEVICE: &str = "configure_device";
+
+/// Texts of the setup errors, for the user.
+mod error_texts {
+    pub const TIMEOUT: &str = "The receiver did not answer in time. Make sure it is on.";
+    pub const UNREACHABLE: &str =
+        "The receiver could not be reached. Make sure it is on and on the same network.";
+    pub const SEARCH_FAILED: &str = "The search for receivers failed. Try again.";
+    pub const NO_ID: &str = "The receiver has no serial number or MAC address that can be used.";
+    pub const NOT_PROVEN: &str =
+        "The receiver did not answer as a Denon or Marantz receiver. Try again.";
+}
+
+/// The kind of setup error for an error of the receiver.
+const fn error_kind(e: &AvrError) -> SetupErrorKind {
+    if e.is_timeout() {
+        SetupErrorKind::Timeout
+    } else if e.is_network() {
+        SetupErrorKind::ConnectionRefused
+    } else {
+        SetupErrorKind::Other
+    }
+}
+
+/// The setup error for an error of the receiver, with a text for the user.
+fn setup_error(e: &AvrError) -> SetupError {
+    use error_texts as t;
+    match error_kind(e) {
+        SetupErrorKind::Timeout => SetupError::timeout(t::TIMEOUT),
+        SetupErrorKind::ConnectionRefused => SetupError::connection_refused(t::UNREACHABLE),
+        _ => SetupError::other(Catalog::library().text("setup.error.unexpected")),
+    }
+}
+
+/// The setup error of a failed search, with a text for the user. The kind is the one of
+/// [`setup_error`].
+fn search_failed(e: &AvrError) -> SetupError {
+    let text = error_texts::SEARCH_FAILED;
+    match error_kind(e) {
+        SetupErrorKind::Timeout => SetupError::timeout(text),
+        SetupErrorKind::ConnectionRefused => SetupError::connection_refused(text),
+        _ => SetupError::other(text),
+    }
+}
+
+/// The setup error of a receiver without an id, see [`DeviceConfig::lacks_id`].
+fn no_id() -> SetupError {
+    SetupError::other(error_texts::NO_ID)
+}
+
+/// The setup error of a receiver that answers but cannot be used, with a text for the user.
+fn not_used(e: NotUsed) -> SetupError {
+    match e {
+        NotUsed::TypeNotProven | NotUsed::NoDescription => {
+            SetupError::other(error_texts::NOT_PROVEN)
+        }
+        NotUsed::NoMac | NotUsed::NoSerial | NotUsed::NoId => no_id(),
+    }
+}
 
 /// The setup flow of the driver.
 pub type DenonFlow<N = Receivers> = DeviceSetupFlow<DenonSetup<N>>;
@@ -274,13 +333,15 @@ fn checked(mut cfg: DeviceConfig) -> Result<DeviceConfig, SetupError> {
         info!("[{}] learned texts cleaned", logging::RemoteText(&cfg.name));
     }
     if cfg.lacks_id() {
-        return Err(SetupErrorKind::Other.into());
+        return Err(no_id());
     }
     match cfg.check() {
         Ok(()) => Ok(cfg),
         Err(e) => {
             warn!("[{}] cannot be stored: {e}", logging::RemoteText(&cfg.name));
-            Err(SetupErrorKind::Other.into())
+            Err(SetupError::other(
+                Catalog::library().text("setup.devices.error.not_stored"),
+            ))
         }
     }
 }
@@ -355,7 +416,7 @@ impl<N: Network> DenonSetup<N> {
         mut cfg: DeviceConfig,
     ) -> Result<DeviceConfig, SetupError> {
         if cfg.lacks_id() {
-            return Err(SetupErrorKind::Other.into());
+            return Err(no_id());
         }
         // The tuner is asked only if it was never set. Without an answer, the stored values.
         let ask_tuner = cfg.tuner.is_none();
@@ -450,7 +511,7 @@ impl<N: Network> DeviceSetup for DenonSetup<N> {
             info!("discovering receivers");
             self.network.search().await.map_err(|e| {
                 warn!("discovery failed: {e}");
-                SetupError::from(setup_error(&e))
+                search_failed(&e)
             })?
         };
         let devices = self.store.all();
@@ -476,13 +537,7 @@ impl<N: Network> DeviceSetup for DenonSetup<N> {
             logging::RemoteText(&found.model)
         );
         let identify = self.network.identify(&found.address);
-        let identified = ui
-            .wait_for(pages::asking(), identify)
-            .await?
-            .map_err(|kind| {
-                warn!("reading the receiver failed: {kind:?}");
-                SetupError::from(kind)
-            })?;
+        let identified = ui.wait_for(pages::asking(), identify).await??;
         // The receiver can have been changed while the options page was shown.
         let devices = self.store.all();
         let old = configured_of(
@@ -493,7 +548,7 @@ impl<N: Network> DeviceSetup for DenonSetup<N> {
         let mut cfg = new_config(found, identified, old, options);
         // Before the probe: a receiver without an id is not stored.
         if cfg.lacks_id() {
-            return Err(SetupErrorKind::Other.into());
+            return Err(no_id());
         }
         if cfg.use_telnet {
             self.probe(ui, &mut cfg).await?;

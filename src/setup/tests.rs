@@ -41,6 +41,8 @@ struct FakeNetwork {
     resolves: Mutex<Vec<(String, StoredIds)>>,
     /// Each identify fails.
     identify_fails: AtomicBool,
+    /// Each search fails with a timeout.
+    search_fails: AtomicBool,
     /// While set, a probe on the own connection waits for the `Notify`, and sets the flag when
     /// it is dropped.
     held_probe: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<AtomicBool>)>>,
@@ -70,7 +72,16 @@ impl FakeNetwork {
 
 impl Network for Arc<FakeNetwork> {
     fn search(&self) -> impl Future<Output = Result<Vec<Found>, AvrError>> + Send {
-        std::future::ready(Ok(self.found.lock().expect("lock").clone()))
+        let result = if self.search_fails.load(Ordering::Relaxed) {
+            Err(AvrError::Timeout {
+                request: "search".into(),
+                limit: std::time::Duration::from_secs(1),
+                sent: true,
+            })
+        } else {
+            Ok(self.found.lock().expect("lock").clone())
+        };
+        std::future::ready(result)
     }
 
     fn at_address(&self, entered: String) -> impl Future<Output = Result<Found, AvrError>> + Send {
@@ -79,17 +90,14 @@ impl Network for Arc<FakeNetwork> {
         std::future::ready(found.ok_or(AvrError::NotConnected))
     }
 
-    fn identify(
-        &self,
-        host: &str,
-    ) -> impl Future<Output = Result<Identified, SetupErrorKind>> + Send {
+    fn identify(&self, host: &str) -> impl Future<Output = Result<Identified, SetupError>> + Send {
         let found = self
             .at(host)
             .filter(|_| !self.identify_fails.load(Ordering::Relaxed));
         std::future::ready(
             found
                 .map(|found| identified(&found))
-                .ok_or(SetupErrorKind::Timeout),
+                .ok_or_else(|| SetupErrorKind::Timeout.into()),
         )
     }
 
@@ -426,6 +434,77 @@ fn configured() -> DeviceConfig {
 /// The receiver of [`configured`] in the search.
 fn living_room() -> Found {
     found("Living Room", "192.0.2.10", "0005CD000001")
+}
+
+/// Each error of the receiver gives its kind and a text for the user.
+#[test]
+fn setup_errors_have_kind_and_text() {
+    use error_texts as t;
+    use std::io::ErrorKind;
+    use ucr_integration::Text;
+    use ucr_integration::setup::SetupErrorKind as K;
+    let unexpected = Catalog::library().text("setup.error.unexpected");
+    // A missing key gives the key as text.
+    assert_ne!(Some("setup.error.unexpected"), unexpected.get("en"));
+    let timed_out = |sent| AvrError::Timeout {
+        request: "GET http://receiver/".into(),
+        limit: std::time::Duration::from_secs(1),
+        sent,
+    };
+    let network = |sent| AvrError::Network {
+        request: "GET http://receiver/".into(),
+        source: Box::new(std::io::Error::from(ErrorKind::ConnectionRefused)),
+        sent,
+    };
+    let cases = [
+        (timed_out(false), K::Timeout, Text::en(t::TIMEOUT)),
+        (timed_out(true), K::Timeout, Text::en(t::TIMEOUT)),
+        (
+            network(false),
+            K::ConnectionRefused,
+            Text::en(t::UNREACHABLE),
+        ),
+        (
+            network(true),
+            K::ConnectionRefused,
+            Text::en(t::UNREACHABLE),
+        ),
+        (AvrError::NotConnected, K::Other, unexpected.clone()),
+        (AvrError::NothingRead, K::Other, unexpected),
+    ];
+    for (e, kind, text) in cases {
+        let error = setup_error(&e);
+        assert_eq!(kind, error.kind(), "{e}");
+        assert_eq!(Some(&text), error.message(), "{e}");
+        // A failed search keeps the kind and has its own text.
+        let error = search_failed(&e);
+        assert_eq!(kind, error.kind(), "{e}");
+        assert_eq!(Some(&Text::en(t::SEARCH_FAILED)), error.message(), "{e}");
+    }
+}
+
+/// A receiver that cannot be stored gives `Other` with a text for the user.
+#[test]
+fn store_errors_have_kind_and_text() {
+    use ucr_integration::Text;
+    use ucr_integration::setup::SetupErrorKind as K;
+    let no_id = DeviceConfig {
+        id: String::new(),
+        ..configured()
+    };
+    let error = checked(no_id).expect_err("no id");
+    assert_eq!(K::Other, error.kind());
+    assert_eq!(Some(&Text::en(error_texts::NO_ID)), error.message());
+
+    let bad_address = DeviceConfig {
+        address: "a\nb".into(),
+        ..configured()
+    };
+    let error = checked(bad_address).expect_err("an address that is not valid");
+    assert_eq!(K::Other, error.kind());
+    let text = Catalog::library().text("setup.devices.error.not_stored");
+    assert_ne!(Some("setup.devices.error.not_stored"), text.get("en"));
+    assert_eq!(Some(&text), error.message());
 }
 
 /// Each own text has a key of the library and replaces its text. A text with a placeholder of
@@ -1895,8 +1974,21 @@ async fn a_failed_identify_ends_the_setup() {
     let title = options_title(&new);
     answer(&mut session, json!({ "uc.choice": "0005CD000001" }), &title).await;
     let result = last(&mut session, json!({})).await;
-    assert!(matches!(result, SetupResult::Failed(_)), "{result:?}");
+    assert_eq!(SetupResult::Failed("TIMEOUT".into()), result);
     assert_eq!(Vec::<DeviceConfig>::new(), setup.stored());
+}
+
+/// A failed search ends the setup with the kind of its error.
+#[tokio::test]
+async fn a_failed_search_ends_the_setup() {
+    let setup = Setup::start("search-fails", &[], vec![living_room()]).await;
+    setup.network.search_fails.store(true, Ordering::Relaxed);
+    let mut remote = setup.remote().await;
+    let mut session = start(&mut remote, false, false).await;
+    let SetupStep::Done(result) = after_asking(&mut session).await else {
+        panic!("a page instead of the result");
+    };
+    assert_eq!(SetupResult::Failed("TIMEOUT".into()), result);
 }
 
 /// A probe of the device actor that fails, not for a main zone that is off: the setup goes on
@@ -2288,10 +2380,10 @@ mod receivers {
     use super::entered::{FAKE_HOST, FIRST_IP};
     use super::{
         ADDRESS, ADVANCED, Info, MENU, Network, QuerySet, Receivers, Setup, SetupErrorKind,
-        StoredIds, after_asking, answer, last, page, start,
+        StoredIds, after_asking, answer, error_texts, last, page, start,
     };
     use crate::config_store::{DeviceConfig, IdKind, open_devices};
-    use crate::device::discovery::{self, Identified, TEST_BUILDER, TestBuilder};
+    use crate::device::discovery::{self, Identified, NotUsed, TEST_BUILDER, TestBuilder};
     use crate::test_support::{Fake, plain_listener, test_builder, test_cfg};
     use denon_marantz::ReceiverType;
     use serde_json::json;
@@ -2371,39 +2463,53 @@ mod receivers {
         );
     }
 
-    /// A receiver that cannot be used is not read, and the reason says why.
+    /// A receiver that cannot be used is not read. The log reason says why, and the setup error
+    /// has a text for the user.
     #[tokio::test]
     async fn the_reason_is_given_when_a_receiver_cannot_be_used() {
+        use error_texts::{NO_ID, NOT_PROVEN};
         let cases = [
             (
                 Fake::start_busy().await,
+                NotUsed::TypeNotProven,
                 "the answers do not prove the receiver type",
+                NOT_PROVEN,
             ),
             (
                 Fake::start_without_description().await,
+                NotUsed::NoDescription,
                 "the receiver did not send its description",
+                NOT_PROVEN,
             ),
             (
                 Fake::start_without_mac().await,
+                NotUsed::NoMac,
                 "the receiver gave no MAC address",
+                NO_ID,
             ),
             (
                 Fake::start_old_with_empty_serial().await,
+                NotUsed::NoSerial,
                 "the receiver gave no serial number",
+                NO_ID,
             ),
         ];
-        for (fake, reason) in cases {
+        for (fake, not_used, reason, text) in cases {
             use_fake(fake.port(), true);
             let avr = discovery::identify(FAKE_HOST, None)
                 .await
                 .expect("identify");
-            assert_eq!(Err(reason), Identified::new(&avr).map(|_| ()));
-            let result = Receivers.identify(FAKE_HOST).await.map(|_| ());
-            assert!(
-                matches!(result, Err(SetupErrorKind::Other)),
-                "{reason}: {result:?}"
-            );
+            assert_eq!(Err(not_used), Identified::new(&avr).map(|_| ()));
+            assert_eq!(reason, not_used.reason());
+            let error = Receivers.identify(FAKE_HOST).await.expect_err("not used");
+            assert_eq!(SetupErrorKind::Other, error.kind(), "{reason}");
+            let text = ucr_integration::Text::en(text);
+            assert_eq!(Some(&text), error.message(), "{reason}");
         }
+        assert_eq!("the receiver gave no id", NotUsed::NoId.reason());
+        let error = super::not_used(NotUsed::NoId);
+        assert_eq!(SetupErrorKind::Other, error.kind());
+        assert_eq!(Some(&ucr_integration::Text::en(NO_ID)), error.message());
     }
 
     /// An old receiver without a MAC address gets its serial number as the id.

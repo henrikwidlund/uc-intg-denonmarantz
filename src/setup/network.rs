@@ -4,13 +4,14 @@
 //! What the setup asks the receivers on the network: the [`Network`] trait and its values. The
 //! tests use a fake network.
 
+use super::{not_used, setup_error};
 use crate::config_store::{DeviceConfig, ProbeResult, is_ip};
 use crate::device::discovery::{self, Identified};
 use denon_marantz::{Avr, Error as AvrError, Info, QuerySet, ReceiverIds, TunerInfo};
 use log::{debug, info, warn};
 use std::time::Duration;
 use tokio::time::Instant;
-use ucr_integration::setup::SetupErrorKind;
+use ucr_integration::setup::SetupError;
 
 /// Finds and reads the receivers for the setup.
 pub trait Network: Send + Sync + 'static {
@@ -20,11 +21,9 @@ pub trait Network: Send + Sync + 'static {
     /// The receiver at an address that the user entered: an IP address or a host name.
     fn at_address(&self, entered: String) -> impl Future<Output = Result<Found, AvrError>> + Send;
 
-    /// Read the ids and the receiver values of the receiver at `host`.
-    fn identify(
-        &self,
-        host: &str,
-    ) -> impl Future<Output = Result<Identified, SetupErrorKind>> + Send;
+    /// Read the ids and the receiver values of the receiver at `host`. A failure is logged with
+    /// its cause, and the error has a text for the user.
+    fn identify(&self, host: &str) -> impl Future<Output = Result<Identified, SetupError>> + Send;
 
     /// Ask the receiver at `host` whether it has Dirac, and with `ask_tuner` whether it has a
     /// tuner. `None` if it does not answer.
@@ -201,25 +200,23 @@ impl Network for Receivers {
     fn at_address(&self, entered: String) -> impl Future<Output = Result<Found, AvrError>> + Send {
         Box::pin(async move {
             let EnteredAvr { avr, at } = identify_entered(entered, ENTERED_TIMEOUT).await?;
-            let id = Identified::new(&avr).map_err(|reason| {
-                AvrError::InvalidRequest(format!("[{}] not used: {reason}", at.address))
+            let id = Identified::new(&avr).map_err(|e| {
+                AvrError::InvalidRequest(format!("[{}] not used: {}", at.address, e.reason()))
             })?;
             let tuner = detect_tuner(&avr).await;
             Ok(Found::from_identified(at, &id, tuner))
         })
     }
 
-    fn identify(
-        &self,
-        host: &str,
-    ) -> impl Future<Output = Result<Identified, SetupErrorKind>> + Send {
+    fn identify(&self, host: &str) -> impl Future<Output = Result<Identified, SetupError>> + Send {
         Box::pin(async move {
-            let avr = discovery::identify(host, None)
-                .await
-                .map_err(|e| setup_error(&e))?;
-            Identified::new(&avr).map_err(|reason| {
-                warn!("[{host}] not used: {reason}");
-                SetupErrorKind::Other
+            let avr = discovery::identify(host, None).await.map_err(|e| {
+                warn!("[{host}] reading the receiver failed: {e}");
+                setup_error(&e)
+            })?;
+            Identified::new(&avr).map_err(|e| {
+                warn!("[{host}] not used: {}", e.reason());
+                not_used(e)
             })
         })
     }
@@ -273,17 +270,6 @@ impl Network for Receivers {
         name: &str,
     ) -> impl Future<Output = Result<ProbeResult, AvrError>> + Send {
         Box::pin(discovery::probe(host, info, stored, name))
-    }
-}
-
-/// The kind of setup error for an error of the receiver.
-pub const fn setup_error(e: &AvrError) -> SetupErrorKind {
-    if e.is_timeout() {
-        SetupErrorKind::Timeout
-    } else if e.is_unreachable() || e.is_network() {
-        SetupErrorKind::ConnectionRefused
-    } else {
-        SetupErrorKind::Other
     }
 }
 
