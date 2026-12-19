@@ -232,7 +232,7 @@ async fn tuner_shown(ctx: &mut Ctx, label: &str) -> Check {
     let band_id = ctx.select("tuner_band");
     let deadline = Instant::now() + Duration::from_secs(MEDIA_SECS);
     loop {
-        let title = ctx.client.text(&mp, "media_title");
+        let title = super::media_title(&ctx.client, &mp);
         let artist = ctx.client.text(&mp, "media_artist");
         let freq = ctx.client.text(&frequency_id, "value");
         let band = ctx.client.text(&band_id, "current_option");

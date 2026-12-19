@@ -1382,6 +1382,9 @@ mod tests {
         // The title is kept, and the rest is the known values.
         assert_eq!(None, apply(&mut known, player(""), true));
         assert_eq!(player("Song"), known);
+        // The name of the source is no media title: the title is kept.
+        assert_eq!(None, apply(&mut known, player("Tuner"), true));
+        assert_eq!(player("Song"), known);
 
         let update = apply(&mut known, player(""), false);
         let expected = PlayerChange {

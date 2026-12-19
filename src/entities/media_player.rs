@@ -108,8 +108,10 @@ impl Attributes for PlayerAttrs {
 
     /// An empty sound mode and an empty sound mode list are taken out. An empty title, artist,
     /// album or picture is taken out only when the source is the one of `known`: the texts of
-    /// another source are not kept. When the title is taken out, the position and the length go
-    /// too: the position of a title that is not known yet would show 0 for a short time.
+    /// another source are not kept. A title equal to the source counts as empty: it is the name
+    /// of the source, shown while no media title is known. When the title is taken out, the
+    /// position and the length go too: the position of a title that is not known yet would show 0
+    /// for a short time.
     fn keep_known(&mut self, known: &Self) {
         if self.state == Some(lib::MediaPlayerState::Unavailable) {
             return;
@@ -127,7 +129,9 @@ impl Attributes for PlayerAttrs {
         if self.source != known.source {
             return;
         }
-        if take_unknown(&mut self.title, known.title.as_ref(), String::is_empty) {
+        let source = self.source.as_deref();
+        let no_title = |t: &String| t.is_empty() || Some(t.as_str()) == source;
+        if take_unknown(&mut self.title, known.title.as_ref(), no_title) {
             self.position = None;
             self.duration = None;
         }
@@ -365,7 +369,8 @@ pub fn attributes(v: &View<'_>) -> PlayerAttrs {
         } else {
             (Some(&*media.song), non_blank(&media.album).or(station))
         };
-        out.title = Some(title.unwrap_or_default().to_owned());
+        // Without a song and a station, the title is the name of the source.
+        out.title = Some(title.map_or_else(|| source.clone(), str::to_owned));
         out.artist = Some(media.artist.to_string());
         out.album = Some(album.unwrap_or_default().to_owned());
         out.image_url = Some(media.image_url.to_string());
@@ -375,16 +380,18 @@ pub fn attributes(v: &View<'_>) -> PlayerAttrs {
     }
 
     // As in the Python integration: a source that does not play media shows its name as the title.
-    // The tuner shows the frequency and the band when there is no other text. The tuner values stay
-    // after a source change: other sources do not use them. HD radio has its own values.
+    // A source that plays media shows its name while it has no title. The tuner shows the
+    // frequency and the band when there is no other text. The tuner values stay after a source
+    // change: other sources do not use them. HD radio has its own values.
     let now = &device.now_playing;
     let kind = v.state.main_playing_kind();
     let tuner = kind == Some(PlayingKind::Tuner);
     let title = match kind {
         Some(PlayingKind::Tuner) => now.title.clone().or_else(|| sensor::tuner_text(device)),
         Some(_) => now.title.clone(),
-        None => Some(source.clone()),
-    };
+        None => None,
+    }
+    .unwrap_or_else(|| source.clone());
     let artist = now.artist.clone().or_else(|| {
         device
             .tuner
@@ -394,7 +401,7 @@ pub fn attributes(v: &View<'_>) -> PlayerAttrs {
     });
     let album = now.album.clone().or_else(|| now.station.clone());
     out.source = Some(source);
-    out.title = text(title);
+    out.title = text(Some(title));
     out.artist = text(artist);
     out.album = text(album);
     let artwork = if off { None } else { v.artwork_url };

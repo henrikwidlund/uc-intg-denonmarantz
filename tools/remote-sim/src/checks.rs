@@ -1638,13 +1638,24 @@ fn first_values_note(log: &LogText) -> String {
     }
 }
 
+/// The media title of the media player `mp`. Without a media title, the driver shows the name of
+/// the source as the title: then this is empty.
+fn media_title(c: &Client, mp: &str) -> String {
+    let title = c.text(mp, "media_title");
+    if title == c.text(mp, "source") {
+        String::new()
+    } else {
+        title
+    }
+}
+
 /// The Remote goes to standby and wakes up while HEOS plays `title` on a network source. The
-/// media player must get no empty title, artist, album or image and no other state than
-/// `PLAYING` after the wake-up, and no position or length 0 of the same item (see
-/// [`zero_after_wake`]). Before the standby it waits up to 30 s for a position above
-/// [`WAKE_ZERO_MIN_POSITION`]; after the wake-up it listens until the start has ended. A title
-/// that is not `title` is only a note: the item can end. Returns the note of
-/// [`first_values_note`] and the values that came.
+/// media player must get no empty title, artist, album or image, no title equal to the source
+/// (see [`media_title`]) and no other state than `PLAYING` after the wake-up, and no position or
+/// length 0 of the same item (see [`zero_after_wake`]). Before the standby it waits up to 30 s
+/// for a position above [`WAKE_ZERO_MIN_POSITION`]; after the wake-up it listens until the
+/// start has ended. A title that is not `title` is only a note: the item can end. Returns the
+/// note of [`first_values_note`] and the values that came.
 async fn heos_wake(ctx: &mut Ctx, mp: &str, title: &str) -> Check {
     let above = |v: &Value| v.as_f64().is_some_and(|p| p > WAKE_ZERO_MIN_POSITION);
     let position_note = match ctx.client.wait_attr(mp, "media_position", 30, above).await {
@@ -1655,6 +1666,7 @@ async fn heos_wake(ctx: &mut Ctx, mp: &str, title: &str) -> Check {
     let position = number(ctx, "media_position");
     let duration = number(ctx, "media_duration");
     let counted_from = position.zip(time_of(&ctx.client.text(mp, "media_position_updated_at")));
+    let source = ctx.client.text(mp, "source");
     let from = ctx.driver.line_end().await;
     ctx.client.send_event("enter_standby").await?;
     let asleep = wait_status(ctx, from, "Disconnected", Duration::from_secs(5)).await;
@@ -1691,6 +1703,7 @@ async fn heos_wake(ctx: &mut Ctx, mp: &str, title: &str) -> Check {
     let bad = of_player.iter().any(|(name, value)| match *name {
         "state" => *value != "PLAYING",
         "media_position" | "media_duration" => false,
+        "media_title" => value.is_empty() || *value == source,
         _ => value.is_empty(),
     });
     let first = first_values_note(&ctx.driver.log_from(mark).await);
@@ -8767,7 +8780,8 @@ fn heos_station<'a>(media: &'a denon_marantz_heos::NowPlaying<'_>) -> &'a str {
         .unwrap_or("")
 }
 
-/// The title that the driver shows for a HEOS item: the song, else the station.
+/// The title of a HEOS item: the song, else the station. Empty when both are blank: then the
+/// driver shows the name of the source.
 fn heos_title<'a>(media: &'a denon_marantz_heos::NowPlaying<'_>) -> &'a str {
     if media.song.trim().is_empty() {
         heos_station(media)
@@ -8878,7 +8892,9 @@ async fn heos_playing_checks(
     let mp = ctx.mp();
     let title = heos_title(media);
     let album = heos_album(media);
-    ctx.client.wait_text(&mp, "media_title", 8, title).await?;
+    let source = ctx.client.text(&mp, "source");
+    let shown = if title.is_empty() { &source } else { title };
+    ctx.client.wait_text(&mp, "media_title", 8, shown).await?;
     ctx.client.wait_text(&mp, "state", 4, "PLAYING").await?;
     ensure!(
         ctx.client.text(&mp, "media_artist") == media.artist.as_ref(),

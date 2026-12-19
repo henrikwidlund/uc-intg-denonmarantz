@@ -325,10 +325,12 @@ fn the_tuner_shows_the_frequency_and_the_band() {
     let player = attrs(&view(&odd, &cfg), EntityKind::MediaPlayer);
     assert_eq!(json!("1050.50 kHz"), player["media_title"]);
 
-    // 000000 means the tuner is not tuned: the frequency is cleared.
+    // 000000 means the tuner is not tuned: the frequency is cleared, and the title is the
+    // source.
     let not_tuned = state(&["PWON", "SITUNER", "TFAN008750", "TFAN000000"]);
     let player = attrs(&view(&not_tuned, &cfg), EntityKind::MediaPlayer);
-    assert_eq!(json!(""), player["media_title"]);
+    assert_eq!(json!("TUNER"), player["media_title"]);
+    assert_eq!(player["source"], player["media_title"]);
 }
 
 #[test]
@@ -336,12 +338,14 @@ fn network_audio_and_hd_radio_without_a_title_do_not_show_the_tuner() {
     let cfg = cfg();
     let usb = state(&["PWON", "TFAN008750", "SIUSB"]);
     let player = attrs(&view(&usb, &cfg), EntityKind::MediaPlayer);
-    assert_eq!(json!(""), player["media_title"]);
+    assert_ne!(json!(""), player["media_title"]);
+    assert_eq!(player["source"], player["media_title"]);
     assert_eq!(json!(""), player["media_artist"]);
     // HD radio has its own frequency and band: it does not show the values of the tuner.
     let hd = state(&["PWON", "TFAN008750", "SIHDRADIO"]);
     let player = attrs(&view(&hd, &cfg), EntityKind::MediaPlayer);
-    assert_eq!(json!(""), player["media_title"]);
+    assert_ne!(json!(""), player["media_title"]);
+    assert_eq!(player["source"], player["media_title"]);
     assert_eq!(json!(""), player["media_artist"]);
 }
 
@@ -385,12 +389,19 @@ fn a_paused_player_shows_paused() {
     assert_eq!(json!("OFF"), attrs(&v, EntityKind::MediaPlayer)["state"]);
 }
 
+/// A source that plays media shows its name as the title while it has no title. Off, the title
+/// is empty.
 #[test]
-fn network_audio_without_text_shows_no_title() {
+fn network_audio_without_text_shows_the_source_name() {
     let cfg = cfg();
-    let state = state(&["PWON", "SINET"]);
-    let player = attrs(&view(&state, &cfg), EntityKind::MediaPlayer);
-    assert_eq!(json!(""), player["media_title"]);
+    let shown = |lines: &[&str]| attrs(&view(&state(lines), &cfg), EntityKind::MediaPlayer);
+    let player = shown(&["PWON", "SINET"]);
+    assert_eq!(json!("NET"), player["media_title"]);
+    assert_eq!(player["source"], player["media_title"]);
+    let song = shown(&["PWON", "SINET", "NSE0Now Playing", "NSE1A Title"]);
+    assert_eq!(json!("A Title"), song["media_title"]);
+    let off = shown(&["PWSTANDBY", "SINET"]);
+    assert_eq!(json!(""), off["media_title"]);
 }
 
 /// The state of the fake HEOS player.
@@ -570,6 +581,12 @@ async fn heos_that_plays_an_item_without_text_gives_only_a_known_position() {
         ] {
             assert!(unknown.get(name).is_none(), "{item} {play_state:?} {name}");
         }
+        // Without a song and a station, the title is the source.
+        assert_eq!(
+            json!("NET"),
+            unknown["media_title"],
+            "{item} {play_state:?}"
+        );
         let known = shown(Some(position));
         assert_eq!(json!(65), known["media_position"], "{item} {play_state:?}");
         assert_eq!(json!(200), known["media_duration"], "{item} {play_state:?}");

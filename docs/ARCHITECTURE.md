@@ -301,8 +301,9 @@ sequenceDiagram
     send has none for it (`Attributes::keep_known` in `src/entities`): an empty select option or
     option list, an empty sensor value with its unit, the switch state `UNKNOWN`, a number
     without a value, an empty sound mode or sound mode list, and an empty title, artist, album
-    or image of the media player while the source is the same. So after a standby of the Remote,
-    an entity keeps its value until the receiver gives the new one.
+    or image of the media player, or a title equal to the source, while the source is the same.
+    So after a standby of the Remote, an entity keeps its value until the receiver gives the
+    new one.
   - While the main zone is on and plays network audio, and HEOS has given no play state yet,
     the media player send has no `state` (`View::play_state_pending` in `src/entities/mod.rs`):
     the link keeps its state. This needs the state of a main zone that is on in the link: the

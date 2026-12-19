@@ -44,6 +44,9 @@ A section without text stops the release.
 - These commands answer with an error (501): media player text that is empty or cannot be sent to the
   receiver, and a media player command id sent to the remote entity.
 - The error texts of the driver start with a lowercase letter.
+- When a media source such as Online Music, Bluetooth, USB, HEOS, HD radio or the tuner has no title,
+  the media player shows the name of the source as its title. A tuner shows its frequency first.
+  While the receiver is off, the title stays empty.
 - A restore and `config.json` accept a receiver name or serial number with control characters or over 100
   characters: the control characters are removed and the text is cut. A restore refused such a backup.
 - A receiver in `config.json` or in a restored backup with a value that cannot be used still loads. The value

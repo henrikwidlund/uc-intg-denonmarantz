@@ -1150,6 +1150,38 @@ pub(crate) mod tests {
         assert_eq!(wake, kept(&no_title, wake.clone()));
     }
 
+    /// A title equal to the source is the name of the source: it does not replace a known media
+    /// title of the same source. A known title equal to the source is not a media title.
+    #[test]
+    fn keep_known_takes_the_source_name_as_no_title() {
+        use media_player::PlayerAttrs;
+        let player = |source: &str, title: &str| PlayerAttrs {
+            source: Some(source.into()),
+            title: Some(title.into()),
+            duration: Some(0),
+            position: pair(0),
+            ..PlayerAttrs::default()
+        };
+        let source_only = PlayerAttrs {
+            source: Some("Online Music".into()),
+            ..PlayerAttrs::default()
+        };
+        let song = player("Online Music", "Song");
+        assert_eq!(
+            source_only,
+            kept(&song, player("Online Music", "Online Music"))
+        );
+        let next = player("Online Music", "Next song");
+        assert_eq!(next, kept(&song, next.clone()));
+        // No media title is known: the name of the source goes out.
+        let name = player("Online Music", "Online Music");
+        assert_eq!(name, kept(&name, name.clone()));
+        assert_eq!(name, kept(&source_only, name.clone()));
+        // Another source: its name goes out.
+        let other = player("CD", "CD");
+        assert_eq!(other, kept(&song, other.clone()));
+    }
+
     #[test]
     fn keep_known_keeps_the_media_texts_of_the_same_source() {
         use media_player::PlayerAttrs;
@@ -1233,6 +1265,7 @@ pub(crate) mod tests {
                     || [&a.title, &a.artist, &a.album, &a.image_url]
                         .into_iter()
                         .any(empty)
+                    || (a.title.is_some() && a.title == a.source)
             }
             Change::Remote(_) => false,
             Change::Select(_, a) => {
@@ -1355,6 +1388,28 @@ pub(crate) mod tests {
             lost[at] += usize::from(after < before);
         }
         assert!(lost.iter().all(|count| *count > 0), "{lost:?}");
+        // A media source with no title: the title is the source name, which is not known either.
+        state.apply_message(&Message::parse("SINET").expect("message"));
+        let view = View {
+            state: &state,
+            cfg: &cfg,
+            connected: true,
+            artwork_url: None,
+            paused: false,
+            sound_mode: select::active_sound_mode(&state, false).option(),
+            sound_groups: false,
+            heos: None,
+            position: None,
+            play_state_pending: false,
+            keep_position: false,
+        };
+        let change = attributes(&view, EntityKind::MediaPlayer);
+        let Change::MediaPlayer(built) = &change else {
+            panic!("a media player: {change:?}");
+        };
+        assert_eq!(Some("NET"), built.title.as_deref());
+        let left = kept_change(&with_known_values(&change), change);
+        assert!(!has_unknown(&left), "{left:?}");
     }
 
     /// Any JSON value, with short strings, arrays and objects.
