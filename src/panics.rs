@@ -37,6 +37,10 @@
 //!   (`DenonActor::new`, `DeviceLink::new`), so a panic there also stops the driver.
 //! - A panic in another task ends only that task, for example a task of the `denon-marantz`
 //!   library, or the end of a command send that keeps running after its time limit.
+//!   Two library tasks are exceptions: a panic in the start task of `denon-marantz` reaches the
+//!   actor, and the receiver restarts as after a panic of the actor. A panic in the server task
+//!   or the engine task of `ucr-integration`, outside a command handler or a setup page, ends the
+//!   driver.
 
 use futures::FutureExt;
 use log::error;
