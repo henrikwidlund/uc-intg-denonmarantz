@@ -724,7 +724,8 @@ On Linux, the output can go to the systemd journal. systemd then sets `JOURNAL_S
 
 ## Build
 
-Needs Rust 1.100 or later.
+Needs Rust 1.100 or later. `rust-toolchain.toml` pins the version for builds and checks. Install it with
+`rustup toolchain install`.
 
 ```shell
 cargo build --release
@@ -769,7 +770,8 @@ Version and release date:
 How the driver works: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ```shell
-rustup component add llvm-tools-preview
+rustup toolchain install
+rustup component add rustfmt clippy llvm-tools-preview
 cargo install cargo-llvm-cov cargo-audit cargo-deny
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings

@@ -12,10 +12,11 @@ use std::process::Command;
 
 /// The files and folders that go into the build. A change in one of them runs this script again
 /// and sets the dirty flag. `.cargo` holds the compiler flags and the linker.
-const BUILD_INPUTS: [&str; 6] = [
+const BUILD_INPUTS: [&str; 7] = [
     "build.rs",
     "Cargo.toml",
     "Cargo.lock",
+    "rust-toolchain.toml",
     "src",
     "resources",
     ".cargo",
