@@ -797,6 +797,9 @@ Version and release date:
 
 How the driver works: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
+Non-trivial work is planned as an [OpenSpec](https://openspec.dev) change before it is implemented, and architecture
+decisions are recorded as ADRs. See [docs/workflow.md](docs/workflow.md) and [docs/adr](docs/adr/README.md).
+
 ```shell
 rustup toolchain install
 rustup component add rustfmt clippy llvm-tools-preview
@@ -817,11 +820,15 @@ cargo deny check
 cargo deny --manifest-path tools/remote-sim/Cargo.toml check
 cargo audit
 cargo audit --file tools/remote-sim/Cargo.lock
+npx @fission-ai/openspec@2.4.1 validate --changes --strict
+npx @fission-ai/openspec@2.4.1 validate --specs --strict
 ```
 
 These are the checks of CI. CI sets `RUSTFLAGS=-D warnings` for its jobs, in place of `-- -D warnings`. CI also
 runs the tests on the computer targets of the release, and `cargo check --locked --all-targets`
-with the minimum Rust version (`rust-version` in `Cargo.toml`).
+with the minimum Rust version (`rust-version` in `Cargo.toml`). It also checks that the Rust version of the
+`Dockerfile` is the one in `rust-toolchain.toml`, and that `THIRD-PARTY-LICENSES.md` is up to date
+(`tools/third-party-licenses.sh --check`).
 
 With the `sensitive-logs` feature, the trace logs show the full telnet and HEOS lines, not only the
 command, and the HEOS debug logs show the text of JSON errors. Set

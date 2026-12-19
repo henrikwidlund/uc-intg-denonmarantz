@@ -1,0 +1,77 @@
+# Architecture Decision Records
+
+An **ADR** records _one_ architectural or engineering decision, its context, and its consequences,
+so that a later reader can find why the driver is built the way it is.
+
+These are the project's **durable** decisions. They sit outside `openspec/` on purpose: a change is
+transient (it archives), a decision is not. The OpenSpec `spec-driven-with-adr` schema writes and
+reviews them here — its `adr` step follows the `Supersedes:` links before each change's design to know
+what is currently in force. See [docs/workflow.md](../workflow.md) and
+[openspec/README.md](../../openspec/README.md).
+
+## Conventions
+
+- **Path and name:** `docs/adr/NNNN-short-kebab-slug.md`, `NNNN` zero-padded. Each new number is
+  one higher than the last. A number is never reused, and a file is never renamed after merge (they
+  get linked).
+- **One decision per record.** If it needs two decisions, it needs two ADRs.
+- **Format:** title, a small status/date/supersedes header table, then Context / Decision /
+  Consequences.
+- **Immutable once accepted.** Do not change what a decided ADR says — record a **new** ADR whose
+  `Status` is "accepted, supersedes ADR-NNNN" and whose `Supersedes:` field names the prior one;
+  leave the old file unchanged.
+- **Keep it short.** An ADR takes 10–20 minutes to write. If it takes much longer, it is probably a
+  change, not an ADR.
+
+## Index
+
+| ADR                            | Title                                                               | Status   |
+| ------------------------------ | ------------------------------------------------------------------- | -------- |
+| [0001](0001-adopt-openspec.md) | Adopt OpenSpec (`spec-driven-with-adr`) as the spec-driven workflow | Accepted |
+| [0002](0002-a-rust-driver-that-takes-over-python-receivers.md) | A Rust driver that takes over the receivers of the Python integration | Accepted |
+| [0003](0003-run-on-the-ucr-integration-library-and-use-it-first.md) | Run on the `ucr-integration` library and use it first | Accepted |
+| [0004](0004-one-device-actor-per-receiver-on-one-thread.md) | One device actor per receiver, all tasks on one thread | Accepted |
+| [0005](0005-log-through-the-library-logger.md) | Log through the library logger | Accepted |
+| [0006](0006-what-the-log-may-hold.md) | What the log may hold | Accepted |
+| [0007](0007-unwind-and-restart-a-receiver-after-a-panic.md) | Unwind and restart a receiver after a panic | Accepted |
+| [0008](0008-config-json-stays-python-compatible-and-is-checked-on-load.md) | `config.json` stays Python-compatible and is checked on load | Accepted |
+| [0009](0009-merge-a-stored-receiver-per-value.md) | Merge a stored receiver per value | Accepted |
+| [0010](0010-mdns-announcement-through-the-library.md) | mDNS announcement through the library | Accepted |
+| [0011](0011-setup-on-the-library-device-setup-flow.md) | The setup runs on the standard device setup flow of the library | Accepted |
+| [0012](0012-no-setup-time-limit-by-default.md) | A setup has no time limit by default | Accepted |
+| [0013](0013-probe-over-the-telnet-connection-of-the-driver.md) | The probe reads over the telnet connection of the driver | Accepted |
+| [0014](0014-the-mac-address-is-the-device-key.md) | The MAC address is the device key | Accepted |
+| [0015](0015-connect-only-receivers-that-a-remote-uses.md) | Connect only the receivers that a Remote uses | Accepted |
+| [0016](0016-answer-a-command-at-once.md) | Answer an entity command at once | Accepted |
+| [0017](0017-answer-ok-when-the-user-can-send-again.md) | Answer OK when the user can send the command again | Accepted |
+| [0018](0018-keep-known-values-while-the-start-answers.md) | Keep known values while the start of a connection answers | Accepted |
+| [0019](0019-show-unavailable-not-stale-values.md) | Show unavailable, not stale values | Accepted |
+| [0020](0020-the-media-position-is-a-pair-filtered-in-one-place.md) | The media position is a pair, filtered in one place | Accepted |
+| [0021](0021-heos-is-a-second-link-inside-the-device-actor.md) | HEOS is a second link inside the device actor | Accepted |
+| [0022](0022-receiver-timing-comes-from-the-library.md) | Receiver timing comes from the library | Accepted |
+| [0023](0023-restart-a-slow-connect.md) | Start a slow connect again | Accepted |
+| [0024](0024-a-receiver-gets-only-what-it-has.md) | A receiver gets only the entities, commands and buttons it has | Accepted |
+| [0025](0025-simple-commands-are-typed-library-calls.md) | Simple commands are typed calls of the receiver library | Accepted |
+| [0026](0026-remote-runs-end-at-the-next-command.md) | Remote runs end at the next command | Accepted |
+| [0027](0027-press-and-hold-is-off-by-default-with-a-measured-pace.md) | Press-and-hold is off by default and repeats at a measured pace | Accepted |
+| [0028](0028-entities-go-out-media-player-first.md) | The entities of a receiver go out media player first | Accepted |
+| [0029](0029-the-remote-build-is-a-static-musl-binary.md) | The Remote build is a static musl binary | Accepted |
+| [0030](0030-releases-come-from-tags-and-the-changelog.md) | Releases come from tags and the changelog | Accepted |
+| [0031](0031-ship-a-checked-third-party-license-list.md) | Ship a checked third-party license list | Accepted |
+| [0032](0032-libraries-are-pinned-to-git-revisions.md) | The receiver library and the SDK are pinned to git revisions | Accepted |
+| [0033](0033-ci-runs-on-every-release-target-with-time-limits.md) | CI runs on every release target, with time limits | Accepted |
+| [0034](0034-device-tests-run-in-remote-sim-first.md) | Device tests run in remote-sim first | Accepted |
+| [0035](0035-device-tests-protect-the-receiver-and-the-room.md) | Device tests protect the receiver and the room | Accepted |
+| [0036](0036-test-waits-use-one-shared-limit.md) | Test waits use one shared limit | Accepted |
+| [0037](0037-allocation-tests-guard-hot-paths.md) | Allocation tests guard hot paths | Accepted |
+| [0038](0038-golden-files-pin-the-entity-definitions.md) | Golden files pin the entity definitions | Accepted |
+| [0039](0039-strict-lints-and-no-unsafe-code.md) | Strict lints and no unsafe code | Accepted |
+| [0040](0040-the-probe-never-turns-the-receiver-on.md) | The probe never turns the receiver on | Accepted |
+| [0041](0041-release-builds-use-one-pinned-rust-version.md) | Release builds use one pinned Rust version | Accepted |
+| [0042](0042-backups-from-before-ucr-integration-cannot-be-restored.md) | Backups from before the move to `ucr-integration` cannot be restored | Accepted |
+| [0043](0043-the-reconnect-wait-comes-from-ucr-integration.md) | The reconnect wait comes from ucr-integration | Accepted |
+| [0044](0044-single-typed-queries-only-for-values-the-receiver-may-have.md) | Single typed queries, only for values the receiver may have | Accepted |
+| [0045](0045-a-repeated-sequence-repeats-as-a-whole.md) | A repeated sequence repeats as a whole | Accepted |
+| [0046](0046-the-dev-version-fits-20-characters.md) | The dev version fits 20 characters | Accepted |
+| [0047](0047-ci-and-the-build-both-run-on-main.md) | CI and the build both run on main | Accepted |
+| [0048](0048-the-build-reads-each-archive-back-before-the-upload.md) | The build reads each archive back before the upload | Accepted |

@@ -1,0 +1,77 @@
+# Spec Delta
+
+## Purpose
+
+Defines the rules that the tests of the driver follow and that a test or a check enforces, and the
+rule for a failing property test, so a contributor gets the same failure locally as in CI.
+
+## ADDED Requirements
+
+### Requirement: Test waits use one shared limit
+A test that waits until something happens SHALL use the shared wait helpers with the shared limit
+of 15 s. Any other limit in a timeout, a deadline, a read timeout or an elapsed-time check outside
+an assert SHALL have an `// Own limit: <reason>` comment on its line or on the 3 lines above it.
+The test `waits_use_the_wait_limit` SHALL fail for such a limit in the forms that it reads; its
+doc comment lists the forms that it misses.
+
+#### Scenario: A test with its own timeout
+- **WHEN** a contributor adds `timeout(Duration::from_secs(5), f)` to a test without an `// Own limit:` comment
+- **THEN** `waits_use_the_wait_limit` fails and names the line
+
+### Requirement: Each fixed sleep in a test has a class label
+Each `sleep(` call in test code, and each call of the `pause(` helper, SHALL have a comment on its
+line or on the 3 lines above it that starts with one of the labels of the sleep classes
+(`// Only orders the steps:`, `// Time for ... that must not come`, `// Part of the time check:`,
+`// No state shows this end:`, `// Poll step:`, `// Fake delay:`, `// Own limit:`). The test
+`waits_use_the_wait_limit` SHALL fail for such a call without a label.
+
+#### Scenario: A sleep without a label
+- **WHEN** a contributor adds `sleep(Duration::from_millis(100)).await` to a test without a label
+- **THEN** `waits_use_the_wait_limit` fails and names the line
+
+### Requirement: A wait for no message has its label
+Each `expect_silence(` call of the simulated Remote in the tests SHALL have a comment on its line or
+on the 3 lines above it that starts with `// Time for ` and has `that must not come` on that line.
+The test `waits_use_the_wait_limit` SHALL fail for such a call without this label.
+
+#### Scenario: A wait for no message with another label
+- **WHEN** a contributor adds an `expect_silence(` call with only a `// Poll step:` comment above it
+- **THEN** `waits_use_the_wait_limit` fails and names the line
+
+### Requirement: One helper builds the simulated Remote of the tests
+The end-to-end tests SHALL get a simulated Remote only from one helper, which gives the simulator
+the shared wait limit for each wait for a message. The test `waits_use_the_wait_limit` SHALL fail
+when another test file calls `RemoteSimulator::connect(` or `RemoteSimulator::builder(`.
+
+#### Scenario: A test that builds its own simulator
+- **WHEN** a test file builds a simulated Remote itself
+- **THEN** `waits_use_the_wait_limit` fails with "a Remote simulator built outside test_support.rs"
+
+### Requirement: Allocation tests fail above their limits
+Each allocation test SHALL count the mean allocations of one run of a hot path on the test thread
+over 100 runs, and the mean bytes where it has a byte limit. A test with a limit SHALL fail when a
+value is above the limit; a test with an exact count SHALL fail when the count differs. Code that
+builds state once SHALL get a warm-up run before the count. The tests SHALL run with the other
+tests.
+
+#### Scenario: A change that allocates more on the update path
+- **WHEN** a change makes one update of all entity attributes allocate more than 360 times or more than 31,400 bytes
+- **THEN** `alloc_update_path` fails and shows the measured counts
+
+### Requirement: Golden files pin the entity definitions
+The entity definitions that the Remote gets SHALL be compared with the golden JSON files of three
+receiver configurations that together have each entity kind. A change of a definition SHALL fail
+the test. With `UPDATE_GOLDEN=1` the test SHALL write the golden files and then fail, so an update
+run is never green.
+
+#### Scenario: Writing the golden files
+- **WHEN** a contributor runs `UPDATE_GOLDEN=1 cargo test --locked definitions_match_the_golden_definitions`
+- **THEN** the golden files are written and the test fails; the next run without `UPDATE_GOLDEN` passes, and the diff goes into the commit
+
+### Requirement: A failing property test keeps its case
+When a property test fails, the contributor SHALL commit the regression file that proptest writes
+in `proptest-regressions/`, so CI runs the failing case again.
+
+#### Scenario: A property test fails locally
+- **WHEN** a property test of a parser fails and the fix is made
+- **THEN** the commit holds the new file in `proptest-regressions/` and CI runs the saved case first

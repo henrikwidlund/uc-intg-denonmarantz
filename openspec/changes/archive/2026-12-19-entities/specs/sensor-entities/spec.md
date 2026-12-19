@@ -1,0 +1,75 @@
+# Spec Delta
+
+## Purpose
+
+Defines the sensor entities of a receiver: which sensors exist, their names, values and units,
+and what they show while a value is not known or the receiver is off.
+
+## ADDED Requirements
+
+### Requirement: The sensors of a receiver
+The driver SHALL offer the sensors volume in dB, absolute volume, sound mode, input source, mute,
+dimmer, eco mode, sleep timer, audio delay, video out port, picture mode, all zone stereo,
+digital codec, dialog level adjust and dialog level, and the signal, video, tuner, Dirac,
+Bluetooth, sound mode category and older-receiver sensors, each when the receiver has the value
+and the driver reads it. With telnet the driver reads every value; in the HTTP connection mode it
+reads only some of them.
+
+#### Scenario: The sensors of the Python integration on telnet
+- **WHEN** a receiver on telnet has not been read yet and its tuner option is not off
+- **THEN** it has all 29 sensors of the Python integration
+
+#### Scenario: The sensors in HTTP mode before the first read
+- **WHEN** a receiver in HTTP mode has not been read yet
+- **THEN** it has 7 sensors: volume in dB, absolute volume, sound mode, input source, mute, dimmer and eco mode
+
+### Requirement: Names, values and units follow the Python integration
+The sensors SHALL use the names, values and units of the Python integration, for example
+`Volume dB` with the unit `dB` and `Mute Status` as a binary sensor with `on` or `off`. The
+driver's own sensors SHALL use the same form.
+
+#### Scenario: The volume in dB
+- **WHEN** the receiver reports -30.5 dB
+- **THEN** the volume dB sensor has the number -30.5 and the unit `dB`
+
+### Requirement: Numbers go out as numbers
+A sensor value that is a number, such as the volume, the audio delay, a level or the sleep timer
+minutes, SHALL be sent as a JSON number and not as text.
+
+#### Scenario: Audio delay
+- **WHEN** the receiver reports an audio delay of 40 ms
+- **THEN** the audio delay sensor has the number 40 and the unit `ms`
+
+### Requirement: An unknown value shows two dashes
+A sensor whose value the receiver has not reported, or does not have, SHALL show `--`, except
+that mute SHALL show `off` and the sleep timer `Off`.
+
+#### Scenario: A value the receiver does not report
+- **WHEN** a receiver has the Audyssey DSX sensor and has not reported a value for it
+- **THEN** the sensor shows `--`
+
+### Requirement: Values while the receiver is off
+While the receiver is off or in standby, a sensor SHALL show `--` and send no unit, so the Remote
+keeps the last unit it got. Mute SHALL show `off`, the input source and the video output port SHALL
+keep their value, and the sleep timer SHALL show `--` with an empty unit.
+
+#### Scenario: The volume while off
+- **WHEN** the receiver goes to standby
+- **THEN** the volume dB sensor shows `--` and the driver sends no unit for it
+
+### Requirement: The sensor state follows the connection
+A sensor SHALL have the state `ON` while the receiver is connected, and `UNAVAILABLE` while it is
+not connected. While the driver keeps the last state of the receiver through a disconnect that was
+asked for, or through a connect that starts again at once, the state SHALL stay `ON`.
+
+#### Scenario: A failed connect
+- **WHEN** the connect to the receiver fails
+- **THEN** the sensors have the state `UNAVAILABLE`
+
+### Requirement: The color space shows BT.2020
+The color space sensors SHALL show the color format with `BT.2020` when the signal uses it, for
+example `4:2:2/BT.2020`.
+
+#### Scenario: A BT.2020 signal
+- **WHEN** the receiver reports a 4:2:2 signal with BT.2020 colors at the input
+- **THEN** the color space input sensor shows `4:2:2/BT.2020`

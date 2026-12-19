@@ -1,0 +1,99 @@
+# press-and-hold Specification
+
+## Purpose
+
+Lets a held button of the remote entity repeat its command on the receiver until the release,
+when the press-and-hold switch is on, at a pace that the receiver can follow.
+
+## Requirements
+
+### Requirement: Press-and-hold is off by default
+The remote entity SHALL have the `stop_send` feature of press-and-hold only when the environment
+variable `UC_PRESS_AND_HOLD` is `1` or `true` at the start of the driver. Without it, each request of a
+held button SHALL be sent once, as a tap.
+
+#### Scenario: The switch is not set
+- **WHEN** the driver starts without `UC_PRESS_AND_HOLD`
+- **THEN** the remote entity has no `stop_send` feature
+
+#### Scenario: The switch is on
+- **WHEN** the driver starts with `UC_PRESS_AND_HOLD=1`
+- **THEN** the remote entity has the `stop_send` feature
+
+### Requirement: Volume, cursor and level steps repeat while held
+With press-and-hold on, a held button SHALL repeat its command until the hold ends when the
+command is volume up or down, a cursor key, or a simple command whose receiver command ends with
+` UP` or ` DOWN` and is not a toggle (108 commands). Every other command SHALL be sent once when
+the hold starts, and its release SHALL send nothing.
+
+#### Scenario: A held channel level
+- **WHEN** the user holds a button with `FRONT_LEFT_UP`
+- **THEN** the driver sends the command again and again until the release
+
+#### Scenario: A held button that does not repeat
+- **WHEN** the user holds a button with `mute_toggle`
+- **THEN** the driver sends the mute toggle once
+
+### Requirement: Repeats follow a fixed pace per receiver step
+Each repeat SHALL start 100 ms after the start of the send before it, 200 ms for the cursor keys,
+and only after the send before it has ended. The pace SHALL count per receiver step: with the
+volume step at 1 dB, a volume command is two receiver steps, so its repeats start 200 ms apart.
+The first repeat SHALL have no extra delay.
+
+#### Scenario: Volume with the 1 dB step
+- **WHEN** the volume step option is 1 dB and the user holds volume up
+- **THEN** each volume command starts 200 ms after the start of the one before
+
+### Requirement: A hold ends at the release and at other events
+The repeat of a hold SHALL end at the release, at a `stop_send`, at any new command for an entity
+of the receiver (the integration library ends the hold first, also for a command that the driver
+then refuses), after 300 ms without a request, at standby of the Remote, when the entity is
+removed, at a lost connection and after a send that fails. A `stop_send` while no button is held
+SHALL end a remote sequence or repeat that still runs. The release and the stop SHALL be answered
+OK.
+
+#### Scenario: A new command during a hold
+- **WHEN** volume up repeats and the Remote sends another command
+- **THEN** the repeat ends and the new command is sent
+
+#### Scenario: stop_send without a hold
+- **WHEN** a `send_cmd` with a repeat runs, no button is held and the Remote sends `stop_send`
+- **THEN** the run ends and the answer is OK
+
+### Requirement: A hold during the start repeats on the receiver of that start
+A held volume or cursor button that the driver gets while the connection to the receiver starts
+SHALL repeat on the receiver of the running connect. The repeat SHALL go on when that start works,
+and SHALL end when the driver stops using that receiver, for example when the start fails.
+
+#### Scenario: The start fails during a hold
+- **WHEN** volume up repeats during the start of the connection and the start fails
+- **THEN** the repeat ends
+
+### Requirement: A hold that is refused or fails does not repeat
+A held button SHALL repeat only after its first send has worked. When too many commands wait for the
+receiver, the start of a hold whose command goes to the receiver, not to HEOS, SHALL send nothing,
+be answered OK and not end a remote run that runs. The release and the stop SHALL never be refused.
+
+#### Scenario: A hold while many commands wait
+- **WHEN** the driver refuses the start of a hold because too many commands wait for the receiver
+- **THEN** nothing is sent for the hold, the answer is OK and its release is answered OK
+
+### Requirement: A refused hold still ends the earlier hold
+A repeat of an earlier hold SHALL end when the start of a new hold is refused, because the
+integration library releases the earlier hold before it passes on the new one. The release of the
+refused hold SHALL be answered OK and, like any release, SHALL end the runs that still run.
+
+#### Scenario: A refused hold while another button repeats
+- **WHEN** volume up repeats and the driver refuses the start of a hold of another button because
+  too many commands wait for the receiver
+- **THEN** the repeat of volume up ends and nothing is sent for the new hold
+
+### Requirement: Values follow a hold with a short delay
+While a held button repeats, the background reads of the receiver library SHALL wait for the
+commands. With telnet the receiver reports each new value itself. In the HTTP connection mode the
+library SHALL read the values that the commands changed at most 2 seconds after the first command
+of the hold and again for the later commands, so the shown volume can be up to 2 seconds late.
+
+#### Scenario: Volume in HTTP mode
+- **WHEN** the receiver uses the HTTP connection mode and the user holds volume up for 5 seconds
+- **THEN** the media player shows a new volume during the hold, and the last volume shortly after the release

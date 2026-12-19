@@ -1,0 +1,125 @@
+schema: spec-driven-with-adr
+
+# Project context — injected into every artifact so authors (human or agent) share it.
+context: |
+  uc-intg-denonmarantz is an integration driver for the Unfolded Circle Remote Two and Remote 3
+  that controls Denon and Marantz AV receivers. The driver is a WebSocket server that speaks the
+  Integration API (https://github.com/unfoldedcircle/core-api/tree/main/integration-api); the
+  Remote is the client. It runs on the Remote (a static aarch64 musl binary) and on computers,
+  also in Docker. License MPL-2.0. How the driver works: docs/ARCHITECTURE.md.
+
+  Users are Remote owners with a receiver. What they see is the product: the entities, their
+  states and commands on the Remote, the setup pages, the log, and what the receiver does. A
+  change that users notice gets a line under `## [Unreleased]` in `CHANGELOG.md`, in the same
+  commit.
+
+  Stack: Rust edition 2024, minimum supported Rust version in `rust-version` in Cargo.toml,
+  Tokio with all tasks on one thread in a `LocalSet`. `ucr-integration`
+  (https://github.com/unfoldedcircle/integration-rust-sdk) serves the Integration API and runs the
+  setup flow, the device store (`config.json`) and the log output. `uc_api`
+  (https://github.com/unfoldedcircle/api-model-rs) has the wire types. The `denon-marantz` library
+  (https://github.com/henrikwidlund/rusty-denon-marantz) talks to the receiver over telnet, HTTP
+  and HEOS. The driver logs with `log`, the libraries with `tracing`. A change that the libraries
+  should make goes to their repositories; this repository only pins their versions.
+
+  New crates and dependencies are ask-first: name each with its license in the proposal. Only the
+  licenses that `deny.toml` allows are accepted; `about.toml` lists the same ones.
+
+  Receiver safety: commands that change the receiver state (power, source, sound mode, settings,
+  volume) reach a real device in a real home. Tests and checks use read-only queries where they
+  can, set back what they change, never raise the volume noticeably, and never set it above
+  -40 dB (tools/remote-sim/README.md, "Safety rules for the volume").
+
+  Compatibility: receivers set up with the Python integration work without a new setup, so
+  `config.json` stays readable by both; the driver adds its own values, which the Python
+  integration ignores. A stored value that cannot be read falls back to a default (README.md,
+  "Values in config.json").
+
+  Never log what can identify a user or their home outside the `sensitive-logs` feature: the full
+  telnet and HEOS lines (titles, account names) are logged only with that feature, which is for
+  tests and never in a release. The address of a test receiver and other home setup details never
+  go into tracked files.
+
+  Toolchain: `rust-toolchain.toml` pins the Rust version of builds and checks to the version of
+  the build image in the Dockerfile; `rustup toolchain install` installs it. Change both together.
+
+  Verification, identical to what CI runs (CI sets `RUSTFLAGS=-D warnings`; locally add
+  `-- -D warnings` to clippy): the Rust version in the Dockerfile equals the one in
+  `rust-toolchain.toml`; `cargo fmt --all --check`; `cargo clippy --locked --all-targets`, also
+  with `--no-default-features` and with `--features sensitive-logs`;
+  `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items`;
+  `tools/third-party-licenses.sh --check`; `tools/spdx-check.sh`;
+  `cargo test --locked --no-fail-fast`; the fmt, doc and test commands and the plain clippy
+  command with `--manifest-path tools/remote-sim/Cargo.toml`;
+  `cargo check --locked --all-targets` with the minimum supported Rust version
+  (`RUSTUP_TOOLCHAIN=<rust-version in Cargo.toml>`);
+  `cargo llvm-cov --locked --all-features --summary-only --ignore-filename-regex '(test_support|tests)\.rs' --fail-under-lines 89`;
+  `npx @fission-ai/openspec@2.4.1 validate --changes --strict` and
+  `npx @fission-ai/openspec@2.4.1 validate --specs --strict`. After a change of `Cargo.toml` or
+  `Cargo.lock`, also `cargo deny check` and `cargo audit`, for both lock files.
+
+  Tests: unit tests, and end-to-end tests that drive the driver as a Remote with `TestDriver` in
+  `src/test_support.rs`; waits use `WAIT_LIMIT` (README.md, "Development"). Behavior that needs a
+  receiver is checked with `tools/remote-sim` (a simulated Remote against a real receiver) first.
+  `tools/manual_test.sh` runs the checks that need a real Remote, as the last step.
+
+  Where things live: durable architecture decisions in docs/adr/ (immutable — supersede, never
+  edit); how the driver works in docs/ARCHITECTURE.md; behavior in openspec/; contribution rules
+  and commit messages in CONTRIBUTING.md.
+
+# Per-artifact rules — appended to the matching artifact's instructions.
+rules:
+  proposal:
+    - Name the Integration API messages and entity features the change uses, and the receiver
+      commands (telnet, HTTP, HEOS) it sends, marking the ones that change the receiver state.
+    - Name every new dependency with its license and the feature flag it sits behind, if any.
+    - Say whether the change alters `config.json` and how a file written by an older driver or by
+      the Python integration still loads.
+  design:
+    - Open with a Current State Analysis (CSA) measured against a named commit — concrete
+      counts and `file:line` references for what exists today, not estimates.
+    - If the change touches a risky surface (receiver commands that change device state, the
+      volume, the connection and reconnect to the receiver, standby of the Remote, the setup flow
+      and `config.json` migration, the entities and messages the Remote gets, the
+      `sensitive-logs` feature), include a Failure Mode Analysis under Risks / Trade-offs, one line
+      per mode in `[Risk] → Mitigation` form.
+    - State every bound the change introduces (queue sizes, timeouts, retries, poll intervals) and
+      what happens when it is exceeded.
+    - Under Migration Plan, state the verification target (unit tests, end-to-end tests with
+      `TestDriver`, `tools/remote-sim` with a real receiver, `tools/manual_test.sh` with a real
+      Remote) and the feature flags it is built with.
+  specs:
+    - Requirements describe behavior a Remote user or a receiver can observe (entities, states,
+      commands, setup pages, messages on the wire, receiver commands, log output); no file paths
+      or internal names, except as the rule for tool specs below allows.
+    - For an internal refactor with no observable behavior, scenarios may assert a
+      developer-observable outcome. Keep them terse.
+    - Specs of the build, CI and test tools describe what a maintainer observes; they may name
+      commands, options, files, CI job names and test names.
+    - Add new behavior as its own ADDED requirement instead of lengthening a MODIFIED one, so it
+      is checked against the 500-character limit the `specs` instruction of the schema describes.
+  tasks:
+    - Order phases by dependency and make them file-disjoint where possible, so independent
+      phases can run as parallel git-worktree agents. Call out cross-phase dependencies
+      explicitly.
+    - Every phase that adds or changes Rust code lists its unit tests; a bug fix lists a test
+      that fails without the fix.
+    - Include the `CHANGELOG.md` entry as an explicit checkbox when users notice the change.
+    - Device tests come last. First `tools/remote-sim` with a real receiver, then
+      `tools/manual_test.sh` with a real Remote, only for what needs a real Remote.
+
+operations:
+  apply:
+    guidance:
+      - Run the verification lines of the project context before marking a task done; report
+        failures verbatim rather than summarizing them.
+      - Ask before any run against a real receiver or Remote.
+  archive:
+    guidance:
+      - Archive only after the implementing pull request has merged to `main`, and name the
+        pull request in the archive summary.
+
+# The skills are installed per project and not tracked (`openspec init --scope project`, see
+# openspec/README.md). With this setting `openspec init` and `openspec update` keep that choice
+# and leave this file as it is.
+skillsScope: project
