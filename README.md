@@ -795,6 +795,7 @@ How the driver works: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 rustup toolchain install
 rustup component add rustfmt clippy llvm-tools-preview
 cargo install cargo-llvm-cov cargo-audit cargo-deny
+tools/spdx-check.sh
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --all-targets --no-default-features -- -D warnings
