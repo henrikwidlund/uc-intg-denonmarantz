@@ -12,15 +12,15 @@ use denon_marantz::{
     Brand, FirmwareIds, HttpReads, MacAddress, MissingSources, Probe, Query, QuerySet, ReceiverIds,
     ReceiverType, SpecFeature, SpecGeneration, Toggle,
 };
-use log::{error, warn};
+use jiff::Timestamp;
+use log::{error, info, warn};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::borrow::Cow;
 use std::fmt;
 use std::fs;
 use std::net::{IpAddr, Ipv6Addr};
-use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
 use ucr_integration::config::{ConfigError, ConfigStore as JsonFile, DeviceStore};
 
 const CONFIG_FILE: &str = "config.json";
@@ -1859,10 +1859,10 @@ fn kept_id(
 /// Opens the configured receivers in `config.json` of `dir`. A missing file gives an empty list.
 ///
 /// A file that cannot be read, or that has a receiver that the [`Deserialize`] implementation of
-/// [`DeviceConfig`] refuses, is moved to `config.json.bad-<unix time>`, so the next save does not
-/// overwrite it. Then the list starts empty. A receiver with an empty id is read: the driver
-/// skips it. A receiver with the id of a receiver before it is left out: the next save writes
-/// the file without it.
+/// [`DeviceConfig`] refuses, is moved to a new file from [`bad_path`], so the next save does not
+/// overwrite it. Then the list starts empty. Only the newest [`BAD_KEEP`] moved files are kept.
+/// A receiver with an empty id is read: the driver skips it. A receiver with the id of a receiver
+/// before it is left out: the next save writes the file without it.
 ///
 /// # Errors
 ///
@@ -1874,15 +1874,86 @@ pub async fn open_devices(dir: &Path) -> Result<DeviceStore<DeviceConfig>, Confi
         Ok(store) => return Ok(store),
         Err(e) => e.to_string(),
     };
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let bad = dir.join(format!("{CONFIG_FILE}.bad-{secs}"));
+    let bad = bad_path(dir, Timestamp::now());
     match fs::rename(&path, &bad) {
-        Ok(()) => error!("{msg}. The file was moved to {}", bad.display()),
+        Ok(()) => {
+            error!("{msg}. The file was moved to {}", bad.display());
+            remove_old_bad_files(dir, &bad);
+        }
         Err(re) => error!("{msg}. Could not move the file to {}: {re}", bad.display()),
     }
     DeviceStore::with(JsonFile::at(path)).await
+}
+
+/// Number of moved `config.json` files to keep. [`open_devices`] deletes the oldest.
+const BAD_KEEP: usize = 3;
+
+/// A free path in `dir` for a moved `config.json`: `config.json.bad-` and the UTC time `at`, for
+/// example `config.json.bad-20261219T101500Z`. When this name is taken, `-1`, `-2` and so on are
+/// added.
+fn bad_path(dir: &Path, at: Timestamp) -> PathBuf {
+    let time = at.strftime("%Y%m%dT%H%M%SZ");
+    let mut path = dir.join(format!("{CONFIG_FILE}.bad-{time}"));
+    let mut n = 0_u32;
+    while fs::symlink_metadata(&path).is_ok() {
+        n += 1;
+        path = dir.join(format!("{CONFIG_FILE}.bad-{time}-{n}"));
+    }
+    path
+}
+
+/// Whether `name` is the name of a moved `config.json`.
+fn is_bad_file(name: &str) -> bool {
+    name.strip_prefix(CONFIG_FILE)
+        .is_some_and(|rest| rest.starts_with(".bad-"))
+}
+
+/// Deletes the oldest moved `config.json` files in `dir`, so that [`BAD_KEEP`] are left. `kept`,
+/// the file of this move, is never deleted, also when a wrong clock gave it an old time.
+///
+/// The names sort by time. Earlier versions put the Unix time in seconds in the name. These names
+/// start with `1` until 2033, so they sort before the UTC times, which start with `2`.
+fn remove_old_bad_files(dir: &Path, kept: &Path) {
+    let kept = kept.file_name();
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            warn!(
+                "Cannot list {} to delete old moved files: {e}",
+                dir.display()
+            );
+            return;
+        }
+    };
+    let mut bad: Vec<_> = entries
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            if !is_bad_file(&name) || kept == Some(name.as_ref()) {
+                return None;
+            }
+            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            Some((name, is_dir))
+        })
+        .collect();
+    // `kept` is one of the files to keep.
+    let Some(old) = (bad.len() + 1).checked_sub(BAD_KEEP).filter(|&n| n > 0) else {
+        return;
+    };
+    bad.sort_unstable();
+    for (name, is_dir) in &bad[..old] {
+        let path = dir.join(name);
+        // A read error of a directory named `config.json` moves the directory.
+        let removed = if *is_dir {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        match removed {
+            Ok(()) => info!("Deleted the old moved file {}", path.display()),
+            Err(e) => warn!("Cannot delete the old moved file {}: {e}", path.display()),
+        }
+    }
 }
 
 /// A value that this version does not know reads as `None` with a warning, so the file still
@@ -2002,7 +2073,6 @@ mod tests {
         AUDIO_CHANNELS_PATH as CHANNELS_PAGE, VIDEO_SIGNAL_PATH as VIDEO_PAGE,
     };
     use proptest::prelude::*;
-    use std::path::PathBuf;
 
     fn device() -> DeviceConfig {
         DeviceConfig {
@@ -3666,6 +3736,129 @@ mod tests {
             })
             .map(|e| e.path())
             .collect()
+    }
+
+    /// The names of the files in `dir`, sorted.
+    fn sorted_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name().into_string().expect("name"))
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// The name has the UTC time. A taken name, also by a directory, gets `-1`, `-2` and so on.
+    #[test]
+    fn bad_path_has_the_utc_time() {
+        let dir = open_dir("bad-path");
+        let at: Timestamp = "2026-12-19T09:15:00+01:00".parse().expect("time");
+        let first = bad_path(&dir, at);
+        assert_eq!(dir.join("config.json.bad-20261219T081500Z"), first);
+        fs::write(&first, b"x").expect("write");
+        let second = bad_path(&dir, at);
+        assert_eq!(dir.join("config.json.bad-20261219T081500Z-1"), second);
+        fs::create_dir(&second).expect("dir");
+        assert_eq!(
+            dir.join("config.json.bad-20261219T081500Z-2"),
+            bad_path(&dir, at)
+        );
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// Only names that start with `config.json.bad-` are moved files.
+    #[test]
+    fn bad_file_names() {
+        for name in [
+            "config.json.bad-1766000000",
+            "config.json.bad-20261219T081500Z",
+            "config.json.bad-20261219T081500Z-1",
+        ] {
+            assert!(is_bad_file(name), "{name}");
+        }
+        for name in [
+            "config.json",
+            "config.json.bad",
+            "config.json.tmp",
+            "config.jsonbad-1",
+            "log_level.json",
+            "xconfig.json.bad-1",
+        ] {
+            assert!(!is_bad_file(name), "{name}");
+        }
+    }
+
+    /// A move deletes the oldest moved files, so that the newest 3 are left with the new one.
+    /// Names with the Unix time are older than names with the UTC time. A moved directory is
+    /// deleted too. Other files stay.
+    #[tokio::test]
+    async fn only_the_newest_bad_files_are_kept() {
+        let dir = open_dir("bad-keep");
+        let old_dir = dir.join("config.json.bad-1600000000");
+        fs::create_dir(&old_dir).expect("dir");
+        fs::write(old_dir.join(CONFIG_FILE), b"x").expect("write");
+        for name in [
+            "config.json.bad-1766000000",
+            "config.json.bad-20200101T000000Z",
+            "config.json.bad-20200101T000000Z-1",
+            "log_level.json",
+        ] {
+            fs::write(dir.join(name), b"x").expect("write");
+        }
+        fs::write(dir.join(CONFIG_FILE), b"[").expect("write");
+        assert!(open_devices(&dir).await.expect("open").is_empty());
+        let names = sorted_names(&dir);
+        assert_eq!(4, names.len(), "{names:?}");
+        assert_eq!(
+            [
+                "config.json.bad-20200101T000000Z",
+                "config.json.bad-20200101T000000Z-1",
+            ],
+            names[..2]
+        );
+        // The file of this move.
+        assert!(names[2].starts_with("config.json.bad-2"), "{names:?}");
+        assert_eq!(
+            b"[",
+            fs::read(dir.join(&names[2])).expect("read").as_slice()
+        );
+        assert_eq!("log_level.json", names[3]);
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// With 3 moved files, the new one included, nothing is deleted.
+    #[test]
+    fn few_bad_files_are_all_kept() {
+        let dir = open_dir("bad-few");
+        let names = [
+            "config.json.bad-20260101T000000Z",
+            "config.json.bad-20260102T000000Z",
+            "config.json.bad-20260103T000000Z",
+        ];
+        for name in names {
+            fs::write(dir.join(name), b"x").expect("write");
+        }
+        remove_old_bad_files(&dir, &dir.join(names[2]));
+        assert_eq!(names, sorted_names(&dir)[..]);
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// The file of this move stays, also when a wrong clock gave it the oldest name.
+    #[test]
+    fn the_moved_file_is_kept() {
+        let dir = open_dir("bad-kept");
+        let names = [
+            "config.json.bad-19700101T000000Z",
+            "config.json.bad-20260101T000000Z",
+            "config.json.bad-20260102T000000Z",
+            "config.json.bad-20260103T000000Z",
+        ];
+        for name in names {
+            fs::write(dir.join(name), b"x").expect("write");
+        }
+        remove_old_bad_files(&dir, &dir.join(names[0]));
+        assert_eq!([names[0], names[2], names[3]], sorted_names(&dir)[..]);
+        fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     /// A receiver with an empty id is read: the driver skips it. The other receivers load and

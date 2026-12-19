@@ -394,7 +394,9 @@ Files in the configuration folder:
 - `log_level.json`: a log level that was chosen in the setup. A `log_level.json` that cannot be read is ignored
   with a warning in the log.
 - `config.json.bad-<time>`: a `config.json` that could not be read, or that has a receiver without a valid `id`,
-  is kept with this name (`<time>` is the Unix time in seconds).
+  is kept with this name. `<time>` is the time in UTC, for example `20261219T101500Z`. A name that is taken gets
+  `-1`, `-2` and so on. Only the newest 3 of these files are kept. Names with the Unix time in seconds, from
+  earlier versions, count as older.
 
 The driver does not check who connects. Each client that can reach the port can send commands, run the setup
 and read the backup. Run the driver only on a network that you trust.

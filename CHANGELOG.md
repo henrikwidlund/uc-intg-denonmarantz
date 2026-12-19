@@ -80,6 +80,7 @@ A section without text stops the release.
   using it.
 - The cargo feature `mdns-sd` is now `mdns`.
 - The driver for the Remote is one static program. It does not depend on the system libraries of the Remote.
+- Only the newest 3 `config.json.bad-<time>` files are kept. `<time>` is the time in UTC.
 
 ### Fixed
 
