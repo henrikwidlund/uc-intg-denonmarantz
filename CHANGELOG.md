@@ -42,8 +42,9 @@ A section without text stops the release.
   HEOS commands and remote sequences with more than one step are not limited.
 - A select step past the end of the list starts at the other end when the command has no `cycle`
   parameter.
-- These commands answer with an error (400): a volume, number, repeat, delay or step that is a fraction,
-  text or negative; a bad `hold`; `seek` and `play_media` without their parameters.
+- These commands answer with an error (400): a volume, repeat or delay that is a fraction, text or negative;
+  a number value or step that is text; a bad `hold`; `seek` and `play_media` without their parameters.
+- A number value is rounded and kept in the range. A number step is rounded and is at least 1.
 - These commands answer with an error (501): media player text that is empty or cannot be sent to the
   receiver, and a media player command id sent to the remote entity.
 - The error texts of the driver start with a lowercase letter.
@@ -74,7 +75,8 @@ A section without text stops the release.
 - The receivers are listed in the order in which they were added, not by name.
 - A command is answered at once, before it is sent to the receiver. An error that comes after the answer is
   only written to the log.
-- Only Ctrl-C and SIGTERM stop the driver. SIGQUIT does not.
+- Only Ctrl-C and SIGTERM stop the driver cleanly. Other signals that end a program, such as SIGQUIT, end it
+  without the clean stop.
 - The driver does not start when `UC_INTEGRATION_INTERFACE` is not an IP address,
   `UC_INTEGRATION_HTTP_PORT` is not a port number, or `UC_SETUP_TIMEOUT` is not a number. A setup has no time
   limit unless `UC_SETUP_TIMEOUT` sets one.

@@ -350,9 +350,10 @@ fn checked(mut cfg: DeviceConfig) -> Result<DeviceConfig, SetupError> {
 
 impl<N: Network> DenonSetup<N> {
     /// Probe the receiver once. A configured receiver is probed through its device actor first,
-    /// as some old receivers allow only one telnet connection. Only when the actor has no telnet
-    /// connection and none comes, or when the receiver has no actor (see [`crate::panics`]), the
-    /// setup opens its own, with the receiver values of `cfg`.
+    /// as some old receivers allow only one telnet connection. Only when the actor wants no telnet
+    /// connection (HTTP mode, or no connection and none wanted), or when the receiver has no
+    /// running actor (see [`crate::panics`]), the setup opens its own, with the receiver values of
+    /// `cfg`.
     /// `None`: no probe, as the own connection needs the receiver values.
     async fn probe_once(&self, cfg: &DeviceConfig) -> Option<Result<ProbeResult, AvrError>> {
         if let HostProbe::Probed(result) = self.host.probe(&cfg.id).await {

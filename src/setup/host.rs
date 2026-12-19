@@ -16,8 +16,8 @@ pub enum HostProbe {
     /// The setup adds the result to the receiver that it returns, see
     /// `DeviceConfig::add_probe`.
     Probed(Result<ProbeResult, AvrError>),
-    /// The device actor has no telnet connection and none comes, or the receiver has no actor:
-    /// the setup can open its own connection.
+    /// The device actor wants no telnet connection (HTTP mode, or no connection and none wanted),
+    /// or the receiver has no running actor: the setup can open its own connection.
     NoLink,
 }
 

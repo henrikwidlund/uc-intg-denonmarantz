@@ -118,8 +118,8 @@ Audyssey. Please report problems as [issues](https://github.com/henrikwidlund/uc
   - the entities of [older receivers](#older-receivers);
   - the tuner parts (see the next point).
 - A receiver without an AM/FM tuner gets no tuner band and tuner preset selects, no tuner frequency sensor, no
-  tuner commands and buttons, and no channel up and down. The setup option "Receiver has an AM/FM tuner"
-  decides this.
+  tuner commands and buttons, and no channel up and down on the media player. The setup option "Receiver has
+  an AM/FM tuner" decides this.
   - Its default comes from `Deviceinfo.xml`, else from telnet while the receiver plays the tuner source, else
     from the model name: a Denon `AVC` model has no tuner.
   - If none of them works, the setup asks you. To let the driver find it out, select the tuner source on the
@@ -171,8 +171,10 @@ repeats its command until you release it:
   and down, the network and surround mode steps, and channel up and down.
 - The release, a `stop_send`, a new command, standby of the Remote and a lost connection end the repeat.
 - A `stop_send` while no button is held ends a remote sequence or repeat that still runs.
-- While a held button repeats, the driver reads no values from the receiver. With HTTP only, the shown volume
-  changes after the release. A start after a wake-up of the Remote ends after the release.
+- While a held button repeats, the driver reads no other values from the receiver: these reads wait while a
+  command is sent and for 250 ms after it. With HTTP only, the driver reads the values that a command changed at
+  the latest 2 seconds after the first command, so the shown volume can change during a long hold. A start after
+  a wake-up of the Remote ends after the release.
 
 It is off by default: the Remote firmware sends a tap at the press of a physical button before the hold
 (remote-ui#127), so a held button gives one extra step.
@@ -262,9 +264,9 @@ For each receiver, when you add it or choose _Configure a receiver_:
   or before it is read, this setting is used.
 - _Connection mode_: _Use Telnet connection_ or _Use HTTP connection_. See
   [HTTP connection mode](#http-connection-mode).
-  - Changing the connection mode does not remove entities.
-  - If you add entities while using telnet and then change to HTTP only, the entities that need telnet stay
-    in the integration as unavailable. Remove them in the web configurator of the Remote.
+  - A change to HTTP only removes the entities that need telnet from the entities that the integration
+    offers. If you added such entities on the Remote, they stay there as unavailable. Remove them in the web
+    configurator of the Remote.
 - _Device supports Dirac_: the Dirac filter select, sensor, commands and buttons need it.
   - Its default comes from the receiver. If the receiver does not answer during the search, the default is
     off.
@@ -313,6 +315,7 @@ When a new probe runs:
   - The last probe has HDR, the FRL rate or the extended colorimetry in `unknown` and not in `absent`: a
     probe of version 0.0.1, or a probe where the receiver was asked for the value again or the main zone
     went off.
+  - The last probe has no count of the quick selects: a probe of an older version.
 - A stored probe without a HEOS version gets the version when HEOS is ready, without a new probe.
 - In one connection, the driver does not probe by itself again after a probe result was stored, or after a
   probe of the driver failed for another reason than a main zone that is off or a lost telnet connection.
@@ -328,8 +331,9 @@ Which connection the probe uses:
 - While the driver connects, waits for its next connect, or its telnet connection is down, the setup waits up
   to 15 seconds for the telnet connection. Without it, the receiver is saved without the probe, and the driver
   makes the check later if one is due.
-- The setup opens its own connection only when the driver has no telnet connection and none comes, for example
-  in HTTP mode, or for a new receiver.
+- The setup opens its own connection only when the driver does not want a telnet connection or does not run
+  the receiver: in HTTP mode, while no Remote uses the receiver and the driver is not connected, for a new
+  receiver, or for a receiver that the driver stopped after repeated internal errors.
   - The driver stores that result too.
   - A probe on the own connection of the setup ends with the setup.
   - On a receiver with HEOS, the setup also opens HEOS and waits up to 5 seconds after the probe for it, so
@@ -433,7 +437,7 @@ docker run -d --network host -v uc-intg-denonmarantz:/data henrikwidlund/uc-intg
 - **Tuner entities are missing or there are too many**: set "Receiver has an AM/FM tuner" in the setup. See
   [Which entities a receiver gets](#which-entities-a-receiver-gets).
 - **New UI pages or simple commands are missing after an update, or after the driver log says that the receiver
-  values changed**: add the remote entity again.
+  values changed**: add the media player and remote entities again.
 - **Entities are unavailable after a change to HTTP only**: they need telnet. Remove them in the web
   configurator of the Remote.
 - **A button does nothing**: a receiver ignores a command that it does not have, so a button can do nothing on

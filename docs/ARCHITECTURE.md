@@ -133,8 +133,9 @@ log level (`log_level`, in the advanced setup), and writes the receivers to the
   receiver does not have. _Configure a receiver_ probes again when telnet is on and _Check again
   which settings the receiver has_ is on.
 - A configured receiver is probed through its device actor (`ProbeNow`, through the manager).
-  The setup opens its own connection only when the actor has no telnet connection and none
-  comes, or when the receiver has no actor (see [Panics](#panics)). The result goes to the
+  The setup opens its own connection only when the actor wants no telnet connection (HTTP
+  mode, or not connected and no Remote uses the receiver), or when the receiver has no actor
+  (see [Panics](#panics)). The result goes to the
   store with the receiver, and the actor gets it with `UpdateConfig`.
 - With the main zone off, a page asks to turn the receiver on. Then the setup probes again, or
   saves without a probe when the user skips it.
@@ -387,9 +388,10 @@ sequenceDiagram
   connected actor for the position of now (`RefreshPosition`). The Remote does not count on from
   an old time. The actor sends only while the main zone plays HEOS and HEOS gave a position
   (`heos_position`). Each new connection also makes the pre-filter send the next pair.
-- A select, sensor or number sends its `state` with each changed value. The state shows only if
-  the receiver answers. It changes seldom, so a Remote that lost that event gets the state with
-  the next value. A switch has only its state.
+- A select, sensor or number has a `state` besides its value. As with its value, the link
+  sends the state only when it changes: `apply` in `src/driver/link.rs` leaves out each value
+  that is the same as the known one (`drop_same`). The state shows only if the receiver answers.
+  A switch has only its state.
 - What the actor learns from the receiver goes to the device manager as `ConfigChanged`: the
   address, the receiver kind and ids, receiver values, probe results, missing sources, the form
   of the tuner presets and the names of tuner presets and network favorites. The manager stores
