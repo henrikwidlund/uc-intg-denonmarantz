@@ -56,7 +56,10 @@ flowchart LR
   the receiver. The link connects the receiver then, and disconnects it when no Remote uses it.
 - A command for a receiver that is not connected starts a connect, except during the reconnect
   tries after a failed connect (see [Device connection](#device-connection)).
-- `config_store` checks each stored receiver. `ucr-integration` writes `config.json`.
+- `config_store` checks each stored receiver. `ucr-integration` writes `config.json`. Only a
+  receiver without a valid `id` refuses the file or a backup. Another value that cannot be used
+  takes its default or is dropped, with a warning in the log. Fields that the driver does not
+  know are kept.
 - The library writes the log (`ucr_integration::logging`). `main` starts it and names the log
   targets of the driver: the driver itself, `denon_marantz` and `ucr_integration`. The log level
   page of the library setup flow sets the level, and the library keeps it in `log_level.json`.

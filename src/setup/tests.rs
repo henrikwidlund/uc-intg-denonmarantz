@@ -1292,13 +1292,12 @@ async fn a_restore_refuses_a_bad_receiver_and_cleans_a_name() {
     let again = answer(&mut session, json!({ "uc.config": bad }), RESTORE).await;
     assert!(again.error_message().is_some(), "{:?}", again.raw());
     assert_eq!(vec![configured()], setup.stored());
-    // A bad address is a rule of the driver, not of the library.
-    let bad_address = DeviceConfig {
-        id: "0005CD000002".into(),
-        address: "192.0.2.1 x".into(),
+    // A long id is a rule of the driver, not of the library.
+    let long_id = DeviceConfig {
+        id: "x".repeat(101),
         ..configured()
     };
-    let bad = serde_json::to_string(&[configured(), bad_address]).expect("json");
+    let bad = serde_json::to_string(&[configured(), long_id]).expect("json");
     let again = answer(&mut session, json!({ "uc.config": bad }), RESTORE).await;
     assert!(again.error_message().is_some(), "{:?}", again.raw());
     assert_eq!(vec![configured()], setup.stored());
@@ -1508,17 +1507,17 @@ fn the_search_uses_the_signal_check_rule_of_the_configuration() {
 }
 
 /// A configured receiver of the same receiver gives the fields that the setup does not read
-/// from the receiver, and a newer probe.
+/// from the receiver, the fields that this version does not know, and a newer probe.
 #[test]
 fn keep_stored_takes_what_the_setup_does_not_read() {
-    let mut old = DeviceConfig {
+    let mut old = crate::config_store::with_unknown(DeviceConfig {
         id: "SERIAL-1".into(),
         id_kind: IdKind::Serial,
         tuner_presets_lettered: Some(true),
         tuner_preset_names: vec!["FM 1".into()],
         network_favorite_names: vec!["Radio".into()],
         ..test_cfg()
-    };
+    });
     old.add_probe(complete_probe());
     let mut cfg = DeviceConfig {
         id: "0005CD000001".into(),
@@ -1531,6 +1530,7 @@ fn keep_stored_takes_what_the_setup_does_not_read() {
     assert_eq!(Some(true), cfg.tuner_presets_lettered);
     assert_eq!(old.tuner_preset_names, cfg.tuner_preset_names);
     assert_eq!(old.network_favorite_names, cfg.network_favorite_names);
+    assert_eq!(old.unknown, cfg.unknown);
     assert_eq!(Some(1), cfg.probe().map(|p| p.number));
     // The address of the setup stays.
     assert_eq!("192.0.2.77", cfg.address);

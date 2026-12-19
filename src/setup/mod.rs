@@ -246,6 +246,7 @@ fn new_config(
         // A new setup asks all sources again.
         missing: denon_marantz::MissingSources::default(),
         values: crate::config_store::ReceiverValues::default(),
+        unknown: crate::config_store::UnknownFields::default(),
     };
     options.apply(&mut cfg);
     cfg.apply_address(if found.entered {
@@ -269,8 +270,8 @@ fn new_config(
 
 /// Copy from the configured receiver `old` the fields that the setup does not read from the
 /// receiver: the id and its kind, the names and the form of the tuner presets that the receiver
-/// reported, the names of the network favorites, a newer probe result and a higher reported
-/// quick select (see `DeviceConfig::keep_learned`).
+/// reported, the names of the network favorites, a newer probe result, a higher reported quick
+/// select (see `DeviceConfig::keep_learned`) and the fields that this version does not know.
 fn keep_stored(cfg: &mut DeviceConfig, old: &DeviceConfig) {
     cfg.id_kind = old.id_kind;
     cfg.tuner_presets_lettered = old.tuner_presets_lettered;
@@ -279,6 +280,7 @@ fn keep_stored(cfg: &mut DeviceConfig, old: &DeviceConfig) {
     cfg.tuner_preset_names.clone_from(&old.tuner_preset_names);
     cfg.network_favorite_names
         .clone_from(&old.network_favorite_names);
+    cfg.unknown.clone_from(&old.unknown);
 }
 
 /// The address field of the configure page.
@@ -326,8 +328,8 @@ async fn ask_until_valid<T>(
 
 /// `cfg` with the texts learned from the receiver and its probe cleaned (see
 /// [`DeviceConfig::clean_learned`]), if it then passes [`DeviceConfig::check`]: a receiver that
-/// fails it cannot be read again. A receiver with an empty id is refused too: the driver would
-/// skip it. Each receiver that the setup returns goes through it.
+/// fails it is not read back as it is. A receiver with an empty id is refused too: the driver
+/// would skip it. Each receiver that the setup returns goes through it.
 fn checked(mut cfg: DeviceConfig) -> Result<DeviceConfig, SetupError> {
     if cfg.clean_learned() {
         info!("[{}] learned texts cleaned", logging::RemoteText(&cfg.name));

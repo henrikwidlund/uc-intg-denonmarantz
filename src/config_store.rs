@@ -16,6 +16,7 @@ use log::{error, warn};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::borrow::Cow;
+use std::fmt;
 use std::fs;
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::Path;
@@ -51,19 +52,16 @@ pub enum BeforeRead {
 /// One configured receiver.
 ///
 /// The field names are the ones of the Python integration, so its `config.json` loads without
-/// changes. Unknown fields of the file are ignored.
+/// changes.
 ///
-/// A receiver is read only if its id, address and host name pass their rules, and it passes
-/// [`DeviceConfig::check`] after [`DeviceConfig::clean_learned`]: in `config.json` and in a
-/// restored backup. A long id, an id with a character that breaks a log line, or a bad address
-/// or host name refuses it. A MAC address that is not one is dropped. The name, the serial number
-/// and the other learned texts are cleaned and cut. `StoredDevice` reads the fields.
+/// A receiver that is read, from `config.json` or a restored backup, passes
+/// [`DeviceConfig::check`]. See the [`Deserialize`] implementation for the fields that must be
+/// valid.
 #[expect(
     clippy::struct_excessive_bools,
     reason = "each flag is one field of `config.json`"
 )]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "StoredDevice")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DeviceConfig {
     /// MAC address or serial number of the receiver, see `id_kind`. It is also the device key of
     /// the entity ids.
@@ -142,101 +140,211 @@ pub struct DeviceConfig {
     /// default.
     #[serde(skip_serializing_if = "is_default")]
     pub missing: MissingSources,
-}
-
-/// A receiver as it is read, before [`DeviceConfig::check`]. The readers of the fields take the
-/// shapes of the older versions and of the Python integration.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each flag is one field of `config.json`"
-)]
-#[derive(Deserialize)]
-struct StoredDevice {
-    id: String,
-    #[serde(default, deserialize_with = "serial_if_unknown")]
-    id_kind: IdKind,
-    #[serde(default, deserialize_with = "none_if_blank")]
-    serial: Option<String>,
-    #[serde(default, deserialize_with = "mac_if_valid")]
-    mac: Option<String>,
-    name: String,
-    address: String,
-    #[serde(default, deserialize_with = "none_if_unknown")]
-    host: Option<String>,
-    #[serde(default = "default_true", deserialize_with = "true_if_null")]
-    support_sound_mode: bool,
-    #[serde(default, deserialize_with = "false_if_null")]
-    show_all_inputs: bool,
-    #[serde(default = "default_true", deserialize_with = "true_if_null")]
-    use_telnet: bool,
-    #[serde(default = "default_true", deserialize_with = "true_if_null")]
-    is_denon: bool,
-    #[serde(default, deserialize_with = "none_if_unknown")]
-    is_dirac_supported: Option<bool>,
-    #[serde(default, deserialize_with = "none_if_unknown")]
-    signal_poll_secs: Option<u16>,
-    #[serde(default, deserialize_with = "volume_step_of")]
-    volume_step: VolumeStep,
-    #[serde(default, deserialize_with = "none_if_unknown")]
-    receiver_type: Option<ReceiverGeneration>,
-    #[serde(default, deserialize_with = "none_if_unknown")]
-    update_method: Option<HttpReadMethod>,
-    #[serde(default, deserialize_with = "none_if_unknown")]
-    comm_api_version: Option<CommApiVersion>,
-    #[serde(default, deserialize_with = "none_if_unknown")]
-    has_tuner: Option<bool>,
-    #[serde(default, deserialize_with = "none_if_unknown")]
-    tuner: Option<bool>,
-    #[serde(default, deserialize_with = "none_if_unknown")]
-    tuner_presets_lettered: Option<bool>,
-    #[serde(default, deserialize_with = "default_if_unknown")]
-    tuner_preset_names: Vec<String>,
-    #[serde(default, deserialize_with = "default_if_unknown")]
-    network_favorite_names: Vec<String>,
+    /// Stored fields that this version does not know.
     #[serde(flatten)]
-    values: ReceiverValues,
-    #[serde(default, deserialize_with = "default_if_unknown")]
-    missing: MissingSources,
+    pub unknown: UnknownFields,
 }
 
-impl TryFrom<StoredDevice> for DeviceConfig {
-    type Error = &'static str;
+/// The fields of a stored receiver that this version does not know. They are written back, so
+/// that a file or a backup of a newer version keeps them. `Debug` prints only the names.
+#[derive(Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct UnknownFields(serde_json::Map<String, serde_json::Value>);
 
-    fn try_from(d: StoredDevice) -> Result<Self, Self::Error> {
-        let mut cfg = Self {
-            id: d.id,
-            id_kind: d.id_kind,
-            serial: d.serial,
-            mac: d.mac,
-            name: d.name,
-            address: d.address,
-            host: d.host,
-            support_sound_mode: d.support_sound_mode,
-            show_all_inputs: d.show_all_inputs,
-            use_telnet: d.use_telnet,
-            is_denon: d.is_denon,
-            is_dirac_supported: d.is_dirac_supported,
-            signal_poll_secs: d.signal_poll_secs,
-            volume_step: d.volume_step,
-            receiver_type: d.receiver_type,
-            update_method: d.update_method,
-            comm_api_version: d.comm_api_version,
-            has_tuner: d.has_tuner,
-            tuner: d.tuner,
-            tuner_presets_lettered: d.tuner_presets_lettered,
-            tuner_preset_names: d.tuner_preset_names,
-            network_favorite_names: d.network_favorite_names,
-            values: d.values,
-            missing: d.missing,
+impl fmt::Debug for UnknownFields {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.0.keys()).finish()
+    }
+}
+
+/// Fields of the Python integration and of older versions that the driver does not use. The
+/// reader drops them, so they are not written back.
+const RETIRED_FIELDS: [&str; 9] = [
+    "update_audyssey",
+    "zone2",
+    "zone3",
+    "timeout",
+    "use_telnet_for_events",
+    "hdmi_output_over_http",
+    "listed_queries",
+    "quick_select_count",
+    "heos",
+];
+
+/// The fields of a stored receiver while it is read. Notes the fields that cannot be used.
+struct Fields {
+    object: serde_json::Map<String, serde_json::Value>,
+    /// The names of the fields that were replaced or dropped.
+    replaced: Vec<&'static str>,
+}
+
+impl Fields {
+    /// Takes the field `name` out and reads it with `read`. `None` if it is absent, `null` or
+    /// cannot be read. A field that cannot be read is noted.
+    fn get<T>(
+        &mut self,
+        name: &'static str,
+        read: impl FnOnce(serde_json::Value) -> Option<T>,
+    ) -> Option<T> {
+        match self.object.remove(name) {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => {
+                let read = read(value);
+                if read.is_none() {
+                    self.replaced.push(name);
+                }
+                read
+            }
+        }
+    }
+
+    /// [`Self::get`] with the `Deserialize` implementation of `T`.
+    fn parsed<T: DeserializeOwned>(&mut self, name: &'static str) -> Option<T> {
+        self.get(name, |value| T::deserialize(value).ok())
+    }
+
+    /// [`Self::get`] for a flag. `default` if it is absent, `null` or not a flag.
+    fn flag(&mut self, name: &'static str, default: bool) -> bool {
+        self.get(name, |value| value.as_bool()).unwrap_or(default)
+    }
+
+    /// Takes the text field `name` out and keeps it if it passes `valid`. Else `None`, and the
+    /// field is noted, also when it is absent or `null`.
+    fn required_text(&mut self, name: &'static str, valid: fn(&str) -> bool) -> Option<String> {
+        let found = self.object.remove(name).and_then(text).filter(|t| valid(t));
+        if found.is_none() {
+            self.replaced.push(name);
+        }
+        found
+    }
+}
+
+/// The text in `value`, if it is one.
+fn text(value: serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => Some(text),
+        _ => None,
+    }
+}
+
+/// Reads a receiver, see [`read_device`]: only a bad id refuses it. The error texts do not
+/// contain the values.
+/// The warning names the receiver and the fields that [`read_device`] replaced or dropped, not
+/// their values.
+impl<'de> Deserialize<'de> for DeviceConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+
+        let serde_json::Value::Object(object) = serde_json::Value::deserialize(deserializer)?
+        else {
+            return Err(D::Error::custom("a receiver that is not an object"));
         };
-        // A text that the driver learned never refuses the receiver: it is cleaned and cut. The
-        // id, the address and the host name refuse it. After the clean, the receiver values pass
-        // the check (see `clean_learned`), so only the other texts are checked.
-        cfg.check_fields()?;
-        cfg.clean_learned();
-        cfg.check_texts()?;
+        let (cfg, replaced) = read_device(object).map_err(D::Error::custom)?;
+        if !replaced.is_empty() {
+            warn!(
+                "[{}] stored values that cannot be used were replaced or dropped: {}",
+                cfg.name,
+                replaced.join(", ")
+            );
+        }
         Ok(cfg)
     }
+}
+
+/// Reads a receiver from its stored fields. Returns it with the names of the fields that were
+/// replaced or dropped. The shapes of the older versions and of the Python integration load.
+/// The error text does not contain the values.
+///
+/// - Only `id` must be valid, or the receiver is refused: a text of at most [`MAX_TEXT_CHARS`]
+///   characters without a character that breaks a log line. It is the key of the entity ids. An
+///   empty id is read: the driver skips the receiver.
+/// - A name that is missing or not a text is replaced by the id.
+/// - An address that is missing, not a text or fails [`is_address_text`] is empty: a connect then
+///   looks the receiver up by its host name, MAC address or serial number. A host name that
+///   fails it is dropped.
+/// - Another field that cannot be used takes its default or is dropped. An unknown id kind is
+///   the serial number, as in files that do not have it. A MAC address that is not one is
+///   dropped. A serial number of only white space is dropped and not named: [`ReceiverIds::same`]
+///   ignores it.
+/// - A `null` field other than the name and the address takes its default and is not named, as
+///   in the Python integration.
+/// - The learned texts are cleaned, see [`DeviceConfig::clean_learned`].
+/// - The fields of [`RETIRED_FIELDS`] are dropped and not named. Other fields that are not known
+///   are kept.
+fn read_device(
+    object: serde_json::Map<String, serde_json::Value>,
+) -> Result<(DeviceConfig, Vec<&'static str>), &'static str> {
+    let mut fields = Fields {
+        object,
+        replaced: Vec::new(),
+    };
+    let id =
+        (fields.object.remove("id").and_then(text)).ok_or("a receiver without the text `id`")?;
+    if id.chars().nth(MAX_TEXT_CHARS).is_some() {
+        return Err("the id is too long");
+    }
+    if id.contains(breaks_line) {
+        return Err(BREAKS_A_LINE);
+    }
+    let id_kind = fields.parsed("id_kind").unwrap_or_default();
+    let serial = fields.get("serial", text).filter(|s| !s.trim().is_empty());
+    let mac = fields.get("mac", |v| mac_text(&text(v)?));
+    let name = fields
+        .required_text("name", |_| true)
+        .unwrap_or_else(|| id.clone());
+    let address = fields
+        .required_text("address", is_address_text)
+        .unwrap_or_default();
+    let host = fields.get("host", |v| text(v).filter(|h| is_address_text(h)));
+    let volume_step = fields.get("volume_step", |v| {
+        // A number of 1 or more is 1 dB: the Python integration allows larger steps.
+        v.as_f64().map(|db| {
+            if db >= 1.0 {
+                VolumeStep::One
+            } else {
+                VolumeStep::Half
+            }
+        })
+    });
+    let values = ReceiverValues::from(StoredValues {
+        info: fields.parsed("info"),
+        probe: fields.parsed("probe"),
+    });
+    let mut cfg = DeviceConfig {
+        id_kind,
+        serial,
+        mac,
+        name,
+        address,
+        host,
+        support_sound_mode: fields.flag("support_sound_mode", true),
+        show_all_inputs: fields.flag("show_all_inputs", false),
+        use_telnet: fields.flag("use_telnet", true),
+        is_denon: fields.flag("is_denon", true),
+        is_dirac_supported: fields.parsed("is_dirac_supported"),
+        signal_poll_secs: fields.parsed("signal_poll_secs"),
+        volume_step: volume_step.unwrap_or_default(),
+        receiver_type: fields.parsed("receiver_type"),
+        update_method: fields.parsed("update_method"),
+        comm_api_version: fields.parsed("comm_api_version"),
+        has_tuner: fields.parsed("has_tuner"),
+        tuner: fields.parsed("tuner"),
+        tuner_presets_lettered: fields.parsed("tuner_presets_lettered"),
+        tuner_preset_names: fields.parsed("tuner_preset_names").unwrap_or_default(),
+        network_favorite_names: fields.parsed("network_favorite_names").unwrap_or_default(),
+        values,
+        missing: fields.parsed("missing").unwrap_or_default(),
+        id,
+        unknown: UnknownFields::default(),
+    };
+    for name in RETIRED_FIELDS {
+        fields.object.remove(name);
+    }
+    cfg.unknown = UnknownFields(fields.object);
+    // A text that the driver learned never refuses the receiver: it is cleaned and cut.
+    cfg.clean_learned();
+    debug_assert_eq!(Ok(()), cfg.check());
+    Ok((cfg, fields.replaced))
 }
 
 /// The receiver values of the last full connect and the result of the last telnet probe. The
@@ -1379,10 +1487,11 @@ impl DeviceConfig {
     /// the name and the serial number have at most [`MAX_TEXT_CHARS`] characters, and no
     /// text has a character that breaks a log line (see [`breaks_line`]), also not in the
     /// receiver values and the probe. An empty id passes. The error text does not contain the
-    /// values.
+    /// values. The fields of `unknown` are not checked: the driver does not use or log them.
     ///
-    /// The reader of `config.json` and of a backup reads a receiver only if its id, address and
-    /// host name pass their rules, and it passes this check after [`Self::clean_learned`].
+    /// A receiver that the reader of `config.json` and of a backup gives passes this check: it
+    /// refuses a bad id, empties a bad address, drops a bad host name and runs
+    /// [`Self::clean_learned`].
     ///
     /// [`Self::clean_learned`] makes the texts that the driver learns from the receiver pass.
     pub fn check(&self) -> Result<(), &'static str> {
@@ -1463,8 +1572,9 @@ impl DeviceConfig {
         changed
     }
 
-    /// Checks the fields that the reader refuses and does not clean: `id` has at most
-    /// [`MAX_TEXT_CHARS`] characters, and `address` and `host` pass [`is_address_text`].
+    /// Checks that `id` has at most [`MAX_TEXT_CHARS`] characters, and that `address` and `host`
+    /// pass [`is_address_text`]. The reader refuses such an id, empties such an address and
+    /// drops such a host name.
     /// The name and the serial number are learned texts: [`Self::clean_learned`] cuts them. The
     /// check for a character that breaks a log line in the id is in [`Self::check_texts`].
     fn check_fields(&self) -> Result<(), &'static str> {
@@ -1673,6 +1783,7 @@ pub fn merge(
         network_favorite_names,
         mut values,
         missing,
+        unknown,
     } = edited;
     macro_rules! kept {
         ($field:ident) => {
@@ -1707,6 +1818,7 @@ pub fn merge(
         network_favorite_names: kept!(network_favorite_names),
         values,
         missing: kept!(missing),
+        unknown: kept!(unknown),
         id,
         id_kind,
     };
@@ -1746,12 +1858,11 @@ fn kept_id(
 
 /// Opens the configured receivers in `config.json` of `dir`. A missing file gives an empty list.
 ///
-/// A file that cannot be read, or that has a receiver that is not read, is moved to
-/// `config.json.bad-<unix time>`, so the next save does not overwrite it. Then the list starts
-/// empty. A receiver is read only if its id, address and host name pass their rules, and it
-/// passes [`DeviceConfig::check`] after [`DeviceConfig::clean_learned`]. A receiver with an
-/// empty id is read: the driver skips it. A receiver with the id of a receiver before it is left
-/// out: the next save writes the file without it.
+/// A file that cannot be read, or that has a receiver that the [`Deserialize`] implementation of
+/// [`DeviceConfig`] refuses, is moved to `config.json.bad-<unix time>`, so the next save does not
+/// overwrite it. Then the list starts empty. A receiver with an empty id is read: the driver
+/// skips it. A receiver with the id of a receiver before it is left out: the next save writes
+/// the file without it.
 ///
 /// # Errors
 ///
@@ -1774,15 +1885,6 @@ pub async fn open_devices(dir: &Path) -> Result<DeviceStore<DeviceConfig>, Confi
     DeviceStore::with(JsonFile::at(path)).await
 }
 
-/// The Python integration reads a field that is `null` as the default. So does this driver.
-fn true_if_null<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
-    Ok(Option::<bool>::deserialize(d)?.unwrap_or(true))
-}
-
-fn false_if_null<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
-    Ok(Option::<bool>::deserialize(d)?.unwrap_or(false))
-}
-
 /// A value that this version does not know reads as `None` with a warning, so the file still
 /// loads. `null` gives no warning. The warning names only the type, because serde messages can
 /// quote values of the file.
@@ -1802,23 +1904,6 @@ fn none_if_unknown<'de, D: Deserializer<'de>, T: DeserializeOwned>(
     }))
 }
 
-/// A number of 1 or more reads as 1 dB: the Python integration allows larger steps. All other
-/// values read as 0.5 dB.
-fn volume_step_of<'de, D: Deserializer<'de>>(d: D) -> Result<VolumeStep, D::Error> {
-    let value = Option::<serde_json::Value>::deserialize(d)?;
-    Ok(match value.as_ref().and_then(serde_json::Value::as_f64) {
-        Some(db) if db >= 1.0 => VolumeStep::One,
-        _ => VolumeStep::Half,
-    })
-}
-
-/// Like `none_if_unknown`, for a value with a default.
-fn default_if_unknown<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
-    d: D,
-) -> Result<T, D::Error> {
-    none_if_unknown(d).map(Option::unwrap_or_default)
-}
-
 /// Whether the text is an IP address: IPv4, or IPv6 with or without a zone (`fe80::1%wlan0`).
 pub fn is_ip(text: &str) -> bool {
     text.parse::<IpAddr>().is_ok()
@@ -1831,25 +1916,6 @@ pub fn is_ip(text: &str) -> bool {
 /// text is not a MAC address.
 pub fn mac_text(text: &str) -> Option<String> {
     MacAddress::parse(text).map(|m| m.to_string())
-}
-
-/// An unknown id kind reads as the serial number, as in files that do not have it.
-fn serial_if_unknown<'de, D: Deserializer<'de>>(d: D) -> Result<IdKind, D::Error> {
-    Ok(none_if_unknown(d)?.unwrap_or_default())
-}
-
-/// A serial number of only white space reads as `None`: [`ReceiverIds::same`] ignores it.
-fn none_if_blank<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    Ok(Option::<String>::deserialize(d)?.filter(|s| !s.trim().is_empty()))
-}
-
-/// A value that is not a MAC address reads as `None`.
-fn mac_if_valid<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    Ok(Option::<String>::deserialize(d)?.and_then(|m| mac_text(&m)))
-}
-
-const fn default_true() -> bool {
-    true
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // The signature that serde needs.
@@ -1894,6 +1960,14 @@ fn breaks_a_line(value: &serde_json::Value) -> bool {
             .any(|(name, value)| name.contains(breaks_line) || breaks_a_line(value)),
         Value::Null | Value::Bool(_) | Value::Number(_) => false,
     }
+}
+
+/// `cfg` with the field `later`, which this version does not know.
+#[cfg(test)]
+pub(crate) fn with_unknown(cfg: DeviceConfig) -> DeviceConfig {
+    let mut v = serde_json::to_value(cfg).expect("json");
+    v["later"] = serde_json::json!({ "level": 2 });
+    serde_json::from_value(v).expect("receiver")
 }
 
 /// The configuration as after a read of a current receiver that lists this many quick selects.
@@ -1956,6 +2030,7 @@ mod tests {
             network_favorite_names: Vec::new(),
             missing: MissingSources::default(),
             values: ReceiverValues::default(),
+            unknown: UnknownFields::default(),
         }
     }
 
@@ -3296,10 +3371,11 @@ mod tests {
         device
     }
 
-    /// A bad field of the setup refuses a receiver, in `config.json` and in a restored backup. A
-    /// learned text with a character that breaks a log line is cleaned.
+    /// A bad id refuses a receiver, in `config.json` and in a restored backup. A bad address is
+    /// empty and a bad host name is dropped. A learned text with a character that breaks a log
+    /// line is cleaned.
     #[test]
-    fn a_receiver_with_a_bad_setup_field_is_rejected_and_learned_texts_are_cleaned() {
+    fn a_receiver_with_a_bad_id_is_rejected_and_learned_texts_are_cleaned() {
         use serde_json::json;
         let read = |change| serde_json::from_value::<DeviceConfig>(changed_device(&change)).ok();
         // Other letters than ASCII and a text at the limit are valid.
@@ -3317,13 +3393,24 @@ mod tests {
         for change in [
             json!({ "id": "A\rB" }),
             json!({ "id": long }),
+            json!({ "id": 5 }),
+            json!({ "id": null }),
+        ] {
+            assert_eq!(None, read(change.clone()), "{change}");
+        }
+        for change in [
             json!({ "address": "192.0.2.1 x" }),
             json!({ "address": "192.0.2.1\n" }),
             json!({ "address": "a".repeat(MAX_ADDRESS_LEN + 1) }),
-            json!({ "host": "avr local" }),
-            json!({ "host": "a".repeat(MAX_ADDRESS_LEN + 1) }),
+            json!({ "address": 5 }),
+            json!({ "address": null }),
         ] {
-            assert_eq!(None, read(change.clone()), "{change}");
+            let read = read(change.clone()).unwrap_or_else(|| panic!("refused: {change}"));
+            assert_eq!("", read.address, "{change}");
+        }
+        for host in ["avr local".to_owned(), "a".repeat(MAX_ADDRESS_LEN + 1)] {
+            let read = read(json!({ "host": host })).unwrap_or_else(|| panic!("refused: {host}"));
+            assert_eq!(device(), read, "{host}");
         }
 
         let cleaned = |change: serde_json::Value| {
@@ -3348,7 +3435,8 @@ mod tests {
         assert_eq!(vec!["P1", "P2"], presets.tuner_preset_names);
         let favorites = cleaned(json!({ "network_favorite_names": ["Radio\u{1b}"] }));
         assert_eq!(vec!["Radio"], favorites.network_favorite_names);
-        // A text inside the receiver values, and a field that is not read.
+        // A text inside the receiver values, and a field that this version does not know: it
+        // is kept.
         let mut info =
             denon_marantz::Info::new("192.0.2.10".to_owned(), ReceiverType::AvrX2016, 8080);
         info.friendly_name = "A\nB".into();
@@ -3368,6 +3456,191 @@ mod tests {
         let firmware = &probed.probe().expect("probe").firmware;
         assert_eq!(Some("1.02"), firmware.description.as_deref());
         cleaned(json!({ "other\n": 1 }));
+    }
+
+    /// A receiver without a valid id is refused. The error does not contain the values.
+    #[test]
+    fn a_receiver_without_a_valid_id_is_refused() {
+        let good = serde_json::to_value(device()).expect("json");
+        let marker = format!("secret-marker{}", "x".repeat(MAX_TEXT_CHARS));
+        for id in [
+            serde_json::Value::Null,
+            5.into(),
+            true.into(),
+            "secret\nmarker".into(),
+            marker.into(),
+        ] {
+            let mut v = good.clone();
+            v["id"] = id;
+            let e = serde_json::from_value::<DeviceConfig>(v).expect_err("refused");
+            assert!(!e.to_string().contains("secret"), "{e}");
+        }
+        let mut v = good;
+        v.as_object_mut().expect("object").remove("id");
+        assert!(serde_json::from_value::<DeviceConfig>(v).is_err());
+        // An entry that is not an object.
+        for text in [r#"["secret"]"#, r#"[["secret"]]"#, "[5]"] {
+            let e = serde_json::from_str::<Vec<DeviceConfig>>(text).expect_err(text);
+            assert!(!e.to_string().contains("secret"), "{e}");
+        }
+    }
+
+    /// The reader names each field that it replaced or dropped. It does not name a `null`
+    /// field other than the name and the address, a blank serial number, a retired field or an
+    /// unknown field.
+    #[test]
+    fn the_replaced_fields_are_named() {
+        use serde_json::{Map, Value, json};
+        let Value::Object(good) = serde_json::to_value(device()).expect("json") else {
+            panic!("a receiver is an object")
+        };
+        let named = |field: &str, value: Value| {
+            let mut object = good.clone();
+            object.insert(field.to_owned(), value);
+            read_device(object).expect(field).1
+        };
+        assert_eq!(Vec::<&str>::new(), named("later", json!(1)));
+        for field in DEVICE_FIELDS.iter().filter(|f| **f != "id") {
+            assert_eq!(vec![*field], named(field, json!([[]])), "{field}");
+            let null = named(field, Value::Null);
+            if matches!(*field, "name" | "address") {
+                assert_eq!(vec![*field], null);
+            } else {
+                assert_eq!(Vec::<&str>::new(), null, "{field}");
+            }
+        }
+        assert_eq!(Vec::<&str>::new(), named("serial", json!("  ")));
+        for field in RETIRED_FIELDS {
+            assert_eq!(Vec::<&str>::new(), named(field, json!([[]])), "{field}");
+        }
+        // Missing fields.
+        let object = Map::from_iter([("id".to_owned(), json!("A"))]);
+        assert_eq!(
+            vec!["name", "address"],
+            read_device(object).expect("read").1
+        );
+    }
+
+    /// Other fields that cannot be used take their default or are dropped. The rest of the
+    /// receiver is read.
+    #[test]
+    fn bad_fields_take_defaults() {
+        type Change = fn(&mut DeviceConfig);
+        use serde_json::{Value, json};
+        let good = DeviceConfig {
+            id_kind: IdKind::Mac,
+            id: "0005CD000001".into(),
+            serial: Some("SERIAL-1".into()),
+            mac: Some("0005CD000002".into()),
+            host: Some("avr.local".into()),
+            show_all_inputs: true,
+            support_sound_mode: false,
+            use_telnet: false,
+            is_denon: false,
+            volume_step: VolumeStep::One,
+            receiver_type: Some(ReceiverGeneration::AvrX),
+            update_method: Some(HttpReadMethod::StatusPages),
+            comm_api_version: CommApiVersion::parse("0301"),
+            has_tuner: Some(true),
+            tuner: Some(true),
+            tuner_presets_lettered: Some(true),
+            tuner_preset_names: vec!["FM 1".into()],
+            network_favorite_names: vec!["Radio".into()],
+            missing: MissingSources {
+                web_pages: WebPages::of(VIDEO_PAGE),
+                ..MissingSources::default()
+            },
+            ..device()
+        }
+        .with_probe(Some(probe_of(2, &[])));
+        let json = serde_json::to_value(&good).expect("json");
+        let with = |field: &str, value: Value| {
+            let mut v = json.clone();
+            v[field] = value;
+            serde_json::from_value::<DeviceConfig>(v).expect(field)
+        };
+        // Each field with a value of the wrong type, and the change that it then gives.
+        let bad = json!([[]]);
+        let cases: [(&str, Change); 23] = [
+            ("id_kind", |c| c.id_kind = IdKind::Serial),
+            ("serial", |c| c.serial = None),
+            ("mac", |c| c.mac = None),
+            ("name", |c| c.name.clone_from(&c.id)),
+            ("address", |c| c.address.clear()),
+            ("host", |c| c.host = None),
+            ("support_sound_mode", |c| c.support_sound_mode = true),
+            ("show_all_inputs", |c| c.show_all_inputs = false),
+            ("use_telnet", |c| c.use_telnet = true),
+            ("is_denon", |c| c.is_denon = true),
+            ("is_dirac_supported", |c| c.is_dirac_supported = None),
+            ("signal_poll_secs", |c| c.signal_poll_secs = None),
+            ("volume_step", |c| c.volume_step = VolumeStep::Half),
+            ("receiver_type", |c| c.receiver_type = None),
+            ("update_method", |c| c.update_method = None),
+            ("comm_api_version", |c| c.comm_api_version = None),
+            ("has_tuner", |c| c.has_tuner = None),
+            ("tuner", |c| c.tuner = None),
+            ("tuner_presets_lettered", |c| {
+                c.tuner_presets_lettered = None;
+            }),
+            ("tuner_preset_names", |c| c.tuner_preset_names.clear()),
+            ("network_favorite_names", |c| {
+                c.network_favorite_names.clear();
+            }),
+            ("probe", |c| c.values = ReceiverValues::default()),
+            ("missing", |c| c.missing = MissingSources::default()),
+        ];
+        for (field, change) in cases {
+            let mut expected = good.clone();
+            change(&mut expected);
+            assert_ne!(good, expected, "{field}");
+            assert_eq!(expected, with(field, bad.clone()), "{field}");
+        }
+        // Receiver values of another library version.
+        let mut v =
+            serde_json::to_value(good.clone().with_info(info_named("Den", 2))).expect("json");
+        v["info"] = json!({ "host": "h" });
+        let read = serde_json::from_value::<DeviceConfig>(v).expect("info");
+        assert_eq!(None, read.info());
+        assert_eq!(good.probe(), read.probe());
+        // Texts that cannot be used.
+        assert_eq!(None, with("mac", "not a MAC".into()).mac);
+        assert_eq!(None, with("host", "avr local".into()).host);
+        assert_eq!("", with("address", "192.0.2.1 x".into()).address);
+        // A missing name or address.
+        for (field, expected) in [("name", good.id.as_str()), ("address", "")] {
+            let mut v = json.clone();
+            v.as_object_mut().expect("object").remove(field);
+            let read = serde_json::from_value::<DeviceConfig>(v).expect(field);
+            let value = if field == "name" {
+                read.name
+            } else {
+                read.address
+            };
+            assert_eq!(expected, value, "{field}");
+        }
+    }
+
+    /// Fields that are not known are written back, the retired fields are not. `Debug` shows
+    /// only the names of the unknown fields.
+    #[test]
+    fn unknown_fields_are_kept() {
+        let mut v = serde_json::to_value(device()).expect("json");
+        v["later"] = serde_json::json!({ "secret": "secret-marker" });
+        v["flag"] = true.into();
+        let d: DeviceConfig = serde_json::from_value(v.clone()).expect("receiver");
+        assert_eq!(v, serde_json::to_value(&d).expect("json"));
+        let debug = format!("{d:?}");
+        assert!(debug.contains("later") && debug.contains("flag"), "{debug}");
+        assert!(!debug.contains("secret-marker"), "{debug}");
+        for field in RETIRED_FIELDS {
+            let mut retired = serde_json::to_value(device()).expect("json");
+            retired[field] = 1.into();
+            let d: DeviceConfig = serde_json::from_value(retired).expect(field);
+            assert_eq!(device(), d, "{field}");
+        }
+        // Written by the first versions of this driver.
+        assert!(RETIRED_FIELDS.contains(&"heos"));
     }
 
     /// A new empty directory for a test of [`open_devices`].
@@ -3446,7 +3719,7 @@ mod tests {
         fs::remove_dir_all(&dir).expect("cleanup");
     }
 
-    /// A file with a receiver that fails the check is moved aside, and the list starts empty. A
+    /// A file with a receiver without a valid id is moved aside, and the list starts empty. A
     /// missing file is an empty list and is not created.
     #[tokio::test]
     async fn open_devices_moves_a_bad_file_aside() {
@@ -3454,9 +3727,9 @@ mod tests {
         assert!(open_devices(&dir).await.expect("open").is_empty());
         assert!(!dir.join(CONFIG_FILE).exists());
 
-        let mut device = serde_json::to_value(device()).expect("json");
-        device["address"] = serde_json::json!("192.0.2.1 x");
-        let text = serde_json::json!([device]).to_string();
+        let mut bad = serde_json::to_value(device()).expect("json");
+        bad["id"] = serde_json::json!(7);
+        let text = serde_json::json!([device(), bad]).to_string();
         fs::write(dir.join(CONFIG_FILE), &text).expect("write");
         let store = open_devices(&dir).await.expect("open");
         assert!(store.is_empty());
@@ -3464,6 +3737,38 @@ mod tests {
         let bad = bad_files(&dir);
         assert_eq!(1, bad.len());
         assert_eq!(text.as_bytes(), fs::read(&bad[0]).expect("read"));
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// A receiver with values that cannot be used loads with the defaults, and so do the other
+    /// receivers: the file stays. A save writes back the fields that this version does not know.
+    #[tokio::test]
+    async fn open_devices_reads_a_receiver_with_bad_values() {
+        let dir = open_dir("bad-values");
+        let mut bad = serde_json::to_value(DeviceConfig {
+            id: "SERIAL-2".into(),
+            ..device()
+        })
+        .expect("json");
+        bad["address"] = serde_json::json!("192.0.2.1 x");
+        bad["use_telnet"] = serde_json::json!("yes");
+        bad["later"] = serde_json::json!({ "level": 2 });
+        let text = serde_json::json!([device(), bad]).to_string();
+        fs::write(dir.join(CONFIG_FILE), &text).expect("write");
+        let store = open_devices(&dir).await.expect("open");
+        let expected = DeviceConfig {
+            id: "SERIAL-2".into(),
+            address: String::new(),
+            use_telnet: true,
+            ..with_unknown(device())
+        };
+        assert_eq!(vec![device(), expected], store.all());
+        assert_eq!(Vec::<PathBuf>::new(), bad_files(&dir));
+        let renamed = store.update("SERIAL-2", |cfg| cfg.name = "Den".into());
+        assert!(renamed.await.expect("save"));
+        let saved = fs::read_to_string(dir.join(CONFIG_FILE)).expect("read");
+        let saved: serde_json::Value = serde_json::from_str(&saved).expect("json");
+        assert_eq!(serde_json::json!({ "level": 2 }), saved[1]["later"]);
         fs::remove_dir_all(&dir).expect("cleanup");
     }
 
@@ -3568,8 +3873,8 @@ mod tests {
         ];
         for cfg in refused {
             assert!(cfg.check().is_err(), "{cfg:?}");
-            // The reader never gives it: it refuses it, cleans a learned text, or drops a MAC
-            // address that is not one.
+            // The reader never gives it: it refuses it, cleans a learned text, empties the
+            // address, or drops the host name or a MAC address that is not one.
             let json = serde_json::to_string(&cfg).expect("json");
             let read = serde_json::from_str::<DeviceConfig>(&json);
             assert!(!read.is_ok_and(|read| read == cfg), "{json}");
@@ -3936,6 +4241,7 @@ mod tests {
             network_favorite_names,
             values,
             missing,
+            unknown,
         } = cfg;
         let flip = |flag: &Option<bool>| Some(!flag.unwrap_or(false));
         let probe = values.probe.as_ref().map_or(0, |p| p.number);
@@ -3971,6 +4277,7 @@ mod tests {
                 tone_control: !missing.tone_control,
                 ..*missing
             },
+            unknown: with_unknown(device()).unknown,
         }
         .with_probe(Some(probe_of(probe + 1, &[Query::HdrFormat])))
         .with_info(info_named("Changed", reported + 1));
@@ -3985,6 +4292,7 @@ mod tests {
         assert_ne!(update_method, &changed.update_method);
         assert_ne!(comm_api_version, &changed.comm_api_version);
         assert_ne!(values, &changed.values);
+        assert_ne!(unknown, &changed.unknown);
         changed
     }
 
@@ -4098,8 +4406,8 @@ mod tests {
         assert!(padded.matches("S1"));
     }
 
-    /// Each field of a receiver goes through the writer and the reader: a field that
-    /// `StoredDevice` does not read would come back as its default. The list of fields has no
+    /// Each field of a receiver goes through the writer and the reader: a field that the reader
+    /// does not read would come back as its default and in `unknown`. The list of fields has no
     /// `..`, so a new field must be added here.
     #[test]
     fn every_field_survives_a_round_trip() {
@@ -4135,6 +4443,7 @@ mod tests {
                 web_pages: WebPages::of(VIDEO_PAGE),
                 ..MissingSources::default()
             },
+            unknown: UnknownFields(std::iter::once(("later".to_owned(), 2.into())).collect()),
         }
         .with_info(info)
         .with_probe(Some(ProbeResult {
@@ -4305,11 +4614,12 @@ mod tests {
                 network_favorite_names,
                 values: ReceiverValues { info: None, probe },
                 missing: MissingSources::default(),
+                unknown: UnknownFields::default(),
             },
         )
     }
 
-    /// The fields that `a_receiver_with_one_hostile_text_is_refused_by_the_rule` changes. `info`
+    /// The fields that `a_receiver_with_one_hostile_text_is_read_by_the_rule` changes. `info`
     /// gets a `friendly_name`, `unknown` is a field with the text in its name.
     const HOSTILE_FIELDS: &[&str] = &[
         "name",
@@ -4389,6 +4699,21 @@ mod tests {
             prop_assert_eq!(devices, read);
         }
 
+        /// Any values in the fields other than the id, and any other fields, still give the
+        /// receiver. It passes the check and reads back as it is written.
+        #[test]
+        fn a_receiver_with_a_valid_id_is_always_read(
+            fields in crate::entities::tests::json_params(DEVICE_FIELDS),
+        ) {
+            let mut fields = fields.unwrap_or_default();
+            fields.insert("id".into(), "ID".into());
+            let cfg: DeviceConfig =
+                serde_json::from_value(serde_json::Value::Object(fields)).expect("read");
+            prop_assert_eq!(Ok(()), cfg.check());
+            let written = serde_json::to_value(&cfg).expect("json");
+            prop_assert_eq!(cfg, serde_json::from_value(written).expect("read again"));
+        }
+
         #[test]
         fn a_receiver_of_any_device_fields_that_is_read_passes_the_check(
             fields in crate::entities::tests::json_params(DEVICE_FIELDS),
@@ -4411,7 +4736,7 @@ mod tests {
         }
 
         #[test]
-        fn a_receiver_with_one_hostile_text_is_refused_by_the_rule(
+        fn a_receiver_with_one_hostile_text_is_read_by_the_rule(
             device in device_config("ID".into()),
             field in proptest::sample::select(HOSTILE_FIELDS),
             text in hostile_text(),
@@ -4434,23 +4759,24 @@ mod tests {
                 "unknown" => json[format!("x_{text}")] = serde_json::json!(1),
                 _ => json[field] = serde_json::json!(text),
             }
-            // Only a field of the setup refuses: a learned text is cleaned.
+            // Only the id refuses: a bad address is empty, a bad host name is dropped, and a
+            // learned text is cleaned.
             let has_break = text.contains(breaks_line);
             let long = text.chars().count() > MAX_TEXT_CHARS;
+            let bad_address = has_break
+                || text.len() > MAX_ADDRESS_LEN
+                || text.contains(char::is_whitespace);
             // The name and the serial number are learned texts: the clean cuts them.
-            let refused = match field {
-                "id" => has_break || long,
-                "address" | "host" => {
-                    has_break
-                        || text.len() > MAX_ADDRESS_LEN
-                        || text.contains(char::is_whitespace)
-                }
-                _ => false,
-            };
+            let refused = field == "id" && (has_break || long);
             let read = serde_json::from_value::<DeviceConfig>(json).ok();
             prop_assert_eq!(refused, read.is_none(), "{} {:?}", field, text);
             if let Some(cfg) = read {
                 prop_assert_eq!(Ok(()), cfg.check());
+                match field {
+                    "address" => prop_assert_eq!(!bad_address, cfg.address == text),
+                    "host" => prop_assert_eq!(!bad_address, cfg.host == Some(text)),
+                    _ => {}
+                }
             }
         }
 

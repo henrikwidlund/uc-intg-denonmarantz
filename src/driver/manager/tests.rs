@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use super::*;
-use crate::config_store::{ProbeResult, open_devices};
+use crate::config_store::{ProbeResult, UnknownFields, open_devices, with_unknown};
 use crate::device::{DEVICE_STOPPED, DeviceEvent};
 use crate::entities::{EntityKind, entity_name};
 use crate::setup::host::{ManagerHost, host};
@@ -610,7 +610,33 @@ async fn found_values_are_stored_and_change_the_entities() {
     .await;
 }
 
-/// Found values that cannot be read again are not used.
+/// Found values go into the stored receiver: the fields that this version does not know stay,
+/// also when the found configuration does not have them.
+#[tokio::test]
+async fn found_values_keep_unknown_fields() {
+    local(async {
+        let (actors, start) = fake_actors();
+        let a = with_unknown(receiver());
+        let running = Running::start("found-unknown", &[&a], start).await;
+        let found = DeviceConfig {
+            address: "192.0.2.9".into(),
+            unknown: UnknownFields::default(),
+            ..a.clone()
+        };
+        actors.borrow()[0].found(found);
+        until("the stored address", || {
+            running.stored(&a.id).address == "192.0.2.9"
+        })
+        .await;
+        assert_eq!(a.unknown, running.stored(&a.id).unknown);
+        let in_memory = running.device(&a.id).await.expect("receiver");
+        assert_eq!(a.unknown, in_memory.unknown);
+        running.stop([]).await;
+    })
+    .await;
+}
+
+/// Found values that fail the check are not used.
 #[tokio::test]
 async fn found_values_that_fail_the_check_are_dropped() {
     local(async {

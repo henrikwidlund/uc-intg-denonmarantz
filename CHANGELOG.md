@@ -40,6 +40,10 @@ A section without text stops the release.
 - The error texts of the driver start with a lowercase letter.
 - A restore and `config.json` accept a receiver name or serial number with control characters or over 100
   characters: the control characters are removed and the text is cut. A restore refused such a backup.
+- A receiver in `config.json` or in a restored backup with a value that cannot be used still loads. The value
+  takes its default or is dropped, with a warning in the log. An address that cannot be used is empty, and the
+  driver looks the receiver up. Only a receiver without a valid `id` moves the file to `config.json.bad-<time>`
+  or refuses the backup. Fields that the driver does not know are kept.
 - The driver runs on the `ucr-integration` library of Unfolded Circle. It serves the Remote, announces the
   driver with mDNS and runs the setup.
 - mDNS announces the host name `denonavr-rs.local`, not the host name of the computer.

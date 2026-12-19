@@ -512,7 +512,7 @@ impl Manager {
         let Some(new_entities) = learned.take_found(found.clone(), current) else {
             return Ok(());
         };
-        // A receiver that cannot be read again is not stored.
+        // A receiver that fails the check is not read back as it is, so it is not stored.
         if let Err(e) = learned.check() {
             warn!("[{}] found values not saved: {e}", device.cfg.name);
             return Ok(());

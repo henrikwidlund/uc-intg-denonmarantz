@@ -448,6 +448,7 @@ pub(crate) mod tests {
             network_favorite_names: Vec::new(),
             values: crate::config_store::ReceiverValues::default(),
             missing: denon_marantz::MissingSources::default(),
+            unknown: crate::config_store::UnknownFields::default(),
         }
     }
 

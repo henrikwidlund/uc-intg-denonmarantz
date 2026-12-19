@@ -393,8 +393,8 @@ Files in the configuration folder:
 - `config.json`: the receivers.
 - `log_level.json`: a log level that was chosen in the setup. A `log_level.json` that cannot be read is ignored
   with a warning in the log.
-- `config.json.bad-<time>`: a `config.json` that could not be read is kept with this name (`<time>` is the Unix
-  time in seconds).
+- `config.json.bad-<time>`: a `config.json` that could not be read, or that has a receiver without a valid `id`,
+  is kept with this name (`<time>` is the Unix time in seconds).
 
 The driver does not check who connects. Each client that can reach the port can send commands, run the setup
 and read the backup. Run the driver only on a network that you trust.
@@ -467,8 +467,9 @@ version is not used: choose the level again. `settings.json` can be deleted.
 - A restore replaces all configured receivers. An empty list removes all receivers.
 - The log level is not in the backup.
 - A backup of an earlier version cannot be restored: make a new backup after the update.
-- A restore refuses a backup with an empty id, an id twice, an id over 100 characters or with control
-  characters, or an address or host name that is too long or has white space.
+- A restore refuses a backup with a receiver that is not an object, or with an id that is missing, not a
+  text, empty, twice, over 100 characters or with control characters. Other values that cannot be used are read as in `config.json`, see
+  [Values in config.json](#values-in-configjson).
 - The texts that the driver learned from the receiver, for example its name and serial number, do not make a
   restore fail: control characters are removed, and a name or serial number over 100 characters is cut.
   `config.json` is read in the same way.
@@ -613,11 +614,24 @@ Other rules:
 - A receiver with an empty `id` is kept, and the driver skips it with a line in the log. A setup of the
   receiver cannot configure it: add the receiver again with the search, and the setup stores it with a new id.
   A backup that holds a receiver without an id cannot be restored: make a new backup after the setup.
-- A value that cannot be read in `host`, `is_dirac_supported`, `signal_poll_secs`, `missing`, `info`, `probe`
-  or one of the tuner, favorite, receiver type, read method and `CommApiVers` values reads as not set, with a
-  line in the log. A `probe` that reads as not set counts as no probe.
-- An `id_kind` that cannot be read reads as the serial number, with a line in the log.
-- A `volume_step` that is not a number reads as 0.5 dB, with no line in the log.
+- A receiver must have an `id` that is a text of at most 100 characters without control characters. A file with
+  a receiver without it is moved to `config.json.bad-<time>` with an error in the log, and the driver starts
+  without receivers.
+- Another value that cannot be used takes its default or is dropped, with one line in the log that names the
+  fields. A `null` value other than `name` and `address` takes its default without a line in the log, as in the
+  Python integration.
+  - A `name` that is missing or not a text is the `id`.
+  - An `address` that is missing, not a text, too long, or has white space or control characters is empty. The
+    driver then looks the receiver up by its host name, MAC address or serial number, and saves the address that
+    it finds.
+  - A `host` or `mac` that cannot be used is dropped.
+  - A value that cannot be read in `is_dirac_supported`, `signal_poll_secs`, `missing`, `info`, `probe` or one
+    of the tuner, favorite, receiver type, read method and `CommApiVers` values reads as not set. A `probe`
+    that reads as not set counts as no probe.
+  - An `id_kind` that cannot be read reads as the serial number.
+  - A `volume_step` that is not a number reads as 0.5 dB.
+- Fields that the driver does not know, for example from a newer version, are kept and written back. The
+  values that only the Python integration uses and old values of the driver are not kept.
 
 ### Connections
 
