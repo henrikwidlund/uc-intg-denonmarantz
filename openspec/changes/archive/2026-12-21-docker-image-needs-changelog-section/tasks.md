@@ -11,4 +11,4 @@
 ## 2. Verification
 
 - [x] 2.1 `tools/release.sh --dry-run` does not reach the check; the check is run by hand on a copy of `CHANGELOG.md` with a large section.
-- [ ] 2.2 The next version tag: the `check` job of the Docker workflow shows the step "Check the changelog section" and passes.
+- [x] 2.2 The next version tag: the `check` job of the Docker workflow shows the step "Check the changelog section" and passes.

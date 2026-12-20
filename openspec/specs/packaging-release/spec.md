@@ -59,8 +59,7 @@ pre-release.
 ### Requirement: Release notes come from the changelog
 The notes of a release SHALL be the section of the tag version in `CHANGELOG.md`, without the
 link lines at the end of the file. When that section is missing or has no text, the release
-SHALL fail before any build of the Build & Release workflow starts. The Docker workflow does not
-check the changelog: it still publishes the image of the tag.
+SHALL fail before any build of the Build & Release workflow starts.
 
 #### Scenario: A tag without a changelog section
 - **WHEN** a maintainer pushes `v1.3.0` and `CHANGELOG.md` has no `## [1.3.0]` section with text
@@ -155,3 +154,27 @@ without pushing it.
 #### Scenario: A pull request
 - **WHEN** a pull request against `main` is opened or updated
 - **THEN** the Docker workflow builds both platforms and pushes nothing
+
+### Requirement: No Docker image without a changelog section
+When the section of the tag version in `CHANGELOG.md` is missing or has no text, the Docker
+workflow SHALL fail before it builds or pushes an image of the tag.
+
+#### Scenario: No Docker image for a tag without a changelog section
+- **WHEN** a maintainer pushes `v1.3.0` and `CHANGELOG.md` has no `## [1.3.0]` section with text
+- **THEN** the `check` job of the Docker workflow fails with "CHANGELOG.md has no section for
+  1.3.0" and no image is pushed
+
+### Requirement: A tag that is not a valid version stops the release and the image
+Before any build, the release notes job and the Docker check job SHALL run
+`tools/release.sh --check-tag <tag>`. It SHALL fail when the tag has no leading `v`, is not a
+semantic version without build metadata, or is longer than the length rule of the release script
+allows. Then no release is made and no image is pushed. A release with `tools/release.sh` SHALL
+refuse the same versions.
+
+#### Scenario: A tag with a leading zero
+- **WHEN** a maintainer pushes the tag `v01.2.0`
+- **THEN** the step "Check the tag" fails with "is not a semantic version" and nothing is released
+
+#### Scenario: A tag that is too long
+- **WHEN** a maintainer pushes the tag `v1000.2000.30000`
+- **THEN** the step "Check the tag" fails with "is longer than 14 characters" and no image is pushed

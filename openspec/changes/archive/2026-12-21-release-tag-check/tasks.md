@@ -15,4 +15,4 @@
 ## 3. Verification
 
 - [x] 3.1 The checks of the project context.
-- [ ] 3.2 The next version tag: the step "Check the tag" passes in the release notes job and in the Docker `check` job. Then archive `docker-image-needs-changelog-section` first, then this change.
+- [x] 3.2 The next version tag: the step "Check the tag" passes in the release notes job and in the Docker `check` job. Then archive `docker-image-needs-changelog-section` first, then this change.
