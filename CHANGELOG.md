@@ -10,6 +10,8 @@ A section without text stops the release.
 
 ## [Unreleased]
 
+## [0.0.9-pre11] - 2026-12-21
+
 ### Added
 
 - The release archives and the Docker image contain the licenses of the third-party software in the
@@ -341,7 +343,8 @@ First public release. The notes of the previews `0.0.1-pre01` to `0.0.1-pre14` a
   closed.
 - Debug log on the Remote, and release files for the Remote and for Linux, macOS and Windows.
 
-[Unreleased]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.9-pre10...HEAD
+[Unreleased]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.9-pre11...HEAD
+[0.0.9-pre11]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre11
 [0.0.9-pre10]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre10
 [0.0.9-pre09]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre09
 [0.0.9-pre08]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre08
