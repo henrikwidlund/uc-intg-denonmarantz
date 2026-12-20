@@ -27,6 +27,11 @@ A section without text stops the release.
   its end if it took longer. Each further wait is twice as long, at most 30 seconds. Each wait is up to a fifth
   shorter at random.
 - When the Remote wakes while the driver connects and that connect fails, the driver tries again at once.
+- When a Remote wakes while the driver stayed connected in telnet mode, for example for a second Remote, and
+  the driver counts the telnet link as lost or could not open it, the driver tries telnet again soon, without
+  the long wait.
+- A receiver that drops each telnet connection soon after it opens gets new tries at a slower pace. After a
+  network restart of the receiver, telnet can take longer to come back.
 - A failure in the driver for one receiver ends only the connection to that receiver, and the driver starts
   it again, at most 3 times in 10 minutes. Then it stays unavailable until its setup is saved again or the
   driver restarts. A failure in a command or a setup page gives an error on the Remote, and the driver keeps
@@ -92,6 +97,10 @@ A section without text stops the release.
 - The setup stores a serial number with control characters without them. Such a `config.json` could not be
   read on the next start, and all receivers were gone.
 - The setup does not add a receiver without an id.
+- After a video signal change, the video sensors read the signal once more when the first answer has no
+  resolution yet. A resolution that the receiver had sent before could stop this read.
+- Without telnet, a tuner preset of the form `A1` to `G8` shows the new band and frequency at once.
+- The log of a failed HEOS connect does not show titles or player names from the receiver answer.
 
 ## [0.0.9-pre10] - 2026-12-11
 

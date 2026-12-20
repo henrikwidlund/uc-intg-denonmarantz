@@ -198,6 +198,21 @@ stateDiagram-v2
   connects again, so that the library looks for the port.
 - A lost telnet link does not change the status. The actor then reads the state over HTTP at
   once and every 10 s, until telnet is back.
+- The library opens a lost telnet link again, with the waits of its defaults
+  (`TelnetConfig::reconnect_min` and `reconnect_max`). `telnet_config` sets
+  `TelnetConfig::stable_after` to `TELNET_KEEP_ALIVE` (10 s): a connection that ends sooner has
+  not shown that the link works. The rustdoc of `stable_after` in the library says what such a
+  connection does to the waits. After a network restart, a receiver can accept and reset
+  connections for a while, so telnet can come back later than with the library default (ADR
+  0050).
+- A `Connect` to a live receiver in telnet mode, while the telnet status of the library is not
+  connected, ends the wait before the next telnet try (`wake_telnet`). While `keep_telnet` runs,
+  the actor wakes it, and the doc of `keep_telnet` gives the rules. Else the actor calls
+  `Avr::telnet_connect`, and the rustdoc of that call in the library says when the next try
+  comes. A link that died but that the library has not seen as lost still counts as connected:
+  the wake does nothing, and the keep-alive finds the loss. In HTTP mode the wake does nothing.
+  The wake matters when the actor stayed connected, for example for a second Remote that was
+  awake.
 - Dropping the last `Arc<Avr>` closes telnet and HEOS gracefully in the background, up to 1 s
   each, while the runtime runs. The library does this. It is the same for the connection of the
   actor and for the own connection of the setup probe.

@@ -220,6 +220,12 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    /// Changes the telnet settings of the next rig on this thread, if set.
+    pub(super) static TELNET_SETUP: std::cell::Cell<Option<fn(&mut denon_marantz::TelnetConfig)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// As [`rig_of`], with this fake telnet port. A test can set it up before the connect.
 pub(super) async fn rig_with_telnet(
     http: Fake,
@@ -231,10 +237,14 @@ pub(super) async fn rig_with_telnet(
     let (http_port, telnet_port) = (http.port(), telnet.port);
     let web_config = WEB_CONFIG.take();
     let answer_quiet = ANSWER_QUIET.take();
+    let telnet_setup = TELNET_SETUP.take();
     let setup: TestBuilder = Rc::new(move |_, builder| {
         let mut telnet_config = test_telnet_config(telnet_port);
         if let Some(quiet) = answer_quiet {
             telnet_config.answer_quiet = quiet;
+        }
+        if let Some(change) = telnet_setup {
+            change(&mut telnet_config);
         }
         let builder = test_builder_with(http_port, telnet_config, builder)
             .http_config(quick_http_with_timeout(timeout));

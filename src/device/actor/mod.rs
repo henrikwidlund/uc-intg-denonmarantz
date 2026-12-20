@@ -41,10 +41,11 @@ use log::debug;
 use probe::{PROBE_LINK_WAIT, SetupAsk};
 pub(crate) use state::FIRST_EMIT_LIMIT;
 use state::{HTTP_POLL_INTERVAL, START_ANSWER_LIMIT};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 /// The telnet probe of the actor, see [`DenonActor::on_probe`].
@@ -190,8 +191,9 @@ struct Timers {
     /// The reads after a connect: missing web pages and toggles. Cancelling it drops its copy of
     /// the old `Avr`.
     pages: Option<SpawnHandle>,
-    /// The telnet connects after the start could not open telnet.
-    telnet: Option<SpawnHandle>,
+    /// The telnet connects after a start that ended without open telnet, with the wake that ends
+    /// their wait, see `discovery::keep_telnet`.
+    telnet: Option<(SpawnHandle, Rc<Notify>)>,
     /// The save of the names of the tuner presets and network favorites, after their answers stop.
     names: Option<SpawnHandle>,
     /// The time limit of the wait of the first send for HEOS, see `DenonActor::start_first_emit`.

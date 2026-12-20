@@ -108,7 +108,8 @@ impl EventSink {
 /// Message to a device actor. The actor handles one message at a time, in the order they came.
 pub enum DeviceMsg {
     /// Connect, and stay connected. If a connect runs and fails, the next one starts without the
-    /// reconnect delay.
+    /// reconnect delay. While connected in telnet mode with telnet down, it ends the wait before
+    /// the next telnet try, see `DenonActor::wake_telnet`.
     Connect,
     /// Disconnect, and stay disconnected.
     Disconnect,

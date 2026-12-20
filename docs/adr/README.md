@@ -48,7 +48,7 @@ what is currently in force. See [docs/workflow.md](../workflow.md) and
 | [0019](0019-show-unavailable-not-stale-values.md) | Show unavailable, not stale values | Accepted |
 | [0020](0020-the-media-position-is-a-pair-filtered-in-one-place.md) | The media position is a pair, filtered in one place | Accepted |
 | [0021](0021-heos-is-a-second-link-inside-the-device-actor.md) | HEOS is a second link inside the device actor | Accepted |
-| [0022](0022-receiver-timing-comes-from-the-library.md) | Receiver timing comes from the library | Accepted |
+| [0022](0022-receiver-timing-comes-from-the-library.md) | Receiver timing comes from the library | Superseded by 0050 |
 | [0023](0023-restart-a-slow-connect.md) | Start a slow connect again | Accepted |
 | [0024](0024-a-receiver-gets-only-what-it-has.md) | A receiver gets only the entities, commands and buttons it has | Accepted |
 | [0025](0025-simple-commands-are-typed-library-calls.md) | Simple commands are typed calls of the receiver library | Accepted |
@@ -76,3 +76,4 @@ what is currently in force. See [docs/workflow.md](../workflow.md) and
 | [0047](0047-ci-and-the-build-both-run-on-main.md) | CI and the build both run on main | Accepted |
 | [0048](0048-the-build-reads-each-archive-back-before-the-upload.md) | The build reads each archive back before the upload | Accepted |
 | [0049](0049-releases-and-docker-images-need-a-changelog-section.md) | Releases and Docker images need a changelog section | Accepted, supersedes 0030 |
+| [0050](0050-receiver-timing-comes-from-the-library-with-a-stable-telnet-time.md) | Receiver timing comes from the library, with a stable telnet time | Accepted, supersedes 0022 |

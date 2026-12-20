@@ -695,6 +695,11 @@ answer it saves the address: the receiver can be off.
   less often (HEOS only if the receiver has it).
 - When the telnet connection gets no data for 10 seconds, the driver asks the receiver for its power state. When
   it gets no data for 20 seconds, the telnet connection counts as lost and is opened again.
+- A receiver that drops each telnet connection soon after it opens gets new tries at a slower pace. After a network
+  restart of the receiver, telnet can take longer to come back.
+- When a Remote wakes while the driver stayed connected in telnet mode, for example for a second Remote, and
+  the driver counts the telnet link as lost or could not open it, the driver tries telnet again soon, without
+  the long wait.
 
 ### Commands while the driver connects
 

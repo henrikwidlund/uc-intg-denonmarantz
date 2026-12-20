@@ -1054,6 +1054,7 @@ impl FakeTelnet {
             let task = tokio::spawn(async move {
                 while let Ok((socket, _)) = listener.accept().await {
                     if left.load(Ordering::SeqCst) {
+                        counts.refused.fetch_add(1, Ordering::SeqCst);
                         continue;
                     }
                     counts.accepted.fetch_add(1, Ordering::SeqCst);
@@ -1133,9 +1134,14 @@ impl FakeTelnet {
         self.gone.store(on, Ordering::SeqCst);
     }
 
-    /// How many connections the client opened.
+    /// How many connections the fake accepted and served.
     pub fn connections(&self) -> usize {
         self.closes.accepted.load(Ordering::SeqCst)
+    }
+
+    /// How many connections the fake closed at once, see [`FakeTelnet::refuse`].
+    pub fn refused(&self) -> usize {
+        self.closes.refused.load(Ordering::SeqCst)
     }
 
     /// How many connections the client closed gracefully: it closed its side and still read
@@ -1439,6 +1445,8 @@ struct Closes {
     graceful: AtomicUsize,
     /// A reset, or a socket that the client dropped at once.
     other: AtomicUsize,
+    /// The connections that the fake closed at once, see [`FakeTelnet::refuse`].
+    refused: AtomicUsize,
 }
 
 impl FakeHeos {

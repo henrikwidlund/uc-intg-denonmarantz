@@ -14,8 +14,10 @@ use denon_marantz::{Avr, Error as AvrError, Info, TelnetStatus, WebPages};
 use log::{debug, info, warn};
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Notify;
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 use ucr_integration::supervisor::RetryPolicy;
@@ -214,8 +216,17 @@ impl DenonActor {
             });
             if !self.telnet_up {
                 let fast_until = start + discovery::NETWORK_RETRY_TIMEOUT;
-                let keep = discovery::keep_telnet(avr.clone(), fast_until, self.cfg.name.clone());
-                self.timers.telnet = Some(ctx.spawn(keep, |(), _, _| {}));
+                let wake = Rc::new(Notify::new());
+                let keep = discovery::keep_telnet(
+                    avr.clone(),
+                    fast_until,
+                    self.cfg.name.clone(),
+                    Rc::clone(&wake),
+                );
+                // It ends when the telnet task of the library runs: that task keeps telnet from
+                // then on.
+                let handle = ctx.spawn(keep, |(), act: &mut Self, _| act.timers.telnet = None);
+                self.timers.telnet = Some((handle, wake));
             }
         }
         // Without telnet events, the state is read over HTTP. This also covers a telnet connection
@@ -323,7 +334,7 @@ impl DenonActor {
             signal_read.take(),
             refresh.take(),
             pages.take(),
-            telnet.take(),
+            telnet.take().map(|(handle, _)| handle),
         ]
         .into_iter()
         .flatten()
@@ -369,7 +380,7 @@ impl DenonActor {
             signal_read,
             refresh,
             pages,
-            telnet,
+            telnet.map(|(handle, _)| handle),
             names,
             heos_limit,
             start_limit,
@@ -439,13 +450,62 @@ impl DenonActor {
 
     /// [`Self::start_connect`] for a Remote that wants the receiver now, for example after it
     /// woke. If a connect runs, the count of failed attempts starts again, and if that connect
-    /// fails, the next one starts at once, see [`Self::connect_failed`].
+    /// fails, the next one starts at once, see [`Self::connect_failed`]. With a live receiver it
+    /// also ends the wait before the next telnet try, see [`Self::wake_telnet`].
     pub(super) fn start_connect_for_remote(&mut self, ctx: &mut Ctx<Self>) {
         if self.timers.connect.is_some() {
             self.retry_at_once = true;
             self.attempts = 0;
         }
         self.start_connect(ctx);
+        self.wake_telnet(ctx);
+    }
+
+    /// Who ends the wait before the next telnet try when a Remote wants the receiver now, see
+    /// [`Self::wake_telnet`]. `None` without a live receiver, while the receiver is not wanted,
+    /// in HTTP mode, or while the telnet status of the library is connected. That status stays
+    /// connected for a link that died until the library sees the loss.
+    pub(super) fn telnet_wake(&self) -> Option<TelnetWake> {
+        let avr = self.avr.as_ref()?;
+        if !self.want || !self.cfg.use_telnet || avr.is_telnet_connected() {
+            return None;
+        }
+        Some(if self.timers.telnet.is_some() {
+            TelnetWake::KeepTelnet
+        } else {
+            TelnetWake::Library
+        })
+    }
+
+    /// End the wait before the next telnet try, see [`Self::telnet_wake`], so that telnet comes
+    /// back soon after a Remote wakes while the driver stayed connected. While
+    /// `discovery::keep_telnet` runs, this wakes it, and its doc gives the rules. Else it calls
+    /// `Avr::telnet_connect`, which asks the telnet task of the library to end its wait, as the
+    /// doc of that call says.
+    fn wake_telnet(&self, ctx: &mut Ctx<Self>) {
+        let Some(how) = self.telnet_wake() else {
+            return;
+        };
+        debug!("[{}] telnet down, ending the reconnect wait", self.cfg.name);
+        match how {
+            TelnetWake::KeepTelnet => {
+                if let Some((_, wake)) = &self.timers.telnet {
+                    wake.notify_one();
+                }
+            }
+            TelnetWake::Library => {
+                let Some(avr) = self.avr.clone() else { return };
+                // The library returns at once while its task runs.
+                ctx.spawn(
+                    async move { avr.telnet_connect().await },
+                    |result, act: &mut Self, _| {
+                        if let Err(e) = result {
+                            debug!("[{}] telnet connect failed: {e}", act.cfg.name);
+                        }
+                    },
+                );
+            }
+        }
     }
 
     /// Start a connect for a command if there is no connection. While a `Disconnect` waits for
@@ -517,6 +577,15 @@ impl DenonActor {
         self.disconnects += 1;
         self.reconnect_now(ctx);
     }
+}
+
+/// Who ends the wait before the next telnet connect, see [`DenonActor::telnet_wake`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TelnetWake {
+    /// `discovery::keep_telnet` runs: telnet was not open at the end of the start.
+    KeepTelnet,
+    /// The telnet task of the library, through `Avr::telnet_connect`.
+    Library,
 }
 
 /// The wait before the next connect after `failed` attempts in a row. `elapsed` is the time since

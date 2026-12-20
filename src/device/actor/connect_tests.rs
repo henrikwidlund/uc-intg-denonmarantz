@@ -4,19 +4,19 @@
 //! Tests of connect, reconnect, look up and close against a fake receiver.
 
 use super::DenonActor;
-use super::connect::{jitter, reconnect_wait};
+use super::connect::{TelnetWake, jitter, reconnect_wait};
 use super::ctx::Ctx;
 use super::tests::Event;
 use super::tests::test_hooks::{
     CurrentAvr, FailPollRead, HoldCommandLock, LoseConnection, Refreshing, Run, RunCtx, Wants,
 };
 use super::tests::{
-    Changes, FAKE_MAC, FAKE_SERIAL, PORT_PAGE, QUICK, Rig, VIDEO_PAGE, answers_all,
+    Changes, FAKE_MAC, FAKE_SERIAL, PORT_PAGE, QUICK, Rig, TELNET_SETUP, VIDEO_PAGE, answers_all,
     assert_all_entities, attrs_of, avr_on, cfg, changes_count, changes_of_connection,
     channel_actor, closed_port, collector, configs, connect_http_only, connect_http_only_to,
     dynamic_eq_queries_after_the_start, entity_state, failed_connect_rig, fake_info, first_states,
     forward, held_start_rig, http_actor_with_timeout, kinds_of, leaves_out_the_dynamic_eq, local,
-    lock_free, marked_changes_after, marked_changes_of_connection, media_state, on_port,
+    lock_free, marked_changes_after, marked_changes_of_connection, media_state, on_port, open,
     probe_status, rig, rig_on_timeout, rig_with, setup_change_during_the_disconnect_wait,
     states_after, status_count, stored_info, until_probe_idle, until_quiet, wants,
 };
@@ -29,7 +29,7 @@ use crate::entities::sensor::EMPTY;
 use crate::entities::{EntityKind, SelectKind, SensorKind};
 use crate::test_support::{
     Fake, FakeTelnet, FakeWeb, WAIT_LIMIT, plain_listener, quick_http_with_timeout, test_builder,
-    until, until_async, until_with,
+    test_telnet_config, until, until_async, until_with,
 };
 use denon_marantz::{Brand, DiscoveredReceiver, Info, ReceiverType, TypeProof};
 use serde_json::Value;
@@ -37,7 +37,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 
 #[tokio::test]
@@ -2504,6 +2504,217 @@ async fn the_first_reconnect_wait_is_half_a_second() {
         advance(Duration::from_millis(101)).await;
         assert_eq!((Connecting, false, 1), status_and_timer(&actor).await);
         actor.send(DeviceMsg::Disconnect).await.expect("disconnect");
+    })
+    .await;
+}
+
+/// What a wake of a Remote does for telnet, see `DenonActor::telnet_wake`.
+async fn telnet_wake(actor: &DeviceAddr) -> Option<TelnetWake> {
+    actor
+        .send(Run(|act: &mut DenonActor| act.telnet_wake()))
+        .await
+        .expect("send")
+}
+
+#[tokio::test]
+async fn a_wake_ends_the_telnet_reconnect_wait_of_the_library() {
+    local(async {
+        // Short connections make the wait double from 20 ms, so it grows large fast.
+        TELNET_SETUP.set(Some(|config| {
+            config.reconnect_min = Duration::from_millis(20);
+            config.reconnect_max = Duration::from_secs(60);
+            config.stable_after = Duration::from_secs(60);
+        }));
+        let rig = rig(answers_all, Duration::from_secs(60)).await;
+        until("the first read", || rig.telnet.count("SLP?") >= 1).await;
+        // Telnet is up: the wake does nothing.
+        assert_eq!(None, telnet_wake(&rig.actor).await);
+        rig.telnet.refuse(true);
+        rig.telnet.close();
+        // After 7 short connections, the next wait is 2.56 s.
+        until("7 closed connections", || rig.telnet.refused() >= 7).await;
+        until_async(
+            "telnet down",
+            || telnet_wake(&rig.actor),
+            |w| *w == Some(TelnetWake::Library),
+        )
+        .await;
+        rig.telnet.refuse(false);
+        let connections = rig.telnet.connections();
+        let woken = Instant::now();
+        rig.actor.send(DeviceMsg::Connect).await.expect("connect");
+        until("a new connection", || {
+            rig.telnet.connections() > connections
+        })
+        .await;
+        assert!(
+            woken.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            woken.elapsed()
+        );
+    })
+    .await;
+}
+
+/// After a start without telnet, a wake goes to `keep_telnet` and ends its wait, so telnet opens
+/// at once. A later loss goes to the telnet task of the library. The time check needs that
+/// `keep_telnet` makes no try of its own from 7.5 s to 8.5 s after the start.
+#[tokio::test]
+async fn a_wake_ends_the_wait_of_keep_telnet_in_the_actor() {
+    local(async {
+        let (socket, port) = closed_port();
+        let http = Fake::start(true).await;
+        let telnet = FakeTelnet::start(answers_all).await;
+        let http_port = http.port();
+        let setup: TestBuilder = Rc::new(move |_, builder| test_builder(http_port, port, builder));
+        TEST_BUILDER.with(|slot| *slot.borrow_mut() = Some(setup));
+        TEST_DISCOVERY.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let actor = DenonActor::new("SERIAL0000001".into(), cfg(), collector(&events))
+            .with_retry_delay(Duration::from_secs(60))
+            .start();
+        let started = Instant::now();
+        actor.send(DeviceMsg::Connect).await.expect("connect");
+        until_async(
+            "the connect",
+            || async { actor.send(Wants).await.expect("send").status },
+            |status| *status == DeviceStatus::Connected,
+        )
+        .await;
+        assert_eq!(Some(TelnetWake::KeepTelnet), telnet_wake(&actor).await);
+        // Part of the time check, see the doc of this test.
+        tokio::time::sleep_until(started + Duration::from_millis(7500)).await;
+        open(socket, telnet.port);
+        let woken = Instant::now();
+        actor.send(DeviceMsg::Connect).await.expect("wake");
+        let connected = || async {
+            actor
+                .send(Run(|act: &mut DenonActor| {
+                    act.avr
+                        .as_ref()
+                        .is_some_and(|avr| avr.is_telnet_connected())
+                }))
+                .await
+                .expect("send")
+        };
+        until_async("telnet open", connected, |up| *up).await;
+        assert!(
+            woken.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            woken.elapsed()
+        );
+        // `keep_telnet` ended: a later loss goes to the telnet task of the library.
+        telnet.refuse(true);
+        telnet.close();
+        // One read for both: the library can open a short connection between two reads.
+        let wake = until_async("telnet down", || telnet_wake(&actor), Option::is_some).await;
+        assert_eq!(Some(TelnetWake::Library), wake);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_wake_does_nothing_for_telnet_in_http_mode() {
+    local(async {
+        let (actor, _events, _http) = connect_http_only(cfg()).await;
+        until_async(
+            "the connect",
+            || async { actor.send(Wants).await.expect("send").status },
+            |status| *status == DeviceStatus::Connected,
+        )
+        .await;
+        assert_eq!(None, telnet_wake(&actor).await);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_wake_ends_the_wait_of_keep_telnet() {
+    local(async {
+        let (socket, port) = closed_port();
+        let http = Fake::start(true).await;
+        let telnet = FakeTelnet::start(answers_all).await;
+        let info = (*http.avr().await.info()).clone();
+        let mut telnet_config = test_telnet_config(port);
+        // Own limit: a try to the closed port ends fast, also if the system drops the packet.
+        telnet_config.connect_timeout = Duration::from_millis(50);
+        let avr = Arc::new(
+            denon_marantz::Avr::builder("127.0.0.1")
+                .known(info)
+                .telnet_config(telnet_config)
+                .connect()
+                .await
+                .expect("connect"),
+        );
+        let wake = Rc::new(Notify::new());
+        let keep = tokio::task::spawn_local(discovery::keep_telnet(
+            Arc::clone(&avr),
+            Instant::now(),
+            "AVR".into(),
+            Rc::clone(&wake),
+        ));
+        // Part of the time check: the tries at about 0, 0.5 and 1.5 s fail, and the next try is
+        // at about 3.5 s.
+        tokio::time::sleep(Duration::from_millis(1800)).await;
+        open(socket, telnet.port);
+        let woken = Instant::now();
+        wake.notify_one();
+        tokio::time::timeout(WAIT_LIMIT, keep)
+            .await
+            .expect("telnet open")
+            .expect("task");
+        assert!(
+            woken.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            woken.elapsed()
+        );
+        assert!(avr.is_telnet_connected());
+    })
+    .await;
+}
+
+/// A wake right after a failed try does not make the next try come sooner than 0.5 s after it.
+#[tokio::test]
+async fn a_wake_after_a_try_of_keep_telnet_waits_half_a_second() {
+    local(async {
+        let (socket, port) = closed_port();
+        let http = Fake::start(true).await;
+        let telnet = FakeTelnet::start(answers_all).await;
+        let info = (*http.avr().await.info()).clone();
+        let mut telnet_config = test_telnet_config(port);
+        // Own limit: a try to the closed port ends fast, also if the system drops the packet.
+        telnet_config.connect_timeout = Duration::from_millis(50);
+        let avr = Arc::new(
+            denon_marantz::Avr::builder("127.0.0.1")
+                .known(info)
+                .telnet_config(telnet_config)
+                .connect()
+                .await
+                .expect("connect"),
+        );
+        let wake = Rc::new(Notify::new());
+        let started = Instant::now();
+        let keep = tokio::task::spawn_local(discovery::keep_telnet(
+            Arc::clone(&avr),
+            Instant::now(),
+            "AVR".into(),
+            Rc::clone(&wake),
+        ));
+        // Only orders the steps: the first try fails at about 0 s. A wake before it or during it
+        // also gives a try 0.5 s after it.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        open(socket, telnet.port);
+        wake.notify_one();
+        tokio::time::timeout(WAIT_LIMIT, keep)
+            .await
+            .expect("telnet open")
+            .expect("task");
+        assert!(
+            started.elapsed() >= Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(avr.is_telnet_connected());
     })
     .await;
 }

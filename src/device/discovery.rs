@@ -12,12 +12,15 @@ use denon_marantz::{
     ReceiverType, SettingsAvailabilityDetails, SpecFeature, StableId, StartOptions, StartReport,
     Started, State, TelnetConfig, TelnetSync, TunerInfo, UpdateMethod, Zone,
 };
+use futures::FutureExt;
 use log::{debug, info};
 use std::borrow::Cow;
 use std::net::IpAddr;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::sync::Notify;
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 /// Shortest time limit of one connect try, see [`Stall`].
 pub(crate) const STALL_MIN: Duration = Duration::from_millis(200);
@@ -614,18 +617,22 @@ const fn web_interface_config() -> HttpConfig {
 /// The telnet settings with the signal check of the library every `signal_secs` (see
 /// `DeviceConfig::signal_secs`). 0 turns the check off. Less than `MIN_SIGNAL_SECS` counts as
 /// `MIN_SIGNAL_SECS`: the library does not accept it. A link without data is checked after
-/// `TELNET_KEEP_ALIVE` and counts as lost after twice that time.
+/// `TELNET_KEEP_ALIVE` and counts as lost after twice that time. `stable_after` is also
+/// `TELNET_KEEP_ALIVE`: a connection that ends sooner has not shown that the link works. What the
+/// library does with such a connection is the rule of `TelnetConfig::stable_after`. The reconnect
+/// waits are the library defaults (`TelnetConfig::reconnect_min` and `reconnect_max`).
 fn telnet_config(signal_secs: u16) -> TelnetConfig {
     let secs = signal_secs.max(config_store::MIN_SIGNAL_SECS);
     let mut config = TelnetConfig::default();
     config.keep_alive = TELNET_KEEP_ALIVE;
+    config.stable_after = TELNET_KEEP_ALIVE;
     config.signal_check = (signal_secs > 0).then(|| Duration::from_secs(u64::from(secs)));
     config
 }
 
 /// A function that sets up the builder of the tests on this thread. It gets the host.
 #[cfg(test)]
-pub type TestBuilder = std::rc::Rc<dyn Fn(&str, AvrBuilder) -> AvrBuilder>;
+pub type TestBuilder = Rc<dyn Fn(&str, AvrBuilder) -> AvrBuilder>;
 
 #[cfg(test)]
 thread_local! {
@@ -803,13 +810,22 @@ const TELNET_RETRY_MIN: Duration = Duration::from_millis(500);
 /// Longest wait between telnet connects.
 const TELNET_RETRY_MAX: Duration = Duration::from_secs(30);
 
-/// Open telnet after the start could not open it. The library does not try again then. After a
-/// network error, it tries again every [`NETWORK_RETRY_INTERVAL`] until `fast_until`, then with a
-/// growing wait. Ends when telnet is open.
-pub async fn keep_telnet(avr: Arc<Avr>, fast_until: Instant, name: String) {
+/// Open telnet after it was not open at the end of the start. After a failed first connect,
+/// nothing in the library tries again. After a network error, it tries again every
+/// [`NETWORK_RETRY_INTERVAL`] until `fast_until`, then with a growing wait. Ends when
+/// `Avr::telnet_connect` returns `Ok`: telnet is open, or the telnet task of the library runs and
+/// keeps telnet from then on.
+///
+/// `wake` ends the wait after the last try, but not sooner than [`TELNET_RETRY_MIN`] after that
+/// try. A wait that is shorter, as in the fast tries, stays as it is. A wake during a try ends the
+/// wait after that try. A wake during a wait ends only that wait. A wake that is still stored when
+/// a try starts is dropped: that try serves it.
+pub async fn keep_telnet(avr: Arc<Avr>, fast_until: Instant, name: String, wake: Rc<Notify>) {
     let mut wait = TELNET_RETRY_MIN;
     let mut first = true;
     loop {
+        // A wake that came before this try is served by this try.
+        let _ = wake.notified().now_or_never();
         let Err(e) = avr.telnet_connect().await else {
             return;
         };
@@ -824,7 +840,15 @@ pub async fn keep_telnet(avr: Arc<Avr>, fast_until: Instant, name: String) {
             wait = (wait * 2).min(TELNET_RETRY_MAX);
             pause
         };
-        sleep(pause).await;
+        let earliest = Instant::now() + TELNET_RETRY_MIN;
+        let woken = async {
+            wake.notified().await;
+            sleep_until(earliest).await;
+        };
+        tokio::select! {
+            () = sleep(pause) => {}
+            () = woken => {}
+        }
     }
 }
 
@@ -1669,6 +1693,11 @@ mod telnet_config_tests {
         assert_eq!(TELNET_KEEP_ALIVE, config.keep_alive);
         // The library does not accept a power-on hold above the keep-alive time.
         assert!(config.power_on_hold <= config.keep_alive);
+    }
+
+    #[test]
+    fn a_connection_counts_as_stable_after_the_keep_alive_time() {
+        assert_eq!(TELNET_KEEP_ALIVE, telnet_config(0).stable_after);
     }
 
     #[test]
