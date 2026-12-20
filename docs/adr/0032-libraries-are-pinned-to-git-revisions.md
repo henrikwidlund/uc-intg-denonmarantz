@@ -28,12 +28,9 @@ Alternatives considered:
 
 - **Versions from crates.io.** Rejected: no release has the SDK crate yet.
 - **A branch dependency.** Rejected: a branch moves, so a build without the lock file could get
-  other code.
+  other code (reconstructed; not written down at the time).
 - **Change the library code in this repository.** Rejected: each library has its own
   repository, and this repository only pins its version.
-
-This reason for rejecting a branch dependency is reconstructed from the code and the commit
-history; it was not written down when the decision was made.
 
 ## Consequences
 

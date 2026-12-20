@@ -31,9 +31,8 @@ connection. The driver runs on the Remote, and a Remote that sends commands to a
 normally subscribed it. The receiver is then in use, and its connection ends at the next standby
 of that Remote.
 
-The reason for connecting only used receivers is reconstructed from the code and the commit
-history; it was not written down when the decision was made: fewer connections to the receivers,
-and no telnet connection held to a receiver that allows only one.
+The reason for connecting only used receivers (reconstructed; not written down at the time): fewer
+connections to the receivers, and no telnet connection held to a receiver that allows only one.
 
 Alternatives considered:
 

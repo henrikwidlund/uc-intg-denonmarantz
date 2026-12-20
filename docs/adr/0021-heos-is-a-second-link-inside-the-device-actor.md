@@ -24,10 +24,9 @@ media player shows what HEOS plays while HEOS is in use: the main zone is on and
 audio, and the HEOS player plays or is paused (or has an item while its play state is not
 known).
 
-The reason for one actor with two links, and for rejecting HEOS as its own device below, is
-reconstructed from the code and the commit history; it was not written down when the decision
-was made: it is one receiver with one set of entities, and the media player needs the receiver
-state and the HEOS state together.
+The reason for one actor with two links, and for rejecting HEOS as its own device below
+(reconstructed; not written down at the time): it is one receiver with one set of entities, and the
+media player needs the receiver state and the HEOS state together.
 
 **While HEOS is in use, play and pause, stop, next, previous, repeat and shuffle go to
 HEOS.** Volume and mute stay on the receiver: HEOS shares one volume for all zones.

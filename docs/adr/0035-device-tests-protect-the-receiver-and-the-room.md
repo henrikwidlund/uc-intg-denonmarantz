@@ -14,9 +14,8 @@ The device tests send commands that change the state of a real receiver in a rea
 source, sound mode, settings, volume and mute. A new source can be much louder at the same
 volume. A test can stop in the middle, by a failure or a signal.
 
-This reason is reconstructed from the code and the commit history; it was not written down when
-the decision was made: the rules protect the hearing of people in the room, the speakers, and the
-setup of the home from a test that goes wrong.
+Reason (reconstructed; not written down at the time): the rules protect the hearing of people in the
+room, the speakers, and the setup of the home from a test that goes wrong.
 
 ## Decision
 

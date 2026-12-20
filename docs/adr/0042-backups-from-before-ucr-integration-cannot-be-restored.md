@@ -23,9 +23,8 @@ its position"). The English text of the error also says that a new backup is nee
 (`locales/en_US.json`). The CHANGELOG tells users: "A backup of an
 earlier version cannot be restored: make a new backup after the update."
 
-This reason is reconstructed from the code and the commit history; it was not written down when
-the decision was made: a converter would be code for a one-time step, and a new backup after the
-update does the same.
+Reason (reconstructed; not written down at the time): a converter would be code for a one-time step,
+and a new backup after the update does the same.
 
 Alternatives considered:
 

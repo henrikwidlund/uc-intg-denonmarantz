@@ -18,10 +18,10 @@ The receiver tells what it has in several places: the feature list and `CommApiV
 `Deviceinfo.xml`, the brand, the answers to the telnet probe, and the setup options for Dirac and
 the tuner. In the HTTP connection mode, the driver also knows which values it can read.
 
-This reason is reconstructed from the code and the commit history; it was not written down when
-the decision was made: a button that does nothing and an entity that always shows `--` confuse the
-user and fill the Remote with items that do not work. A receiver that tells too little loses
-nothing because of the feature list or the version, so that it loses nothing that it has.
+Reason (reconstructed; not written down at the time): a button that does nothing and an entity that
+always shows `--` confuse the user and fill the Remote with items that do not work. A receiver that
+tells too little loses nothing because of the feature list or the version, so that it loses nothing
+that it has.
 
 ## Decision
 

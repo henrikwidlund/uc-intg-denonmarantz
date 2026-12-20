@@ -27,9 +27,8 @@ asks them once more (`74dfa02`).
 
 Alternatives considered:
 
-- **Group reads** that ask a whole group of values at once. Rejected: more queries than the
-  entities need, and slower on a busy receiver. This reason is reconstructed from the code and
-  the commit history; it was not written down when the decision was made.
+- **Group reads** that ask a whole group of values at once. Rejected: more queries than the entities
+  need, and slower on a busy receiver (reconstructed; not written down at the time).
 
 ## Consequences
 

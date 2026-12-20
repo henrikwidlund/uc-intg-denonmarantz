@@ -43,11 +43,10 @@ Alternatives considered:
   wrong for a long time.
 - **Clear the values at standby too.** Rejected: each wake-up would show unavailable entities
   until the connect ends.
-- **Show unavailable while the driver connects again for a setup change or new receiver
-  values.** Replaced in `7925099`: the receiver answered right before, so its values are not
-  stale, and the entities showed unavailable for the time of each such connect. This reason is
-  reconstructed from the code and the commit history; it was not written down when the decision
-  was made.
+- **Show unavailable while the driver connects again for a setup change or new receiver values.**
+  Replaced in `7925099`: the receiver answered right before, so its values are not stale, and the
+  entities showed unavailable for the time of each such connect
+  (reconstructed; not written down at the time).
 
 ## Consequences
 

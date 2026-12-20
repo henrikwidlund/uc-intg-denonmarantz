@@ -39,11 +39,8 @@ Alternatives considered:
 - **Merge without the receiver as the setup took it.** Rejected: a pairing of a
   configured receiver replaced it and lost the values that the driver had stored meanwhile
   (integration-rust-sdk PR #157).
-- **The setup always wins.** Rejected: values that the driver found while the page was open would
-  be lost until it finds them again.
-
-The reason for rejecting "the setup always wins" is reconstructed from the code and the commit
-history; it was not written down when the decision was made.
+- **The setup always wins.** Rejected: values that the driver found while the page was open would be
+  lost until it finds them again (reconstructed; not written down at the time).
 
 ## Consequences
 

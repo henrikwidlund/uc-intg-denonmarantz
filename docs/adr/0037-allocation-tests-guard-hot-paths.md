@@ -14,9 +14,8 @@ A receiver sends many events, for example during a volume change or while media 
 builds the attributes of the entities and sends them to the Remote. The driver runs on the Remote,
 which has a small CPU and little memory, next to other software.
 
-This reason is reconstructed from the code and the commit history; it was not written down when
-the decision was made: the goal is to keep the work per event small on the Remote and to see at
-once when a change makes a hot path allocate more.
+Reason (reconstructed; not written down at the time): the goal is to keep the work per event small
+on the Remote and to see at once when a change makes a hot path allocate more.
 
 ## Decision
 

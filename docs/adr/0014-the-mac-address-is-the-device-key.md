@@ -27,8 +27,7 @@ in `config.json` says which kind the key is, and a missing `id_kind` means the s
 newer receiver without a MAC address is not added.
 
 The reason for the MAC address over the serial number is that all newer receivers give it, in a
-fixed form. This reason is reconstructed from the code and the commit history; it was not written
-down when the decision was made.
+fixed form (reconstructed; not written down at the time).
 
 Alternatives considered:
 

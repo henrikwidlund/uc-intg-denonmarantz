@@ -21,9 +21,8 @@ the page "Turn on the receiver": the user turns the receiver on and chooses _Nex
 check. A skipped check stores the receiver without a probe. The device actor starts a probe by
 itself only while the main zone is on.
 
-This reason is reconstructed from the code and the commit history; it was not written down when
-the decision was made: a receiver in a home must not switch on, and change the sound in the room,
-without a request of the user.
+Reason (reconstructed; not written down at the time): a receiver in a home must not switch on, and
+change the sound in the room, without a request of the user.
 
 Alternatives considered:
 

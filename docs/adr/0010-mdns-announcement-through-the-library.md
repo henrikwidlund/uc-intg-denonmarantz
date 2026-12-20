@@ -26,9 +26,8 @@ own mDNS code (commit `79bc8bf`). `ucr-integration` has an announcement of its o
 - Where multicast does not reach, for example in Docker without host networking, the user adds
   the driver and enters the receiver address by hand.
 
-The reason for a fixed host name is reconstructed from the code and the commit history; it was
-not written down when the decision was made: it is the default of the library, and a name made
-from the driver id is the same on every computer.
+The reason for a fixed host name (reconstructed; not written down at the time): it is the default of
+the library, and a name made from the driver id is the same on every computer.
 
 Alternatives considered:
 

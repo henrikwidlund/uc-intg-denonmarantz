@@ -34,16 +34,15 @@ Remote does not send one.
 The order of the steps of a repeated sequence is a separate decision, see
 [ADR 0045](0045-a-repeated-sequence-repeats-as-a-whole.md).
 
-This reason for point 2 is reconstructed from the code and the commit history; it was not written
-down when the decision was made: without `stop_send`, the next command is the only way for a user
-to end a long run, and a run that went on would mix its steps with the new command.
+Reason for point 2 (reconstructed; not written down at the time): without `stop_send`, the next
+command is the only way for a user to end a long run, and a run that went on would mix its steps
+with the new command.
 
 Alternatives considered:
 
 - **`stop_send` without press-and-hold**, as the driver had before the port to the library.
   Rejected: the `stop_send` feature turns on press-and-hold in the library, so the driver cannot
-  offer `stop_send` without it. This reason is reconstructed from the code and the commit
-  history; it was not written down when the decision was made.
+  offer `stop_send` without it (reconstructed; not written down at the time).
 
 ## Consequences
 

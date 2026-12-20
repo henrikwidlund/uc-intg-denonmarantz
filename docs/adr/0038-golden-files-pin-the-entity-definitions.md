@@ -15,10 +15,9 @@ options, the order of the simple commands, and the buttons and pages of the remo
 definitions are built from code and from the receiver configuration, so a small code change can
 change them without notice.
 
-This reason is reconstructed from the code and the commit history; it was not written down when
-the decision was made: the definitions are a contract with the Remote, and the Remote keeps the
-definition it got when the user added the entity, so a changed definition can mean that users
-must add the entity again.
+Reason (reconstructed; not written down at the time): the definitions are a contract with the
+Remote, and the Remote keeps the definition it got when the user added the entity, so a changed
+definition can mean that users must add the entity again.
 
 ## Decision
 

@@ -33,10 +33,9 @@ Alternatives considered:
 - **Keep the own actix server and controller.** Rejected: the driver would keep a second
   implementation of the Integration API and would not get the fixes of the library.
 - **An own setup flow on the library.** Rejected: see ADR 0011.
-- **The connection supervisor of the library.** Not used: the device actor owns its own connect
-  and reconnect rules. It connects on a command (ADR 0015) and starts a slow connect again
-  (ADR 0023). This reason is reconstructed from the code and the commit history; it was not
-  written down when the decision was made.
+- **The connection supervisor of the library.** Not used
+  (reconstructed; not written down at the time): the device actor owns its own connect and
+  reconnect rules. It connects on a command (ADR 0015) and starts a slow connect again (ADR 0023).
 
 ## Consequences
 

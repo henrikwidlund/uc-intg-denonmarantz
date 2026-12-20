@@ -30,23 +30,18 @@ those of the libraries, run on the one thread of a `current_thread` runtime
 (`src/main.rs:32-36`). Futures of the actor, the link and the device manager need not be `Send`
 (`Cargo.toml`, lint `future_not_send`).
 
-The reason for one thread is reconstructed from the code and the commit history; it was not
-written down when the decision was made: with one owner per receiver and one thread, the state
-needs no locks, futures need no `Send` bounds, and the Remote has few CPU cores, so more threads
-would gain little for a driver that mostly waits on the network.
+The reason for one thread (reconstructed; not written down at the time): with one owner per receiver
+and one thread, the state needs no locks, futures need no `Send` bounds, and the Remote has few CPU
+cores, so more threads would gain little for a driver that mostly waits on the network.
 
 Alternatives considered:
 
 - **actix actors.** Rejected: the move to `ucr-integration` needed the actor to run without
   actix (commit `79bc8bf`).
-- **Shared state behind locks.** Rejected: every command and event would take locks, and the
-  order of changes would depend on lock order.
+- **Shared state behind locks.** Rejected: every command and event would take locks, and the order
+  of changes would depend on lock order (reconstructed; not written down at the time).
 - **A new actor for each connect.** Rejected: the state, the queued commands and the found values
-  would be lost or passed on at each reconnect.
-
-The reasons for rejecting shared state behind locks and a new actor for each connect are
-reconstructed from the code and the commit history; they were not written down when the decision
-was made.
+  would be lost or passed on at each reconnect (reconstructed; not written down at the time).
 
 ## Consequences
 

@@ -14,9 +14,8 @@ The driver runs for a long time on the Remote without a person who watches it. I
 from the network: messages of the Remote and answers of the receiver. Humans and coding agents
 change the code.
 
-This reason is reconstructed from the code and the commit history; it was not written down when
-the decision was made: strict lints find mistakes early and keep the code in one style, and
-without unsafe code the compiler checks all memory access.
+Reason (reconstructed; not written down at the time): strict lints find mistakes early and keep the
+code in one style, and without unsafe code the compiler checks all memory access.
 
 ## Decision
 

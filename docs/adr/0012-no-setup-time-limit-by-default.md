@@ -27,8 +27,7 @@ stops the start of the driver.
 
 The reason is to follow the library, as the Apple TV driver
 (github.com/henrikwidlund/uc-intg-appletv) does. That a limit would cut off a probe or a user on the
-turn-on page is a second reason. This second reason is reconstructed from the code and the commit
-history; it was not written down when the decision was made.
+turn-on page is a second reason (reconstructed; not written down at the time).
 
 Alternatives considered:
 

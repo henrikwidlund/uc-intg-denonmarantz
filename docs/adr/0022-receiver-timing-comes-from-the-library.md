@@ -29,9 +29,8 @@ in HTTP mode and while telnet is down (also of the signal), and its own reads (A
 
 Alternatives considered:
 
-- **Timing options in the setup.** Rejected: users cannot know good values, and a fix for one
-  model helps all users when it is a library default. This reason is reconstructed from the
-  code and the commit history; it was not written down when the decision was made.
+- **Timing options in the setup.** Rejected: users cannot know good values, and a fix for one model
+  helps all users when it is a library default (reconstructed; not written down at the time).
 
 ## Consequences
 

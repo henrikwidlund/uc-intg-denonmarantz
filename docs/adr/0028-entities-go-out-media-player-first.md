@@ -26,18 +26,16 @@ the media player, the remote entity, the selects, the sensors, the switches, the
 (`EntityKind::every` in `src/entities/mod.rs`). The order of answers that the library builds
 (`get_available_entities`, `get_entity_states`) is the library's order.
 
-The library order is accepted because no problem for a user has been seen with it. This reason
-is reconstructed from the code and the commit history; it was not written down when the decision
-was made.
+The library order is accepted because no problem for a user has been seen with it
+(reconstructed; not written down at the time).
 
 Alternatives considered:
 
 - **The driver's own global order on all paths**: the media players of all receivers, then all
   remote entities, then the rest. This was the rule before the port. Rejected: the library owns
   the answers that list all entities, and the driver cannot sort them.
-- **Ask the library for an order rank per entity.** Not asked for: no user problem has been seen.
-  This reason is reconstructed from the code and the commit history; it was not written down when
-  the decision was made.
+- **Ask the library for an order rank per entity.** Not asked for: no user problem has been seen
+  (reconstructed; not written down at the time).
 
 ## Consequences
 

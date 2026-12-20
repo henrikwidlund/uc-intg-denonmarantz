@@ -31,21 +31,17 @@ The build unwinds at a panic: the release profile has no `panic = "abort"`.
 - A panic in another task ends only that task, except in two library tasks (panic-recovery "A
   panic in another task ends only that task" and "Two library tasks pass a panic on").
 
-The reason for the limit of 3 restarts in 10 minutes is reconstructed from the code and the
-commit history; it was not written down when the decision was made: the numbers were taken over
-from the Apple TV driver, a few restarts cover a rare bug, and a bug that comes back at each start
-would otherwise restart the receiver in a loop and fill the log.
+The reason for the limit of 3 restarts in 10 minutes (reconstructed; not written down at the time):
+the numbers were taken over from the Apple TV driver, a few restarts cover a rare bug, and a bug
+that comes back at each start would otherwise restart the receiver in a loop and fill the log.
 
 Alternatives considered:
 
 - **`panic = "abort"` in the release profile.** Rejected: one bug stopped all receivers,
   and the library cannot catch a handler panic.
 - **Unlimited restarts.** Rejected: a bug at each start would loop forever.
-- **Restart the device manager too.** Rejected: all receivers need it, and the Remote starts
-  the driver again after an abort.
-
-The reason for rejecting a restart of the device manager is reconstructed from the code and the
-commit history; it was not written down when the decision was made.
+- **Restart the device manager too.** Rejected: all receivers need it, and the Remote starts the
+  driver again after an abort (reconstructed; not written down at the time).
 
 ## Consequences
 
