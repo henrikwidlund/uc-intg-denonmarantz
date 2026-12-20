@@ -165,7 +165,8 @@ recent_log() {
 
 trap stop_driver EXIT
 
-# Downloads the Remote package of the Build & Release run of HEAD to test-results/remote-package.
+# Downloads the Remote package of the Build & Release run of HEAD to test-results/remote-package
+# and prints the path of the file.
 download_package() {
     local commit run
     commit=$(git rev-parse HEAD) || return
@@ -182,12 +183,23 @@ download_package() {
         echo "why it failed: gh run list --workflow build.yml"
         return
     fi
-    rm -rf test-results/remote-package
-    if ! gh run download "$run" -p '*-aarch64' -D test-results/remote-package; then
-        echo "Download failed. Artifacts are kept for 3 days: run 'gh run rerun $run', wait, try again."
+    # The artifact is the file itself, not a zip, and `gh run download` fails on a file that is
+    # not a zip. The artifact is named after its file. After a rerun, the list can also hold the
+    # expired artifact of the first run: take the newest one that has not expired.
+    local id name
+    if ! read -r id name < <(gh api "repos/{owner}/{repo}/actions/runs/$run/artifacts" \
+        -q '[.artifacts[] | select(.expired | not) | select(.name | endswith("-aarch64.tar.gz"))]
+            | max_by(.created_at) // empty | "\(.id) \(.name)"'); then
+        echo "No Remote package in run $run. Artifacts are kept for 3 days: run 'gh run rerun $run', wait, try again."
         return
     fi
-    find "$PWD/test-results/remote-package" -name '*.tar.gz'
+    rm -rf test-results/remote-package
+    mkdir -p test-results/remote-package
+    if ! gh api "repos/{owner}/{repo}/actions/artifacts/$id/zip" > "test-results/remote-package/$name"; then
+        echo "Download failed."
+        return
+    fi
+    echo "$PWD/test-results/remote-package/$name"
 }
 
 # Counts the driver lines of a log export from the Remote since TEST_START_UTC and shows its

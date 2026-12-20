@@ -91,6 +91,8 @@ A section without text stops the release.
 - The cargo feature `mdns-sd` is now `mdns`.
 - The driver for the Remote is one static program. It does not depend on the system libraries of the Remote.
 - Only the newest 3 `config.json.bad-<time>` files are kept. `<time>` is the time in UTC.
+- A build file downloaded from a GitHub Actions run, for example of a pull request, is the `.tar.gz` or `.zip`
+  file itself, not a zip that holds it.
 
 ### Fixed
 
