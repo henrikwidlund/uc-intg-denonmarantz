@@ -682,7 +682,7 @@ answer it saves the address: the receiver can be off.
   for up to 3 seconds. If the Remote wakes while a connect runs and that connect fails, the driver tries again
   at once.
 - After a failed connect, the next try starts 0.5 seconds after the start of the failed one, or 0.05 seconds after
-  its end if it took longer. Each further wait is twice as long, at most 30 seconds. Each wait is up to a fifth
+  its end if it took longer. Each further wait is twice as long, at most 5 seconds. Each wait is up to a fifth
   shorter at random.
 - When the driver connects again for a setup change, new receiver values or a web interface port that does not
   answer, the entities keep their state during this connect. They become unavailable only if it fails. When

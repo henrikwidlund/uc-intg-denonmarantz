@@ -4,7 +4,7 @@
 //! Tests of connect, reconnect, look up and close against a fake receiver.
 
 use super::DenonActor;
-use super::connect::{TelnetWake, jitter, reconnect_wait};
+use super::connect::{TelnetWake, jitter, reconnect_wait, retry_policy};
 use super::ctx::Ctx;
 use super::tests::Event;
 use super::tests::test_hooks::{
@@ -39,6 +39,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
+use ucr_integration::supervisor::RetryPolicy;
 
 #[tokio::test]
 async fn a_disconnect_drops_the_receiver_at_once() {
@@ -1984,10 +1985,16 @@ fn reconnect_waits_follow_the_retry_policy() {
     };
     let waits: Vec<_> = (1..=8).map(|failed| ms(failed, 0, 0.0)).collect();
     assert_eq!(
-        vec![500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000],
+        vec![500, 1_000, 2_000, 4_000, 5_000, 5_000, 5_000, 5_000],
         waits
     );
-    assert_eq!(30_000, ms(u32::MAX, 0, 0.0), "at most the maximum");
+    assert_eq!(5_000, ms(u32::MAX, 0, 0.0), "at most the maximum");
+    let library = RetryPolicy::default();
+    assert_eq!(
+        library,
+        retry_policy().with_backoff(library.initial(), library.max()),
+        "only the maximum is the driver's"
+    );
     assert_eq!(400, ms(1, 0, 1.0), "the jitter shortens by up to a fifth");
     assert_eq!(
         1_500,

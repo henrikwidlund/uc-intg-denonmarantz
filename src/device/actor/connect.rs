@@ -392,9 +392,9 @@ impl DenonActor {
         }
     }
 
-    /// Connect again after the [`RetryPolicy`] delay for the failed attempts in a row, counted
+    /// Connect again after the [`retry_policy`] delay for the failed attempts in a row, counted
     /// with this one. The delay counts from `since`, the start of the connect that failed. The
-    /// wait is at least [`RetryPolicy::min_gap`].
+    /// wait is at least the [`RetryPolicy::min_gap`] of that policy.
     fn schedule_reconnect(&mut self, since: Instant, ctx: &mut Ctx<Self>) {
         if !self.want {
             return;
@@ -588,18 +588,29 @@ pub(super) enum TelnetWake {
     Library,
 }
 
+/// Longest wait between two connects after failed tries in a row. Shorter than the library's
+/// default, so that a receiver that is back is found again within a few seconds.
+const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(5);
+
+/// The retry policy of a receiver: the library's default with [`RECONNECT_MAX_DELAY`] as the
+/// longest delay.
+pub(super) fn retry_policy() -> RetryPolicy {
+    let policy = RetryPolicy::default();
+    policy.with_backoff(policy.initial(), RECONNECT_MAX_DELAY)
+}
+
 /// The wait before the next connect after `failed` attempts in a row. `elapsed` is the time since
 /// the start of the connect that failed. `sample` is a random number in `0.0..1.0` for the jitter,
 /// see [`RetryPolicy::delay`].
 pub(super) fn reconnect_wait(failed: u32, elapsed: Duration, sample: f64) -> Duration {
-    let policy = RetryPolicy::default();
+    let policy = retry_policy();
     policy
         .delay(failed, sample)
         .saturating_sub(elapsed)
         .max(policy.min_gap())
 }
 
-/// A random number in `0.0..1.0` for [`RetryPolicy::delay`]. The standard library seeds each
+/// A random number in `0.0..1.0` for the delay of [`retry_policy`]. The standard library seeds each
 /// `RandomState` anew.
 pub(super) fn jitter() -> f64 {
     let random = RandomState::new().build_hasher().finish();

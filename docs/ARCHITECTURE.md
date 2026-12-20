@@ -170,8 +170,9 @@ stateDiagram-v2
   they become unavailable. The next connect then waits for the reconnect timer, unless a
   `Connect` came during this one (see below). After failed HTTP reads, the entities are
   unavailable already.
-- Reconnect timer: the `RetryPolicy` of `ucr-integration`. 0.5 s after the first failed try,
-  doubled for each further one, at most 30 s, shortened at random by up to a fifth. The wait
+- Reconnect timer: the `RetryPolicy` of `ucr-integration` with a longest wait of 5 s
+  (`retry_policy` in `src/device/actor/connect.rs`). 0.5 s after the first failed try,
+  doubled for each further one, at most 5 s, shortened at random by up to a fifth. The wait
   counts from the start of the connect that failed, and is at least 50 ms. The timer runs only
   while the receiver is wanted.
 - These reset the number of tries: a `Connect` or a command that starts a connect, a `Connect`

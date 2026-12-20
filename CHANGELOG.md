@@ -24,7 +24,7 @@ A section without text stops the release.
 - When the driver connects again for a setup change, new receiver values or a web interface port that does not
   answer, the entities keep their state on the Remote. They become unavailable only if that connect fails.
 - After a failed connect, the next try starts 0.5 seconds after the start of the failed one, or 0.05 seconds after
-  its end if it took longer. Each further wait is twice as long, at most 30 seconds. Each wait is up to a fifth
+  its end if it took longer. Each further wait is twice as long, at most 5 seconds. Each wait is up to a fifth
   shorter at random.
 - When the Remote wakes while the driver connects and that connect fails, the driver tries again at once.
 - When a Remote wakes while the driver stayed connected in telnet mode, for example for a second Remote, and

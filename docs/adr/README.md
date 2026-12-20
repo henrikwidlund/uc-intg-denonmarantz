@@ -69,7 +69,7 @@ what is currently in force. See [docs/workflow.md](../workflow.md) and
 | [0040](0040-the-probe-never-turns-the-receiver-on.md) | The probe never turns the receiver on | Accepted |
 | [0041](0041-release-builds-use-one-pinned-rust-version.md) | Release builds use one pinned Rust version | Accepted |
 | [0042](0042-backups-from-before-ucr-integration-cannot-be-restored.md) | Backups from before the move to `ucr-integration` cannot be restored | Accepted |
-| [0043](0043-the-reconnect-wait-comes-from-ucr-integration.md) | The reconnect wait comes from ucr-integration | Accepted |
+| [0043](0043-the-reconnect-wait-comes-from-ucr-integration.md) | The reconnect wait comes from ucr-integration | Superseded by 0051 |
 | [0044](0044-single-typed-queries-only-for-values-the-receiver-may-have.md) | Single typed queries, only for values the receiver may have | Accepted |
 | [0045](0045-a-repeated-sequence-repeats-as-a-whole.md) | A repeated sequence repeats as a whole | Accepted |
 | [0046](0046-the-dev-version-fits-20-characters.md) | The dev version fits 20 characters | Accepted |
@@ -77,3 +77,4 @@ what is currently in force. See [docs/workflow.md](../workflow.md) and
 | [0048](0048-the-build-reads-each-archive-back-before-the-upload.md) | The build reads each archive back before the upload | Accepted |
 | [0049](0049-releases-and-docker-images-need-a-changelog-section.md) | Releases and Docker images need a changelog section | Accepted, supersedes 0030 |
 | [0050](0050-receiver-timing-comes-from-the-library-with-a-stable-telnet-time.md) | Receiver timing comes from the library, with a stable telnet time | Accepted, supersedes 0022 |
+| [0051](0051-the-reconnect-wait-comes-from-ucr-integration-at-most-5-s.md) | The reconnect wait comes from ucr-integration, at most 5 s | Accepted, supersedes 0043 |
