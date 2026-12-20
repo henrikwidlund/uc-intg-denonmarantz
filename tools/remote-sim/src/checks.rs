@@ -6453,6 +6453,39 @@ fn level_lines<'a>(log: &'a LogText, level: &str) -> Vec<LogLine<'a>> {
 /// Part of the driver line at ERROR for a broken config file.
 const MOVED_LINE: &str = "The file was moved to";
 
+/// The WARN lines that the checks cause on purpose: the target, a part of the message, and why
+/// the line is expected.
+const EXPECTED_WARNINGS: [(&str, &str, &str); 3] = [
+    // A dev build has a version like `0.0.9-pre10-30-gfaa9c31-dirty`.
+    (
+        "ucr_integration::metadata",
+        "the version is longer than 20 characters",
+        "dev build version",
+    ),
+    // The receiver has simple commands with long names. The library warns for the options of
+    // the entity and for the commands it sends.
+    (
+        "ucr_integration::entity::rules",
+        "command names over 20 characters",
+        "long simple command names",
+    ),
+    // `unreachable`, `address_lookup` and `unused_receiver` use the documentation address
+    // `UNUSED_ADDRESS`, where nothing answers.
+    (
+        "uc_intg_denonmarantz::device::actor::connect",
+        "] connect failed: ",
+        "a check uses an address where nothing answers",
+    ),
+];
+
+/// Why `line` is expected, see [`EXPECTED_WARNINGS`]. `None` for an unknown line.
+fn expected_warning(line: &LogLine) -> Option<&'static str> {
+    EXPECTED_WARNINGS
+        .iter()
+        .find(|(target, part, _)| line.target == *target && line.message.contains(part))
+        .map(|&(_, _, why)| why)
+}
+
 pub async fn log(ctx: &mut Ctx) -> Check {
     let text = ctx.driver.log_text().await;
     // The broken file check causes one ERROR line.
@@ -6460,9 +6493,15 @@ pub async fn log(ctx: &mut Ctx) -> Check {
         .into_iter()
         .filter(|l| !(l.is_driver() && l.message.contains(MOVED_LINE)))
         .collect();
-    let warnings = level_lines(&text, "WARN");
-    for line in errors.iter().chain(&warnings) {
+    let (expected, unknown): (Vec<LogLine>, Vec<LogLine>) = level_lines(&text, "WARN")
+        .into_iter()
+        .partition(|l| expected_warning(l).is_some());
+    for line in &errors {
         crate::out(format_args!("      {}", line.line));
+    }
+    for line in &expected {
+        let why = expected_warning(line).unwrap_or_default();
+        crate::out(format_args!("      expected ({why}): {}", line.line));
     }
     if let Some(line) = panic_line(&text) {
         return Err(Fail::new(format!(
@@ -6471,12 +6510,16 @@ pub async fn log(ctx: &mut Ctx) -> Check {
         )));
     }
     ensure!(errors.is_empty(), "{} ERROR lines in the log", errors.len());
-    // The unreachable and broken file checks cause some warnings. A command that is sent while
-    // the receiver is not connected, or that gets no answer in time, also gives a warning line.
-    // Without an answer, without a terminal, or after an error of the prompt (for example a
-    // closed WebSocket), the warnings do not fail the check.
-    let mut unasked = String::new();
-    if !warnings.is_empty() {
+    // A command that is sent while the receiver is not connected, or that gets no answer in
+    // time, gives a WARN line of an unknown kind. Without an answer, without a terminal, or
+    // after an error of the prompt (for example a closed WebSocket), the unknown lines do not
+    // fail the check.
+    let mut note = String::new();
+    if !unknown.is_empty() {
+        crate::out("      WARN lines of an unknown kind:");
+        for line in &unknown {
+            crate::out(format_args!("      {}", line.line));
+        }
         let kind = Ask::Question {
             yes: "all are expected",
             no: "one is not expected",
@@ -6485,21 +6528,28 @@ pub async fn log(ctx: &mut Ctx) -> Check {
         let question = "Is each WARN line above from a check that was expected to warn?";
         match ask(ctx, kind, question).await {
             Ok(Answer::NoTerminal) => {
-                unasked = " (the WARN lines are not checked by the owner: no terminal)".to_owned();
+                note = " (not checked by the owner: no terminal)".to_owned();
             }
             Ok(answer) => {
                 ensure!(
                     answer != Answer::No,
-                    "the owner found an unexpected WARN line in {} warnings",
-                    warnings.len()
+                    "the owner found an unexpected WARN line in {} unknown warnings",
+                    unknown.len()
                 );
+                let said = match answer {
+                    Answer::Skip => "not checked",
+                    Answer::NoInput => "no answer, the input ended",
+                    _ => "all expected",
+                };
+                note = format!(" (owner: {said})");
             }
-            Err(e) => unasked = format!(" (the WARN lines are not checked by the owner: {e})"),
+            Err(e) => note = format!(" (not checked by the owner: {e})"),
         }
     }
     Ok(format!(
-        "{} warnings, no errors{unasked}. Log: {}",
-        warnings.len(),
+        "{} expected warnings, {} unknown{note}, no errors. Log: {}",
+        expected.len(),
+        unknown.len(),
         ctx.driver.log_path().display()
     ))
 }
@@ -9394,6 +9444,33 @@ mod tests {
 
     /// Target of the telnet module of the library.
     const TELNET: &str = "denon_marantz::telnet";
+
+    #[test]
+    fn known_warn_kinds_are_expected_and_others_are_unknown() {
+        let warn = |target: &str, message: &str| {
+            let text = LogText::of(&test_line("WARN", target, message));
+            text.entries().next().map(|l| expected_warning(&l))
+        };
+        let connect = "uc_intg_denonmarantz::device::actor::connect";
+        assert_eq!(
+            warn(connect, "[Denon AVC-X] connect failed: timeout"),
+            Some(Some("a check uses an address where nothing answers"))
+        );
+        assert_eq!(
+            warn(
+                "ucr_integration::entity::rules",
+                "simple commands: command names over 20 characters, longer than the \
+                 Integration API states count=131"
+            ),
+            Some(Some("long simple command names"))
+        );
+        // The same text from another target, and another text of a known target.
+        assert_eq!(warn(ACTOR, "[A] connect failed: timeout"), Some(None));
+        assert_eq!(
+            warn(connect, "[A] select_option failed: timeout"),
+            Some(None)
+        );
+    }
 
     #[test]
     fn a_set_gives_a_problem_when_refused_ignored_or_not_shown() {

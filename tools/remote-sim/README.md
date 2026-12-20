@@ -883,8 +883,12 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
 - `restore_power` sets the power, the mute state and the volume back at the end. See
   [Set back at the end](#set-back-at-the-end).
 - `log` fails on a panic or a line at level ERROR in the driver log, from the driver or another crate (except
-  the line of the broken file check). It shows the lines at level WARN and asks once if all of them are
-  expected: n + Enter fails the check.
+  the line of the broken file check). It shows the lines at level WARN. Lines of a known kind are marked as
+  expected, with the reason: a dev build version over 20 characters, simple command names over 20 characters,
+  and `connect failed` while a check uses an address where nothing answers. The list is `EXPECTED_WARNINGS` in
+  `src/checks.rs`; a line matches by its target and a part of its message. Only if a line is of an unknown kind,
+  it shows the unknown lines and asks once if all of them are expected: n + Enter fails the check. The report
+  line names the count of expected and unknown lines, and your answer.
 - `receiver_restart` runs only with `--only receiver_restart`. It sends `NETWORK_RESTART` to the receiver and
   checks that the driver connects again (at most 3 minutes) and shows the values of the receiver.
 
@@ -920,8 +924,8 @@ source back.
   the source as it is or only adds a note.
 - The questions and the answers go to the report line of the check.
 - Without a terminal, no question is asked: the check or the part of it that needs the answer is skipped, and
-  `log` does not check the WARN lines. If a check cannot set the source back itself and needs to ask you, it
-  fails without a terminal: the source stays changed.
+  `log` does not check the WARN lines of an unknown kind. If a check cannot set the source back itself and needs
+  to ask you, it fails without a terminal: the source stays changed.
 - A run in the background (for example with `&`) whose input is the terminal is paused at once, until you bring
   it back with `fg`. Start such a run with `< /dev/null`: then no question is asked.
 
