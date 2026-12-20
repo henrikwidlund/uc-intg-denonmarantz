@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Unfolded Circle ApS and/or its affiliates. <hello@unfoldedcircle.com>
 # Copyright (c) 2026 Henrik Widlund
-# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-License-Identifier: MIT
 """Checks the pinned version of the OpenSpec CLI. See openspec/README.md.
 
 Every command in the repository runs the CLI as `npx <package>@<version>` with the same version, so a
