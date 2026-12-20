@@ -75,6 +75,7 @@ what is currently in force. See [docs/workflow.md](../workflow.md) and
 | [0046](0046-the-dev-version-fits-20-characters.md) | The dev version fits 20 characters | Accepted |
 | [0047](0047-ci-and-the-build-both-run-on-main.md) | CI and the build both run on main | Accepted |
 | [0048](0048-the-build-reads-each-archive-back-before-the-upload.md) | The build reads each archive back before the upload | Accepted |
-| [0049](0049-releases-and-docker-images-need-a-changelog-section.md) | Releases and Docker images need a changelog section | Accepted, supersedes 0030 |
+| [0049](0049-releases-and-docker-images-need-a-changelog-section.md) | Releases and Docker images need a changelog section | Superseded by 0052 |
 | [0050](0050-receiver-timing-comes-from-the-library-with-a-stable-telnet-time.md) | Receiver timing comes from the library, with a stable telnet time | Accepted, supersedes 0022 |
 | [0051](0051-the-reconnect-wait-comes-from-ucr-integration-at-most-5-s.md) | The reconnect wait comes from ucr-integration, at most 5 s | Accepted, supersedes 0043 |
+| [0052](0052-releases-and-docker-images-need-a-valid-tag-and-a-changelog-section.md) | Releases and Docker images need a valid tag and a changelog section | Accepted, supersedes 0049 |

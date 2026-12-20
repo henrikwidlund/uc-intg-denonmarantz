@@ -408,8 +408,8 @@ and read the backup. Run the driver only on a network that you trust.
 
 ### Docker
 
-Tags publish the image `henrikwidlund/uc-intg-denonmarantz` on Docker Hub, for amd64 and arm64. The tag commit
-must be on `main`, and `CHANGELOG.md` must have a section with text for the tag.
+Tags publish the image `henrikwidlund/uc-intg-denonmarantz` on Docker Hub, for amd64 and arm64. The tag must be
+a valid version, the tag commit must be on `main`, and `CHANGELOG.md` must have a section with text for the tag.
 
 ```shell
 docker run -d --network host -v uc-intg-denonmarantz:/data henrikwidlund/uc-intg-denonmarantz
@@ -775,6 +775,10 @@ Linux host with `RUSTFLAGS="-C target-cpu=cortex-a55"`, the CPU of the Remote Tw
 - A tag with `-`, for example `v1.2.0-beta.1`, creates a pre-release.
 - The release notes are the section of the tag in `CHANGELOG.md`. The build fails when the section is missing or has no text.
 - The tag commit must be on `main`: push `main` before the tag.
+- A tag that is not a version like `v1.2.0` or `v1.2.0-pre01`, or that is too long (see below), stops the
+  build, the GitHub release and the Docker images. Both workflows check it with
+  `tools/release.sh --check-tag <tag>`. Delete such a tag: while it exists, builds of later commits on `main` can
+  fail.
 - `tools/release.sh [--dry-run] <version>` does these steps: it moves `[Unreleased]` in `CHANGELOG.md` to a
   section for the version, opens the editor, commits, adds the tag, and after a yes pushes `main` and the tag.
   `--dry-run` shows the change to `CHANGELOG.md` and changes no file. It stops when the version is longer than
