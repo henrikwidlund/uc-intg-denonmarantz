@@ -23,4 +23,4 @@
 ## 4. Verification
 
 - [x] 4.1 The checks of the project context.
-- [ ] 4.2 `tools/remote-sim` with a real receiver: a command that wakes the Remote while the receiver is not connected, and a setup that adds a receiver. Ask first.
+- [x] 4.2 `tools/remote-sim` with a real receiver: a command that wakes the Remote while the receiver is not connected, and a setup that adds a receiver. Ask first.

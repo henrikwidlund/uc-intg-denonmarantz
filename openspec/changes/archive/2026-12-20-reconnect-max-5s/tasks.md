@@ -14,4 +14,4 @@
 ## 3. Verification
 
 - [x] 3.1 The checks of the project context.
-- [ ] 3.2 `tools/remote-sim` with a real receiver, in the combined run with `sdk-update-a28f03b`: a wanted receiver connects as before. Ask first.
+- [x] 3.2 `tools/remote-sim` with a real receiver, in the combined run with `sdk-update-a28f03b`: a wanted receiver connects as before. Ask first.

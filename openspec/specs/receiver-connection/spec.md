@@ -43,7 +43,7 @@ reconnects, SHALL stay until a Remote uses the receiver and then stops using it.
 After a failed connect, the driver SHALL connect again after a wait, only while the connection
 is wanted: a Remote uses the receiver or a command connected it, and no disconnect came since.
 The wait SHALL be 0.5 seconds after the first failed try and twice as long after each further
-failed try, at most 30 seconds, and up to a fifth shorter at random. It SHALL count from the
+failed try, at most 5 seconds, and up to a fifth shorter at random. It SHALL count from the
 start of the failed try and SHALL end at least 50 ms after the end of that try.
 
 #### Scenario: Three failed tries
@@ -57,6 +57,10 @@ start of the failed try and SHALL end at least 50 ms after the end of that try.
 #### Scenario: No Remote uses the receiver anymore
 - **WHEN** the Remote that used the receiver enters standby during the wait
 - **THEN** the driver makes no further connect tries
+
+#### Scenario: Many failed tries
+- **WHEN** ten connects of a wanted receiver fail in a row, each within 100 ms
+- **THEN** the wait before the next try is at most 5 seconds
 
 ### Requirement: The count of failed tries starts again
 The count of failed tries SHALL start again at a connect request of a Remote, a command that

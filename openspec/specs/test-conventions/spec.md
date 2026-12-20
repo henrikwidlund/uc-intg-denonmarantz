@@ -41,7 +41,7 @@ The test `waits_use_the_wait_limit` SHALL fail for such a call without this labe
 ### Requirement: One helper builds the simulated Remote of the tests
 The end-to-end tests SHALL get a simulated Remote only from one helper, which gives the simulator
 the shared wait limit for each wait for a message. The test `waits_use_the_wait_limit` SHALL fail
-when another test file calls `RemoteSimulator::connect(` or `RemoteSimulator::builder(`.
+when another test file calls `TestRemote::connect(` or `TestRemote::builder(`.
 
 #### Scenario: A test that builds its own simulator
 - **WHEN** a test file builds a simulated Remote itself
