@@ -257,6 +257,8 @@ sequenceDiagram
   receiver share one command lane in the library. The actor logs each error.
 - The wait for the connect and the commands before it ends 1 s before the deadline. Then
   nothing is sent, and the log has a line.
+- The library does not hold a command while the receiver connects: `configuration::builder`
+  sets its `connect_wait` to zero. The actor waits for the connect.
 - At most 8 commands of a receiver wait for the connect or the commands before them
   (`MAX_WAITING_CMDS`), so that a burst of key presses is not sent late. A further command or
   the start of a hold is refused before a connect starts and does not end the runs. It answers

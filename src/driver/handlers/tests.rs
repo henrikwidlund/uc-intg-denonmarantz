@@ -17,9 +17,9 @@ use crate::test_support::{TestDriver, WAIT_LIMIT};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::sync::mpsc;
-use ucr_integration::DeviceHandle;
 use ucr_integration::entity::NoCommands;
-use ucr_integration_testing::RemoteSimulator;
+use ucr_integration::{DeviceConnection, DeviceHandle};
+use ucr_integration_testing::TestRemote;
 
 const SELECT: SelectKind = SelectKind::SoundMode;
 const SWITCH: SwitchKind = SwitchKind::ToneControl;
@@ -72,12 +72,12 @@ async fn add_entity(
 
 /// A driver with one entity of each kind of the test receiver, with handlers that send to
 /// `actor`, and a Remote. The remote entity has no press-and-hold feature.
-async fn driver(actor: DeviceAddr) -> (TestDriver, RemoteSimulator) {
+async fn driver(actor: DeviceAddr) -> (TestDriver, TestRemote) {
     driver_with(actor, false).await
 }
 
 /// [`driver`], with a remote entity that has press-and-hold if `press_and_hold` is set.
-async fn driver_with(actor: DeviceAddr, press_and_hold: bool) -> (TestDriver, RemoteSimulator) {
+async fn driver_with(actor: DeviceAddr, press_and_hold: bool) -> (TestDriver, TestRemote) {
     let driver = TestDriver::start().await;
     let cfg = cfg(true, true);
     let device = driver
@@ -106,12 +106,7 @@ fn id(kind: EntityKind) -> String {
 }
 
 /// Sends an entity command and returns the answer.
-async fn command(
-    remote: &mut RemoteSimulator,
-    kind: EntityKind,
-    cmd_id: &str,
-    params: Value,
-) -> Value {
+async fn command(remote: &mut TestRemote, kind: EntityKind, cmd_id: &str, params: Value) -> Value {
     let data = json!({ "entity_id": id(kind), "cmd_id": cmd_id, "params": params });
     remote
         .request("entity_command", Some(data))
@@ -133,7 +128,7 @@ async fn next(actor: &mut mpsc::UnboundedReceiver<DeviceMsg>) -> Command {
     }
 }
 
-async fn stop(driver: TestDriver, remote: RemoteSimulator) {
+async fn stop(driver: TestDriver, remote: TestRemote) {
     remote.close().await;
     driver.stop().await.expect("a clean stop");
 }
@@ -287,6 +282,62 @@ async fn a_command_for_a_stopped_actor_is_refused() {
     let answer = command(&mut remote, EntityKind::MediaPlayer, "on", json!({})).await;
     assert_eq!(503, answer["code"], "{answer}");
     assert!(answer.to_string().contains(DEVICE_STOPPED), "{answer}");
+    stop(driver, remote).await;
+}
+
+/// A command that wakes a Remote while its receiver is not connected reaches the actor at once:
+/// the library does not hold it, the actor waits for the connection itself.
+#[tokio::test]
+async fn a_command_that_wakes_the_remote_is_not_held_by_the_library() {
+    let (tx, mut actor) = mpsc::unbounded_channel();
+    let driver = TestDriver::start().await;
+    let cfg = cfg(true, true);
+    let device = driver
+        .handle()
+        .add_device(cfg.key())
+        .await
+        .expect("add the device");
+    add_entity(
+        &device,
+        &cfg,
+        EntityKind::MediaPlayer,
+        &DeviceAddr::new(tx),
+        false,
+    )
+    .await
+    .expect("add the entity");
+    let mut remote = driver.remote().await;
+    let data = json!({ "entity_ids": [id(EntityKind::MediaPlayer)] });
+    let answer = remote
+        .request("subscribe_events", Some(data))
+        .await
+        .expect("an answer");
+    assert_eq!(200, answer["code"], "{answer}");
+    let set = |connection| device.set_connection(connection);
+    set(DeviceConnection::Connected).await.expect("connected");
+    remote
+        .send_event("enter_standby", None)
+        .await
+        .expect("send the event");
+    set(DeviceConnection::Disconnected)
+        .await
+        .expect("disconnected");
+
+    let start = std::time::Instant::now();
+    let data = json!({ "entity_id": id(EntityKind::MediaPlayer), "cmd_id": "on" });
+    let request = remote
+        .send_request("entity_command", Some(data))
+        .await
+        .expect("send the command");
+    assert_eq!("on", next(&mut actor).await.name);
+    let answer = remote.expect_response(request).await.expect("an answer");
+    assert_eq!(200, answer["code"], "{answer}");
+    // The default wait of the library is 1.5 s.
+    assert!(
+        start.elapsed() < Duration::from_millis(1000),
+        "{:?}",
+        start.elapsed()
+    );
     stop(driver, remote).await;
 }
 

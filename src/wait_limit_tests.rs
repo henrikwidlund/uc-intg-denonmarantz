@@ -22,7 +22,7 @@
 //! the simulator `WAIT_LIMIT` for each wait. The default of the simulator is shorter.
 //!
 //! It reads the code as text, so it has limits. Not known: a limit in a variable or given to a
-//! helper, a deadline from a saved `Instant` or from an alias of `Instant` or of `RemoteSimulator`
+//! helper, a deadline from a saved `Instant` or from an alias of `Instant` or of `TestRemote`
 //! (`use .. as`), a loop in a `timeout`, strings over lines, raw strings, block comments, a `'"'`
 //! char, attributes over lines between `#[cfg(test)]` and `mod`, a loop on `elapsed() <`, a limit
 //! before `elapsed()` (`x <= t.elapsed()`), `sleep_until(`, a helper other than `pause(` that
@@ -68,7 +68,7 @@ const SLEEPERS: [&str; 3] = ["sleep(", "pause(", SILENCE];
 const SILENCE: &str = "expect_silence(";
 
 /// The calls that build a Remote simulator. Outside [`Kind::Helpers`] they are not allowed.
-const SIMULATOR_STARTS: [&str; 2] = ["RemoteSimulator::connect(", "RemoteSimulator::builder("];
+const SIMULATOR_STARTS: [&str; 2] = ["TestRemote::connect(", "TestRemote::builder("];
 
 /// The label of a sleep that gives time for a check that nothing more comes. Its reason on the
 /// same line must contain [`MUST_NOT_COME`].
@@ -637,21 +637,21 @@ fn silence_needs_the_time_for_label() {
 
 #[test]
 fn simulators_are_built_only_in_the_helpers() {
-    let text = "let r = RemoteSimulator::connect(addr).await;\n\
-                let r = ucr_integration_testing::RemoteSimulator::builder(addr);\n";
+    let text = "let r = TestRemote::connect(addr).await;\n\
+                let r = ucr_integration_testing::TestRemote::builder(addr);\n";
     assert_eq!(
         vec![
-            "1: let r = RemoteSimulator::connect(addr).await;".to_owned(),
-            "2: let r = ucr_integration_testing::RemoteSimulator::builder(addr);".to_owned(),
+            "1: let r = TestRemote::connect(addr).await;".to_owned(),
+            "2: let r = ucr_integration_testing::TestRemote::builder(addr);".to_owned(),
         ],
         simulator_hits(text, Kind::Test)
     );
     assert_eq!(Vec::<String>::new(), simulator_hits(text, Kind::Helpers));
     // In product code, only the test `mod` is checked.
-    let text = "fn f() { RemoteSimulator::connect(a) }\n#[cfg(test)]\nmod tests {\n    \
-                RemoteSimulator::connect(a);\n}\n";
+    let text = "fn f() { TestRemote::connect(a) }\n#[cfg(test)]\nmod tests {\n    \
+                TestRemote::connect(a);\n}\n";
     assert_eq!(
-        vec!["4: RemoteSimulator::connect(a);".to_owned()],
+        vec!["4: TestRemote::connect(a);".to_owned()],
         simulator_hits(text, Kind::Code)
     );
     // Other builders are no hits.

@@ -6462,8 +6462,8 @@ const EXPECTED_WARNINGS: [(&str, &str, &str); 3] = [
         "the version is longer than 20 characters",
         "dev build version",
     ),
-    // The receiver has simple commands with long names. The library warns for the options of
-    // the entity and for the commands it sends.
+    // The receiver has simple commands with long names. The library warns once per entity for
+    // its simple command names.
     (
         "ucr_integration::entity::rules",
         "command names over 20 characters",
@@ -9459,8 +9459,8 @@ mod tests {
         assert_eq!(
             warn(
                 "ucr_integration::entity::rules",
-                "simple commands: command names over 20 characters, longer than the \
-                 Integration API states count=131"
+                "simple command names over 20 characters, longer than the Integration API \
+                 states entity=remote.a count=131 first=TACTILE_TRANSDUCER_TOGGLE"
             ),
             Some(Some("long simple command names"))
         );

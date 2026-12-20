@@ -287,7 +287,7 @@ mod tests {
     use crate::test_support::TestDriver;
     use serde_json::Value;
     use tokio::sync::mpsc;
-    use ucr_integration_testing::RemoteSimulator;
+    use ucr_integration_testing::TestRemote;
 
     /// A receiver with telnet, one with HTTP, and a Marantz receiver.
     fn configs() -> [DeviceConfig; 3] {
@@ -299,7 +299,7 @@ mod tests {
     }
 
     /// The entities that the Remote is offered.
-    async fn available(remote: &mut RemoteSimulator) -> Vec<Value> {
+    async fn available(remote: &mut TestRemote) -> Vec<Value> {
         let mut answer = remote
             .request("get_available_entities", None)
             .await
@@ -312,7 +312,7 @@ mod tests {
     }
 
     /// The library offers exactly the kinds of `cfg`, and `entities` has exactly these kinds.
-    async fn assert_kinds(remote: &mut RemoteSimulator, entities: &Entities, cfg: &DeviceConfig) {
+    async fn assert_kinds(remote: &mut TestRemote, entities: &Entities, cfg: &DeviceConfig) {
         let available = available(remote).await;
         let kinds: Vec<EntityKind> = EntityKind::all(cfg).collect();
         assert_eq!(kinds.len(), available.len());
@@ -329,7 +329,7 @@ mod tests {
     }
 
     /// A driver with the device of `cfg`, and a connected Remote.
-    async fn start(cfg: &DeviceConfig) -> (TestDriver, DeviceHandle, RemoteSimulator) {
+    async fn start(cfg: &DeviceConfig) -> (TestDriver, DeviceHandle, TestRemote) {
         let driver = TestDriver::start().await;
         let device = driver
             .handle()
@@ -340,7 +340,7 @@ mod tests {
         (driver, device, remote)
     }
 
-    async fn stop(driver: TestDriver, remote: RemoteSimulator) {
+    async fn stop(driver: TestDriver, remote: TestRemote) {
         remote.close().await;
         driver.stop().await.expect("a clean stop");
     }

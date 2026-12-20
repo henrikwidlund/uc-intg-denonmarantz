@@ -20,8 +20,8 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle};
-use ucr_integration::{Integration, IntegrationBuilder, IntegrationHandle};
-use ucr_integration_testing::RemoteSimulator;
+use ucr_integration::{IntegrationBuilder, IntegrationHandle};
+use ucr_integration_testing::TestRemote;
 
 /// Time limit of the wait-until loops of the tests: [`until`], [`until_with`] and [`until_async`].
 /// Also for `timeout(WAIT_LIMIT, ..)` and `set_read_timeout(Some(WAIT_LIMIT))` where no loop is
@@ -132,6 +132,8 @@ impl TestDriver {
 
     /// Starts the driver. `configure` sets a setup flow or other settings of the builder.
     ///
+    /// It starts from [`configuration::builder`], with the settings of the driver.
+    ///
     /// A setup has no time limit, and `configure` can set one. A valid `UC_SETUP_TIMEOUT`
     /// overrides it, so a test run must not set it. Each wait of the Remote ends after
     /// [`WAIT_LIMIT`].
@@ -143,7 +145,7 @@ impl TestDriver {
         configure: impl FnOnce(IntegrationBuilder) -> IntegrationBuilder,
     ) -> Self {
         let metadata = configuration::driver_metadata().expect("valid driver.json");
-        let builder = Integration::builder(metadata)
+        let builder = configuration::builder(metadata)
             .listen(([127, 0, 0, 1], 0))
             .mdns(false)
             .setup_timeout(Duration::ZERO);
@@ -168,9 +170,9 @@ impl TestDriver {
     }
 
     /// A Remote that is connected and authenticated. Each of its waits for a message ends after
-    /// [`WAIT_LIMIT`]. Only this helper builds a [`RemoteSimulator`], see `wait_limit_tests.rs`.
-    pub async fn remote(&self) -> RemoteSimulator {
-        RemoteSimulator::builder(self.addr)
+    /// [`WAIT_LIMIT`]. Only this helper builds a [`TestRemote`], see `wait_limit_tests.rs`.
+    pub async fn remote(&self) -> TestRemote {
+        TestRemote::builder(self.addr)
             .timeout(WAIT_LIMIT)
             .connect()
             .await

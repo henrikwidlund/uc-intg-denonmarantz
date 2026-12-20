@@ -71,7 +71,8 @@ A section without text stops the release.
   chosen again. `settings.json` is not used.
 - The log lines have a new layout and go to the standard output. `UC_LOG_LEVEL` sets the log level.
 - `RUST_LOG` takes a level and `target=level` parts only. A `RUST_LOG` with a part that is not valid is ignored,
-  with a warning. mDNS lines below info need a level for `mdns_sd` in `RUST_LOG`.
+  with a warning. mDNS lines below info need a level for `mdns_sd` in `RUST_LOG`. At the level warn or error,
+  the mDNS lines follow that level.
 - A log level that was chosen in the setup replaces the level of `RUST_LOG`. A `RUST_LOG` with levels only for
   some targets keeps the other targets at `info`.
 - The journal priority prefix is added whenever `JOURNAL_STREAM` is set and not empty.
@@ -103,6 +104,9 @@ A section without text stops the release.
   resolution yet. A resolution that the receiver had sent before could stop this read.
 - Without telnet, a tuner preset of the form `A1` to `G8` shows the new band and frequency at once.
 - The log of a failed HEOS connect does not show titles or player names from the receiver answer.
+- At the end of a setup that adds a receiver, the Remote finds all entities of that receiver.
+- The log warns once for the media player and once for the remote entity about their simple command names over
+  20 characters, and again only when these names change.
 
 ## [0.0.9-pre10] - 2026-12-11
 

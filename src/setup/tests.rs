@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use ucr_integration::i18n::Args;
-use ucr_integration_testing::{RemoteSimulator, SetupPage, SetupResult, SetupSession, SetupStep};
+use ucr_integration_testing::{SetupPage, SetupResult, SetupSession, SetupStep, TestRemote};
 
 /// Receivers for the flow, without a network.
 #[derive(Default)]
@@ -318,7 +318,7 @@ impl<N: Network + Clone> Setup<N> {
         }
     }
 
-    async fn remote(&self) -> RemoteSimulator {
+    async fn remote(&self) -> TestRemote {
         self.driver.remote().await
     }
 
@@ -342,7 +342,7 @@ const TURN_ON: &str = "Turn on the receiver";
 const RESTORE: &str = "Restore a backup";
 
 /// Starts a setup, with "Advanced setup" ticked on the intro page if `expert`.
-async fn start(remote: &mut RemoteSimulator, reconfigure: bool, expert: bool) -> SetupSession<'_> {
+async fn start(remote: &mut TestRemote, reconfigure: bool, expert: bool) -> SetupSession<'_> {
     let intro = if expert {
         json!({ "uc.expert": "true" })
     } else {

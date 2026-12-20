@@ -27,7 +27,7 @@ use crate::setup::network::Receivers;
 use log::{error, info};
 use startup::{APP_VERSION, built_info};
 use std::io;
-use ucr_integration::{Integration, ShutdownSignal};
+use ucr_integration::ShutdownSignal;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<()> {
@@ -70,7 +70,7 @@ async fn run() -> io::Result<()> {
         .inspect_err(|e| error!("Cannot read the setup texts: {e}"))
         .map_err(io::Error::other)?
         .with_log_level(log);
-    let integration = Integration::builder(metadata)
+    let integration = configuration::builder(metadata)
         .setup(flow)
         .bind()
         .await

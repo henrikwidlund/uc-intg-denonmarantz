@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Henrik Widlund
 // SPDX-License-Identifier: MPL-2.0
 
-//! The compiled-in driver metadata.
+//! The compiled-in driver metadata and the builder of the driver.
 //!
 //! `ucr-integration` reads the variables of the Integration API itself: the IP address and port
 //! to listen on, message tracing, mDNS and the setup timeout. The configuration directory is
@@ -12,7 +12,8 @@ use crate::{APP_VERSION, built_info};
 use log::warn;
 use std::env::VarError;
 use std::sync::atomic::{AtomicBool, Ordering};
-use ucr_integration::DriverMetadata;
+use std::time::Duration;
+use ucr_integration::{DriverMetadata, Integration, IntegrationBuilder};
 
 /// Environment variable that turns on press-and-hold for the remote entity: a held button comes
 /// as one hold and one release. Off by default: the Remote sends a tap at the press of a physical
@@ -59,6 +60,14 @@ fn env_switch(value: &Result<String, VarError>) -> Option<bool> {
 
 /// Compiled-in driver metadata in JSON format.
 const DRIVER_METADATA: &str = include_str!("../resources/driver.json");
+
+/// The builder of the driver with the settings that the driver and its tests share.
+///
+/// The connect wait of the library is off: the actor of a receiver holds a command itself while
+/// its connection is made, until 1 s before the deadline of the command.
+pub fn builder(metadata: DriverMetadata) -> IntegrationBuilder {
+    Integration::builder(metadata).connect_wait(Duration::ZERO)
+}
 
 /// The driver metadata from the compiled-in `driver.json`, with the version of this build and the
 /// release date of a release build. The library checks both when the driver starts.

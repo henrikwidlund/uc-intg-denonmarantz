@@ -22,7 +22,7 @@ uc_api = { git = "https://github.com/unfoldedcircle/api-model-rs", tag = "v0.24.
 denon-marantz = { git = "https://github.com/henrikwidlund/rusty-denon-marantz", rev = "62420ceb24539005c6342d79d135168b21a2dfb7", features = ["mdns", "serde", "heos", "https"] }
 # The Integration API server, the setup flow, the device store and the log output. A commit of
 # `main`: no release has the crate yet.
-ucr-integration = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "a27ce7a47fd7652c90cc3dc92a66b20e8fbf1fa0", default-features = false, features = ["logging"] }
+ucr-integration = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "a28f03b95d2f8e49144001a9521c5233eb4bdfb8", default-features = false, features = ["logging"] }
 
 futures = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { version = "1.54", features = ["macros", "net", "rt", "sync", "time"] }
@@ -96,7 +96,7 @@ strip = true
 
 [dev-dependencies]
 # Plays the Remote in tests of the driver on ucr-integration.
-ucr-integration-testing = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "a27ce7a47fd7652c90cc3dc92a66b20e8fbf1fa0" }
+ucr-integration-testing = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "a28f03b95d2f8e49144001a9521c5233eb4bdfb8" }
 # The fake receiver of the tests, and paused time.
 tokio = { version = "1.54", features = ["io-util", "net", "rt", "test-util"] }
 # Counts the allocations of the current thread in the allocation tests.

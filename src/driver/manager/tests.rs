@@ -14,7 +14,7 @@ use std::convert::Infallible;
 use std::path::PathBuf;
 use std::rc::Rc;
 use ucr_integration::Wanted;
-use ucr_integration_testing::RemoteSimulator;
+use ucr_integration_testing::TestRemote;
 
 /// The handle of a test to read the [`Manager`].
 #[derive(Clone)]
@@ -251,7 +251,7 @@ impl Running {
         }
     }
 
-    async fn stop(self, remotes: impl IntoIterator<Item = RemoteSimulator>) {
+    async fn stop(self, remotes: impl IntoIterator<Item = TestRemote>) {
         for remote in remotes {
             remote.close().await;
         }
@@ -271,14 +271,14 @@ impl Running {
     }
 }
 
-async fn request(remote: &mut RemoteSimulator, msg: &str, data: Option<Value>) -> Value {
+async fn request(remote: &mut TestRemote, msg: &str, data: Option<Value>) -> Value {
     let answer = remote.request(msg, data).await.expect("an answer");
     assert_eq!(200, answer["code"], "{answer}");
     answer["msg_data"].clone()
 }
 
 /// The entity ids and English names of the available entities, sorted by id.
-async fn available(remote: &mut RemoteSimulator) -> Vec<(String, String)> {
+async fn available(remote: &mut TestRemote) -> Vec<(String, String)> {
     let data = request(remote, "get_available_entities", None).await;
     let mut entities: Vec<(String, String)> = data["available_entities"]
         .as_array()
@@ -304,7 +304,7 @@ fn entities_of(cfg: &DeviceConfig) -> Vec<(String, String)> {
 }
 
 /// Send the command `on` to the media player of `key`.
-async fn command_on(remote: &mut RemoteSimulator, key: &str) {
+async fn command_on(remote: &mut TestRemote, key: &str) {
     let player = EntityKind::MediaPlayer.entity_id(key);
     let data = json!({ "entity_id": player, "cmd_id": "on" });
     request(remote, "entity_command", Some(data)).await;
@@ -344,6 +344,32 @@ async fn each_receiver_has_its_entities() {
         .await;
         assert_eq!(Vec::<String>::new(), actors.borrow_mut()[1].messages());
         assert_eq!(2, actors.borrow().len());
+        running.stop([remote]).await;
+    })
+    .await;
+}
+
+/// The store counts a new receiver as applied only after its entities are there, so a setup
+/// that waits for the store ends with them.
+#[tokio::test]
+async fn a_new_receiver_is_applied_with_its_entities() {
+    local(async {
+        let (_actors, start) = fake_actors();
+        let (a, b) = (receiver(), other());
+        let running = Running::start("settled", &[&a], start).await;
+        let mut remote = running.driver.remote().await;
+        running
+            .devices
+            .add_or_update(b.clone())
+            .await
+            .expect("stored");
+        tokio::time::timeout(WAIT_LIMIT, running.devices.settled())
+            .await
+            .expect("the manager applies the change");
+        let mut expected = entities_of(&a);
+        expected.extend(entities_of(&b));
+        expected.sort_unstable();
+        assert_eq!(expected, available(&mut remote).await);
         running.stop([remote]).await;
     })
     .await;
@@ -1112,7 +1138,7 @@ async fn the_running_manager_ends_after_the_stop_of_the_driver() {
 }
 
 /// The state of the media player of receiver `key` in the entity states of the library.
-async fn player_state(remote: &mut RemoteSimulator, key: &str) -> Value {
+async fn player_state(remote: &mut TestRemote, key: &str) -> Value {
     let player = EntityKind::MediaPlayer.entity_id(key);
     let data = request(remote, "get_entity_states", None).await;
     data.as_array()
@@ -1123,7 +1149,7 @@ async fn player_state(remote: &mut RemoteSimulator, key: &str) -> Value {
 }
 
 /// Subscribe the Remote to the media player of `key`: the receiver is wanted.
-async fn subscribe(remote: &mut RemoteSimulator, key: &str) {
+async fn subscribe(remote: &mut TestRemote, key: &str) {
     let player = EntityKind::MediaPlayer.entity_id(key);
     let data = json!({ "entity_ids": [player] });
     request(remote, "subscribe_events", Some(data)).await;
@@ -1154,7 +1180,7 @@ fn connected_and_on(actors: &Actors, index: usize) {
 async fn on_and_unused(
     running: &Running,
     actors: &Actors,
-    remote: &mut RemoteSimulator,
+    remote: &mut TestRemote,
     a: &DeviceConfig,
 ) {
     // The library sends the states of subscribed entities only.
@@ -1293,7 +1319,7 @@ async fn a_setup_starts_a_receiver_before_its_entities_change() {
 }
 
 /// The state in the next `entity_change` of entity `id` that has a state.
-async fn entity_change(remote: &mut RemoteSimulator, id: &str) -> Value {
+async fn entity_change(remote: &mut TestRemote, id: &str) -> Value {
     loop {
         let event = remote
             .expect_event("entity_change")

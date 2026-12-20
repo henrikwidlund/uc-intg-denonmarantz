@@ -386,7 +386,8 @@ driver.
 A level in `RUST_LOG` replaces the level of `UC_LOG_LEVEL`. A `RUST_LOG` with a part that is not valid is ignored
 with a warning in the log. A `UC_LOG_LEVEL` that is not a level gives `info`, with no warning. A log level that was
 chosen in the setup replaces the level of both variables, see [Debug log](#debug-log). mDNS lines below info level
-are logged only when `RUST_LOG` has a level for `mdns_sd`.
+are logged only when `RUST_LOG` has a level for `mdns_sd`. At the level warn or error, the mDNS lines follow that
+level.
 
 The messages of `UC_API_MSG_TRACING` are debug lines with the target `ucr_integration::msg`. Backup data is not in
 them. They are logged when the log level has them: with a debug level from the setup or from `UC_LOG_LEVEL`, or
