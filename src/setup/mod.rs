@@ -503,7 +503,7 @@ impl<N: Network> DeviceSetup for DenonSetup<N> {
     type Found = Found;
     /// A new receiver has its options on the page of [`DeviceSetup::pair`], before the probe.
     /// A configured receiver has them on the page of the own action [`CONFIGURE_DEVICE`].
-    const SETTINGS_PAGES: &'static [&'static str] = &[];
+    const SETTINGS_PAGES: &[&str] = &[];
 
     /// Search the network, or ask the receiver at the address of the address page. A receiver
     /// that does not answer at the address shows the address page again.

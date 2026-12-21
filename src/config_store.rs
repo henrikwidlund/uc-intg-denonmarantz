@@ -1874,15 +1874,25 @@ pub async fn open_devices(dir: &Path) -> Result<DeviceStore<DeviceConfig>, Confi
         Ok(store) => return Ok(store),
         Err(e) => e.to_string(),
     };
+    let (dir, from) = (dir.to_path_buf(), path.clone());
+    // The file calls block, so they run off the async threads.
+    if let Err(e) = tokio::task::spawn_blocking(move || move_bad_file(&dir, &from, &msg)).await {
+        error!("Cannot move the unreadable {CONFIG_FILE}: {e}");
+    }
+    DeviceStore::with(JsonFile::at(path)).await
+}
+
+/// Moves `path`, a `config.json` that cannot be read, to a new file from [`bad_path`] in `dir`,
+/// then deletes old moved files. `msg` is the read error.
+fn move_bad_file(dir: &Path, path: &Path, msg: &str) {
     let bad = bad_path(dir, Timestamp::now());
-    match fs::rename(&path, &bad) {
+    match fs::rename(path, &bad) {
         Ok(()) => {
             error!("{msg}. The file was moved to {}", bad.display());
             remove_old_bad_files(dir, &bad);
         }
         Err(re) => error!("{msg}. Could not move the file to {}: {re}", bad.display()),
     }
-    DeviceStore::with(JsonFile::at(path)).await
 }
 
 /// Number of moved `config.json` files to keep. [`open_devices`] deletes the oldest.

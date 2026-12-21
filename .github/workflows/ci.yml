@@ -260,5 +260,5 @@ jobs:
       # The version is pinned, see openspec/README.md.
       - name: Validate the open changes and the living specs
         run: |
-          npx --yes @fission-ai/openspec@2.4.1 validate --changes --strict --no-interactive
-          npx --yes @fission-ai/openspec@2.4.1 validate --specs --strict --no-interactive
+          npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --changes --strict --no-interactive
+          npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --specs --strict --no-interactive

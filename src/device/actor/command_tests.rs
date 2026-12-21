@@ -1813,7 +1813,7 @@ async fn a_command_whose_send_time_ends_between_its_steps_is_not_sent() {
         let answer = command_with_a_step_between(&rig, msg, move |act, _| {
             assert_first_step_ended(act);
             // Fake delay: the actor is busy until less than the send time is left.
-            std::thread::sleep(late.saturating_duration_since(Instant::now()));
+            std::thread::sleep(late.saturating_duration_since(Instant::now())); // NOSONAR
         })
         .await;
         assert_eq!(Err(ServiceError::Timeout), answer_of(answer).await);
