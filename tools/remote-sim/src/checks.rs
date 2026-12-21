@@ -4536,6 +4536,81 @@ async fn dimmer_during_setup(ctx: &mut Ctx, option: &str) -> Result<String, Fail
     }
 }
 
+/// Wait before the answer of the options page in the second setup of [`setup_off`].
+const SETUP_OFF_WAIT_SECS: u64 = 360;
+
+/// New setups of the receiver of the checks while the main zone is off: HTTP with an answer at
+/// once, HTTP with an answer after [`SETUP_OFF_WAIT_SECS`], then telnet, which must show the
+/// turn-on page (the check skips the probe). Then an answer with no open setup. The receiver is
+/// switched off, never on.
+pub async fn setup_off(ctx: &mut Ctx) -> Check {
+    ensure!(!ctx.opt.http, "not with --http: the last setup sets telnet");
+    if ctx.client.text(&ctx.mp(), "state") != "OFF" {
+        switch_off(ctx).await?;
+    }
+    let mut notes = Vec::new();
+    for (name, telnet, wait) in [
+        ("HTTP at once", false, 0),
+        ("HTTP after wait", false, SETUP_OFF_WAIT_SECS),
+        ("telnet", true, 0),
+    ] {
+        let note = setup_while_off(ctx, telnet, wait)
+            .await
+            .map_err(|e| Fail::new(format!("{name}: {e}")))?;
+        notes.push(format!("{name}: {note}"));
+    }
+    let late = ctx
+        .client
+        .request("set_driver_user_data", json!({ "input_values": {} }))
+        .await?;
+    notes.push(format!("answer without setup: code {}", late["code"]));
+    let config = read_config(ctx).await?;
+    ensure!(
+        config_device(ctx, &config)?["use_telnet"] == true,
+        "config.json has no telnet after the last setup"
+    );
+    Ok(notes.join("; "))
+}
+
+/// One new setup with the address of the receiver. Waits `wait` seconds on the options page.
+/// With `telnet`, the turn-on page must come; it is answered with a skip.
+async fn setup_while_off(ctx: &mut Ctx, telnet: bool, wait: u64) -> Result<String, Fail> {
+    let address = ctx.opt.address.clone();
+    let page = start_setup(ctx, false).await?;
+    ensure!(
+        field_ids(&page).iter().any(|f| f == MODE_FIELD),
+        "advanced page: {page}"
+    );
+    ctx.client.answer(json!({ MODE_FIELD: "address" })).await?;
+    ctx.client.next_page(10).await?;
+    ctx.client.answer(json!({ ADDRESS_FIELD: address })).await?;
+    let page = ctx.client.next_page(ASK_PAGE_SECS).await?;
+    ensure!(
+        field_ids(&page).contains(&"connection_mode".to_owned()),
+        "options page: {page}"
+    );
+    for _ in 0..wait {
+        ctx.client.listen_ms(1000).await?;
+    }
+    let mode = if telnet { "use_telnet" } else { "use_http" };
+    let start = Instant::now();
+    ctx.client
+        .answer(json!({ "show_all_inputs": "true", "connection_mode": mode, "volume_step": "0.5" }))
+        .await?;
+    let mut turn_on = false;
+    while let Some(page) = ctx.client.next_page_or_done(PROBE_WAIT_SECS).await? {
+        ensure!(
+            telnet && field_ids(&page).contains(&"skip".to_owned()),
+            "unexpected page: {page}"
+        );
+        turn_on = true;
+        ctx.client.answer(json!({ "skip": "true" })).await?;
+    }
+    ensure!(turn_on == telnet, "no turn-on page with telnet");
+    let page = if turn_on { ", turn-on page shown" } else { "" };
+    Ok(format!("OK after {} ms{page}", start.elapsed().as_millis()))
+}
+
 pub async fn http_mode(ctx: &mut Ctx) -> Check {
     if ctx.opt.http {
         return Err(Fail::skip("--http: the driver is in HTTP mode"));

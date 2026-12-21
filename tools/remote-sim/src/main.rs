@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use ws::Client;
 
 /// All steps in the order of [`run`].
-const STEPS: [&str; 43] = [
+const STEPS: [&str; 44] = [
     "metadata",
     "setup",
     "entities",
@@ -54,6 +54,7 @@ const STEPS: [&str; 43] = [
     "volume",
     "power",
     "abort_setup",
+    "setup_off",
     "http_mode",
     "configure_options",
     "volume_step",
@@ -82,7 +83,7 @@ const BASE_STEPS: [&str; 3] = ["setup", "entities", "states"];
 /// the driver log. They always run, also after a stop with a signal, see [`run`].
 const END_STEPS: [&str; 2] = ["restore_power", "log"];
 /// Steps that run only if `--only` names them.
-const OPT_IN_STEPS: [&str; 2] = ["hold", "receiver_restart"];
+const OPT_IN_STEPS: [&str; 3] = ["hold", "receiver_restart", "setup_off"];
 
 /// A step in [`END_STEPS`] always runs. Else `--skip` wins. Without `--only`, all steps except
 /// [`OPT_IN_STEPS`] run. With `--only`, the named steps and [`BASE_STEPS`] run.
@@ -1379,6 +1380,8 @@ async fn middle_steps(ctx: &mut Ctx) {
     ctx.step("volume", checks::volume).await;
     ctx.step("power", checks::power).await;
     ctx.step("abort_setup", checks::abort_setup).await;
+    // Takes about 8 minutes, so only with `--only setup_off`.
+    ctx.step("setup_off", checks::setup_off).await;
     ctx.step("http_mode", checks::http_mode).await;
     ctx.step("configure_options", checks::configure_options)
         .await;

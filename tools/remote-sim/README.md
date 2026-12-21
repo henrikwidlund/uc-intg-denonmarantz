@@ -519,10 +519,10 @@ Volume during the set back:
 
 The steps run in this order: `metadata`, `setup`, `entities`, `states`, `position_sends`, `values`, `signal`, `heos`,
 `media_info`, `remote_ui`, `standby`, `remote_wake`, `quick_wake`, `unused_receiver`, `selects`,
-`remote_commands`, `media_keys`, `mute`, `source`, `sound_mode`, `volume`, `power`, `abort_setup`, `http_mode`,
-`configure_options`, `volume_step`, `hold`, `probe_again`, `backup_restore`, `unreachable`, `config_file`,
-`address_lookup`, `driver_restart`, `debug_log`, `python_config`, `broken_config`, `select_sweep`,
-`extra_entities`, `settings_restore`, `simple_commands`, `receiver_restart`, `restore_power`, `log`.
+`remote_commands`, `media_keys`, `mute`, `source`, `sound_mode`, `volume`, `power`, `abort_setup`,
+`setup_off`, `http_mode`, `configure_options`, `volume_step`, `hold`, `probe_again`, `backup_restore`,
+`unreachable`, `config_file`, `address_lookup`, `driver_restart`, `debug_log`, `python_config`, `broken_config`,
+`select_sweep`, `extra_entities`, `settings_restore`, `simple_commands`, `receiver_restart`, `restore_power`, `log`.
 
 - `metadata` asks the driver for its version and metadata. The driver id must be `denonavr_rs` and the metadata
   must have a setup schema.
@@ -854,6 +854,10 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
   `select_option` command was done; any other end line or no line fails the check. If the dimmer option is not
   known, no command is sent and the note says so. The configuration and the entities must stay, and the media
   player must be available after it.
+- `setup_off` switches the receiver off (never on) and adds it again with new setups: HTTP with an answer at
+  once, HTTP with an answer after 6 minutes on the options page, then telnet, which must show the turn-on page
+  (the check skips the probe). Then it answers with no open setup and notes the result code. It takes about
+  8 minutes. Not with `--http`.
 - `backup_restore` makes a backup with the menu of the advanced setup and restores it. The backup must have the
   receiver of the checks. After the restore, the entities must be the same and the receiver must be available.
   The backup is the same as the stored receivers, so the restore changes nothing.
@@ -957,7 +961,7 @@ Only one receiver address is allowed. An unknown option is refused.
 - A check that is in both lists does not run.
 - `restore_power` and `log` always run at the end, also with `--only` and `--skip`.
 - If `metadata`, `setup`, `entities` or `states` fails, only `restore_power` and `log` run after it.
-- `hold` and `receiver_restart` run only if `--only` names them.
+- `hold`, `receiver_restart` and `setup_off` run only if `--only` names them.
 
 `--kinds` and `--avoid-sources`:
 
