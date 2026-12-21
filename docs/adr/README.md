@@ -85,3 +85,4 @@ what is currently in force. See [docs/workflow.md](../workflow.md) and
 | [0053](0053-the-signal-check-time-is-a-setup-option.md) | The signal check time is a setup option | Accepted, supersedes part of 0050 |
 | [0054](0054-the-spec-and-the-library-come-before-python-parity.md) | The spec and the library come before Python parity | Accepted |
 | [0055](0055-receiver-quirks-wait-for-device-evidence-except-a-small-safe-fix.md) | Receiver quirks wait for device evidence, except a small safe fix | Accepted |
+| [0056](0056-only-first-party-steps-run-with-the-attestation-token.md) | Only first-party steps run with the attestation token | Accepted |
