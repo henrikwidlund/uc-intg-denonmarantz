@@ -1536,11 +1536,13 @@ fn keep_stored_takes_what_the_setup_does_not_read() {
     assert_eq!("192.0.2.77", cfg.address);
 }
 
-/// The notes before a probe start with the telnet note and say how long the probe takes.
+/// The notes before a probe start with the telnet note, say that the main zone must be on and
+/// say how long the probe takes.
 #[test]
-fn the_notes_say_how_long_the_probe_takes() {
+fn the_notes_before_a_probe_say_what_it_needs() {
     for note in [pages::PROBE_NOTE, pages::PROBE_AGAIN_NOTE] {
         assert!(note.starts_with(pages::telnet_note!()), "{note}");
+        assert!(note.contains(pages::main_zone_note!()), "{note}");
         assert!(note.contains(pages::probe_time!()), "{note}");
     }
 }

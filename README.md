@@ -214,6 +214,8 @@ It is off by default: the Remote firmware sends a tap at the press of a physical
   - The driver must be able to reach the receiver on TCP port 1255 (HEOS).
   - The Remote must be able to reach the receiver on TCP port 8015 (covers from AirPlay and USB, seen on an
     AVC-A10H): the driver sends the cover URL of the receiver to the Remote as it is.
+- With telnet, turn the receiver on before you add it: the setup asks the receiver which values it has, and
+  the main zone must be on for this. See [The probe](#the-probe).
 - Some old receivers allow only one telnet connection. If telnet does not work for you, use the connection
   mode _Use HTTP connection_. See [HTTP connection mode](#http-connection-mode).
 

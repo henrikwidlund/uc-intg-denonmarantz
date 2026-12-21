@@ -43,10 +43,21 @@ macro_rules! probe_time {
 #[cfg(test)]
 pub(crate) use probe_time;
 
+/// Note that the probe needs the main zone on, for the notes before a probe.
+macro_rules! main_zone_note {
+    () => {
+        "The main zone must be on for this. If it is off, the setup asks you to turn the receiver on."
+    };
+}
+#[cfg(test)]
+pub(crate) use main_zone_note;
+
 /// Note of a page that a probe follows when telnet is chosen.
 pub const PROBE_NOTE: &str = concat!(
     telnet_note!(),
-    "\n\nWith Telnet, the next step asks the receiver which settings it has. This ",
+    "\n\nWith Telnet, the next step asks the receiver which settings it has. ",
+    main_zone_note!(),
+    " The check ",
     probe_time!(),
     ". Please wait and do not close the setup."
 );
@@ -54,7 +65,9 @@ pub const PROBE_NOTE: &str = concat!(
 /// Note of the configure page, where a probe follows only with telnet and `probe_again`.
 pub const PROBE_AGAIN_NOTE: &str = concat!(
     telnet_note!(),
-    "\n\nWith Telnet and the check box above, the next step asks the receiver again which settings it has. This ",
+    "\n\nWith Telnet and the check box above, the next step asks the receiver again which settings it has. ",
+    main_zone_note!(),
+    " The check ",
     probe_time!(),
     ". Please wait and do not close the setup."
 );

@@ -10,6 +10,10 @@ A section without text stops the release.
 
 ## [Unreleased]
 
+### Changed
+
+- The options pages of the setup say that the main zone must be on for the check with telnet.
+
 ## [0.0.9-pre11] - 2026-12-21
 
 ### Added
