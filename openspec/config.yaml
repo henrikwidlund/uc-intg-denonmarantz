@@ -64,7 +64,8 @@ context: |
   `tools/manual_test.sh` runs the checks that need a real Remote, as the last step.
 
   Where things live: durable architecture decisions in docs/adr/ (immutable — supersede, never
-  edit); how the driver works in docs/ARCHITECTURE.md; behavior in openspec/; contribution rules
+  edit; a `Supersedes:` field that names only some parts of an ADR leaves the rest in force); how
+  the driver works in docs/ARCHITECTURE.md; behavior in openspec/; contribution rules
   and commit messages in CONTRIBUTING.md.
 
 # Per-artifact rules — appended to the matching artifact's instructions.

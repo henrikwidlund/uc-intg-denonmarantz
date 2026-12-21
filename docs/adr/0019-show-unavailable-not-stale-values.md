@@ -45,8 +45,9 @@ Alternatives considered:
   until the connect ends.
 - **Show unavailable while the driver connects again for a setup change or new receiver values.**
   Replaced in `7925099`: the receiver answered right before, so its values are not stale, and the
-  entities showed unavailable for the time of each such connect
-  (reconstructed; not written down at the time).
+  entities showed unavailable for the time of each such connect. `7925099` is a port of Apple TV
+  driver commit `ca0ed3f`, which gives this reason for the same rule after a network drop: a short
+  drop made the entities unavailable for a few seconds, even when the next connect worked at once.
 
 ## Consequences
 

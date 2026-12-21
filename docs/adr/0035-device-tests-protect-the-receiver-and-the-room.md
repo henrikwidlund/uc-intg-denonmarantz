@@ -14,8 +14,14 @@ The device tests send commands that change the state of a real receiver in a rea
 source, sound mode, settings, volume and mute. A new source can be much louder at the same
 volume. A test can stop in the middle, by a failure or a signal.
 
-Reason (reconstructed; not written down at the time): the rules protect the hearing of people in the
-room, the speakers, and the setup of the home from a test that goes wrong.
+Reason: the maintainer set two limits on 2026-11-21: never put the volume above -40 dB, and never
+select one named source of the home. Later questions and choices name what the rules guard against:
+a new source "can add up to +12 dB unseen" (a question of 2026-11-30), "A source left changed is a
+real problem" (a choice of 2026-11-28), and a setting whose set back fails can leave the IR remote
+of the receiver locked, "bad for the owner" (a choice of 2026-11-28).
+
+Reason (reconstructed), also: the rules protect the hearing of people in the room and the
+speakers.
 
 ## Decision
 
@@ -40,7 +46,12 @@ Tests against a receiver follow these rules:
 
 Alternatives considered:
 
-- None recorded.
+- **Lower the volume by 12 dB before a source select, then read the levels.** Rejected for the
+  mute guard of rule 2 (a choice of 2026-11-30).
+- **Keep the check of the old source and read the levels of the new source after the switch.**
+  Rejected for the mute guard of rule 2 (a choice of 2026-11-30).
+- **Send settings that cannot be set back.** Rejected: such settings may stay changed after a run,
+  so they are not sent (a choice of 2026-11-28).
 
 ## Consequences
 

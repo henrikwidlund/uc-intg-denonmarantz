@@ -26,8 +26,10 @@ sets no default of its own. `UC_SETUP_TIMEOUT=0` also means no limit. A value th
 stops the start of the driver.
 
 The reason is to follow the library, as the Apple TV driver
-(github.com/henrikwidlund/uc-intg-appletv) does. That a limit would cut off a probe or a user on the
-turn-on page is a second reason (reconstructed; not written down at the time).
+(github.com/henrikwidlund/uc-intg-appletv) does, with less own code: the maintainer chose
+(2026-12-14) "No limit": "Follow the library like Apple TV. Less own code."
+
+Reason (reconstructed), also: a limit would cut off a probe or a user on the turn-on page.
 
 Alternatives considered:
 

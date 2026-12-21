@@ -26,16 +26,25 @@ the media player, the remote entity, the selects, the sensors, the switches, the
 (`EntityKind::every` in `src/entities/mod.rs`). The order of answers that the library builds
 (`get_available_entities`, `get_entity_states`) is the library's order.
 
-The library order is accepted because no problem for a user has been seen with it
-(reconstructed; not written down at the time).
+Reason: the order matters with several devices: the media player and the remote entity control
+things like the volume, which must be ready first. The maintainer (2026-12-13): "this is where media
+player and remote entities are important to have firsts, because they control things like volume
+that you want available as soon as possible". Unfolded Circle declined to change the order of the
+library (a maintainer note of 2026-12-12). The maintainer then chose (2026-12-16) "same as apple
+tv": the library order is accepted on the library paths. Unfolded Circle is asked again only if a
+device test shows a real user problem (a maintainer note of 2026-12-16).
 
 Alternatives considered:
 
 - **The driver's own global order on all paths**: the media players of all receivers, then all
   remote entities, then the rest. This was the rule before the port. Rejected: the library owns
   the answers that list all entities, and the driver cannot sort them.
-- **Ask the library for an order rank per entity.** Not asked for: no user problem has been seen
-  (reconstructed; not written down at the time).
+- **Ask the library for an order rank per entity.** Rejected: a maintainer note of 2026-12-12
+  proposes it in a reply drafted to the declined order change, and the order point stays declined (a
+  maintainer note of 2026-12-16). They are asked again only if a device test shows a real user
+  problem.
+- **Rename the entity ids so that the id order fits.** Rejected: it breaks stored activities (a
+  choice of 2026-12-16).
 
 ## Consequences
 

@@ -21,11 +21,21 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 - Match the existing code style and follow Rust best practices.
 - Run the checks in [README.md](README.md#development) before opening a pull request.
 - Add a line under `## [Unreleased]` in `CHANGELOG.md` for a change that users notice.
+- Treat `tools/remote-sim` ([ADR 0034](docs/adr/0034-device-tests-run-in-remote-sim-first.md)),
+  `tools/manual_test.sh` and other device test scripts as test tools, not production code: they get
+  no edge-case hardening and no review rounds of their own. Code in them that enforces the safety
+  rules of [ADR 0035](docs/adr/0035-device-tests-protect-the-receiver-and-the-room.md) is reviewed
+  like driver code, and so are the tests and fake devices of the driver.
 
 ### Ask First
 
 - New crates and dependencies.
 - Large refactors or cross-cutting changes.
+- Breaking changes for users (`config.json`, entity ids, simple command names). They are allowed
+  until the first stable release, but they need approval and a new ADR that supersedes
+  [ADR 0002](docs/adr/0002-a-rust-driver-that-takes-over-python-receivers.md) (and
+  [ADR 0008](docs/adr/0008-config-json-stays-python-compatible-and-is-checked-on-load.md) for
+  `config.json`).
 - Any run against a real receiver or a real Remote (`tools/remote-sim`, `tools/manual_test.sh`).
 - Any command to a receiver that changes its state. Use read-only queries where you can.
 

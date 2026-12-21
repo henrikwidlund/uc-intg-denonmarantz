@@ -31,9 +31,12 @@ The build unwinds at a panic: the release profile has no `panic = "abort"`.
 - A panic in another task ends only that task, except in two library tasks (panic-recovery "A
   panic in another task ends only that task" and "Two library tasks pass a panic on").
 
-The reason for the limit of 3 restarts in 10 minutes (reconstructed; not written down at the time):
-the numbers were taken over from the Apple TV driver, a few restarts cover a rare bug, and a bug
-that comes back at each start would otherwise restart the receiver in a loop and fill the log.
+The reason for the limit of 3 restarts in 10 minutes: the numbers were taken over from the Apple
+TV driver, which took them from the Android TV driver of Unfolded Circle (a choice of 2026-12-18).
+`a1108cd` is the port of Apple TV driver commit `a899cfc`.
+
+Reason (reconstructed), also: a few restarts cover a rare bug, and a bug that comes back at each
+start would otherwise restart the receiver in a loop and fill the log.
 
 Alternatives considered:
 

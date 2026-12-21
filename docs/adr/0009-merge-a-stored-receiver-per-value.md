@@ -40,7 +40,9 @@ Alternatives considered:
   configured receiver replaced it and lost the values that the driver had stored meanwhile
   (integration-rust-sdk PR #157).
 - **The setup always wins.** Rejected: values that the driver found while the page was open would be
-  lost until it finds them again (reconstructed; not written down at the time).
+  lost until it finds them again. The maintainer chose (2026-12-16) "Only if page changed" over
+  "Edited always wins", after the question named an address that the driver learned while the page
+  was open.
 
 ## Consequences
 

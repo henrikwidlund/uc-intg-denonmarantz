@@ -21,8 +21,10 @@ the page "Turn on the receiver": the user turns the receiver on and chooses _Nex
 check. A skipped check stores the receiver without a probe. The device actor starts a probe by
 itself only while the main zone is on.
 
-Reason (reconstructed; not written down at the time): a receiver in a home must not switch on, and
-change the sound in the room, without a request of the user.
+Reason: a receiver in a home must not switch on, and change the sound in the room, without a
+request of the user. The maintainer chose (2026-12-01) "Ask user, can skip", where the driver never
+powers the receiver on by itself, over "Driver powers on", which is a write to the receiver and can
+cause sound.
 
 Alternatives considered:
 

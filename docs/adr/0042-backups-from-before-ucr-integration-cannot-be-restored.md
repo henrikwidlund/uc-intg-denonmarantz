@@ -23,12 +23,17 @@ its position"). The English text of the error also says that a new backup is nee
 (`locales/en_US.json`). The CHANGELOG tells users: "A backup of an
 earlier version cannot be restored: make a new backup after the update."
 
-Reason (reconstructed; not written down at the time): a converter would be code for a one-time step,
-and a new backup after the update does the same.
+Reason: a restore of an old backup during an update is a rare case. The maintainer (2026-12-15),
+for the Apple TV driver: "we should not support restore from a different format, only migrating a
+file during upgrade since the usecase for having to restore while doing an upgrade is an extreme
+edge case." For this driver the maintainer chose the same day "Yes, config file only": "Old
+backup texts are not supported after the port."
 
 Alternatives considered:
 
-- **Read the old backup format.** Rejected: the user makes a new backup after the update.
+- **Read the old backup format.** Rejected: see the reason above. The options "Hook converts old
+  text", "Own action converts", "User converts by hand" and "Last release migrates" were rejected
+  too (choices of 2026-12-15).
 
 ## Consequences
 

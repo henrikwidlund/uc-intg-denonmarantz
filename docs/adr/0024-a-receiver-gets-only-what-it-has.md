@@ -18,10 +18,14 @@ The receiver tells what it has in several places: the feature list and `CommApiV
 `Deviceinfo.xml`, the brand, the answers to the telnet probe, and the setup options for Dirac and
 the tuner. In the HTTP connection mode, the driver also knows which values it can read.
 
-Reason (reconstructed; not written down at the time): a button that does nothing and an entity that
-always shows `--` confuse the user and fill the Remote with items that do not work. A receiver that
-tells too little loses nothing because of the feature list or the version, so that it loses nothing
-that it has.
+Reason: items that do not work are removed. The maintainer (2026-11-26), about remote entity
+commands that always fail: "if they don't work then they should be removed". The feature list is
+trusted: "if we have no proof that deviceinfo lies, then we should trust it" (the maintainer,
+2026-11-21). A receiver that tells too little loses nothing because of the feature list or the
+version, so that it loses nothing that it has: receivers older than about 2016 have no feature list,
+and for them the feature list hides nothing (a choice of 2026-11-21).
+
+Reason (reconstructed), also: an entity that always shows `--` confuses the user.
 
 ## Decision
 

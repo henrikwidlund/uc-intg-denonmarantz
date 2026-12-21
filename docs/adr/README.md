@@ -20,6 +20,9 @@ what is currently in force. See [docs/workflow.md](../workflow.md) and
 - **Immutable once accepted.** Do not change what a decided ADR says — record a **new** ADR whose
   `Status` is "accepted, supersedes ADR-NNNN" and whose `Supersedes:` field names the prior one;
   leave the old file unchanged.
+- **Partial supersede.** A new ADR can replace only some parts of an old one. Its `Supersedes:`
+  field then names them, for example "ADR NNNN, only item 2". The rest of the old ADR stays in
+  force. The new ADR's `Status` then is, for example, "accepted, supersedes part of ADR NNNN".
 - **Keep it short.** An ADR takes 10–20 minutes to write. If it takes much longer, it is probably a
   change, not an ADR.
 
@@ -76,6 +79,9 @@ what is currently in force. See [docs/workflow.md](../workflow.md) and
 | [0047](0047-ci-and-the-build-both-run-on-main.md) | CI and the build both run on main | Accepted |
 | [0048](0048-the-build-reads-each-archive-back-before-the-upload.md) | The build reads each archive back before the upload | Accepted |
 | [0049](0049-releases-and-docker-images-need-a-changelog-section.md) | Releases and Docker images need a changelog section | Superseded by 0052 |
-| [0050](0050-receiver-timing-comes-from-the-library-with-a-stable-telnet-time.md) | Receiver timing comes from the library, with a stable telnet time | Accepted, supersedes 0022 |
+| [0050](0050-receiver-timing-comes-from-the-library-with-a-stable-telnet-time.md) | Receiver timing comes from the library, with a stable telnet time | Accepted, supersedes 0022; the sentence "Timing is not a setup option" and, for the signal check time, its rejected alternative superseded by 0053 |
 | [0051](0051-the-reconnect-wait-comes-from-ucr-integration-at-most-5-s.md) | The reconnect wait comes from ucr-integration, at most 5 s | Accepted, supersedes 0043 |
 | [0052](0052-releases-and-docker-images-need-a-valid-tag-and-a-changelog-section.md) | Releases and Docker images need a valid tag and a changelog section | Accepted, supersedes 0049 |
+| [0053](0053-the-signal-check-time-is-a-setup-option.md) | The signal check time is a setup option | Accepted, supersedes part of 0050 |
+| [0054](0054-the-spec-and-the-library-come-before-python-parity.md) | The spec and the library come before Python parity | Accepted |
+| [0055](0055-receiver-quirks-wait-for-device-evidence-except-a-small-safe-fix.md) | Receiver quirks wait for device evidence, except a small safe fix | Accepted |

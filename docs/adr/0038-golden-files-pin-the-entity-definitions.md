@@ -15,9 +15,12 @@ options, the order of the simple commands, and the buttons and pages of the remo
 definitions are built from code and from the receiver configuration, so a small code change can
 change them without notice.
 
-Reason (reconstructed; not written down at the time): the definitions are a contract with the
-Remote, and the Remote keeps the definition it got when the user added the entity, so a changed
-definition can mean that users must add the entity again.
+Reason: after the move to typed definitions, no test pinned the definitions anymore, so a typo in
+a definition failed no test. The maintainer chose (2026-12-17) "Golden tests now".
+
+Reason (reconstructed), also: the definitions are a contract with the Remote, and the Remote keeps
+the definition it got when the user added the entity, so a changed definition can mean that users
+must add the entity again.
 
 ## Decision
 

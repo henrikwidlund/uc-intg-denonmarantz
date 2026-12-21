@@ -84,7 +84,9 @@ of the script says when to run it and how to install
 
 ## Testing with real devices
 
-Some changes need a real receiver. [`tools/remote-sim`](tools/remote-sim/README.md) acts as the Remote and runs most tests with a real receiver. `tools/manual_test.sh` runs the tests that need a real Remote, step by step. In your PR, say which devices and software versions you tested with.
+Some changes need a real receiver. [`tools/remote-sim`](tools/remote-sim/README.md) acts as the Remote and runs most tests with a real receiver. `tools/manual_test.sh` runs the tests that need a real Remote, step by step. In your PR, say which devices and software versions you tested with. For a fix of a receiver quirk, [ADR 0055](docs/adr/0055-receiver-quirks-wait-for-device-evidence-except-a-small-safe-fix.md) says when a device test is needed and what the PR names.
+
+A device test script sends each action itself when a command can do it, and logs each command with its time. A person acts only where no command can do it, and only on a cue from the script, because a person cannot time an action to the second. Rule 2 of [ADR 0035](docs/adr/0035-device-tests-protect-the-receiver-and-the-room.md) leaves one step to a person even though a command could do it: setting the source back after a blocked unmute.
 
 ## Commit Messages
 

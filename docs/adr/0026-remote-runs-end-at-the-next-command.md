@@ -34,15 +34,23 @@ Remote does not send one.
 The order of the steps of a repeated sequence is a separate decision, see
 [ADR 0045](0045-a-repeated-sequence-repeats-as-a-whole.md).
 
-Reason for point 2 (reconstructed; not written down at the time): without `stop_send`, the next
-command is the only way for a user to end a long run, and a run that went on would mix its steps
-with the new command.
+Reason for point 2: a long run must not block everything else, and the user can stop it with a press
+that the driver takes, as in the Apple TV driver. The maintainer (2026-12-08): "a long running
+command from remote entity should be cancelled, we do not want it to live forever blocking
+everything else." On 2026-12-16 the maintainer chose "Any command ends" over "Only new run", where a
+run stops only at a new run of several steps or a disconnect.
+
+Reason (reconstructed), also: a run that went on would mix its steps with the new command.
 
 Alternatives considered:
 
 - **`stop_send` without press-and-hold**, as the driver had before the port to the library.
-  Rejected: the `stop_send` feature turns on press-and-hold in the library, so the driver cannot
-  offer `stop_send` without it (reconstructed; not written down at the time).
+  Rejected: no Remote was seen to use it, and the Apple TV driver drops it too (a choice of
+  2026-12-16). The maintainer (2026-12-12): "i think they would add this when something would
+  actually use it. that feature as far as i know is not used on the remotes yet". That the feature
+  turns on press-and-hold in the library came up later (a choice of 2026-12-18).
+- **Keep `stop_send` on the raw remote entity of the library ("Keep via Raw").** Rejected with the
+  point above (a choice of 2026-12-16).
 
 ## Consequences
 

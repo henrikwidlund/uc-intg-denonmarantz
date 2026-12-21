@@ -104,7 +104,8 @@ between the driver and its libraries, a "we are deliberately _not_ doing X".
 In short: a **change** describes _work to build_; an **ADR** records _a decision and its
 rationale_. ADRs are **immutable** once accepted — a changed decision is a _new_ ADR whose `Supersedes:`
 field names the old one; the schema's `adr` step follows those links to know what is currently in
-force.
+force. When the field names only some parts of the old ADR, the rest of it stays in force
+([docs/adr/README.md](adr/README.md)).
 
 ## Tooling
 

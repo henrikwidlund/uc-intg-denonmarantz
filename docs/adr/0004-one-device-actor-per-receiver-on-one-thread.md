@@ -42,6 +42,10 @@ Alternatives considered:
   of changes would depend on lock order (reconstructed; not written down at the time).
 - **A new actor for each connect.** Rejected: the state, the queued commands and the found values
   would be lost or passed on at each reconnect (reconstructed; not written down at the time).
+- **A new actor at each setup save, with a watch of the actor address.** Rejected: the maintainer
+  chose (2026-12-16) one actor that takes the new configuration, as the Apple TV driver does: the
+  address of the actor never changes, the handlers are never stale, and there is less code. The
+  rejected option needed own code and connected again at every save.
 
 ## Consequences
 

@@ -29,10 +29,18 @@ internal error (500), and a command for a receiver whose device actor has stoppe
 Commands that cannot be done now are not sent and answer OK too; the list is in
 command-execution, "Commands that cannot be done now are not sent".
 
+Reason: the user cannot act on an error dialog, and must be able to press again without closing it
+first. The maintainer (2026-12-04): "user can't do anything with big red error ... try again without
+having to dismiss error". On 2026-12-20 the maintainer chose the same rule for too many waiting
+commands in this driver and the Apple TV driver: OK with a warning in the log, because a new press
+fixes it.
+
 Alternatives considered:
 
 - **An error answer for each failure.** Rejected: the user must close an error for a command
   that works when sent again.
+- **An error answer (503) for too many waiting commands, so that the user sees why.** Rejected by
+  the choice of 2026-12-20 above.
 
 ## Consequences
 

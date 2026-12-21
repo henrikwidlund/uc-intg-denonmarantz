@@ -32,8 +32,12 @@ of the Remote comes up. A lookup by host name gets 3 seconds of its own.
 
 Alternatives considered:
 
-- **A parallel second connect after 250 ms** (`1f2acdc`). Removed in `aa34069`: two connects read
-  the receiver at the same time (reconstructed; not written down at the time).
+- **A parallel second connect after 250 ms** (`1f2acdc`). Removed in `aa34069`: the maintainer
+  decided to take the rule of the Python driver, which was tuned on the maintainer's test receiver
+  and starts its tries one after the other, and then to remove the second connect (a maintainer note
+  of 2026-11-18). A maintainer note of the same time also says that the second connect no longer
+  applies at a wake-up, because a connect with the stored receiver values sends nothing. Reason
+  (reconstructed), also: two connects read the receiver at the same time.
 - **The rule of the Python driver**, max(0.5 s, 3 times the last start), at most 2 restarts
   (`aa34069`). Replaced in `eb28801` (a floor of 0.2 seconds) and `f9301a0` (the fastest of
   the last 5 starts, and 4 restarts): a slow connect after a wake-up must not raise the limit of
