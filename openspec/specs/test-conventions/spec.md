@@ -55,8 +55,12 @@ builds state once SHALL get a warm-up run before the count. The tests SHALL run 
 tests.
 
 #### Scenario: A change that allocates more on the update path
-- **WHEN** a change makes one update of all entity attributes allocate more than 360 times or more than 31,400 bytes
+- **WHEN** a change makes one update of all entity attributes allocate more than 325 times or more than 18,900 bytes
 - **THEN** `alloc_update_path` fails and shows the measured counts
+
+#### Scenario: A setting that no entity shows
+- **WHEN** a change makes a setting that no entity shows build an entity or allocate
+- **THEN** `alloc_hidden_setting_update` fails
 
 ### Requirement: Golden files pin the entity definitions
 The entity definitions that the Remote gets SHALL be compared with the golden JSON files of three
