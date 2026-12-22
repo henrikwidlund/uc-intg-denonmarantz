@@ -718,6 +718,9 @@ answer it saves the address: the receiver can be off.
 - Commands that do not need the state of the receiver are sent when the receiver is known, before the start
   ends: power on and off, volume, mute on and off, cursor keys and enter, back, context menu, info, raw text,
   and next, previous and stop on receivers that cannot have HEOS. Toggles need the state.
+- In the first seconds after a connect (about 8 seconds on an AVC-A10H), the driver reads the start values and
+  the receiver sends many events. The receiver then takes longer to do a command: up to about 1.5 seconds in a
+  test, and about 0.1 seconds after that. The driver sends the command at once and no command is lost.
 - Channel up and down read the source: on the HD Radio source they go to the HD Radio presets.
 - Commands keep their order: a command after one that waits also waits.
 - A command whose connection cannot be opened is tried again for up to 3 seconds. A command sent before the
