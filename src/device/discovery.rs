@@ -85,19 +85,27 @@ pub async fn discover() -> Result<Vec<DiscoveredReceiver>, Error> {
 }
 
 /// The IP addresses of a host name, IPv4 first, without repeats. An IPv6 address has no brackets,
-/// like the addresses of the setup.
+/// like the addresses of the setup. Link-local IPv6 addresses are left out, see [`usable`].
 pub async fn resolve(host: &str) -> std::io::Result<Vec<String>> {
-    let mut ips: Vec<IpAddr> = tokio::net::lookup_host((host, 80))
-        .await?
-        .map(|a| a.ip())
-        .collect();
+    let ips = tokio::net::lookup_host((host, 80)).await?;
+    Ok(usable(ips.map(|a| a.ip())))
+}
+
+/// The addresses of `ips` as texts, IPv4 first, without repeats and without the link-local IPv6
+/// addresses. An `IpAddr` has no scope id, and a link-local address needs one.
+fn usable(ips: impl Iterator<Item = IpAddr>) -> Vec<String> {
+    let mut ips: Vec<IpAddr> = ips.filter(|ip| !is_link_local(*ip)).collect();
     ips.sort_by_key(IpAddr::is_ipv6);
-    Ok(ips
-        .iter()
+    ips.iter()
         .enumerate()
         .filter(|(i, ip)| !ips[..*i].contains(ip))
         .map(|(_, ip)| ip.to_string())
-        .collect())
+        .collect()
+}
+
+/// Returns `true` for a link-local IPv6 address.
+pub const fn is_link_local(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
 }
 
 /// Find the receiver of a configuration in the discovered ones, see [`is_receiver`].
@@ -399,7 +407,7 @@ impl GatedAvr {
             }
         };
         if let Err(e) = self.gate.read(read).await {
-            debug!("{names:?} not read: {e}");
+            debug!("[{}] {names:?} not read: {e}", self.avr.info().host);
         }
     }
 
@@ -464,7 +472,7 @@ pub async fn probe(
 
 /// [`probe`] with the time limit `limit` for all tries. On a receiver with HEOS, it also opens
 /// HEOS and waits up to [`HEOS_PROBE_WAIT`] after the probe, so that the result has the HEOS
-/// version. At the end, and also when the probe is cancelled, for example after a setup abort,
+/// version. At the end, and also when the probe is canceled, for example after a setup abort,
 /// dropping the `Avr` closes its connections gracefully in the background while the runtime runs.
 /// The result can come before the close ends.
 pub(crate) async fn probe_within(
@@ -955,7 +963,7 @@ pub async fn read_extra_values(avr: &GatedAvr) {
         .map(Ask::from)
         .collect();
     if let Err(e) = avr.ask(asks).await {
-        debug!("extra values not read: {e}");
+        debug!("[{}] extra values not read: {e}", info.host);
     }
 }
 
@@ -1616,6 +1624,27 @@ mod resolve_tests {
         unique.dedup();
         assert_eq!(ips.len(), unique.len(), "{ips:?}");
         assert!(ips.iter().all(|ip| !ip.contains('[')), "{ips:?}");
+    }
+
+    /// A link-local IPv6 address is left out, also when it is the only address. Other IPv6
+    /// addresses stay, after the IPv4 addresses.
+    #[test]
+    fn link_local_ipv6_addresses_are_left_out() {
+        let ips = |texts: &[&str]| usable(texts.iter().map(|t| t.parse().expect("an IP address")));
+        assert_eq!(
+            ["192.0.2.1", "169.254.1.1", "2001:db8::1"],
+            *ips(&[
+                "fe80::1",
+                "2001:db8::1",
+                "192.0.2.1",
+                "febf::1",
+                "169.254.1.1",
+                "2001:db8::1",
+            ])
+        );
+        assert_eq!(Vec::<String>::new(), ips(&["fe80::1"]));
+        // `fec0::/10` is not link-local.
+        assert_eq!(["fec0::1"], *ips(&["fec0::1"]));
     }
 }
 

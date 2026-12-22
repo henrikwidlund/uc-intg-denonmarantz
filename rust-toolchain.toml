@@ -3,6 +3,7 @@
 # Change both together. Dependabot updates only the Dockerfile.
 #
 # Install it with `rustup toolchain install` in the repository. The minimum Rust version is
-# `rust-version` in Cargo.toml.
+# `rust-version` in Cargo.toml. The comment wrap check uses its own nightly, see
+# tools/fmt-comments.sh.
 [toolchain]
 channel = "1.100.1"

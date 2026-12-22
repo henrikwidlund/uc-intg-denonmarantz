@@ -45,7 +45,9 @@ context: |
 
   Verification, identical to what CI runs (CI sets `RUSTFLAGS=-D warnings`; locally add
   `-- -D warnings` to clippy): the Rust version in the Dockerfile equals the one in
-  `rust-toolchain.toml`; `cargo fmt --all --check`; `cargo clippy --locked --all-targets`, also
+  `rust-toolchain.toml`; `cargo fmt --all --check`; `tools/fmt-comments.sh --check` (the comment
+  wrap, with the nightly rustfmt that `tools/fmt-comments.sh --toolchain` prints);
+  `cargo clippy --locked --all-targets`, also
   with `--no-default-features` and with `--features sensitive-logs`;
   `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items`;
   `tools/third-party-licenses.sh --check`; `tools/spdx-check.sh`;

@@ -51,8 +51,7 @@ skills fetch their instructions from the copy. Only the validation follows the C
 
 The CLI is pinned: every command in this repository names the same version, 2.4.1, so a new
 OpenSpec release changes nothing until it is adopted on purpose. The "OpenSpec version" workflow
-checks on each pull request that changes a Markdown file, `.gitignore`, the OpenSpec config, the
-CI workflow or the check that all commands name the same version, and fails once a week while
+checks on each pull request that all commands name the same version, and fails once a week while
 OpenSpec has a newer release, with these steps in its job summary
 (`python3 tools/openspec-version.py --latest` runs the same check locally). To adopt a release, read
 its release notes, compare the copy with its built-in `spec-driven` schema, and then change the

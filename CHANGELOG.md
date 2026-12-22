@@ -10,6 +10,37 @@ A section without text stops the release.
 
 ## [Unreleased]
 
+### Changed
+
+- The version of every build fits the 20 characters that the Remote allows. A commit after a tag
+  gets `<tag>g<hash>` (pre-release tag) or `<tag>-g<hash>` (stable tag). A longer version stops
+  the build.
+- A build with changes that are not committed ends with `+d` in place of `-dirty`. Changes in
+  `locales` and files that git does not track count too.
+- A command sequence of the remote is refused when its commands times the repeat count are more
+  than 200.
+- A command that the receiver has no command for, or that the driver does not know, is always
+  answered OK and logged, for every entity (before: an error for some).
+- An error answer for a command that is not supported (501) has the text `Unknown command: ` and
+  the name.
+- Error texts sent to the Remote start with a capital letter. The text of a command that is not
+  possible starts with "Not possible: ".
+- The text of the first setup page says "receivers" and "the Remote" (before: "Receivers" and
+  "the remote").
+
+### Fixed
+
+- Select options with the same name (input sources, Dirac filters) always get different names,
+  and a Dirac filter option selects the slot with exactly that name.
+- The media player simple commands `send_cmd`, `send_cmd_sequence` and `stop_send` are not sent
+  to the receiver as text.
+- Setup: an address in square brackets is accepted only if it is an IPv6 address. Other text
+  with "[" or "]" is refused.
+- Setup: a host name that resolves only to IPv6 link-local addresses (`fe80::/10`) is not stored
+  as such an address: these addresses cannot connect without a scope id.
+- Setup: an IPv6 link-local address (`fe80::/10`) without a zone is refused with a text that
+  asks for a zone, for example `fe80::1%eth0`.
+
 ## [0.0.9-pre12] - 2026-12-21
 
 ### Changed

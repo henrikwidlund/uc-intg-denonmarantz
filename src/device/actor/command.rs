@@ -37,14 +37,11 @@ fn send_end(deadline: Instant) -> Option<Instant> {
 }
 
 /// The most entity commands of one receiver that wait for the connect or for the command before
-/// them. A further command is refused, so that the receiver does not get many old key presses
+/// them. A further command is dropped, so that the receiver does not get many old key presses
 /// late, for example volume steps. HEOS commands do not wait for the receiver. Remote runs with
 /// more than one step and the end of the runs ([`DeviceOp::EndRuns`]) are answered at once. These
-/// are not counted and never refused.
+/// are not counted and never dropped.
 pub(super) const MAX_WAITING_CMDS: usize = 8;
-
-/// The text of a command that is refused because [`MAX_WAITING_CMDS`] commands wait.
-pub(super) const QUEUE_FULL: &str = "Too many commands are waiting for the receiver";
 
 /// The repeat of a held button that waits for its first send, see
 /// [`DenonActor::spawn_repeat`].
@@ -214,8 +211,8 @@ impl DenonActor {
     }
 }
 
-/// Wait until a command can be sent, until [`SEND_TIME`] before `deadline`. Nothing is sent while
-/// it waits: it can answer with a timeout and be tried again.
+/// Wait until a command can be sent, until [`SEND_TIME`] before `deadline`. `None` when the time
+/// is over. Nothing is sent while it waits: it can answer with a timeout and be tried again.
 ///
 /// The commands keep their order: one that waits for the connect holds the lock, so the ones after
 /// it wait too. One that does not read the state waits only for the receiver.
@@ -225,10 +222,8 @@ async fn wait_turn(
     early: watch::Receiver<Option<Arc<Avr>>>,
     without_state: bool,
     deadline: Instant,
-) -> Result<tokio::sync::OwnedMutexGuard<()>, ServiceError> {
-    let Some(end) = send_end(deadline) else {
-        return Err(ServiceError::Timeout);
-    };
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    let end = send_end(deadline)?;
     timeout_at(end, async {
         let guard = lock.lock_owned().await;
         if without_state {
@@ -239,14 +234,15 @@ async fn wait_turn(
         guard
     })
     .await
-    .map_err(|_| ServiceError::Timeout)
+    .ok()
 }
 
 /// Answer with the result of `send`, or with a timeout at `deadline`. A send that is not done then
 /// is not stopped: it ends in the background, so that a telnet line is not cut. A lock that `send`
 /// holds stays held until the send ends, so the next commands still come after it. `finish` gets
 /// the output of the send, and `true` when the answer was a timeout. `log_timeout` writes the log
-/// line for the timeout.
+/// line for the timeout. The caller remembers a pause only after an OK answer: a pause is not
+/// remembered when the send ends after the timeout answer.
 async fn answer_by<T>(
     send: impl Future<Output = T> + 'static,
     deadline: Instant,
@@ -339,8 +335,8 @@ pub(super) async fn send_command(
     expected: &Expected,
     job: &commands::Job,
     attempt: Option<watch::Receiver<u64>>,
-    name: &str,
 ) -> Result<(), ServiceError> {
+    let name = cfg.name.as_str();
     let msg = job.msg();
     let send = commands::run(avr, heos, cfg, expected, job);
     let started = Instant::now();
@@ -400,20 +396,17 @@ async fn send_to(
     cfg: &DeviceConfig,
     expected: &Expected,
     job: &commands::Job,
-    name: &str,
 ) -> Result<(), Failure> {
     let first = match &target.avr {
         Some(avr) => {
             let heos = target.heos.as_ref();
-            send_command(avr, heos, cfg, expected, job, target.attempt, name).await
+            send_command(avr, heos, cfg, expected, job, target.attempt).await
         }
         None => Err(ServiceError::NotConnected),
     };
     match first {
         // Boxed: the state of a resend is not kept in the future of every command.
-        Err(ServiceError::NotConnected) => {
-            Box::pin(send_again(resend, cfg, expected, job, name)).await
-        }
+        Err(ServiceError::NotConnected) => Box::pin(send_again(resend, cfg, expected, job)).await,
         other => other.map_err(Failure::from),
     }
 }
@@ -432,8 +425,8 @@ pub(super) async fn send_again(
     cfg: &DeviceConfig,
     expected: &Expected,
     job: &commands::Job,
-    name: &str,
 ) -> Result<(), Failure> {
+    let name = cfg.name.as_str();
     let msg = job.msg();
     let cmd = command_name(msg);
     let not_sent = |reason: &'static str| {
@@ -448,9 +441,6 @@ pub(super) async fn send_again(
         return no_time();
     };
     let addr = &resend.addr;
-    if !addr.alive() {
-        return not_sent("stopped");
-    }
     let Ok(Some(again)) = addr.send_again(resend.ask()).await else {
         return not_sent("disconnected, setup changed or stopped");
     };
@@ -492,7 +482,6 @@ pub(super) async fn send_again(
         expected,
         job,
         target.attempt,
-        name,
     )
     .await
     .map_err(Failure::from)
@@ -611,7 +600,8 @@ pub(super) fn answer_to(reply: Option<CommandReply>, answer: Result<(), ServiceE
 /// closed or opened again. `attempt` is from [`Connecting`], `None` for a command that came while
 /// connected. Such a command, and one whose connection did not change, is sent before a
 /// disconnect closes the connection, if the disconnect gets the command lock in time, see
-/// `DenonActor::disconnect`.
+/// `DenonActor::disconnect`. The reason: a power off that waits must reach the receiver before
+/// the Remote sleeps.
 ///
 /// [`Disconnect`]: crate::device::DeviceMsg::Disconnect
 fn stale(attempt: Option<&watch::Receiver<u64>>, then: u64, now: u64) -> bool {
@@ -751,9 +741,9 @@ impl DenonActor {
         }
     }
 
-    /// Whether `job` must be refused because [`MAX_WAITING_CMDS`] commands wait. A command for
-    /// HEOS does not wait, so it is never refused. The answer to the Remote is OK, see
-    /// [`ServiceError::answers_ok`], and [`sent`] logs the refusal as a warning.
+    /// Whether `job` must be dropped because [`MAX_WAITING_CMDS`] commands wait. A command for
+    /// HEOS does not wait, so it is never dropped. The answer to the Remote is OK, see
+    /// [`ServiceError::answers_ok`], and [`sent`] logs it as a warning.
     fn queue_full(&self, job: &commands::Job) -> bool {
         self.waiting_cmds >= MAX_WAITING_CMDS && self.heos_target(job).is_none()
     }
@@ -793,10 +783,9 @@ impl DenonActor {
         // An operation that does not fit the entity starts no connect.
         let (job, connecting) = match commands::Job::sort(msg) {
             commands::Sorted::Single(job) => {
-                // Before the connect and the end of the runs: a refused command changes nothing.
+                // Before the connect and the end of the runs: a dropped command changes nothing.
                 if self.queue_full(&job) {
-                    let e = ServiceError::ServiceUnavailable(QUEUE_FULL.into());
-                    return self.answer_error(job.msg(), e, reply);
+                    return self.answer_error(job.msg(), ServiceError::TooManyWaiting, reply);
                 }
                 match self.command_link(ctx) {
                     Ok(connecting) => {
@@ -857,12 +846,8 @@ impl DenonActor {
                     sent(Err(failure), name, command_name(job.msg()), false)
                 };
                 let no_time = NotSent::NoTime(Some(received));
-                let guard = match guard {
-                    Ok(guard) => guard,
-                    Err(ServiceError::Timeout) => {
-                        return (not_sent(ServiceError::Timeout, no_time), None);
-                    }
-                    Err(e) => return (sent(Err(e), name, command_name(job.msg()), false), None),
+                let Some(guard) = guard else {
+                    return (not_sent(ServiceError::Timeout, no_time), None);
                 };
                 if stale {
                     return (not_sent(ServiceError::NotConnected, NotSent::Stale), None);
@@ -888,7 +873,7 @@ impl DenonActor {
                 let log_timeout = timeout_line(&cfg, job.msg());
                 let send = async move {
                     let _guard = guard;
-                    let result = send_to(target, &resend, &cfg, &expected, &job, &cfg.name).await;
+                    let result = send_to(target, &resend, &cfg, &expected, &job).await;
                     (result, cfg, job)
                 };
                 let finish = |(result, cfg, job): (
@@ -950,7 +935,7 @@ mod tests {
             let start = Instant::now();
             let deadline = deadline_after(Duration::from_millis(200));
             let result = wait_turn(lock, None, no_receiver(), false, deadline).await;
-            assert!(matches!(result, Err(ServiceError::Timeout)));
+            assert!(result.is_none());
             let waited = start.elapsed();
             assert!(waited >= Duration::from_millis(200), "{waited:?}");
             assert!(waited < Duration::from_secs(1), "{waited:?}");
@@ -1012,7 +997,7 @@ mod tests {
                 // The actor keeps the sender while it runs.
                 let (_early_tx, early) = watch::channel(None);
                 let result = wait_turn(lock, connecting, early, without_state, deadline).await;
-                assert!(matches!(result, Err(ServiceError::Timeout)));
+                assert!(result.is_none());
                 // After the wait. The connect does not end.
                 let waited = start.elapsed();
                 assert!(waited >= Duration::from_millis(200), "{waited:?}");
@@ -1031,7 +1016,7 @@ mod tests {
             // Own limit: the deadline of the wait that the test checks.
             let deadline = Instant::now() + SEND_TIME / 2;
             let result = wait_turn(lock, None, no_receiver(), false, deadline).await;
-            assert!(matches!(result, Err(ServiceError::Timeout)));
+            assert!(result.is_none());
             let waited = start.elapsed();
             assert!(waited < SEND_TIME / 4, "{waited:?}");
         })
@@ -1147,7 +1132,8 @@ mod tests {
                 Ok(()),
                 sent(Ok::<(), ServiceError>(()), "A", RemoteText("c"), late)
             );
-            let errors: [fn() -> ServiceError; 4] = [
+            let errors: [fn() -> ServiceError; 5] = [
+                || ServiceError::TooManyWaiting,
                 || ServiceError::Blocked("x".into()),
                 || ServiceError::NotSupported("x".into()),
                 || ServiceError::Timeout,

@@ -37,7 +37,7 @@ pub enum EntityCommand {
 }
 
 /// What the device actor does for an entity command.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum DeviceOp {
     /// The actions of a media player or remote command. A media player command is a run of one
     /// action.
@@ -54,38 +54,6 @@ pub enum DeviceOp {
 }
 
 impl EntityCommand {
-    /// The command `cmd_id` of the Integration API with `params` for the entity `kind`, as the
-    /// library reads it. A sensor has no commands: its commands are not supported. For tests:
-    /// the live path is the library.
-    #[cfg(test)]
-    pub fn from_api(
-        kind: EntityKind,
-        cmd_id: &str,
-        params: serde_json::Map<String, serde_json::Value>,
-    ) -> Result<Self, ServiceError> {
-        use ucr_integration::entity::EntityKind as _;
-        let command = match kind {
-            EntityKind::MediaPlayer => {
-                lib::MediaPlayer::parse_command(cmd_id, params).map(Self::MediaPlayer)
-            }
-            EntityKind::Remote => lib::Remote::parse_command(cmd_id, params).map(Self::Remote),
-            EntityKind::Select(kind) => {
-                lib::Select::parse_command(cmd_id, params).map(|c| Self::Select(kind, c))
-            }
-            EntityKind::Switch(kind) => {
-                lib::Switch::parse_command(cmd_id, params).map(|c| Self::Switch(kind, c))
-            }
-            EntityKind::Number(kind) => {
-                lib::Number::parse_command(cmd_id, params).map(|c| Self::Number(kind, c))
-            }
-            EntityKind::Sensor(_) => {
-                let text = format!("unknown command: {}", RemoteText(cmd_id));
-                return Err(ServiceError::NotSupported(text));
-            }
-        };
-        command.map_err(ServiceError::from)
-    }
-
     /// The entity kind of the command.
     pub const fn kind(&self) -> EntityKind {
         match self {

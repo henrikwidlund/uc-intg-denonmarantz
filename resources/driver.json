@@ -27,7 +27,7 @@
         "field": {
           "label": {
             "value": {
-              "en": "The integration discovers Denon and Marantz Receivers on the network.\n\nPlease note that the integration needs a moment to connect after the remote starts or wakes up.\n\nSee the [project page](https://github.com/henrikwidlund/uc-intg-denonmarantz) for requirements, features and restrictions."
+              "en": "The integration discovers Denon and Marantz receivers on the network.\n\nPlease note that the integration needs a moment to connect after the Remote starts or wakes up.\n\nSee the [project page](https://github.com/henrikwidlund/uc-intg-denonmarantz) for requirements, features and restrictions."
             }
           }
         }

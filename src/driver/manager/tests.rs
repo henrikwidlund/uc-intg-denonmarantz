@@ -216,13 +216,25 @@ impl Running {
         Self::start_hooked(name, devices, start, async |_| {}).await
     }
 
-    /// Writes `devices` to `config.json` in a new directory for `name`, then starts a driver
-    /// and a manager that loads the receivers. `hook` runs after the manager loaded the
-    /// receivers and before it runs. Run it on a `LocalSet`.
+    /// Like [`Self::start_with`], without press-and-hold.
     async fn start_hooked(
         name: &str,
         devices: &[&DeviceConfig],
         start: MakeActor,
+        hook: impl AsyncFnOnce(&DeviceStore<DeviceConfig>),
+    ) -> Self {
+        Self::start_with(name, devices, start, false, hook).await
+    }
+
+    /// Writes `devices` to `config.json` in a new directory for `name`, then starts a driver
+    /// and a manager that loads the receivers. `press_and_hold` is the switch of the manager.
+    /// `hook` runs after the manager loaded the receivers and before it runs. Run it on a
+    /// `LocalSet`.
+    async fn start_with(
+        name: &str,
+        devices: &[&DeviceConfig],
+        start: MakeActor,
+        press_and_hold: bool,
         hook: impl AsyncFnOnce(&DeviceStore<DeviceConfig>),
     ) -> Self {
         let dir = std::env::temp_dir().join(format!(
@@ -235,9 +247,14 @@ impl Running {
         std::fs::write(dir.join("config.json"), list).expect("config");
         let store = open_devices(&dir).await.expect("open");
         let driver = TestDriver::start().await;
-        let manager = Manager::new(driver.handle().clone(), store.clone(), start)
-            .await
-            .expect("load the receivers");
+        let manager = Manager::new(
+            driver.handle().clone(),
+            store.clone(),
+            start,
+            press_and_hold,
+        )
+        .await
+        .expect("load the receivers");
         hook(&store).await;
         let (host, requests) = host();
         let (reader, reads) = reader();
@@ -512,6 +529,51 @@ async fn a_restore_keeps_the_actor_and_renames_the_entities() {
             vec!["UpdateConfig(Bedroom)"],
             actors.borrow_mut()[0].messages()
         );
+        running.stop([remote]).await;
+    })
+    .await;
+}
+
+/// Whether the remote entity of `key` has the `stop_send` feature.
+async fn has_stop_send(remote: &mut TestRemote, key: &str) -> bool {
+    let id = EntityKind::Remote.entity_id(key);
+    let data = request(remote, "get_available_entities", None).await;
+    let entities = data["available_entities"].as_array().expect("list");
+    let entity = entities
+        .iter()
+        .find(|e| e["entity_id"] == id.as_str())
+        .expect("the remote entity");
+    let features = entity["features"].as_array().expect("features");
+    features.iter().any(|f| f == "stop_send")
+}
+
+/// A manager with press-and-hold gives the remote entity the `stop_send` feature when it loads
+/// the receiver, and keeps it when a new name defines the entity again.
+#[tokio::test]
+async fn the_manager_passes_press_and_hold_to_the_remote_entity() {
+    local(async {
+        let (_actors, start) = fake_actors();
+        let a = receiver();
+        let running = Running::start_with("press-and-hold", &[&a], start, true, async |_| {}).await;
+        let mut remote = running.driver.remote().await;
+        assert!(has_stop_send(&mut remote, &a.id).await, "after the load");
+
+        let renamed = DeviceConfig {
+            name: "Bedroom".into(),
+            ..a.clone()
+        };
+        running
+            .devices
+            .add_or_update(renamed.clone())
+            .await
+            .expect("stored");
+        until_async(
+            "the new names",
+            async || available(&mut remote).await,
+            |entities| *entities == entities_of(&renamed),
+        )
+        .await;
+        assert!(has_stop_send(&mut remote, &a.id).await, "after the update");
         running.stop([remote]).await;
     })
     .await;
@@ -1046,7 +1108,7 @@ async fn a_removed_receiver_stops_its_real_actor() {
         let store = open_devices(&dir).await.expect("open");
         store.add_or_update(a.clone()).await.expect("stored");
         let driver = TestDriver::start().await;
-        let manager = Manager::new(driver.handle().clone(), store.clone(), start)
+        let manager = Manager::new(driver.handle().clone(), store.clone(), start, false)
             .await
             .expect("load the receivers");
         let (_host, requests) = host();
@@ -1122,7 +1184,7 @@ async fn the_running_manager_ends_after_the_stop_of_the_driver() {
         let store = open_devices(&dir).await.expect("open");
         store.add_or_update(a.clone()).await.expect("stored");
         let driver = TestDriver::start().await;
-        let manager = Manager::new(driver.handle().clone(), store.clone(), start)
+        let manager = Manager::new(driver.handle().clone(), store.clone(), start, false)
             .await
             .expect("load the receivers");
         let (_host, requests) = host();

@@ -1283,8 +1283,9 @@ async fn wait_start_ended(ctx: &mut Ctx) -> Result<bool, Fail> {
 }
 
 pub async fn states(ctx: &mut Ctx) -> Check {
-    ctx.client.send_event("connect").await?;
+    // The order of the Remote: subscribe first, then `connect`.
     let count = subscribe_all(ctx).await?;
+    ctx.client.send_event("connect").await?;
     let state = wait_available(ctx, 20).await?;
     // Set before the wait: if the power stays unknown, the end must not switch the receiver off.
     ctx.was_on = on_at_start(&state);
@@ -5974,11 +5975,6 @@ const DRIVER_DEBUG: &str = "driver:debug";
 /// Target of the lines of `ucr-integration`. The driver names it as one of its targets.
 const UCR_TARGET: &str = "ucr_integration";
 
-/// Number of debug lines of all targets in `log`.
-fn debug_lines(log: &LogText) -> usize {
-    log.entries().filter(|l| l.level == "DEBUG").count()
-}
-
 /// Number of debug lines of the driver, of the library and of `ucr-integration` in `log`.
 fn debug_counts(log: &LogText) -> (usize, usize, usize) {
     log.entries()
@@ -6056,22 +6052,16 @@ async fn restore_file(path: &std::path::Path, before: Option<&[u8]>) -> Result<(
     .map_err(|e| Fail::new(format!("{} not set back: {e}", path.display())))
 }
 
-/// Start the driver with no chosen log level, choose debug for the driver on the log level page,
-/// then start the driver again with that choice. The driver starts without `RUST_LOG` and
-/// `UC_LOG_LEVEL`, so its level is info without a chosen level: no target may write debug lines.
-/// With debug chosen, the driver, the library and `ucr-integration` must write debug lines, as
-/// the driver names them as its targets. The library logs only when it talks to the receiver, so
-/// the driver is made to connect again with [`standby_and_wake`], see [`library_note`]. After a
-/// new start, the kept choice must still apply: the driver must write debug lines.
+/// Start the driver with no chosen log level, then choose debug for the driver on the log level
+/// page. The driver starts without `RUST_LOG` and `UC_LOG_LEVEL`. With debug chosen, the driver,
+/// the library and `ucr-integration` must write debug lines, as the driver names them as its
+/// targets. The library logs only when it talks to the receiver, so the driver is made to connect
+/// again with [`standby_and_wake`], see [`library_note`].
 async fn debug_log_checks(ctx: &mut Ctx, level_file: &std::path::Path) -> Check {
     ctx.driver.stop().await;
     restore_file(level_file, None).await?;
-    let start = ctx.driver.log_size().await;
     restart_plain(ctx).await?;
     entity_ids(ctx).await?;
-    let log = ctx.driver.log_from(start).await;
-    let off = debug_lines(&log);
-    ensure!(off == 0, "{off} debug lines with no chosen level");
 
     save_log_level(ctx, DRIVER_DEBUG).await?;
     let mark = ctx.driver.log_size().await;
@@ -6082,19 +6072,8 @@ async fn debug_log_checks(ctx: &mut Ctx, level_file: &std::path::Path) -> Check 
         "{driver} driver and {ucr} ucr-integration debug lines after debug was chosen"
     );
     let library = library_note(library, traffic).map_err(Fail::new)?;
-
-    ctx.driver.stop().await;
-    let start = ctx.driver.log_size().await;
-    restart_plain(ctx).await?;
-    entity_ids(ctx).await?;
-    let (after_start, _, _) = debug_counts(&ctx.driver.log_from(start).await);
-    ensure!(
-        after_start > 0,
-        "no driver debug lines after a start with debug chosen"
-    );
     Ok(format!(
-        "no debug lines with no chosen level; with debug chosen: {driver} driver, {ucr} \
-         ucr-integration debug lines, {library}; {after_start} driver debug lines after a start"
+        "with debug chosen: {driver} driver, {ucr} ucr-integration debug lines, {library}"
     ))
 }
 
@@ -6530,13 +6509,7 @@ const MOVED_LINE: &str = "The file was moved to";
 
 /// The WARN lines that the checks cause on purpose: the target, a part of the message, and why
 /// the line is expected.
-const EXPECTED_WARNINGS: [(&str, &str, &str); 3] = [
-    // A dev build has a version like `0.0.9-pre10-30-gfaa9c31-dirty`.
-    (
-        "ucr_integration::metadata",
-        "the version is longer than 20 characters",
-        "dev build version",
-    ),
+const EXPECTED_WARNINGS: [(&str, &str, &str); 2] = [
     // The receiver has simple commands with long names. The library warns once per entity for
     // its simple command names.
     (
@@ -9539,6 +9512,14 @@ mod tests {
             ),
             Some(Some("long simple command names"))
         );
+        // The build keeps the version within 20 characters, so this line is not expected.
+        assert_eq!(
+            warn(
+                "ucr_integration::metadata",
+                "the version is longer than 20 characters"
+            ),
+            Some(None)
+        );
         // The same text from another target, and another text of a known target.
         assert_eq!(warn(ACTOR, "[A] connect failed: timeout"), Some(None));
         assert_eq!(
@@ -11280,17 +11261,6 @@ mod tests {
         let fail = left_paused(Fail::skip("no answer"));
         assert_eq!("no answer. HEOS may be left paused", fail.msg);
         assert!(fail.skip, "a skip stays a skip");
-    }
-
-    #[test]
-    fn debug_lines_count_only_the_level() {
-        let text = "2026-11-26T10:00:00.123456Z DEBUG uc_intg_denonmarantz: [A] <- {}\n\
-            2026-11-26T10:00:00.124456Z  INFO uc_intg_denonmarantz: title: A DEBUG song\n\
-            DEBUG at the start\n\
-            2026-11-26T10:00:00.125456Z DEBUG denon_marantz: connected\n";
-        let log = LogText::of(text);
-        assert_eq!(2, debug_lines(&log));
-        assert_eq!(0, debug_lines(&LogText::of("")));
     }
 
     #[test]

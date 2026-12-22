@@ -847,6 +847,7 @@ fn signal_every(cfg: &DeviceConfig, poll: Duration) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device::commands::command_view;
     use denon_marantz::State;
 
     #[test]
@@ -893,17 +894,8 @@ mod tests {
         let all = |state: &State| {
             let mode = select::active_sound_mode(state, true).option();
             let view = View {
-                state,
-                cfg: &cfg,
-                connected: true,
-                artwork_url: None,
-                paused: false,
                 sound_mode: mode,
-                sound_groups: true,
-                heos: None,
-                position: None,
-                play_state_pending: false,
-                keep_position: false,
+                ..command_view(state, &cfg)
             };
             let mut changes = Vec::new();
             build_changes(&view, |_| true, true, false, &mut changes);
@@ -960,19 +952,7 @@ mod tests {
             ..crate::test_support::test_cfg()
         };
         let player = |state: &State, levels: bool| {
-            let view = View {
-                state,
-                cfg: &cfg,
-                connected: true,
-                artwork_url: None,
-                paused: false,
-                sound_mode: None,
-                sound_groups: true,
-                heos: None,
-                position: None,
-                play_state_pending: false,
-                keep_position: false,
-            };
+            let view = command_view(state, &cfg);
             let mut changes = Vec::new();
             let keep = |kind| kind == EntityKind::MediaPlayer;
             build_changes(&view, keep, false, levels, &mut changes);

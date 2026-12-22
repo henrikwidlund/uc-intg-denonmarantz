@@ -313,7 +313,10 @@ pub fn current_attributes(v: &View<'_>, kind: SelectKind) -> SelectAttrs {
 }
 
 /// All options of the select and the current one.
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one match with an arm for each select kind"
+)]
 pub fn choices(v: &View<'_>, kind: SelectKind) -> Choices {
     let zone = v.state.zone(Zone::Main);
     let device = v.state.device();
@@ -471,13 +474,12 @@ fn quick_select_labels(v: &View<'_>) -> Vec<String> {
     slot_labels(names, usize::from(count), kind)
 }
 
-/// The shown names of the first `count` quick selects. `count` is at most 32.
+/// The shown names of the first `count` quick selects.
 ///
 /// A slot without a name gets `{kind} Select n`. A name that is equal to the name of another slot
-/// gets its slot in parentheses, for example `Movie (Quick Select 2)`. This step runs again while
-/// two names are equal, so all names differ in the end.
+/// gets its slot in parentheses, for example `Movie (Quick Select 2)`. All names differ in the
+/// end, see [`make_unique`].
 fn slot_labels(names: &[Option<String>], count: usize, kind: &str) -> Vec<String> {
-    debug_assert!(count <= 32, "{count} slots do not fit in the bits");
     let mut labels: Vec<String> = (0..count)
         .map(|i| {
             names
@@ -488,30 +490,36 @@ fn slot_labels(names: &[Option<String>], count: usize, kind: &str) -> Vec<String
                 .map_or_else(|| format!("{kind} Select {}", i + 1), str::to_owned)
         })
         .collect();
-    // Two names that both end with their own slot text differ, and each round adds it to at
-    // least one name that does not end with it. So `count` rounds are enough.
-    for _ in 0..count {
-        // The slots with a shared name, as bits.
-        let mut shared = 0_u32;
-        for (i, label) in labels.iter().enumerate() {
-            if labels
+    make_unique(&mut labels, |label, i| {
+        let _ = write!(label, " ({kind} Select {})", i + 1);
+    });
+    labels
+}
+
+/// Make all `labels` differ. `add_own_text` appends a text to the label with this index. The text
+/// is in parentheses, and no other label gets the same text. A label that is equal to another
+/// label gets its text. This step runs again while two labels are equal.
+fn make_unique<L: AsRef<str>>(labels: &mut [L], mut add_own_text: impl FnMut(&mut L, usize)) {
+    // The labels that are equal to another label. Nothing is allocated while all labels differ.
+    let mut shared = Vec::new();
+    // Two labels that both end with their own text differ, and each round adds it to at least one
+    // label that does not end with it. So one round for each label is enough.
+    for _ in 0..labels.len() {
+        shared.extend((0..labels.len()).filter(|&i| {
+            let label = labels[i].as_ref();
+            labels
                 .iter()
                 .enumerate()
-                .any(|(j, other)| j != i && other == label)
-            {
-                shared |= 1 << i;
-            }
-        }
-        if shared == 0 {
+                .any(|(j, other)| j != i && other.as_ref() == label)
+        }));
+        if shared.is_empty() {
             break;
         }
-        for (i, label) in labels.iter_mut().enumerate() {
-            if shared & (1 << i) != 0 {
-                let _ = write!(label, " ({kind} Select {})", i + 1);
-            }
+        for &i in &shared {
+            add_own_text(&mut labels[i], i);
         }
+        shared.clear();
     }
-    labels
 }
 
 /// The network favorites with their number from 1: `n name` for the ones with a stored name.
@@ -568,7 +576,8 @@ fn enum_choices<T: Copy>(all: &[T], current: Option<T>, label: fn(T) -> &'static
 
 /// The options of the Dirac filter, in the order of `DIRAC_FILTERS`. A slot shows the name that the
 /// filter was saved with, else `Slot 1` to `Slot 3` as the Python integration. A label that two
-/// options share gets the slot label in parentheses, for example `Cinema (Slot 2)`.
+/// options share gets the slot label in parentheses, for example `Cinema (Slot 2)`. All labels
+/// differ in the end, see [`make_unique`].
 fn dirac_labels(v: &View<'_>) -> Vec<String> {
     let device = v.state.device();
     let mut labels: Vec<String> = DIRAC_FILTERS
@@ -580,20 +589,41 @@ fn dirac_labels(v: &View<'_>) -> Vec<String> {
                 .map_or_else(|| filter.label().to_owned(), str::to_owned)
         })
         .collect();
-    let names = labels.clone();
-    for (i, label) in labels.iter_mut().enumerate() {
-        if names.iter().filter(|n| **n == names[i]).count() > 1 {
-            *label = format!("{} ({})", names[i], DIRAC_FILTERS[i].label());
-        }
-    }
+    make_unique(&mut labels, |label, i| {
+        let _ = write!(label, " ({})", DIRAC_FILTERS[i].label());
+    });
     labels
+}
+
+/// The Dirac filter of `option`. `labels` are the shown names of [`dirac_labels`]. The first match
+/// counts: the shown name, then the name of the Python integration (`Slot 2`), then the shown
+/// name without regard to the case of ASCII letters.
+fn dirac_filter(labels: &[String], option: &str) -> Option<DiracFilter> {
+    let option = option.trim();
+    let filters = || DIRAC_FILTERS.iter().copied();
+    let shown = |same: fn(&str, &str) -> bool| {
+        filters()
+            .zip(labels)
+            .find(|(_, label)| same(label, option))
+            .map(|(filter, _)| filter)
+    };
+    shown(|label, option| label == option)
+        .or_else(|| filters().find(|filter| filter.label() == option))
+        .or_else(|| shown(|label, option| label.eq_ignore_ascii_case(option)))
 }
 
 /// Sources to show: the source and the shown name. A name that two shown sources share gets the
 /// telnet name, else the display name, for example `TV (SAT/CBL)`, so that each source can be
-/// selected.
+/// selected. All names differ, see [`source_labels`].
 pub fn source_options<'a>(v: &'a View<'_>) -> impl Iterator<Item = (&'a Source, Cow<'a, str>)> {
-    shown_sources(v).map(move |s| (&s.source, shown_source_label(v, s)))
+    let mut labels = source_labels(v, None).map(Vec::into_iter);
+    shown_sources(v).map(move |s| {
+        let label = labels
+            .as_mut()
+            .and_then(Iterator::next)
+            .unwrap_or_else(|| Cow::Borrowed(s.shown_name()));
+        (&s.source, label)
+    })
 }
 
 /// The shown source with the name `name`. A name that is not in the list gives the error of
@@ -614,28 +644,46 @@ fn shown_sources<'a>(v: &'a View<'_>) -> impl Iterator<Item = &'a SourceInfo> {
         .filter(|s| v.cfg.show_all_inputs || s.in_use != Some(false))
 }
 
-/// The name of a source, with its telnet name, else the display name, if another shown source has
-/// the same name. The source itself can be hidden: it is the current one.
-fn shown_source_label<'a>(v: &View<'_>, s: &'a SourceInfo) -> Cow<'a, str> {
-    let name = s.shown_name();
-    let shared = shown_sources(v).any(|o| o.source != s.source && o.shown_name() == name);
-    if shared {
-        let text = s
-            .source
-            .select_text()
-            .unwrap_or_else(|| s.source.display_name());
-        Cow::Owned(format!("{name} ({text})"))
-    } else {
-        Cow::Borrowed(name)
+/// The names of the shown sources and then of `hidden`, the current source when it is not shown.
+/// `None`: no two of them have the same name, so each source shows its name.
+///
+/// A name that two of the sources share gets the telnet name of the source, else its display
+/// name, in parentheses. All names differ in the end, see [`make_unique`].
+fn source_labels<'a>(v: &'a View<'_>, hidden: Option<&'a SourceInfo>) -> Option<Vec<Cow<'a, str>>> {
+    let sources = || shown_sources(v).chain(hidden);
+    let shared = sources().enumerate().any(|(i, s)| {
+        sources()
+            .skip(i + 1)
+            .any(|other| other.shown_name() == s.shown_name())
+    });
+    if !shared {
+        return None;
     }
+    let mut labels: Vec<Cow<'a, str>> = sources().map(|s| Cow::Borrowed(s.shown_name())).collect();
+    make_unique(&mut labels, |label, i| {
+        if let Some(s) = sources().nth(i) {
+            let text = s
+                .source
+                .select_text()
+                .unwrap_or_else(|| s.source.display_name());
+            let _ = write!(label.to_mut(), " ({text})");
+        }
+    });
+    Some(labels)
 }
 
-/// Shown name of a source.
+/// Shown name of a source, as [`source_options`] gives it. A source that is not shown can be the
+/// current one: its name differs from the names of the shown sources too.
 pub fn source_label(v: &View<'_>, source: &Source) -> String {
-    v.state.device().sources.get(source).map_or_else(
-        || source.display_name().to_owned(),
-        |s| shown_source_label(v, s).into_owned(),
-    )
+    let Some(s) = v.state.device().sources.get(source) else {
+        return source.display_name().to_owned();
+    };
+    let index = shown_sources(v).position(|shown| shown.source == s.source);
+    let label = source_labels(v, index.is_none().then_some(s)).and_then(|mut labels| {
+        let last = labels.len().checked_sub(1)?;
+        Some(labels.swap_remove(index.unwrap_or(last)))
+    });
+    label.map_or_else(|| s.shown_name().to_owned(), Cow::into_owned)
 }
 
 enum SoundModeChoice<'a> {
@@ -672,7 +720,6 @@ fn unknown_option(option: &str) -> ServiceError {
 
 /// Select an option. Setters return when the line is written. An option that is not in the list
 /// is `Blocked`, and nothing is sent.
-#[allow(clippy::too_many_lines)]
 pub async fn select_option(
     avr: &Avr,
     v: &View<'_>,
@@ -696,15 +743,7 @@ pub async fn select_option(
             avr.zone(Zone::Main)?.select_source(source).await?;
         }
         SelectKind::DiracFilter => {
-            // The shown name, or the name of the Python integration (`Slot 2`).
-            let labels = dirac_labels(v);
-            let option = option.trim();
-            let filter = DIRAC_FILTERS
-                .iter()
-                .zip(&labels)
-                .find(|(f, label)| label.eq_ignore_ascii_case(option) || f.label() == option)
-                .map(|(f, _)| *f)
-                .ok_or_else(invalid)?;
+            let filter = dirac_filter(&dirac_labels(v), option).ok_or_else(invalid)?;
             avr.dirac()?.set_filter(filter).await?;
         }
         SelectKind::SpeakerPreset => {
@@ -812,7 +851,7 @@ pub enum SelectOp {
 /// Map a select command of the library to its name for the log and its operation. The library
 /// has checked the parameters. The name is the command id of the library, see
 /// [`lib::SelectCommand::name`], also for a command that this driver does not know: that command
-/// is not supported (501).
+/// sends nothing and is answered OK, see [`unknown`].
 pub fn parse(cmd: lib::SelectCommand) -> (&'static str, Result<SelectOp, ServiceError>) {
     use lib::SelectCommand as C;
     let name = cmd.name();
@@ -822,15 +861,30 @@ pub fn parse(cmd: lib::SelectCommand) -> (&'static str, Result<SelectOp, Service
         C::Last => SelectOp::Last,
         C::Next { cycle, .. } => SelectOp::Next { cycle },
         C::Previous { cycle, .. } => SelectOp::Previous { cycle },
-        _ => return crate::entities::not_supported(name),
+        _ => return unknown(name),
     };
     (name, Ok(op))
+}
+
+/// The parse of a command of the library that this driver does not know.
+fn unknown(name: &'static str) -> (&'static str, Result<SelectOp, ServiceError>) {
+    crate::entities::no_command(name)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use denon_marantz::MAX_QUICK_SELECT;
+
+    /// A command of the library that this driver does not know is `Blocked`: the answer is OK.
+    #[test]
+    fn an_unknown_command_answers_ok() {
+        let (name, op) = unknown("new_command");
+        assert_eq!("new_command", name);
+        let e = op.expect_err("no operation");
+        assert_eq!(crate::entities::media_player::no_command("new_command"), e);
+        assert!(e.answers_ok());
+    }
 
     fn labels() -> Vec<String> {
         ["Quick Select 1", "Movie night", "Quick Select 3"]
@@ -1117,6 +1171,52 @@ mod tests {
                 prop_assert_eq!(&plain, &labels);
             }
         }
+    }
+
+    /// The shown name selects its Dirac filter. The same name in another case selects it only when
+    /// no shown name and no name of the Python integration is equal to the option.
+    #[test]
+    fn a_dirac_option_selects_the_exact_name_first() {
+        let labels = ["cinema", "Cinema", "Slot 3", "Off"].map(str::to_owned);
+        for (option, expected) in [
+            ("cinema", Some(DiracFilter::Slot1)),
+            ("Cinema", Some(DiracFilter::Slot2)),
+            (" Cinema ", Some(DiracFilter::Slot2)),
+            ("CINEMA", Some(DiracFilter::Slot1)),
+            ("Slot 3", Some(DiracFilter::Slot3)),
+            ("Slot 1", Some(DiracFilter::Slot1)),
+            ("slot 3", Some(DiracFilter::Slot3)),
+            ("off", Some(DiracFilter::Off)),
+            ("Movie", None),
+            ("", None),
+        ] {
+            assert_eq!(expected, dirac_filter(&labels, option), "{option:?}");
+        }
+        // A shown name wins over the name of the Python integration of another slot.
+        let labels = ["Slot 2 (Slot 1)", "Slot 2 (Slot 2)", "slot 1", "Off"].map(str::to_owned);
+        assert_eq!(Some(DiracFilter::Slot2), dirac_filter(&labels, "Slot 2"));
+        assert_eq!(Some(DiracFilter::Slot3), dirac_filter(&labels, "slot 1"));
+        assert_eq!(Some(DiracFilter::Slot1), dirac_filter(&labels, "Slot 1"));
+        let labels = ["Cinema", "Slot 1", "Slot 3", "Off"].map(str::to_owned);
+        assert_eq!(Some(DiracFilter::Slot2), dirac_filter(&labels, "Slot 1"));
+    }
+
+    /// Labels that are equal get their own text until all labels differ.
+    #[test]
+    fn make_unique_runs_until_all_labels_differ() {
+        let unique = |names: &[&str]| {
+            let mut labels: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
+            make_unique(&mut labels, |label, i| {
+                let _ = write!(label, " ({})", i + 1);
+            });
+            labels
+        };
+        assert_eq!(["A", "B", "C"], unique(&["A", "B", "C"]).as_slice());
+        assert_eq!(
+            ["A (2) (1)", "A (2) (2)", "A (3)"],
+            unique(&["A (2)", "A", "A"]).as_slice()
+        );
+        assert_eq!(Vec::<String>::new(), unique(&[]));
     }
 
     #[test]

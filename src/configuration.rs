@@ -11,7 +11,6 @@
 use crate::{APP_VERSION, built_info};
 use log::warn;
 use std::env::VarError;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use ucr_integration::{DriverMetadata, Integration, IntegrationBuilder};
 
@@ -20,28 +19,18 @@ use ucr_integration::{DriverMetadata, Integration, IntegrationBuilder};
 /// button, before the hold (remote-ui#127).
 pub const ENV_PRESS_AND_HOLD: &str = "UC_PRESS_AND_HOLD";
 
-/// The value of [`ENV_PRESS_AND_HOLD`], set once by [`read_press_and_hold`]. Tests do not set it.
-static PRESS_AND_HOLD: AtomicBool = AtomicBool::new(false);
-
-/// Read [`ENV_PRESS_AND_HOLD`] once, at the start of the driver, and return the value: `1` or
-/// `true` is on. Each value that [`env_switch`] does not know is off and logs a warning.
+/// The value of [`ENV_PRESS_AND_HOLD`]: `1` or `true` is on. Each value that [`env_switch`] does
+/// not know is off and logs a warning. The driver reads it once, at its start.
 pub fn read_press_and_hold() -> bool {
     let value = std::env::var(ENV_PRESS_AND_HOLD);
-    let on = env_switch(&value).unwrap_or_else(|| {
+    env_switch(&value).unwrap_or_else(|| {
         const OFF: &str = "press-and-hold stays off. Use 1 or true";
         match &value {
             Ok(text) => warn!("{ENV_PRESS_AND_HOLD}={text:?} is not known: {OFF}"),
             Err(e) => warn!("{ENV_PRESS_AND_HOLD}: {e}: {OFF}"),
         }
         false
-    });
-    PRESS_AND_HOLD.store(on, Ordering::Relaxed);
-    on
-}
-
-/// The remote entities have the press-and-hold feature, see [`read_press_and_hold`].
-pub fn press_and_hold() -> bool {
-    PRESS_AND_HOLD.load(Ordering::Relaxed)
+    })
 }
 
 /// `true` for `1` and `true`, `false` for no value, an empty one, `0` and `false`. `None` for
@@ -103,8 +92,6 @@ mod tests {
         // Not valid Unicode: a warning, and off.
         let not_unicode = VarError::NotUnicode(std::ffi::OsString::new());
         assert_eq!(None, env_switch(&Err(not_unicode)));
-        // Tests do not read the variable: the switch is off.
-        assert!(!press_and_hold());
     }
 
     #[test]

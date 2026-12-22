@@ -370,11 +370,12 @@ mod tests {
     use super::*;
     use crate::config_store::DeviceConfig;
     use crate::driver::entity_set::{self, add_entities};
-    use crate::driver::position::{PlayerChange, Position};
+    use crate::entities::media_player::{PlayerChange, Position};
     use crate::entities::tests::cfg;
     use crate::entities::{EntityKind, SensorKind};
     use crate::panics::{PanicReport, Part};
-    use crate::test_support::{ALLOC_RUNS, TestDriver, WAIT_LIMIT, alloc_count, local, until};
+    use crate::test_support::alloc_count::{Allocs, RUNS, measure};
+    use crate::test_support::{TestDriver, WAIT_LIMIT, local, until};
     use jiff::Timestamp;
     use serde_json::{Value, json};
     use std::cell::Cell;
@@ -497,7 +498,7 @@ mod tests {
         let wanted = device.wanted();
         let (tx, rx) = mpsc::unbounded_channel();
         let addr = DeviceAddr::new(tx);
-        let entities = add_entities(&device, cfg, &addr)
+        let entities = add_entities(&device, cfg, &addr, false)
             .await
             .expect("add the entities");
         Added {
@@ -1077,9 +1078,16 @@ mod tests {
             );
 
             let mut entities = link.entities.borrow().clone();
-            entity_set::sync(&link.device, &mut entities, &http, &telnet, &link.addr)
-                .await
-                .expect("sync to telnet");
+            entity_set::sync(
+                &link.device,
+                &mut entities,
+                &http,
+                &telnet,
+                &link.addr,
+                false,
+            )
+            .await
+            .expect("sync to telnet");
             link.entities.send(entities).expect("the link watches");
             assert_eq!("Cached", change(&mut remote, &id).await["value"]);
             stop(driver, [remote]).await;
@@ -1111,7 +1119,7 @@ mod tests {
             // Each sync is handled before the title of the player that follows it.
             let mut synced = async |from: &DeviceConfig, to: &DeviceConfig, title: &str| {
                 let mut entities = link.entities.borrow().clone();
-                entity_set::sync(&link.device, &mut entities, from, to, &link.addr)
+                entity_set::sync(&link.device, &mut entities, from, to, &link.addr, false)
                     .await
                     .expect("sync");
                 link.entities.send(entities).expect("the link watches");
@@ -1534,17 +1542,14 @@ mod tests {
         for second in [moved, position_only] {
             let mut known = PlayerAttrs::default();
             apply(&mut known, full.clone(), false);
-            // The attributes are made before the count: only `apply` counts.
-            let mut sends: Vec<_> = (0..ALLOC_RUNS).map(|_| second.clone()).collect();
-            let mut left = None;
-            let (allocs, _) = alloc_count(
-                || {},
-                || left = apply(&mut known, sends.pop().expect("a send"), false),
-            );
+            // The attributes are made before the count: only `apply` counts. One more for the
+            // warm-up.
+            let mut sends: Vec<_> = (0..=RUNS).map(|_| second.clone()).collect();
+            let (left, allocs) = measure(|| apply(&mut known, sends.pop().expect("a send"), false));
             let left = left.expect("a change");
             assert_eq!(pair(11, Some(next)), left.position, "{second:?}");
             assert_eq!(None, left.update, "{second:?}");
-            assert_eq!(0, allocs, "{second:?}");
+            assert_eq!(0, allocs.blocks, "{second:?}");
         }
     }
 
@@ -1586,19 +1591,22 @@ mod tests {
         apply(&mut player, full, false);
         apply(&mut db, sensor(-35.0, Some("dB")), false);
         apply(&mut absolute, sensor(45.0, None), false);
-        // The attributes are made before the count: only `apply` counts.
-        let mut sends: Vec<_> = (0..ALLOC_RUNS).rev().map(step).collect();
+        // The attributes are made before the count: only `apply` counts. One more for the
+        // warm-up.
+        let mut sends: Vec<_> = (0..=RUNS).rev().map(step).collect();
         let mut changed = true;
-        let (allocs, bytes) = alloc_count(
-            || {},
-            || {
-                let (new_player, new_db, new_absolute) = sends.pop().expect("a send");
-                changed &= std::hint::black_box(apply(&mut player, new_player, false)).is_some();
-                changed &= std::hint::black_box(apply(&mut db, new_db, false)).is_some();
-                changed &=
-                    std::hint::black_box(apply(&mut absolute, new_absolute, false)).is_some();
+        let (
+            (),
+            Allocs {
+                blocks: allocs,
+                bytes,
             },
-        );
+        ) = measure(|| {
+            let (new_player, new_db, new_absolute) = sends.pop().expect("a send");
+            changed &= std::hint::black_box(apply(&mut player, new_player, false)).is_some();
+            changed &= std::hint::black_box(apply(&mut db, new_db, false)).is_some();
+            changed &= std::hint::black_box(apply(&mut absolute, new_absolute, false)).is_some();
+        });
         println!("apply of a volume step: {allocs} allocations, {bytes} bytes");
         assert!(changed, "each step changes all three entities");
         assert!(

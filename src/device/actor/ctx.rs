@@ -9,7 +9,7 @@
 //!
 //! The scheduling follows actix 0.13 (`ContextFut`, `Mailbox`, `fut::stream::Finish`). A row
 //! marked "decided" or "differs" is not the same as in actix. "Entry" is a future, timer or
-//! stream of the context. Tests are in this file and in `tests.rs`.
+//! stream of the context. Tests are in this file, in `tests.rs` and in `command_tests.rs`.
 //!
 //! | Rule | actix 0.13 | Here | Test |
 //! |---|---|---|---|
@@ -28,7 +28,7 @@
 //! | Cancel | Late: the entry is dropped when the pass, or a later one, next meets a `Pending` entry; a ready one can still run before that. That `Pending` entry ends the pass (`context_impl.rs:415-421`, `continue 'outer`): mailbox, then a new pass from the first entry | At once: the callback never runs after `cancel`, and the pass goes on (differs) | `cancel_stops_a_future_that_is_ready`, `cancel_of_an_ended_entry_does_nothing`, `cancel_in_a_callback_stops_an_entry_that_is_ready_in_the_same_pass`, `model::each_ready_entry_runs_in_the_first_pass_that_can_run_it` |
 //! | Waking | One task waker for all entries | Same | `wake_of_an_earlier_entry_in_a_callback_runs_it` |
 //! | End | No address and no entry: the actor stops | Same | `loop_ends_when_the_addresses_are_dropped_and_it_is_idle` |
-//! | Message to itself after the last address is dropped | Handled: the weak address works while the actor runs | Dropped (differs). No effect: the device manager sends `Stop` before it drops an address, and at the end of the driver the runtime ends too | `a_started_actor_ends_after_its_entries_when_the_addresses_are_dropped` |
+//! | Message to itself after the last address is dropped | Handled: the weak address works while the actor runs | Dropped (differs). No effect: the device manager sends `Stop` before it drops an address, and at the end of the driver the runtime ends too | `command_tests::a_command_is_not_sent_again_when_the_addresses_of_the_actor_are_dropped` |
 //! | `run_later` | Tokio `sleep` | Same | `run_later_runs_in_time_order` |
 //! | `run_interval` | The next tick follows the last deadline | [`MissedTickBehavior::Delay`] (decided) | `interval_ticks_after_each_period_until_canceled`, `interval_after_a_late_tick_waits_a_full_period` |
 //! | Time in the actor | Not set by actix (its timers use tokio `Instant`, `utils.rs:12`) | Tokio `Instant` in all actor-owned state | - |
@@ -305,7 +305,8 @@ impl<A: 'static> Ctx<A> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::test_support::{ALLOC_RUNS, WAIT_LIMIT, alloc_count};
+    use crate::test_support::WAIT_LIMIT;
+    use crate::test_support::alloc_count::{RUNS, measure};
     use std::cell::RefCell;
     use std::rc::Rc;
     use tokio::sync::{mpsc, oneshot};
@@ -650,13 +651,6 @@ pub(super) mod tests {
         assert_eq!(vec!["a"], act.0);
     }
 
-    /// Runs `f` once to warm up, then as [`alloc_count`] does. Returns the mean allocations of
-    /// one measured run, rounded up.
-    fn measure(mut f: impl FnMut()) -> u64 {
-        f();
-        alloc_count(|| {}, f).0
-    }
-
     /// A spawn costs one allocation, a stream item none.
     #[test]
     fn alloc_spawn_and_stream_item() {
@@ -664,11 +658,11 @@ pub(super) mod tests {
         let mut act = Log::default();
         let mut ctx: Ctx<Log> = Ctx::new();
         // Room for the entries, so that the list does not grow while measured.
-        ctx.entries.reserve(2 * ALLOC_RUNS as usize + 2);
-        let spawn = measure(|| {
+        ctx.entries.reserve(2 * RUNS as usize + 2);
+        let ((), spawn) = measure(|| {
             ctx.spawn(async {}, |(), act: &mut Log, _| act.0.clear());
         });
-        assert_eq!(1, spawn);
+        assert_eq!(1, spawn.blocks);
         while ctx.poll_pass(&mut act, &mut cx) {}
         assert!(ctx.is_idle());
         // One item on each poll.
@@ -683,12 +677,12 @@ pub(super) mod tests {
         });
         ctx.spawn_stream(items, |item, act: &mut Log, _| act.0.push(item));
         assert!(ctx.poll_pass(&mut act, &mut cx), "merged");
-        let item = measure(|| {
+        let ((), item) = measure(|| {
             act.0.clear();
             ctx.poll_pass(&mut act, &mut cx);
             assert_eq!(act.0, ["item"]);
         });
-        assert_eq!(0, item);
+        assert_eq!(0, item.blocks);
     }
 
     /// Model test: futures and streams, with callbacks and handlers that cancel entries, make

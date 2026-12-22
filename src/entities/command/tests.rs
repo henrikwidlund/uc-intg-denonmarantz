@@ -2,22 +2,55 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Test helpers and tests of the parse of entity commands, as the handlers do it before the
-//! device actor, and tests of the typed entities.
+//! device actor, and tests of the entities.
 
 use super::{DeviceOp, EntityCommand};
 use crate::config_store::DeviceConfig;
 use crate::entities::media_player::{self, Action};
-use crate::entities::number::{self, NumberOp};
+use crate::entities::number::NumberOp;
 use crate::entities::remote::{self, RemoteRun};
-use crate::entities::select::{self, SelectOp};
-use crate::entities::switch::{self, SwitchOp};
-use crate::entities::tests::cfg;
-use crate::entities::{EntityKind, NumberKind, SelectKind, SwitchKind, sensor};
+use crate::entities::select::SelectOp;
+use crate::entities::switch::SwitchOp;
+use crate::entities::tests::{cfg, definition};
+use crate::entities::{EntityKind, NumberKind, SelectKind, SwitchKind};
 use crate::errors::ServiceError;
+use crate::logging::RemoteText;
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::time::Duration;
 use ucr_integration::entity::{self as lib, EntityKind as _};
+
+impl EntityCommand {
+    /// The command `cmd_id` of the Integration API with `params` for the entity `kind`, as the
+    /// library reads it. A sensor has no commands: its commands are not supported. For tests:
+    /// the live path is the library.
+    pub fn from_api(
+        kind: EntityKind,
+        cmd_id: &str,
+        params: Map<String, Value>,
+    ) -> Result<Self, ServiceError> {
+        let command = match kind {
+            EntityKind::MediaPlayer => {
+                lib::MediaPlayer::parse_command(cmd_id, params).map(Self::MediaPlayer)
+            }
+            EntityKind::Remote => lib::Remote::parse_command(cmd_id, params).map(Self::Remote),
+            EntityKind::Select(kind) => {
+                lib::Select::parse_command(cmd_id, params).map(|c| Self::Select(kind, c))
+            }
+            EntityKind::Switch(kind) => {
+                lib::Switch::parse_command(cmd_id, params).map(|c| Self::Switch(kind, c))
+            }
+            EntityKind::Number(kind) => {
+                lib::Number::parse_command(cmd_id, params).map(|c| Self::Number(kind, c))
+            }
+            EntityKind::Sensor(_) => {
+                let text = format!("Unknown command: {}", RemoteText(cmd_id));
+                return Err(ServiceError::NotSupported(text));
+            }
+        };
+        command.map_err(ServiceError::from)
+    }
+}
 
 /// The log name and the parse of a command that the library takes. Panics when the library
 /// refuses it.
@@ -60,10 +93,6 @@ fn send_cmd(params: Value) -> Result<RemoteRun, ServiceError> {
     run(EntityKind::Remote, "send_cmd", params)
 }
 
-fn debug<T: std::fmt::Debug>(value: &T) -> String {
-    format!("{value:?}")
-}
-
 /// Parameters for every media player command that reads one.
 fn media_params() -> Value {
     json!({
@@ -97,7 +126,8 @@ fn a_command_of_the_api_without_a_receiver_command_is_blocked() {
 }
 
 /// A simple command is a command of the table or up to 28 characters of printable ASCII text for
-/// the receiver. Other text is not supported (501) and is not sent.
+/// the receiver. A command name of the remote entity is blocked and answers OK. Other text is not
+/// supported (501) and is not sent.
 #[test]
 fn a_simple_command_is_a_table_command_or_text_for_the_receiver() {
     let simple = |name: &str| typed(EntityKind::MediaPlayer, name, json!({}));
@@ -114,12 +144,16 @@ fn a_simple_command_is_a_table_command_or_text_for_the_receiver() {
             "{text}: {op:?}"
         );
     }
-    // An API command name as a simple command is text for the receiver.
-    for text in ["send_cmd", "stop_send"] {
-        let (_, op) = simple(text);
-        assert!(
-            matches!(op, Ok(DeviceOp::Run(ref run)) if matches!(run.actions.as_slice(), [Action::Raw(t)] if t == text)),
-            "{text}: {op:?}"
+    // A command name of the remote entity as a simple command is not text for the receiver: it
+    // is `Blocked`, as with `send_cmd` of the remote entity.
+    for text in ["send_cmd", "send_cmd_sequence", "stop_send"] {
+        let (name, op) = simple(text);
+        assert_eq!(text, name);
+        assert_eq!(Err(media_player::no_command(text)), op, "{text}");
+        assert_eq!(
+            Err(media_player::no_command(text)),
+            media_player::named(text),
+            "{text}"
         );
     }
     for text in [&"X".repeat(29), "caf\u{e9}", "PW\u{7f}"] {
@@ -132,7 +166,7 @@ fn a_simple_command_is_a_table_command_or_text_for_the_receiver() {
     }
     assert_eq!(
         Some(ServiceError::NotSupported(
-            r#"unknown command: "PW\rZMOFF""#.into()
+            r#"Unknown command: "PW\rZMOFF""#.into()
         )),
         simple("PW\rZMOFF").1.err()
     );
@@ -142,34 +176,25 @@ fn a_simple_command_is_a_table_command_or_text_for_the_receiver() {
 #[test]
 fn media_player_parameters_reach_the_action() {
     assert_eq!(
-        debug(&Action::Volume(40)),
-        debug(&action("volume", json!({ "volume": 40 })).expect("volume"))
+        Ok(Action::Volume(40)),
+        action("volume", json!({ "volume": 40 }))
     );
     for (mode, expected) in [
         ("OFF", denon_marantz::heos::RepeatMode::Off),
         ("ALL", denon_marantz::heos::RepeatMode::OnAll),
         ("ONE", denon_marantz::heos::RepeatMode::OnOne),
     ] {
-        let repeat = action("repeat", json!({ "repeat": mode })).expect("repeat");
-        assert_eq!(debug(&Action::Repeat(expected)), debug(&repeat), "{mode}");
+        let repeat = action("repeat", json!({ "repeat": mode }));
+        assert_eq!(Ok(Action::Repeat(expected)), repeat, "{mode}");
     }
-    let shuffle = action("shuffle", json!({ "shuffle": false })).expect("shuffle");
-    assert_eq!(debug(&Action::Shuffle(false)), debug(&shuffle));
-    let source = action("select_source", json!({ "source": "CD" })).expect("source");
-    assert_eq!(debug(&Action::SelectSource("CD".into())), debug(&source));
-    let mode = action("select_sound_mode", json!({ "mode": "Movie" })).expect("mode");
-    assert_eq!(
-        debug(&Action::SelectSoundMode("Movie".into())),
-        debug(&mode)
-    );
-    assert_eq!(
-        debug(&Action::Mute(true)),
-        debug(&action("mute", json!({})).expect("mute"))
-    );
-    assert_eq!(
-        debug(&Action::Mute(false)),
-        debug(&action("unmute", json!({})).expect("unmute"))
-    );
+    let shuffle = action("shuffle", json!({ "shuffle": false }));
+    assert_eq!(Ok(Action::Shuffle(false)), shuffle);
+    let source = action("select_source", json!({ "source": "CD" }));
+    assert_eq!(Ok(Action::SelectSource("CD".into())), source);
+    let mode = action("select_sound_mode", json!({ "mode": "Movie" }));
+    assert_eq!(Ok(Action::SelectSoundMode("Movie".into())), mode);
+    assert_eq!(Ok(Action::Mute(true)), action("mute", json!({})));
+    assert_eq!(Ok(Action::Mute(false)), action("unmute", json!({})));
 }
 
 /// A media player command id of the API is never sent to the receiver as text: it has an action,
@@ -315,16 +340,19 @@ fn the_log_name_is_the_command_id() {
     }
 }
 
-/// A digit above 9, which no Remote sends, is not supported (501). Its name is the name that the
-/// library gives it.
+/// A digit above 9, which no Remote sends, is `Blocked` as each command that the receiver has no
+/// command for: nothing is sent, and the answer is OK. Its name is the name that the library
+/// gives it.
 #[test]
-fn a_digit_above_9_is_not_supported() {
+fn a_digit_above_9_is_blocked() {
     let (name, result) = media_player::parse(lib::MediaPlayerCommand::Digit(10));
     assert!(matches!(name, Cow::Borrowed("digit_9")), "{name:?}");
-    assert!(
-        matches!(result, Err(ServiceError::NotSupported(ref t)) if t == "digit_9"),
-        "{result:?}"
+    let e = result.expect_err("no action");
+    assert_eq!(
+        ServiceError::Blocked("The receiver has no command for digit_9".into()),
+        e
     );
+    assert!(e.answers_ok());
 }
 
 /// A command of the table and a command id of the API give a static log name. Only other text is
@@ -362,7 +390,6 @@ fn the_log_name_is_static_for_known_names() {
 /// The log name of a long text keeps only what the log writes of it.
 #[test]
 fn the_log_name_of_a_long_text_is_short() {
-    use crate::logging::RemoteText;
     let long = "X".repeat(100_000);
     let name = super::text_name(&long);
     assert!(name.len() <= 101, "{}", name.len());
@@ -391,8 +418,8 @@ fn remote_commands_map_to_runs() {
         ("off", Action::Off),
         ("toggle", Action::Toggle),
     ] {
-        let run = self::run(EntityKind::Remote, cmd_id, json!({})).expect(cmd_id);
-        assert_eq!(debug(&RemoteRun::once(expected)), debug(&run), "{cmd_id}");
+        let run = self::run(EntityKind::Remote, cmd_id, json!({}));
+        assert_eq!(Ok(RemoteRun::once(expected)), run, "{cmd_id}");
     }
 }
 
@@ -429,11 +456,11 @@ fn the_remote_limits_repeat_and_delay() {
 fn the_remote_refuses_bad_commands() {
     let bad = |text: &str| Some(ServiceError::BadRequest(text.into()));
     assert_eq!(
-        bad("invalid parameter: command"),
+        bad("Invalid parameter: command"),
         send_cmd(json!({ "command": "" })).err()
     );
     assert_eq!(
-        bad(r#"unsupported command: "remote.on\n""#),
+        bad(r#"Unsupported command: "remote.on\n""#),
         send_cmd(json!({ "command": "remote.on\n" })).err()
     );
     // A media player command without its parameter.
@@ -456,11 +483,54 @@ fn the_remote_refuses_bad_commands() {
     };
     assert!(sequence(vec!["back"; 100]).is_ok());
     assert_eq!(
-        bad("a sequence must have 1 to 100 commands"),
+        bad("A sequence must have 1 to 100 commands"),
         sequence(vec!["back"; 101]).err()
     );
+    // A name without a receiver command does not hide a bad name after it or before it.
+    let no_command = media_player::no_command("stop_send");
+    assert!(no_command.answers_ok());
     assert_eq!(
-        bad("invalid command in sequence"),
+        Some(no_command),
+        sequence(vec!["back", "stop_send", "send_cmd"]).err()
+    );
+    for names in [["stop_send", "remote.on"], ["remote.on", "stop_send"]] {
+        assert_eq!(
+            bad(r#"Unsupported command: "remote.on""#),
+            sequence(names.to_vec()).err(),
+            "{names:?}"
+        );
+    }
+    assert_eq!(
+        bad("Invalid command in sequence"),
+        sequence(vec!["stop_send", ""]).err()
+    );
+    let result = sequence(vec!["stop_send", "bad\n"]);
+    assert!(
+        matches!(result, Err(ServiceError::NotSupported(_))),
+        "{result:?}"
+    );
+    // The number of commands times the repeat count that is used is at most 200.
+    let repeated = |count: usize, repeat: u32| {
+        run(
+            EntityKind::Remote,
+            "send_cmd_sequence",
+            json!({ "sequence": vec!["back"; count], "repeat": repeat }),
+        )
+    };
+    for (count, repeat) in [(100, 2), (10, 20), (10, 50), (100, 4)] {
+        let run = repeated(count, repeat).expect("at most 200 presses");
+        assert!(run.steps() <= 200, "{count} x {repeat}");
+    }
+    assert_eq!(
+        bad("Sequence too long: 300 presses, the limit is 200"),
+        repeated(100, 3).err()
+    );
+    assert_eq!(
+        bad("Sequence too long: 220 presses, the limit is 200"),
+        repeated(11, 50).err()
+    );
+    assert_eq!(
+        bad("Invalid command in sequence"),
         sequence(vec!["back", ""]).err()
     );
 }
@@ -502,14 +572,14 @@ fn a_remote_command_without_a_receiver_command_is_blocked() {
     assert!(matches!(upper.actions.as_slice(), [Action::Raw(_)]));
 }
 
-/// `stop_send` is not supported: the remote has no press-and-hold feature, so the Remote does not
-/// send it. If it comes anyway, the answer is 501.
+/// Without the press-and-hold feature, `stop_send` is not supported: the Remote does not send
+/// it. If it comes anyway, the answer is 501.
 #[test]
 fn stop_send_is_not_supported() {
     for params in [json!({}), json!({ "command": "VOLUME_UP" })] {
         let stop = run(EntityKind::Remote, "stop_send", params);
         assert!(
-            matches!(stop, Err(ServiceError::NotSupported(ref t)) if t == "stop_send"),
+            matches!(stop, Err(ServiceError::NotSupported(ref t)) if t == "Unknown command: stop_send"),
             "{stop:?}"
         );
     }
@@ -570,11 +640,7 @@ fn press_and_hold_parses_the_hold_the_release_and_the_stop() {
             hold_pace: pace,
             ..RemoteRun::once(action)
         };
-        assert_eq!(
-            format!("{:?}", Ok::<_, ServiceError>(DeviceOp::Run(expected))),
-            format!("{op:?}"),
-            "{command}"
-        );
+        assert_eq!(Ok(DeviceOp::Run(expected)), op, "{command}");
     }
     for reason in [
         R::Released,
@@ -602,13 +668,7 @@ fn press_and_hold_parses_the_hold_the_release_and_the_stop() {
     .expect("send");
     let (name, op) = held_parse(send, true);
     assert_eq!("volume_up", name);
-    assert_eq!(
-        format!(
-            "{:?}",
-            Ok::<_, ServiceError>(DeviceOp::Run(RemoteRun::once(Action::VolumeUp)))
-        ),
-        format!("{op:?}")
-    );
+    assert_eq!(Ok(DeviceOp::Run(RemoteRun::once(Action::VolumeUp))), op);
     let (name, op) = held_parse(lib::RemoteCommand::On, true);
     assert_eq!("on", name);
     assert!(matches!(op, Ok(DeviceOp::Run(_))), "{op:?}");
@@ -634,9 +694,12 @@ fn without_press_and_hold_the_hold_commands_are_not_supported() {
         stop_send(),
     ] {
         let (name, op) = held_parse(cmd, false);
-        assert!(
-            matches!(op, Err(ServiceError::NotSupported(ref t)) if *t == name),
-            "{name}: {op:?}"
+        assert_eq!(
+            Err(ServiceError::NotSupported(format!(
+                "Unknown command: {name}"
+            ))),
+            op,
+            "{name}"
         );
     }
 }
@@ -747,10 +810,10 @@ fn remote_command_ids(cfg: &DeviceConfig) -> Vec<String> {
         .collect()
 }
 
-/// Every simple command, button and page item of the typed remote maps to an action: none of them
+/// Every simple command, button and page item of the remote maps to an action: none of them
 /// is text for the receiver.
 #[test]
-fn all_commands_of_the_typed_remote_are_known() {
+fn all_commands_of_the_remote_are_known() {
     let known = |cmd: &str| media_player::named(cmd).is_ok_and(|a| !matches!(a, Action::Raw(_)));
     assert!(!known("OUTPUT_1X"), "a typo is not known");
     for is_denon in [true, false] {
@@ -820,26 +883,14 @@ fn assert_all_kinds_covered() {
     }
 }
 
-/// The definition of the typed entity `kind` of `cfg`, as the Remote gets it.
-fn typed_definition(cfg: &DeviceConfig, kind: EntityKind) -> Value {
-    match kind {
-        EntityKind::MediaPlayer => media_player::entity(cfg).definition(),
-        EntityKind::Remote => remote::entity(cfg, false).definition(),
-        EntityKind::Select(k) => select::entity(cfg, k).definition(),
-        EntityKind::Sensor(k) => sensor::entity(cfg, k).definition(),
-        EntityKind::Switch(k) => switch::entity(cfg, k).definition(),
-        EntityKind::Number(k) => number::entity(cfg, k).definition(),
-    }
-}
-
 /// The library checks of the definition (simple command names, buttons, pages, ranges, options)
-/// pass for each typed entity of each configuration.
+/// pass for each entity of each configuration.
 #[test]
-fn the_library_checks_pass_for_the_typed_entities() {
+fn the_library_checks_pass_for_the_entities() {
     assert_all_kinds_covered();
     for cfg in entity_cfgs() {
         for kind in EntityKind::all(&cfg) {
-            let def = typed_definition(&cfg, kind);
+            let def = definition(&cfg, kind);
             let features: Vec<String> = def["features"]
                 .as_array()
                 .into_iter()
@@ -877,6 +928,7 @@ fn in_bounds(op: &DeviceOp) -> bool {
                 && !run.actions.is_empty()
                 && run.delay <= Duration::from_millis(remote::MAX_DELAY_MS)
                 && run.actions.len() <= remote::MAX_SEQUENCE
+                && run.steps() <= remote::MAX_PRESSES
                 && run.actions.iter().all(action_in_bounds)
                 && (run.hold_pace.is_none() || (run.actions.len() == 1 && run.repeat == 1))
                 && (run.hold_pace.is_none()
@@ -898,6 +950,7 @@ mod props {
     use crate::entities::media_player::{self, Action};
     use crate::entities::remote;
     use crate::entities::{NumberKind, SelectKind, SwitchKind};
+    use crate::errors::ServiceError;
     use proptest::prelude::*;
     use serde_json::{Map, Value};
     use std::time::Duration;
@@ -1097,7 +1150,8 @@ mod props {
         }
     }
 
-    /// A sequence of text sends each text, with the limits of the repeat count and the delay.
+    /// A sequence of text sends each text, with the limits of the repeat count and the delay. A
+    /// sequence with more than [`remote::MAX_PRESSES`] presses is a bad request.
     #[proptest]
     fn sequence_keeps_its_commands(
         #[strategy(prop::collection::vec("[A-Z0-9]{1,20}", 1..=remote::MAX_SEQUENCE))]
@@ -1106,7 +1160,21 @@ mod props {
         #[strategy(0..=10_000u64)] delay: u64,
     ) {
         let params = serde_json::json!({ "sequence": sequence, "repeat": repeat, "delay": delay });
-        let Ok(DeviceOp::Run(run)) = parsed(EntityKind::Remote, "send_cmd_sequence", params) else {
+        // The library changes 0 to 1.
+        let expected = match repeat {
+            0 | 4 => 1,
+            r => r.min(remote::MAX_REPEAT),
+        };
+        let result = parsed(EntityKind::Remote, "send_cmd_sequence", params);
+        if sequence.len() as u64 * expected > remote::MAX_PRESSES {
+            prop_assert!(
+                matches!(result, Err(ServiceError::BadRequest(_))),
+                "{:?}",
+                result
+            );
+            return Ok(());
+        }
+        let Ok(DeviceOp::Run(run)) = result else {
             panic!("a valid sequence");
         };
         prop_assert_eq!(sequence.len(), run.actions.len());
@@ -1118,10 +1186,6 @@ mod props {
             };
             prop_assert_eq!(text.as_str(), sent);
         }
-        let expected = match repeat {
-            0 | 4 => 1,
-            r => r.min(remote::MAX_REPEAT),
-        };
         prop_assert_eq!(expected, run.repeat);
         let max = Duration::from_millis(remote::MAX_DELAY_MS);
         prop_assert_eq!(Duration::from_millis(delay).min(max), run.delay);

@@ -11,34 +11,9 @@
 
 use std::time::SystemTime;
 
+use crate::entities::media_player::{PlayerChange, Position};
 use jiff::{SignedDuration, Timestamp};
 use ucr_integration::entity::{MediaPlayerState, MediaPlayerUpdate};
-
-/// A position pair: the position in whole seconds, and the time at which the receiver was at
-/// that position.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Position {
-    pub seconds: u32,
-    /// `None` without a time: the pre-filter then uses the time of now.
-    pub at: Option<Timestamp>,
-}
-
-/// Changed attributes of the media player. The pre-filter adds the state, the length and the
-/// position to [`Self::update`].
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct PlayerChange {
-    /// The other attributes. `None` if none of them changed. It must not hold the state, the
-    /// length or the position: the pre-filter would not see them.
-    pub update: Option<MediaPlayerUpdate>,
-    /// Clear the attributes that describe the media with [`MediaPlayerUpdate::clear_media`]. The
-    /// state, the length and the position of this change are set after the clear. Media
-    /// attributes in `update` are cleared too.
-    pub clear_media: bool,
-    pub state: Option<MediaPlayerState>,
-    /// Length in whole seconds. 0 for no length.
-    pub duration: Option<u32>,
-    pub position: Option<Position>,
-}
 
 /// A position pair that was sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,7 +189,7 @@ impl PositionFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::alloc_count;
+    use crate::test_support::alloc_count::measure;
     use MediaPlayerState as S;
     use serde_json::{Map, Value, json};
     use ucr_integration::entity::{EntityKind as _, MediaPlayer};
@@ -785,9 +760,9 @@ mod tests {
             at: Some(at(1.0)),
         };
         let mut same = true;
-        let (allocs, _) = alloc_count(|| {}, || same &= filter.same_position(None, None, next));
+        let ((), allocs) = measure(|| same &= filter.same_position(None, None, next));
         assert!(same);
-        assert_eq!(0, allocs);
+        assert_eq!(0, allocs.blocks);
     }
 
     /// A position change only, with the same start: nothing goes to the library, and nothing is
@@ -796,10 +771,9 @@ mod tests {
     fn alloc_filter_of_a_same_start_position() {
         let mut filter = filter_after(full(S::Playing, Some(300), 85, Some(0.0)));
         let change = pair(86, Some(1.0));
-        let mut left = None;
-        let (allocs, _) = alloc_count(|| {}, || left = filter.apply(change.clone()));
+        let (left, allocs) = measure(|| filter.apply(change.clone()));
         assert_eq!(None, left);
-        assert_eq!(0, allocs);
+        assert_eq!(0, allocs.blocks);
     }
 
     /// The filter with a known state on a pair with the same start: the pair is left out, and
@@ -809,11 +783,10 @@ mod tests {
     fn alloc_filter_of_a_same_start_pair() {
         let mut filter = filter_after(full(S::Playing, Some(300), 85, Some(0.0)));
         let change = full(S::Playing, None, 86, Some(1.0));
-        let mut left = None;
-        let (allocs, _) = alloc_count(|| {}, || left = filter.apply(change.clone()));
+        let (left, allocs) = measure(|| filter.apply(change.clone()));
         let left = left.map(MediaPlayer::attributes);
         assert_eq!(Some(json!({ "state": "PLAYING" })), left.map(Value::Object));
-        assert_eq!(3, allocs);
+        assert_eq!(3, allocs.blocks);
     }
 
     /// A new pair, as after a seek: the update of the library allocates the 2 names, the time
@@ -824,22 +797,19 @@ mod tests {
         let time = at(3.0);
         let mut seconds = 85;
         let mut sent = true;
-        let (allocs, _) = alloc_count(
-            || {},
-            || {
-                // Each run jumps to another start.
-                seconds += 10;
-                let change = PlayerChange {
-                    position: Some(Position {
-                        seconds,
-                        at: Some(time),
-                    }),
-                    ..PlayerChange::default()
-                };
-                sent &= filter.apply(change).is_some();
-            },
-        );
+        let ((), allocs) = measure(|| {
+            // Each run jumps to another start.
+            seconds += 10;
+            let change = PlayerChange {
+                position: Some(Position {
+                    seconds,
+                    at: Some(time),
+                }),
+                ..PlayerChange::default()
+            };
+            sent &= filter.apply(change).is_some();
+        });
         assert!(sent);
-        assert_eq!(6, allocs);
+        assert_eq!(6, allocs.blocks);
     }
 }

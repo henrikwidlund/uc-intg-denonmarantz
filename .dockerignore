@@ -9,6 +9,10 @@ Dockerfile
 test-config/
 tools/
 docs/
+openspec/
+.claude/
+.agents/
+.githooks/
 test-results/
 driver.log
 **/config.json*

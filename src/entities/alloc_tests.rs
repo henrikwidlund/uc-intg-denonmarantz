@@ -11,37 +11,14 @@
 
 use super::{Change, EntityKind, SensorKind, View, attributes, media_player};
 use crate::config_store::DeviceConfig;
-use crate::test_support::alloc_count;
+use crate::test_support::alloc_count::{Allocs, measure};
 use denon_marantz::State;
 use denon_marantz::proto::telnet::Message;
 
 fn cfg() -> DeviceConfig {
     DeviceConfig {
-        id: "SERIAL0000001".into(),
-        id_kind: crate::config_store::IdKind::Serial,
-        serial: None,
-        mac: None,
-        name: "AVR".into(),
-        address: "192.0.2.1".into(),
-        host: None,
-        support_sound_mode: true,
-        show_all_inputs: false,
-        use_telnet: true,
-        is_denon: true,
-        is_dirac_supported: Some(true),
         signal_poll_secs: Some(0),
-        volume_step: crate::config_store::VolumeStep::Half,
-        receiver_type: None,
-        update_method: None,
-        comm_api_version: None,
-        has_tuner: None,
-        tuner_presets_lettered: None,
-        tuner: None,
-        tuner_preset_names: Vec::new(),
-        network_favorite_names: Vec::new(),
-        values: crate::config_store::ReceiverValues::default(),
-        missing: denon_marantz::MissingSources::default(),
-        unknown: crate::config_store::UnknownFields::default(),
+        ..super::tests::base_cfg()
     }
 }
 
@@ -114,14 +91,9 @@ fn build_some(
 fn alloc_update_path() {
     let (state, cfg) = (state(), cfg());
     // The warm-up builds the tables that are built once.
-    let (blocks, bytes) = alloc_count(
-        || {
-            build(&state, &cfg);
-        },
-        || {
-            std::hint::black_box(build(&state, &cfg));
-        },
-    );
+    let ((), Allocs { blocks, bytes }) = measure(|| {
+        std::hint::black_box(build(&state, &cfg));
+    });
     println!(
         "entities {}, per update: {blocks} allocations, {bytes} bytes",
         EntityKind::all(&cfg).count(),
@@ -135,12 +107,9 @@ fn alloc_update_path() {
 #[test]
 fn alloc_state_copy() {
     let state = state();
-    let (blocks, bytes) = alloc_count(
-        || {},
-        || {
-            std::hint::black_box(state.clone());
-        },
-    );
+    let ((), Allocs { blocks, bytes }) = measure(|| {
+        std::hint::black_box(state.clone());
+    });
     println!("a copy of the state: {blocks} allocations, {bytes} bytes");
     assert!(
         blocks <= 10 && bytes <= 260,
@@ -158,14 +127,9 @@ fn alloc_volume_update() {
                 | EntityKind::Sensor(SensorKind::VolumeDb | SensorKind::VolumeAbsolute)
         )
     };
-    let (blocks, bytes) = alloc_count(
-        || {
-            build_some(&state, &cfg, keep, true);
-        },
-        || {
-            std::hint::black_box(build_some(&state, &cfg, keep, true));
-        },
-    );
+    let ((), Allocs { blocks, bytes }) = measure(|| {
+        std::hint::black_box(build_some(&state, &cfg, keep, true));
+    });
     println!("per volume update: {blocks} allocations, {bytes} bytes");
     assert!(
         blocks <= 3 && bytes <= 540,

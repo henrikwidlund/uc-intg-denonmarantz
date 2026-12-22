@@ -129,10 +129,18 @@ impl Device {
     }
 
     /// Change the entities from `old`, the configuration that they have, to `self.cfg`. The
-    /// link sees added and removed entities.
-    async fn sync_entities(&self, old: &DeviceConfig) -> Result<(), Error> {
+    /// link sees added and removed entities. `press_and_hold`: see [`Manager::press_and_hold`].
+    async fn sync_entities(&self, old: &DeviceConfig, press_and_hold: bool) -> Result<(), Error> {
         let mut entities = self.entities.borrow().clone();
-        let result = sync(&self.handle, &mut entities, old, &self.cfg, &self.actor).await;
+        let result = sync(
+            &self.handle,
+            &mut entities,
+            old,
+            &self.cfg,
+            &self.actor,
+            press_and_hold,
+        )
+        .await;
         // On an error, `entities` has the entities that the library has.
         if !result
             .as_ref()
@@ -159,11 +167,14 @@ pub struct Manager {
     panics: mpsc::UnboundedSender<Panicked>,
     panics_rx: mpsc::UnboundedReceiver<Panicked>,
     store: DeviceStore<DeviceConfig>,
+    /// The remote entities have the press-and-hold feature, see
+    /// [`crate::configuration::ENV_PRESS_AND_HOLD`].
+    press_and_hold: bool,
 }
 
 impl Manager {
     /// A manager with the receivers of `store`. `make_actor` makes each device actor, see
-    /// [`make_denon`].
+    /// [`make_denon`]. `press_and_hold`: see [`Self::press_and_hold`].
     ///
     /// # Errors
     ///
@@ -172,6 +183,7 @@ impl Manager {
         integration: IntegrationHandle,
         store: DeviceStore<DeviceConfig>,
         make_actor: MakeActor,
+        press_and_hold: bool,
     ) -> Result<Self, Error> {
         let (configs, configs_rx) = mpsc::unbounded_channel();
         let (panics, panics_rx) = mpsc::unbounded_channel();
@@ -193,6 +205,7 @@ impl Manager {
             panics,
             panics_rx,
             store,
+            press_and_hold,
         };
         for cfg in devices {
             manager.add(cfg).await?;
@@ -304,11 +317,11 @@ impl Manager {
                 .actor
                 .do_send(DeviceMsg::UpdateConfig(Box::new(device.cfg.clone())));
             run.cfg_version += 1;
-            return device.sync_entities(&old).await;
+            return device.sync_entities(&old, self.press_and_hold).await;
         }
         let started = self.start_again(&old.id).await;
         let synced = match self.devices.get(old.id.as_str()) {
-            Some(device) => device.sync_entities(&old).await,
+            Some(device) => device.sync_entities(&old, self.press_and_hold).await,
             None => Ok(()),
         };
         // The first error.
@@ -349,7 +362,7 @@ impl Manager {
         // Commands wait in the queue until the actor runs.
         let channel = mpsc::unbounded_channel();
         let actor = DeviceAddr::new(channel.0.clone());
-        let entities = match add_entities(&handle, &cfg, &actor).await {
+        let entities = match add_entities(&handle, &cfg, &actor, self.press_and_hold).await {
             Ok(entities) => entities,
             Err(e) => {
                 let _ = handle.remove().await;
@@ -521,7 +534,7 @@ impl Manager {
         info!("[{}] saving what the receiver reported", learned.name);
         let before = std::mem::replace(&mut device.cfg, learned);
         let result = if new_entities {
-            device.sync_entities(&before).await
+            device.sync_entities(&before, self.press_and_hold).await
         } else {
             Ok(())
         };

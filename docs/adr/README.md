@@ -70,7 +70,7 @@ what is currently in force. See [docs/workflow.md](../workflow.md) and
 | [0038](0038-golden-files-pin-the-entity-definitions.md) | Golden files pin the entity definitions | Accepted |
 | [0039](0039-strict-lints-and-no-unsafe-code.md) | Strict lints and no unsafe code | Accepted |
 | [0040](0040-the-probe-never-turns-the-receiver-on.md) | The probe never turns the receiver on | Accepted |
-| [0041](0041-release-builds-use-one-pinned-rust-version.md) | Release builds use one pinned Rust version | Accepted |
+| [0041](0041-release-builds-use-one-pinned-rust-version.md) | Release builds use one pinned Rust version | Accepted; "and checks" for the comment wrap check superseded by 0057 |
 | [0042](0042-backups-from-before-ucr-integration-cannot-be-restored.md) | Backups from before the move to `ucr-integration` cannot be restored | Accepted |
 | [0043](0043-the-reconnect-wait-comes-from-ucr-integration.md) | The reconnect wait comes from ucr-integration | Superseded by 0051 |
 | [0044](0044-single-typed-queries-only-for-values-the-receiver-may-have.md) | Single typed queries, only for values the receiver may have | Accepted |
@@ -86,3 +86,4 @@ what is currently in force. See [docs/workflow.md](../workflow.md) and
 | [0054](0054-the-spec-and-the-library-come-before-python-parity.md) | The spec and the library come before Python parity | Accepted |
 | [0055](0055-receiver-quirks-wait-for-device-evidence-except-a-small-safe-fix.md) | Receiver quirks wait for device evidence, except a small safe fix | Accepted |
 | [0056](0056-only-first-party-steps-run-with-the-attestation-token.md) | Only first-party steps run with the attestation token | Accepted |
+| [0057](0057-comments-wrap-at-100-columns-with-nightly-rustfmt-of-a-fixed-date.md) | Comments wrap at 100 columns with nightly rustfmt of a fixed date | Accepted, supersedes part of 0041 |

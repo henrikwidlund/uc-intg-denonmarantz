@@ -12,7 +12,7 @@ on:
     types: [opened, synchronize, reopened]
 
 # A push to a pull request cancels the running build of that pull request.
-# A running build for main or for a tag is not cancelled. A waiting build for main is replaced by a newer one.
+# A running build for main or for a tag is not canceled. A waiting build for main is replaced by a newer one.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -122,7 +122,7 @@ jobs:
         # The Remote accepts a version of at most 20 characters. A commit after a tag gets
         # <tag>g<hash> for a pre-release tag and <tag>-g<hash> for a stable tag, with the
         # hash cut to fit. A tagged commit gets the tag. When git describe finds no version
-        # tag, the version is the commit hash.
+        # tag, the version is the commit hash. build_version.rs has the same rule after a tag.
         run: |
           if [ -n "$UC_VERSION" ]; then
             VERSION="$UC_VERSION"

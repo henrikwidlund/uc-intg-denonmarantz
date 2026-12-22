@@ -4,7 +4,7 @@
 //! Tests of commands and remote runs against a fake receiver.
 
 use super::DenonActor;
-use super::command::{MAX_WAITING_CMDS, QUEUE_FULL, Resend, send_again, send_command};
+use super::command::{Failure, MAX_WAITING_CMDS, NotSent, Resend, send_again, send_command};
 use super::ctx::Ctx;
 use super::ctx::tests::ready_rx;
 use super::tests::Event;
@@ -402,9 +402,7 @@ async fn a_hold_during_the_start_repeats_until_a_close() {
         // Longer than the hold below.
         let (rig, connected) =
             slow_start_rig_with(Duration::from_millis(600), quick_http().request_timeout).await;
-        let mvup = || {
-            rig.telnet.count("MVUP") + rig.http.commands().iter().filter(|c| *c == "MVUP").count()
-        };
+        let mvup = || sent_lines(&rig, "MVUP");
         rig.actor
             .send(hold("volume_up"))
             .await
@@ -432,9 +430,7 @@ async fn a_hold_during_the_start_ends_when_its_receiver_is_replaced() {
     local(async {
         let (rig, connected) = reads_held_start_rig().await;
         let disconnected = status_count(&rig.events, DeviceStatus::Disconnected);
-        let mvup = || {
-            rig.telnet.count("MVUP") + rig.http.commands().iter().filter(|c| *c == "MVUP").count()
-        };
+        let mvup = || sent_lines(&rig, "MVUP");
         rig.actor
             .send(hold("volume_up"))
             .await
@@ -508,9 +504,7 @@ async fn the_early_end_comes_when_the_early_receiver_is_not_used_anymore() {
 async fn a_hold_during_the_start_goes_on_after_the_start() {
     local(async {
         let (rig, connected) = reads_held_start_rig().await;
-        let mvup = || {
-            rig.telnet.count("MVUP") + rig.http.commands().iter().filter(|c| *c == "MVUP").count()
-        };
+        let mvup = || sent_lines(&rig, "MVUP");
         rig.actor
             .send(hold("volume_up"))
             .await
@@ -830,9 +824,14 @@ fn cursor_up_sequence() -> Command {
     Command::api(EntityKind::Remote, "send_cmd_sequence", Some(params))
 }
 
+/// How often `line` was sent, by telnet and by HTTP.
+fn sent_lines(rig: &Rig, line: &str) -> usize {
+    rig.telnet.count(line) + rig.http.commands().iter().filter(|c| *c == line).count()
+}
+
 /// How often `MNCUP` was sent, by telnet and by HTTP.
 fn mncup_sent(rig: &Rig) -> usize {
-    rig.telnet.count("MNCUP") + rig.http.commands().iter().filter(|c| *c == "MNCUP").count()
+    sent_lines(rig, "MNCUP")
 }
 
 /// A rig whose receiver values are stored, connected again with a start that reads slowly. Also
@@ -900,10 +899,7 @@ async fn a_command_that_waits_for_the_start_is_answered_before_its_deadline() {
         .await;
         // Time for a command that must not come.
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let sent = |line: &str| {
-            rig.telnet.count(line) + rig.http.commands().iter().filter(|c| *c == line).count()
-        };
-        assert_eq!(0, sent("MUON") + sent("MUOFF"));
+        assert_eq!(0, sent_lines(&rig, "MUON") + sent_lines(&rig, "MUOFF"));
     })
     .await;
 }
@@ -964,9 +960,7 @@ async fn a_single_press_ends_the_run_that_waits_for_the_start() {
         let press = serde_json::json!({ "command": "cursor_down" });
         let press = Command::api(EntityKind::Remote, "send_cmd", press.as_object().cloned());
         rig.actor.do_send(press);
-        let presses = || {
-            rig.telnet.count("MNCDN") + rig.http.commands().iter().filter(|c| *c == "MNCDN").count()
-        };
+        let presses = || sent_lines(&rig, "MNCDN");
         until("connected", || {
             status_count(&rig.events, DeviceStatus::Connected) > connected
         })
@@ -1009,14 +1003,14 @@ async fn a_command_before_the_start_ends_is_sent_once_the_network_is_up() {
         let (cfg, expected) = (cfg(), commands::Expected::default());
         let msg = job(&media_command("volume_down"));
         let at_once = GatedAvr::from(avr_on(&fake, port, Duration::ZERO).await);
-        let failed = send_command(&at_once, None, &cfg, &expected, &msg, None, "AVR").await;
+        let failed = send_command(&at_once, None, &cfg, &expected, &msg, None).await;
         assert!(
             matches!(failed, Err(ServiceError::ServiceUnavailable(_))),
             "{failed:?}"
         );
         let avr = GatedAvr::from(avr_on(&fake, port, Duration::from_secs(3)).await);
         let (_attempts, attempt) = tokio::sync::watch::channel(1_u64);
-        let send = send_command(&avr, None, &cfg, &expected, &msg, Some(attempt), "AVR");
+        let send = send_command(&avr, None, &cfg, &expected, &msg, Some(attempt));
         let opened = async {
             // Only orders the steps: the network comes up while the command runs.
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1043,7 +1037,7 @@ async fn a_command_is_not_sent_after_a_new_wakeup() {
         let msg = job(&media_command("volume_down"));
         let (attempts, attempt) = tokio::sync::watch::channel(1_u64);
         let start = Instant::now();
-        let send = send_command(&avr, None, &cfg, &expected, &msg, Some(attempt), "AVR");
+        let send = send_command(&avr, None, &cfg, &expected, &msg, Some(attempt));
         let stopped = async {
             // Only orders the steps: the standby comes while the command runs.
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1311,7 +1305,7 @@ async fn a_command_that_was_not_sent_is_sent_again_on_the_current_receiver() {
         until("the first read", || rig.telnet.count("SLP?") >= 1).await;
         let (cfg, expected) = (cfg(), commands::Expected::default());
         let msg = media_command("volume_up");
-        let result = send_again(&resend(&rig, false, 0), &cfg, &expected, &job(&msg), "AVR")
+        let result = send_again(&resend(&rig, false, 0), &cfg, &expected, &job(&msg))
             .await
             .map_err(|f| f.error);
         assert_eq!(Ok(()), result);
@@ -1327,7 +1321,7 @@ async fn a_command_that_does_not_read_the_state_is_sent_again_before_the_start_e
         let (cfg, expected) = (cfg(), commands::Expected::default());
         let msg = media_command("volume_up");
         // `slow_start_rig` disconnected once.
-        let result = send_again(&resend(&rig, true, 1), &cfg, &expected, &job(&msg), "AVR")
+        let result = send_again(&resend(&rig, true, 1), &cfg, &expected, &job(&msg))
             .await
             .map_err(|f| f.error);
         assert_eq!(Ok(()), result);
@@ -1344,6 +1338,44 @@ async fn a_command_that_does_not_read_the_state_is_sent_again_before_the_start_e
     .await;
 }
 
+/// A message of a future to its actor is dropped when no `DeviceAddr` sends to the actor, also
+/// while the actor still runs: the command is not sent again.
+#[tokio::test]
+async fn a_command_is_not_sent_again_when_the_addresses_of_the_actor_are_dropped() {
+    local(async {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let actor = DenonActor::new("SERIAL0000001".into(), cfg(), collector(&events)).start();
+        // An entry that keeps the actor running after its addresses are dropped. With a wanted
+        // connection, a handled message would give another reason.
+        actor
+            .send(RunCtx(|act: &mut DenonActor, ctx: &mut Ctx<_>| {
+                act.want = true;
+                ctx.run_later(Duration::from_millis(500), |_, _| {});
+            }))
+            .await
+            .expect("send");
+        let resend = Resend {
+            addr: own_addr(&actor),
+            without_state: false,
+            disconnects: 0,
+            received: Instant::now(),
+        };
+        drop(actor);
+        let (cfg, expected) = (cfg(), commands::Expected::default());
+        let msg = media_command("volume_up");
+        let Err(failure) = send_again(&resend, &cfg, &expected, &job(&msg)).await else {
+            panic!("the command was sent again");
+        };
+        let expected = Failure {
+            error: ServiceError::NotConnected,
+            not_sent: Some(NotSent::Reason("disconnected, setup changed or stopped")),
+        };
+        assert_eq!(expected, failure);
+        assert!(Arc::strong_count(&events) > 1, "the actor has ended");
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_command_is_not_sent_again_after_a_disconnect() {
     local(async {
@@ -1352,7 +1384,7 @@ async fn a_command_is_not_sent_again_after_a_disconnect() {
         let (cfg, expected) = (cfg(), commands::Expected::default());
         let msg = media_command("volume_up");
         rig.actor.do_send(DeviceMsg::Disconnect);
-        let result = send_again(&resend(&rig, false, 0), &cfg, &expected, &job(&msg), "AVR")
+        let result = send_again(&resend(&rig, false, 0), &cfg, &expected, &job(&msg))
             .await
             .map_err(|f| f.error);
         assert_eq!(Err(ServiceError::NotConnected), result);
@@ -1381,7 +1413,7 @@ async fn a_command_from_before_a_disconnect_is_not_sent_on_the_next_connection()
         let (cfg, expected) = (cfg(), commands::Expected::default());
         let msg = media_command("volume_up");
         // The command came before the disconnect.
-        let result = send_again(&resend(&rig, false, 0), &cfg, &expected, &job(&msg), "AVR")
+        let result = send_again(&resend(&rig, false, 0), &cfg, &expected, &job(&msg))
             .await
             .map_err(|f| f.error);
         assert_eq!(Err(ServiceError::NotConnected), result);
@@ -1404,7 +1436,7 @@ async fn a_resend_that_waits_for_a_connect_until_its_time_is_over_is_a_timeout()
             ..media_command("mute_toggle")
         };
         // `slow_start_rig_with` disconnected once.
-        let result = send_again(&resend(&rig, false, 1), &cfg, &expected, &job(&msg), "AVR")
+        let result = send_again(&resend(&rig, false, 1), &cfg, &expected, &job(&msg))
             .await
             .map_err(|f| f.error);
         assert_eq!(Err(ServiceError::Timeout), result);
@@ -1429,7 +1461,7 @@ async fn a_resend_whose_connect_fails_during_the_wait_is_not_connected() {
         let msg = media_command("mute_toggle");
         let start = Instant::now();
         // `slow_start_rig_with` disconnected once.
-        let result = send_again(&resend(&rig, false, 1), &cfg, &expected, &job(&msg), "AVR")
+        let result = send_again(&resend(&rig, false, 1), &cfg, &expected, &job(&msg))
             .await
             .map_err(|f| f.error);
         assert_eq!(Err(ServiceError::NotConnected), result);
@@ -1459,7 +1491,7 @@ async fn a_command_from_before_a_setup_change_is_not_sent_on_the_new_connection(
             .expect("update");
         let (cfg, expected) = (cfg(), commands::Expected::default());
         let msg = media_command("volume_up");
-        let result = send_again(&resend(&rig, false, 0), &cfg, &expected, &job(&msg), "AVR")
+        let result = send_again(&resend(&rig, false, 0), &cfg, &expected, &job(&msg))
             .await
             .map_err(|f| f.error);
         assert_eq!(Err(ServiceError::NotConnected), result);
@@ -1481,7 +1513,7 @@ async fn a_command_is_not_sent_again_without_time_left() {
             deadline: Instant::now() + Duration::from_millis(500),
             ..media_command("volume_up")
         };
-        let result = send_again(&resend(&rig, false, 0), &cfg, &expected, &job(&msg), "AVR")
+        let result = send_again(&resend(&rig, false, 0), &cfg, &expected, &job(&msg))
             .await
             .map_err(|f| f.error);
         assert_eq!(Err(ServiceError::Timeout), result);
@@ -1596,15 +1628,14 @@ async fn a_failed_mute_toggle_does_not_change_the_next_one() {
         let (cfg, expected) = (cfg(), commands::Expected::default());
         let msg = media_command("mute_toggle");
         let unreachable = GatedAvr::from(avr_on(&fake, port, Duration::ZERO).await);
-        let failed =
-            send_command(&unreachable, None, &cfg, &expected, &job(&msg), None, "AVR").await;
+        let failed = send_command(&unreachable, None, &cfg, &expected, &job(&msg), None).await;
         assert!(
             matches!(failed, Err(ServiceError::ServiceUnavailable(_))),
             "{failed:?}"
         );
         // The receiver has not shown its mute: the toggle mutes.
         let avr = GatedAvr::from(avr_on(&fake, fake.port(), Duration::ZERO).await);
-        send_command(&avr, None, &cfg, &expected, &job(&msg), None, "AVR")
+        send_command(&avr, None, &cfg, &expected, &job(&msg), None)
             .await
             .expect("mute toggle");
         assert_eq!(vec!["MUON".to_owned()], fake.commands());
@@ -1620,16 +1651,7 @@ async fn a_failed_mute_does_not_change_the_next_toggle() {
         let (cfg, expected) = (cfg(), commands::Expected::default());
         let unreachable = GatedAvr::from(avr_on(&fake, port, Duration::ZERO).await);
         let mute = media_command("mute");
-        let failed = send_command(
-            &unreachable,
-            None,
-            &cfg,
-            &expected,
-            &job(&mute),
-            None,
-            "AVR",
-        )
-        .await;
+        let failed = send_command(&unreachable, None, &cfg, &expected, &job(&mute), None).await;
         assert!(
             matches!(failed, Err(ServiceError::ServiceUnavailable(_))),
             "{failed:?}"
@@ -1637,7 +1659,7 @@ async fn a_failed_mute_does_not_change_the_next_toggle() {
         // The receiver has not shown its mute: the toggle mutes.
         let avr = GatedAvr::from(avr_on(&fake, fake.port(), Duration::ZERO).await);
         let toggle = media_command("mute_toggle");
-        send_command(&avr, None, &cfg, &expected, &job(&toggle), None, "AVR")
+        send_command(&avr, None, &cfg, &expected, &job(&toggle), None)
             .await
             .expect("mute toggle");
         assert_eq!(vec!["MUON".to_owned()], fake.commands());
@@ -1743,9 +1765,7 @@ async fn a_close_and_a_connect_between_the_steps_of_an_early_command_send_nothin
         .await;
         // Time for a command that must not come.
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let sent =
-            rig.telnet.count("MVUP") + rig.http.commands().iter().filter(|c| *c == "MVUP").count();
-        assert_eq!(0, sent);
+        assert_eq!(0, sent_lines(&rig, "MVUP"));
     })
     .await;
 }
@@ -1842,11 +1862,11 @@ async fn a_close_between_the_steps_of_a_remote_run_sends_no_step() {
     .await;
 }
 
-/// When [`MAX_WAITING_CMDS`] commands wait, a tap and the hold of a button are refused, and the
-/// answer to the Remote is OK. The refusal does not end a remote run. The end of the runs still
+/// When [`MAX_WAITING_CMDS`] commands wait, a tap and the hold of a button are dropped, and the
+/// answer to the Remote is OK. The dropped command does not end a remote run. The end of the runs still
 /// answers OK. The waiting commands are sent, and a later command passes again.
 #[tokio::test]
-async fn a_full_queue_refuses_a_command_until_the_waiting_ones_are_sent() {
+async fn a_full_queue_drops_a_command_until_the_waiting_ones_are_sent() {
     local(async {
         let rig = rig(answers_all, QUICK).await;
         until("the first read", || rig.telnet.count("SLP?") >= 1).await;
@@ -1867,11 +1887,10 @@ async fn a_full_queue_refuses_a_command_until_the_waiting_ones_are_sent() {
         // Answered at once. Its steps wait for the lock behind the taps.
         let run = rig.actor.send(cursor_up_sequence()).await.expect("send");
         assert_eq!(Ok(()), run);
-        let refused = ServiceError::ServiceUnavailable(QUEUE_FULL.into());
-        assert!(refused.answers_ok());
+        assert!(ServiceError::TooManyWaiting.answers_ok());
         for command in [media_command("volume_down"), hold("volume_down")] {
             let answer = rig.actor.send(command).await.expect("send");
-            assert_eq!(Err(refused.clone()), answer);
+            assert_eq!(Err(ServiceError::TooManyWaiting), answer);
         }
         assert_eq!(MAX_WAITING_CMDS, waiting().await.expect("send"));
         until("the waiting taps", || {
@@ -1880,7 +1899,7 @@ async fn a_full_queue_refuses_a_command_until_the_waiting_ones_are_sent() {
         .await;
         until("all steps of the run", || mncup_sent(&rig) == 3).await;
         assert_eq!(0, waiting().await.expect("send"));
-        assert_eq!(0, rig.telnet.count("MVDOWN"), "a refused command was sent");
+        assert_eq!(0, rig.telnet.count("MVDOWN"), "a dropped command was sent");
         let answer = rig.actor.send(media_command("volume_down")).await;
         assert_eq!(Ok(()), answer.expect("send"));
         until("the later command", || rig.telnet.count("MVDOWN") == 1).await;

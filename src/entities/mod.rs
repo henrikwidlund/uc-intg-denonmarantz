@@ -53,7 +53,7 @@ pub struct View<'a> {
     pub heos: Option<&'a PlayerState>,
     /// Position in what plays on HEOS, at the time of the send: while HEOS plays, it counts on
     /// from the last position that HEOS reported. Its time goes out with it.
-    pub position: Option<media_player::Position>,
+    pub position: Option<media_player::ShownPosition>,
     /// The connection is in its start and has sent no media player state yet, no media command has
     /// worked, HEOS can give the play state (the main zone is on and plays network audio), and the
     /// link has the state of a main zone that is on: the last media player state that the actor
@@ -243,22 +243,14 @@ impl EntityKind {
 
     /// Build the entity id for a device key.
     pub fn entity_id(self, key: &str) -> String {
-        let mut id = String::new();
-        self.write_entity_id(key, &mut id);
-        id
-    }
-
-    /// Append the entity id for a device key to `out`.
-    pub fn write_entity_id(self, key: &str, out: &mut String) {
-        use std::fmt::Write;
         let ty = self.entity_type();
-        let _ = match self {
-            Self::MediaPlayer | Self::Remote => write!(out, "{ty}.{key}"),
-            Self::Select(s) => write!(out, "{ty}.{}.{key}", s.as_ref()),
-            Self::Sensor(s) => write!(out, "{ty}.{}.{key}", s.as_ref()),
-            Self::Switch(s) => write!(out, "{ty}.{}.{key}", s.as_ref()),
-            Self::Number(n) => write!(out, "{ty}.{}.{key}", n.as_ref()),
-        };
+        match self {
+            Self::MediaPlayer | Self::Remote => format!("{ty}.{key}"),
+            Self::Select(s) => format!("{ty}.{}.{key}", s.as_ref()),
+            Self::Sensor(s) => format!("{ty}.{}.{key}", s.as_ref()),
+            Self::Switch(s) => format!("{ty}.{}.{key}", s.as_ref()),
+            Self::Number(n) => format!("{ty}.{}.{key}", n.as_ref()),
+        }
     }
 }
 
@@ -374,10 +366,16 @@ const fn entity_name_suffix(kind: EntityKind) -> &'static str {
     }
 }
 
-/// The log name `name` of a command that is not supported (501), and its error with the name as
-/// its text.
+/// The log name `name` of a command that is not supported (501), and its error.
 pub fn not_supported<N: AsRef<str>, T>(name: N) -> (N, Result<T, ServiceError>) {
-    let error = ServiceError::NotSupported(name.as_ref().to_owned());
+    let error = ServiceError::NotSupported(format!("Unknown command: {}", name.as_ref()));
+    (name, Err(error))
+}
+
+/// The log name `name` of a command of the library that this driver does not know, and its
+/// error: nothing is sent, and the answer is OK, see [`media_player::no_command`].
+pub fn no_command<N: AsRef<str>, T>(name: N) -> (N, Result<T, ServiceError>) {
+    let error = media_player::no_command(name.as_ref());
     (name, Err(error))
 }
 
@@ -422,7 +420,20 @@ pub(crate) mod tests {
         assert_eq!(expected, kinds.len());
     }
 
-    pub(crate) fn cfg(use_telnet: bool, dirac: bool) -> DeviceConfig {
+    /// The definition of the entity `kind` of `cfg`, as the Remote gets it.
+    pub(crate) fn definition(cfg: &DeviceConfig, kind: EntityKind) -> Value {
+        match kind {
+            EntityKind::MediaPlayer => media_player::entity(cfg).definition(),
+            EntityKind::Remote => remote::entity(cfg, false).definition(),
+            EntityKind::Select(k) => select::entity(cfg, k).definition(),
+            EntityKind::Sensor(k) => sensor::entity(cfg, k).definition(),
+            EntityKind::Switch(k) => switch::entity(cfg, k).definition(),
+            EntityKind::Number(k) => number::entity(cfg, k).definition(),
+        }
+    }
+
+    /// The configuration that the entity tests start from: a Denon receiver with telnet and Dirac.
+    pub(crate) fn base_cfg() -> DeviceConfig {
         DeviceConfig {
             id: "SERIAL0000001".into(),
             id_kind: crate::config_store::IdKind::Serial,
@@ -433,9 +444,9 @@ pub(crate) mod tests {
             host: None,
             support_sound_mode: true,
             show_all_inputs: false,
-            use_telnet,
+            use_telnet: true,
             is_denon: true,
-            is_dirac_supported: Some(dirac),
+            is_dirac_supported: Some(true),
             signal_poll_secs: None,
             volume_step: crate::config_store::VolumeStep::Half,
             receiver_type: None,
@@ -449,6 +460,14 @@ pub(crate) mod tests {
             values: crate::config_store::ReceiverValues::default(),
             missing: denon_marantz::MissingSources::default(),
             unknown: crate::config_store::UnknownFields::default(),
+        }
+    }
+
+    pub(crate) fn cfg(use_telnet: bool, dirac: bool) -> DeviceConfig {
+        DeviceConfig {
+            use_telnet,
+            is_dirac_supported: Some(dirac),
+            ..base_cfg()
         }
     }
 
@@ -1102,8 +1121,8 @@ pub(crate) mod tests {
 
     /// A position pair at `seconds` without a time.
     #[expect(clippy::unnecessary_wraps, reason = "the type of the position field")]
-    const fn pair(seconds: u32) -> Option<crate::driver::position::Position> {
-        Some(crate::driver::position::Position { seconds, at: None })
+    const fn pair(seconds: u32) -> Option<media_player::Position> {
+        Some(media_player::Position { seconds, at: None })
     }
 
     #[test]
@@ -1444,33 +1463,5 @@ pub(crate) mod tests {
             proptest::collection::btree_map(key, json_value(), 0..5)
                 .prop_map(|m| m.into_iter().collect()),
         )
-    }
-
-    fn entity_kind() -> impl Strategy<Value = EntityKind> {
-        use proptest::sample::select;
-        use strum::VariantArray;
-        prop_oneof![
-            Just(EntityKind::MediaPlayer),
-            Just(EntityKind::Remote),
-            select(SelectKind::VARIANTS).prop_map(EntityKind::Select),
-            select(SensorKind::VARIANTS).prop_map(EntityKind::Sensor),
-            select(SwitchKind::VARIANTS).prop_map(EntityKind::Switch),
-            select(NumberKind::VARIANTS).prop_map(EntityKind::Number),
-        ]
-    }
-
-    proptest! {
-        #[test]
-        fn appending_an_entity_id_keeps_the_text(
-            kind in entity_kind(),
-            key in "\\PC{0,30}",
-            start in "\\PC{0,10}",
-        ) {
-            let id = kind.entity_id(&key);
-            // Appending keeps the text that is already there.
-            let mut out = start.clone();
-            kind.write_entity_id(&key, &mut out);
-            prop_assert_eq!(format!("{start}{id}"), out);
-        }
     }
 }

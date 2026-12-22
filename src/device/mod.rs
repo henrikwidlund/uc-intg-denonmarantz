@@ -32,7 +32,7 @@ use tokio::time::Instant;
 pub const COMMAND_LIMIT: Duration = Duration::from_secs(9);
 
 /// Text of the error for a command to a device actor that has stopped. See [`crate::panics`].
-pub const DEVICE_STOPPED: &str = "the receiver is not available";
+pub const DEVICE_STOPPED: &str = "The receiver is not available";
 
 /// Connection status of a receiver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use super::*;
-use crate::config_store::DeviceConfig;
 use crate::device::{DEVICE_STOPPED, DeviceMsg};
+use crate::driver::entity_set::add_entities;
 use crate::entities::EntityKind;
 use crate::entities::command::DeviceOp;
 use crate::entities::media_player::Action;
@@ -12,13 +12,12 @@ use crate::entities::remote::RemoteRun;
 use crate::entities::select::SelectOp;
 use crate::entities::switch::SwitchOp;
 use crate::entities::tests::cfg;
-use crate::entities::{SensorKind, media_player, number, remote, select, sensor, switch};
+use crate::entities::{SensorKind, remote};
 use crate::test_support::{TestDriver, WAIT_LIMIT};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::sync::mpsc;
-use ucr_integration::entity::NoCommands;
-use ucr_integration::{DeviceConnection, DeviceHandle};
+use ucr_integration::DeviceConnection;
 use ucr_integration_testing::TestRemote;
 
 const SELECT: SelectKind = SelectKind::SoundMode;
@@ -26,52 +25,8 @@ const SWITCH: SwitchKind = SwitchKind::ToneControl;
 const NUMBER: NumberKind = NumberKind::Bass;
 const SENSOR: SensorKind = SensorKind::VolumeDb;
 
-/// Adds the entity `kind` of `cfg` to `device`, with the handlers that send to `actor`. A remote
-/// entity has the press-and-hold feature if `press_and_hold` is set.
-async fn add_entity(
-    device: &DeviceHandle,
-    cfg: &DeviceConfig,
-    kind: EntityKind,
-    actor: &DeviceAddr,
-    press_and_hold: bool,
-) -> Result<(), ucr_integration::Error> {
-    let actor = actor.clone();
-    match kind {
-        EntityKind::MediaPlayer => device
-            .add_entity(media_player::entity(cfg), MediaPlayerHandler { actor })
-            .await
-            .map(drop),
-        EntityKind::Remote => device
-            .add_entity(
-                remote::entity(cfg, press_and_hold),
-                RemoteHandler {
-                    actor,
-                    press_and_hold,
-                },
-            )
-            .await
-            .map(drop),
-        EntityKind::Select(kind) => device
-            .add_entity(select::entity(cfg, kind), SelectHandler { actor, kind })
-            .await
-            .map(drop),
-        EntityKind::Switch(kind) => device
-            .add_entity(switch::entity(cfg, kind), SwitchHandler { actor, kind })
-            .await
-            .map(drop),
-        EntityKind::Number(kind) => device
-            .add_entity(number::entity(cfg, kind), NumberHandler { actor, kind })
-            .await
-            .map(drop),
-        EntityKind::Sensor(kind) => device
-            .add_entity(sensor::entity(cfg, kind), NoCommands)
-            .await
-            .map(drop),
-    }
-}
-
-/// A driver with one entity of each kind of the test receiver, with handlers that send to
-/// `actor`, and a Remote. The remote entity has no press-and-hold feature.
+/// A driver with the entities of the test receiver, with handlers that send to `actor`, and a
+/// Remote. The remote entity has no press-and-hold feature.
 async fn driver(actor: DeviceAddr) -> (TestDriver, TestRemote) {
     driver_with(actor, false).await
 }
@@ -85,18 +40,9 @@ async fn driver_with(actor: DeviceAddr, press_and_hold: bool) -> (TestDriver, Te
         .add_device(cfg.key())
         .await
         .expect("add the device");
-    for kind in [
-        EntityKind::MediaPlayer,
-        EntityKind::Remote,
-        EntityKind::Select(SELECT),
-        EntityKind::Switch(SWITCH),
-        EntityKind::Number(NUMBER),
-        EntityKind::Sensor(SENSOR),
-    ] {
-        add_entity(&device, &cfg, kind, &actor, press_and_hold)
-            .await
-            .unwrap_or_else(|e| panic!("{kind:?}: {e}"));
-    }
+    add_entities(&device, &cfg, &actor, press_and_hold)
+        .await
+        .expect("add the entities");
     let remote = driver.remote().await;
     (driver, remote)
 }
@@ -297,15 +243,9 @@ async fn a_command_that_wakes_the_remote_is_not_held_by_the_library() {
         .add_device(cfg.key())
         .await
         .expect("add the device");
-    add_entity(
-        &device,
-        &cfg,
-        EntityKind::MediaPlayer,
-        &DeviceAddr::new(tx),
-        false,
-    )
-    .await
-    .expect("add the entity");
+    add_entities(&device, &cfg, &DeviceAddr::new(tx), false)
+        .await
+        .expect("add the entities");
     let mut remote = driver.remote().await;
     let data = json!({ "entity_ids": [id(EntityKind::MediaPlayer)] });
     let answer = remote
@@ -339,50 +279,6 @@ async fn a_command_that_wakes_the_remote_is_not_held_by_the_library() {
         start.elapsed()
     );
     stop(driver, remote).await;
-}
-
-/// The library accepts every typed entity of a receiver with telnet and of one with HTTP, of both
-/// brands, and offers each one.
-#[tokio::test]
-async fn the_library_accepts_the_typed_entities() {
-    let marantz = DeviceConfig {
-        is_denon: false,
-        ..cfg(true, false)
-    };
-    for cfg in [cfg(true, true), cfg(false, true), marantz] {
-        let (tx, _actor) = mpsc::unbounded_channel();
-        let actor = DeviceAddr::new(tx);
-        let driver = TestDriver::start().await;
-        let device = driver
-            .handle()
-            .add_device(cfg.key())
-            .await
-            .expect("add the device");
-        let kinds: Vec<EntityKind> = EntityKind::all(&cfg).collect();
-        for kind in &kinds {
-            add_entity(&device, &cfg, *kind, &actor, false)
-                .await
-                .unwrap_or_else(|e| panic!("{kind:?} is refused: {e}"));
-        }
-        let mut remote = driver.remote().await;
-        let answer = remote
-            .request("get_available_entities", None)
-            .await
-            .expect("an answer");
-        assert_eq!(200, answer["code"], "{answer}");
-        let available = answer["msg_data"]["available_entities"]
-            .as_array()
-            .expect("available entities");
-        assert_eq!(kinds.len(), available.len());
-        for kind in kinds {
-            let id = kind.entity_id(cfg.key());
-            assert!(
-                available.iter().any(|e| e["entity_id"] == id.as_str()),
-                "{id}"
-            );
-        }
-        stop(driver, remote).await;
-    }
 }
 
 /// The request of a held button, as the Remote sends it.

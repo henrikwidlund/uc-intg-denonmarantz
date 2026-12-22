@@ -133,14 +133,6 @@ impl OwnAddr {
         Self(mpsc::unbounded_channel().0.downgrade())
     }
 
-    /// `false` when no [`DeviceAddr`] sends to the actor: the actor takes no new messages and
-    /// ends when its futures end.
-    ///
-    /// [`DeviceAddr`]: crate::device::DeviceAddr
-    fn alive(&self) -> bool {
-        self.0.strong_count() > 0
-    }
-
     /// Queue `msg` in the mailbox of the actor. It is dropped if the actor has stopped.
     fn send(&self, msg: InternalMsg) {
         if let Some(tx) = self.0.upgrade() {
@@ -181,14 +173,14 @@ struct Timers {
     connect: Option<SpawnHandle>,
     reconnect: Option<SpawnHandle>,
     poll: Option<SpawnHandle>,
-    /// The running read of `poll_http`. Cancelling it drops its copy of the old `Avr`.
+    /// The running read of `poll_http`. Canceling it drops its copy of the old `Avr`.
     poll_read: Option<SpawnHandle>,
     signal: Option<SpawnHandle>,
-    /// The running read of `poll_signal`. Cancelling it drops its copy of the old `Avr`.
+    /// The running read of `poll_signal`. Canceling it drops its copy of the old `Avr`.
     signal_read: Option<SpawnHandle>,
-    /// The running read after a telnet reconnect. Cancelling it drops its copy of the old `Avr`.
+    /// The running read after a telnet reconnect. Canceling it drops its copy of the old `Avr`.
     refresh: Option<SpawnHandle>,
-    /// The reads after a connect: missing web pages and toggles. Cancelling it drops its copy of
+    /// The reads after a connect: missing web pages and toggles. Canceling it drops its copy of
     /// the old `Avr`.
     pages: Option<SpawnHandle>,
     /// The telnet connects after a start that ended without open telnet, with the wake that ends
@@ -358,7 +350,7 @@ pub struct DenonActor {
     /// Commands run one after the other.
     cmd_lock: Arc<tokio::sync::Mutex<()>>,
     /// Single entity commands, not for HEOS, that wait for the connect or for `cmd_lock`. A new
-    /// one is refused at `command::MAX_WAITING_CMDS`.
+    /// one is dropped at `command::MAX_WAITING_CMDS`.
     waiting_cmds: usize,
     /// Gets a new value at each `stop_runs`: a new command that can be sent, the release of a
     /// hold, a stop of the Remote, a `Disconnect` and a close of the connection. A remote run and
@@ -611,7 +603,6 @@ impl DenonActor {
     }
 
     fn started(&mut self) {
-        self.keep_state = false;
         self.emit();
     }
 

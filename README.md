@@ -70,7 +70,8 @@ Audyssey. Please report problems as [issues](https://github.com/henrikwidlund/uc
     [Older receivers](#older-receivers)).
   - Up to 15 UI pages, button mapping, repeat and button sequences.
   - A command repeats up to 20 times, a sequence has up to 100 commands, and the delay between commands is
-    up to 5 seconds. A repeat of 4 counts as 1: the Remote sends 4 for a held button.
+    up to 5 seconds. A repeat of 4 counts as 1: the Remote sends 4 for a held button. A sequence with more
+    than 200 presses (commands times repeat) is refused.
   - A repeat of a sequence sends the whole sequence again. A new command or standby of the Remote ends a
     sequence or a repeat that still runs.
   - Press-and-hold is off by default. `UC_PRESS_AND_HOLD` (`1` or `true`) turns it on, see
@@ -659,7 +660,8 @@ Other rules:
 ### Address and host name
 
 The setup accepts an IP address or a host name, without a port and not a URL. It shows the page again for
-other text. For a host name:
+other text. A link-local IPv6 address (`fe80::/10`) needs a zone, for example `fe80::1%eth0`: the setup
+refuses it without one. For a host name:
 
 - The driver saves the name (`host` in `config.json`) and its IP address (`address`). It connects to the IP
   address, so a normal connect does not look up the name. It uses the first IP address where the receiver
@@ -792,16 +794,23 @@ Linux host with `RUSTFLAGS="-C target-cpu=cortex-a55"`, the CPU of the Remote Tw
 
 Version and release date:
 
+- The Remote accepts a version of at most 20 characters, and all builds use this rule. `build.rs` counts bytes:
+  a version tag is ASCII, so each character is one byte. A commit after a tag gets `<tag>g<hash>` after a
+  pre-release tag (for example `0.0.9-pre01g84959f4`), or `<tag>-g<hash>` after a stable tag (for example
+  `0.0.9-g84959f4`). The hash is cut to fit. The build fails when fewer than 4 hash characters fit. A tagged
+  commit gets the tag. When `git describe` finds no version tag, the version is the commit hash; `build.rs` cuts
+  it to fit.
 - The version is `UC_VERSION` when it is set, without a leading `v`. The release workflow sets it for the Remote
-  build, and for the native builds on tag runs. The Docker workflow sets it to the image version.
-- Without `UC_VERSION`, the version comes from `git describe` (the last version tag), or it is the commit id
-  if there is no tag. A build without git data, for example in Docker, has the version
-  `<Cargo.toml version>-non-git`.
-- The Remote accepts a version of at most 20 characters. On runs that are not tag runs, the build of the Remote
-  package sets `UC_VERSION` to `<tag>g<hash>` after a pre-release tag (for example `0.0.9-pre01g84959f4`), or to
-  `<tag>-g<hash>` after a stable tag (for example `0.0.9-g84959f4`). The hash is cut to fit. The build fails
-  when fewer than 4 hash characters fit. A tagged commit gets the tag. When `git describe` finds no version tag,
-  the version is the commit hash. The native binaries keep the `git describe` version.
+  build on each run with the rule above, and for the native builds on tag runs. The Docker workflow sets it to
+  the image version.
+- Without `UC_VERSION`, `build.rs` makes the version from `git describe` with the same rule. A build gets `+d`
+  at the end when the build inputs (`src`, `resources`, `locales`, `.cargo`, the Cargo files,
+  `rust-toolchain.toml` and the build scripts) have changes that are not committed, or files that git does not
+  track. Files that git ignores do not count. After a tag, the mark takes the room of hash characters and is
+  left out when fewer than 4 hash characters would be left. On a tagged commit, it is left out when the version
+  would be longer than 20 bytes.
+- A build without git data, for example in Docker, has the version `<Cargo.toml version>-non-git`.
+- A version that is longer than 20 bytes stops the build.
 - The release date comes from `UC_RELEASE_DATE` (`YYYY-MM-DD`). The release and Docker workflows set it to the
   build date. Without it, the date in `resources/driver.json` is used.
 
@@ -812,12 +821,19 @@ How the driver works: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 Non-trivial work is planned as an [OpenSpec](https://openspec.dev) change before it is implemented, and architecture
 decisions are recorded as ADRs. See [docs/workflow.md](docs/workflow.md) and [docs/adr](docs/adr/README.md).
 
+Comments wrap at 100 columns. Stable rustfmt cannot do this, so `tools/fmt-comments.sh` formats the code and
+wraps the comments with nightly rustfmt of a fixed date. CI checks it. The pre-commit hook in `.githooks` checks
+it before each commit, once it is turned on with `git config core.hooksPath .githooks`.
+
 ```shell
 rustup toolchain install
 rustup component add rustfmt clippy llvm-tools-preview
+rustup toolchain install "$(tools/fmt-comments.sh --toolchain)" --profile minimal --component rustfmt
 cargo install cargo-llvm-cov cargo-audit cargo-deny
+git config core.hooksPath .githooks # optional: turns the pre-commit hook on
 tools/spdx-check.sh
 cargo fmt --all --check
+tools/fmt-comments.sh --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --all-targets --no-default-features -- -D warnings
 cargo clippy --locked --all-targets --features sensitive-logs -- -D warnings
@@ -832,8 +848,9 @@ cargo deny check
 cargo deny --manifest-path tools/remote-sim/Cargo.toml check
 cargo audit
 cargo audit --file tools/remote-sim/Cargo.lock
-npx @fission-ai/openspec@2.4.1 validate --changes --strict
-npx @fission-ai/openspec@2.4.1 validate --specs --strict
+OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --changes --strict --no-interactive
+OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --specs --strict --no-interactive
+python3 tools/openspec-version.py
 ```
 
 These are the checks of CI. CI sets `RUSTFLAGS=-D warnings` for its jobs, in place of `-- -D warnings`. CI also

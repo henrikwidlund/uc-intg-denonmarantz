@@ -572,8 +572,8 @@ fn addresses() {
         parse_address(Some(" 192.0.2.2 "))
     );
     assert_eq!(
-        Ok(Some("fe80::1".to_owned())),
-        parse_address(Some("[fe80::1]"))
+        Ok(Some("2001:db8::1".to_owned())),
+        parse_address(Some("[2001:db8::1]"))
     );
     assert_eq!(
         Ok(Some("avr.local".to_owned())),
@@ -950,6 +950,13 @@ async fn an_entered_address_adds_the_receiver_there() {
             .is_some_and(|m| m.starts_with("Enter only an IP address")),
         "{again:?}"
     );
+    let again = answer(&mut session, json!({ "uc.address": "fe80::1" }), ADDRESS).await;
+    assert_eq!(Some("INVALID_INPUT"), again.error(), "{again:?}");
+    assert_eq!(
+        Some(r#"A link-local IPv6 address needs a zone, for example fe80::1%eth0: "fe80::1""#),
+        again.error_message(),
+        "{again:?}"
+    );
     answer(
         &mut session,
         json!({ "uc.address": "den.local" }),
@@ -1318,6 +1325,41 @@ async fn a_restore_refuses_a_bad_receiver_and_cleans_a_name() {
     assert_eq!(vec![configured().id], setup.manager.starts());
 }
 
+/// A link-local IPv6 address is accepted only with a zone, with or without brackets. Without a
+/// zone, the message says that the address needs one, with an example and the entered text.
+#[test]
+fn a_link_local_address_needs_a_zone() {
+    for (accepted, stored) in [
+        ("fe80::1%eth0", "fe80::1%eth0"),
+        ("[fe80::1%eth0]", "fe80::1%eth0"),
+        ("febf::1%en0", "febf::1%en0"),
+        // Not link-local.
+        ("fec0::1", "fec0::1"),
+        ("[fe7f::1]", "fe7f::1"),
+        ("::ffff:169.254.1.1", "::ffff:169.254.1.1"),
+        ("169.254.1.1", "169.254.1.1"),
+        // A host name.
+        ("fe80.local", "fe80.local"),
+    ] {
+        assert_eq!(
+            Ok(Some(stored.to_owned())),
+            parse_address(Some(accepted)),
+            "{accepted}"
+        );
+    }
+    for refused in ["fe80::1", "[fe80::1]", "FE80::1", "febf::1", "[fe80::]"] {
+        assert_eq!(
+            Err(format!(
+                "A link-local IPv6 address needs a zone, for example fe80::1%eth0: {refused:?}"
+            )),
+            parse_address(Some(refused))
+        );
+    }
+    // An empty zone is not a zone.
+    let message = parse_address(Some("fe80::1%")).expect_err("an empty zone");
+    assert!(message.starts_with("Enter only an IP address"), "{message}");
+}
+
 /// A refused address is echoed on one line and cut to its start. An IPv6 address keeps its zone,
 /// and a port after it is refused.
 #[test]
@@ -1328,11 +1370,15 @@ fn refused_addresses_are_echoed_on_one_line() {
         parse_address(Some("[fe80::1%eth0]"))
     );
     assert_eq!(
-        Ok(Some("fe80::1".to_owned())),
-        parse_address(Some("fe80::1"))
+        Ok(Some("2001:db8::1".to_owned())),
+        parse_address(Some("2001:db8::1"))
     );
-    assert!(parse_address(Some("[]")).is_err());
     for refused in [
+        "[]",
+        "[avr.local]",
+        "[192.0.2.1]",
+        "[avr",
+        "avr]",
         "192.0.2.6:8080",
         "avr.local:23",
         "http://192.0.2.6",
@@ -1342,6 +1388,7 @@ fn refused_addresses_are_echoed_on_one_line() {
         "fe80::1%eth0/24",
     ] {
         let message = parse_address(Some(refused)).expect_err(refused);
+        assert!(message.starts_with("Enter only an IP address"), "{message}");
         assert!(message.ends_with(&format!("{refused:?}")), "{message}");
     }
     let name = "a".repeat(MAX_ADDRESS_LEN);
@@ -1547,6 +1594,28 @@ fn the_notes_before_a_probe_say_what_it_needs() {
     }
 }
 
+/// No field of the own pages has an id with the prefix of the library fields, so an own id never
+/// clashes with one. The ids are read from the debug text of each form, which has no other
+/// getter.
+#[test]
+fn own_field_ids_have_no_library_prefix() {
+    use ucr_integration::setup::field_ids::PREFIX;
+    let found = living_room();
+    let cfg = test_cfg();
+    let forms = [
+        pages::options(&found, Options::for_found(&found)),
+        pages::configure(&cfg, Options::of(&cfg), true),
+        pages::turn_on("Living Room"),
+    ];
+    let library = format!("id: \"{PREFIX}");
+    for form in forms {
+        let text = format!("{form:?}");
+        // The debug text shows the field ids as `id: "<id>"`.
+        assert!(text.contains("id: \""), "{text}");
+        assert!(!text.contains(&library), "{text}");
+    }
+}
+
 /// The options page has the labels of the Python integration and the probe note last. Invalid
 /// options show the page again with the error, and the next answer is read.
 #[tokio::test]
@@ -1705,6 +1774,11 @@ async fn configure_shows_the_page_again_for_a_bad_value() {
         Some(
             r#"Enter only an IP address or a host name, without a port or a path: "avr.local:23""#
         ),
+        again.error_message()
+    );
+    let again = answer(&mut session, json!({ "address": "[fe80::1]" }), title).await;
+    assert_eq!(
+        Some(r#"A link-local IPv6 address needs a zone, for example fe80::1%eth0: "[fe80::1]""#),
         again.error_message()
     );
     assert_eq!(vec![configured()], setup.stored());
@@ -2660,6 +2734,7 @@ mod fields {
     use crate::setup::ADDRESS_ECHO_LEN;
     use crate::setup::pages::MAX_SIGNAL_POLL_SECS;
     use proptest::prelude::*;
+    use std::net::Ipv6Addr;
     use ucr_integration::setup::InputValues;
 
     /// Text of white space around an address.
@@ -2696,8 +2771,14 @@ mod fields {
                     prop_assert!(address.len() <= MAX_ADDRESS_LEN);
                     prop_assert!(!address.contains(char::is_whitespace));
                     prop_assert!(!address.contains(char::is_control));
-                    prop_assert!(!address.contains('/'));
+                    prop_assert!(!address.contains(['/', '[', ']']));
                     prop_assert!(!address.contains(':') || is_ip(&address));
+                    // A link-local address has a zone: it is not an `Ipv6Addr` text.
+                    prop_assert!(
+                        !address
+                            .parse::<Ipv6Addr>()
+                            .is_ok_and(|ip| ip.is_unicast_link_local())
+                    );
                 }
                 Ok(None) => {}
                 // Some text before the echo, and the cut text of the echo in quotes. An
@@ -2764,7 +2845,7 @@ mod fields {
 
         #[test]
         fn ipv6_address_round_trips(
-            ip in any::<std::net::Ipv6Addr>(),
+            ip in any::<Ipv6Addr>().prop_filter("link-local", |ip| !ip.is_unicast_link_local()),
             brackets in any::<bool>(),
             before in PAD,
             after in PAD,
@@ -2775,6 +2856,34 @@ mod fields {
                 format!("{before}{ip}{after}")
             };
             prop_assert_eq!(Ok(Some(ip.to_string())), parse_address(Some(&text)));
+        }
+
+        #[test]
+        fn a_link_local_address_round_trips_only_with_a_zone(
+            // `fe80::/10`: the first 10 bits are fixed.
+            low in any::<u128>().prop_map(|bits| bits >> 10),
+            zone in "[a-z0-9]{1,8}",
+            brackets in any::<bool>(),
+            before in PAD,
+            after in PAD,
+        ) {
+            let ip = Ipv6Addr::from_bits((0xfe80 << 112) | low);
+            let wrap = |address: String| if brackets {
+                format!("{before}[{address}]{after}")
+            } else {
+                format!("{before}{address}{after}")
+            };
+            let message = parse_address(Some(&wrap(ip.to_string()))).expect_err("no zone");
+            prop_assert!(
+                message.starts_with("A link-local IPv6 address needs a zone"),
+                "{}",
+                message
+            );
+            let with_zone = format!("{ip}%{zone}");
+            prop_assert_eq!(
+                Ok(Some(with_zone.clone())),
+                parse_address(Some(&wrap(with_zone)))
+            );
         }
 
         #[test]

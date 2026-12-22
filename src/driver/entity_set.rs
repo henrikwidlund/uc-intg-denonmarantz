@@ -11,7 +11,6 @@ use super::handlers::{
     MediaPlayerHandler, NumberHandler, RemoteHandler, SelectHandler, SwitchHandler,
 };
 use crate::config_store::DeviceConfig;
-use crate::configuration;
 use crate::device::DeviceAddr;
 use crate::entities::{
     EntityKind, NumberKind, SelectKind, SensorKind, SwitchKind, media_player, number, remote,
@@ -71,11 +70,12 @@ pub struct Synced {
 }
 
 /// Add the entities of the receiver of `cfg` to `device`, with the command handlers that send to
-/// `actor`.
+/// `actor`. `press_and_hold`: the remote entity has the press-and-hold feature.
 pub async fn add_entities(
     device: &DeviceHandle,
     cfg: &DeviceConfig,
     actor: &DeviceAddr,
+    press_and_hold: bool,
 ) -> Result<Entities, Error> {
     let media_player = device
         .add_entity(
@@ -85,7 +85,6 @@ pub async fn add_entities(
             },
         )
         .await?;
-    let press_and_hold = configuration::press_and_hold();
     let remote = device
         .add_entity(
             remote::entity(cfg, press_and_hold),
@@ -113,13 +112,15 @@ pub async fn add_entities(
 /// whose kind `new` does not have, add the new kinds with handlers that send to `actor`, and
 /// redefine each other entity whose definition changed. The library keeps the attributes and
 /// subscriptions of a redefined entity. An error does not stop the other kinds: the first error is
-/// returned at the end, and `entities` has the entities that the library has.
+/// returned at the end, and `entities` has the entities that the library has. `press_and_hold`:
+/// the remote entity has the press-and-hold feature, as in [`add_entities`].
 pub async fn sync(
     device: &DeviceHandle,
     entities: &mut Entities,
     old: &DeviceConfig,
     new: &DeviceConfig,
     actor: &DeviceAddr,
+    press_and_hold: bool,
 ) -> Result<Synced, Error> {
     let mut synced = Synced::default();
     let mut first_error = None;
@@ -140,7 +141,7 @@ pub async fn sync(
             }
             continue;
         }
-        match redefine_kind(entities, kind, old, new).await {
+        match redefine_kind(entities, kind, old, new, press_and_hold).await {
             Ok(true) => synced.redefined.push(kind),
             Ok(false) => {}
             Err(e) => keep_first(&mut first_error, e),
@@ -223,12 +224,13 @@ async fn remove_one<K: LibKind>(slot: &mut Option<EntityHandle<K>>) -> Result<bo
 }
 
 /// Give the entity `kind` the definition of `new` when it differs from the one of `old`. Returns
-/// whether it did.
+/// whether it did. `press_and_hold`: the remote entity has the press-and-hold feature.
 async fn redefine_kind(
     entities: &Entities,
     kind: EntityKind,
     old: &DeviceConfig,
     new: &DeviceConfig,
+    press_and_hold: bool,
 ) -> Result<bool, Error> {
     let e = entities;
     match kind {
@@ -237,7 +239,6 @@ async fn redefine_kind(
             redefine(Some(&e.media_player), old, new).await
         }
         EntityKind::Remote => {
-            let press_and_hold = configuration::press_and_hold();
             let (old, new) = (
                 remote::entity(old, press_and_hold),
                 remote::entity(new, press_and_hold),
@@ -351,10 +352,46 @@ mod tests {
         for cfg in configs() {
             let (tx, _actor) = mpsc::unbounded_channel();
             let (driver, device, mut remote) = start(&cfg).await;
-            let entities = add_entities(&device, &cfg, &DeviceAddr::new(tx))
+            let entities = add_entities(&device, &cfg, &DeviceAddr::new(tx), false)
                 .await
                 .expect("add the entities");
             assert_kinds(&mut remote, &entities, &cfg).await;
+            stop(driver, remote).await;
+        }
+    }
+
+    /// The remote entity has the press-and-hold feature only with `press_and_hold`, also after a
+    /// new name redefined it.
+    #[tokio::test]
+    async fn the_remote_entity_gets_press_and_hold_from_the_switch() {
+        let old = cfg(true, true);
+        let new = DeviceConfig {
+            name: "Den".into(),
+            ..old.clone()
+        };
+        let id = EntityKind::Remote.entity_id(old.key());
+        for press_and_hold in [false, true] {
+            let (tx, _actor) = mpsc::unbounded_channel();
+            let actor = DeviceAddr::new(tx);
+            let (driver, device, mut remote) = start(&old).await;
+            let mut entities = add_entities(&device, &old, &actor, press_and_hold)
+                .await
+                .expect("add the entities");
+            let has_stop_send = async |remote: &mut TestRemote| {
+                let available = available(remote).await;
+                let entity = available
+                    .iter()
+                    .find(|e| e["entity_id"] == id.as_str())
+                    .expect("the remote entity");
+                let features = entity["features"].as_array().expect("features");
+                features.iter().any(|f| f == "stop_send")
+            };
+            assert_eq!(press_and_hold, has_stop_send(&mut remote).await);
+
+            sync(&device, &mut entities, &old, &new, &actor, press_and_hold)
+                .await
+                .expect("sync");
+            assert_eq!(press_and_hold, has_stop_send(&mut remote).await);
             stop(driver, remote).await;
         }
     }
@@ -368,20 +405,20 @@ mod tests {
         let (tx, _actor) = mpsc::unbounded_channel();
         let actor = DeviceAddr::new(tx);
         let (driver, device, mut remote) = start(&telnet).await;
-        let mut entities = add_entities(&device, &telnet, &actor)
+        let mut entities = add_entities(&device, &telnet, &actor, false)
             .await
             .expect("add the entities");
         let telnet_only: Vec<_> = EntityKind::all(&telnet).filter(|k| !k.has(&http)).collect();
         assert!(!telnet_only.is_empty(), "the test needs a telnet kind");
 
-        let synced = sync(&device, &mut entities, &telnet, &http, &actor)
+        let synced = sync(&device, &mut entities, &telnet, &http, &actor, false)
             .await
             .expect("sync to HTTP");
         assert_eq!(telnet_only, synced.removed);
         assert!(synced.added.is_empty(), "{synced:?}");
         assert_kinds(&mut remote, &entities, &http).await;
 
-        let synced = sync(&device, &mut entities, &http, &telnet, &actor)
+        let synced = sync(&device, &mut entities, &http, &telnet, &actor, false)
             .await
             .expect("sync to telnet");
         assert_eq!(telnet_only, synced.added);
@@ -398,12 +435,12 @@ mod tests {
         let (tx, _actor) = mpsc::unbounded_channel();
         let actor = DeviceAddr::new(tx);
         let (driver, device, mut remote) = start(&telnet).await;
-        let mut entities = add_entities(&device, &telnet, &actor)
+        let mut entities = add_entities(&device, &telnet, &actor, false)
             .await
             .expect("add the entities");
         let telnet_only: Vec<_> = EntityKind::all(&telnet).filter(|k| !k.has(&http)).collect();
 
-        let synced = sync(&device, &mut entities, &http, &http, &actor)
+        let synced = sync(&device, &mut entities, &http, &http, &actor, false)
             .await
             .expect("sync");
         assert_eq!(telnet_only, synced.removed);
@@ -421,7 +458,7 @@ mod tests {
         let (tx, _actor) = mpsc::unbounded_channel();
         let actor = DeviceAddr::new(tx);
         let (driver, device, remote) = start(&telnet).await;
-        let mut entities = add_entities(&device, &telnet, &actor)
+        let mut entities = add_entities(&device, &telnet, &actor, false)
             .await
             .expect("add the entities");
         let telnet_only: Vec<_> = EntityKind::all(&telnet).filter(|k| !k.has(&http)).collect();
@@ -429,7 +466,7 @@ mod tests {
         // Each call of the library fails after the stop.
         stop(driver, remote).await;
 
-        let result = sync(&device, &mut entities, &telnet, &http, &actor).await;
+        let result = sync(&device, &mut entities, &telnet, &http, &actor, false).await;
         assert!(matches!(result, Err(Error::Stopped)), "{result:?}");
         for kind in telnet_only {
             assert!(!entities.has(kind), "{kind:?}");
@@ -439,7 +476,7 @@ mod tests {
         // library, so its redefine fails. A new name redefines the others, and the change to
         // telnet adds the telnet kinds.
         let (driver, device, mut remote) = start(&http).await;
-        let mut entities = add_entities(&device, &http, &actor)
+        let mut entities = add_entities(&device, &http, &actor, false)
             .await
             .expect("add the entities");
         let gone = EntityKind::all(&http)
@@ -452,7 +489,7 @@ mod tests {
             name: "Den".into(),
             ..telnet.clone()
         };
-        let result = sync(&device, &mut entities, &http, &new, &actor).await;
+        let result = sync(&device, &mut entities, &http, &new, &actor, false).await;
         assert!(matches!(result, Err(Error::UnknownEntity(_))), "{result:?}");
         let available = available(&mut remote).await;
         assert_eq!(EntityKind::all(&new).count() - 1, available.len());
@@ -473,11 +510,11 @@ mod tests {
             let (tx, _actor) = mpsc::unbounded_channel();
             let actor = DeviceAddr::new(tx);
             let (driver, device, mut remote) = start(&old).await;
-            let mut entities = add_entities(&device, &old, &actor)
+            let mut entities = add_entities(&device, &old, &actor, false)
                 .await
                 .expect("add the entities");
 
-            let synced = sync(&device, &mut entities, &old, &new, &actor)
+            let synced = sync(&device, &mut entities, &old, &new, &actor, false)
                 .await
                 .expect("sync");
 
@@ -503,11 +540,11 @@ mod tests {
             let (tx, _actor) = mpsc::unbounded_channel();
             let actor = DeviceAddr::new(tx);
             let (driver, device, mut remote) = start(&cfg).await;
-            let mut entities = add_entities(&device, &cfg, &actor)
+            let mut entities = add_entities(&device, &cfg, &actor, false)
                 .await
                 .expect("add the entities");
 
-            let synced = sync(&device, &mut entities, &cfg, &cfg.clone(), &actor)
+            let synced = sync(&device, &mut entities, &cfg, &cfg.clone(), &actor, false)
                 .await
                 .expect("sync");
 

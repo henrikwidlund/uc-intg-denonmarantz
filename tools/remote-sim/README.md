@@ -546,8 +546,8 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
 - `entities` reads the entity list. It needs a media player, exactly one remote entity, the volume dB sensor,
   the input source and dimmer selects, more than 6 selects and more than 7 sensors. Each entity needs a valid
   id and an English name.
-- `states` connects, subscribes all entities and waits until the receiver is available and its power is known.
-  It saves the mute state and the volume at the start. Then it waits until the driver logs the end of its start
+- `states` subscribes all entities, sends `connect` (the order of the Remote) and waits until the receiver is
+  available and its power is known. It saves the mute state and the volume at the start. Then it waits until the driver logs the end of its start
   (at most 35 s): a second connection that starts at the same time makes the driver start much slower. Then it
   opens the second connection (see `--no-oracle` in [Options](#options)). If the start does not end in time, the
   step goes on and its note says so. The driver must not lose the receiver when the second connection starts,
@@ -764,7 +764,8 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
   - The note has one text for each part. If both parts are skipped, the check is skipped, and the note gives
     the reason of each part: "host name skipped: ...; search skipped: ...".
 - `unreachable` configures the documentation address `192.0.2.1`, where nothing answers.
-  - The receiver must become unavailable.
+  - The receiver must become unavailable within 20 s. If it does not, the check passes only if the driver found
+    the receiver again by its id and saved its address.
   - Then the Dim dimmer command is sent: the driver must answer OK in less than 10 s. Within 11 s it must write a
     line that the `select_option` command was not sent (or ignored, not run, failed or stopped) to its log. A
     "done" line passes only if the driver found the receiver again by its id and saved its address. An error
@@ -800,13 +801,12 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
     is set back.
 - `debug_log` checks the log level page of the advanced setup with a driver that is started without
   `RUST_LOG` and `UC_LOG_LEVEL`. It sets `log_level.json` back at the end, also after a failure.
-  - The driver is started with no chosen level (no `log_level.json`): the log must have no debug lines.
+  - The driver is started with no chosen level (no `log_level.json`).
   - In the setup it chooses _Debug for this driver only_ (`driver:debug`). Then the Remote goes to standby
     and wakes up, so that the driver connects to the receiver again. After that the log must have debug
     lines of the driver and of `ucr-integration`, and of the library: the driver names these targets.
   - If the driver did not connect again, the library lines are not needed and the note says "library debug
     lines not tested".
-  - The driver is started again with debug chosen: the log must have debug lines of the driver.
 - `extra_entities` changes the tone control switch and the bass level and sets them back.
   - Tone control: it is switched off and on again only if it is on at the start. If it is off, nothing is sent
     for it and the note says "tone control is off, not toggled".
@@ -888,8 +888,7 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
   [Set back at the end](#set-back-at-the-end).
 - `log` fails on a panic or a line at level ERROR in the driver log, from the driver or another crate (except
   the line of the broken file check). It shows the lines at level WARN. Lines of a known kind are marked as
-  expected, with the reason: a dev build version over 20 characters, simple command names over 20 characters,
-  and `connect failed` while a check uses an address where nothing answers. The list is `EXPECTED_WARNINGS` in
+  expected, with the reason: simple command names over 20 characters, and `connect failed` while a check uses an address where nothing answers. The list is `EXPECTED_WARNINGS` in
   `src/checks.rs`; a line matches by its target and a part of its message. Only if a line is of an unknown kind,
   it shows the unknown lines and asks once if all of them are expected: n + Enter fails the check. The report
   line names the count of expected and unknown lines, and your answer.

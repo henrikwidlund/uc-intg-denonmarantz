@@ -30,7 +30,7 @@ pub(super) struct HeosPosition {
 }
 
 /// The position for a send now, see [`shown_position_at`].
-pub(super) fn position_now(position: &HeosPosition) -> media_player::Position {
+pub(super) fn position_now(position: &HeosPosition) -> media_player::ShownPosition {
     shown_position_at(position, Instant::now())
 }
 
@@ -39,7 +39,7 @@ pub(super) fn position_now(position: &HeosPosition) -> media_player::Position {
 /// plays, the time is the moment at which HEOS was at that whole second. While HEOS is paused,
 /// it is the time of the HEOS position. So two sends in the same second give the same values,
 /// and the Remote counts on from the right time.
-fn shown_position_at(heos: &HeosPosition, now: Instant) -> media_player::Position {
+fn shown_position_at(heos: &HeosPosition, now: Instant) -> media_player::ShownPosition {
     let position = &heos.position;
     let secs = position.ms_at(now) / 1000;
     let updated_at = if position.playing {
@@ -54,7 +54,7 @@ fn shown_position_at(heos: &HeosPosition, now: Instant) -> media_player::Positio
     } else {
         heos.wall_at
     };
-    media_player::Position {
+    media_player::ShownPosition {
         position: secs,
         duration: position.duration_secs(),
         updated_at: Some(updated_at),

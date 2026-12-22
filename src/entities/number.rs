@@ -136,7 +136,7 @@ fn change(op: NumberOp, current: Option<i8>) -> Result<Change, ServiceError> {
         return Ok(if up { Change::Up } else { Change::Down });
     }
     let current = current.ok_or_else(|| {
-        ServiceError::Blocked("the level is not known, so a step above 1 is not possible".into())
+        ServiceError::Blocked("The level is not known, so a step above 1 is not possible".into())
     })?;
     Ok(Change::Set(if up {
         current.saturating_add(step).min(MAX)
@@ -185,7 +185,7 @@ pub enum NumberOp {
 /// Map a number command of the library to its name for the log and its operation. The library
 /// has checked the parameters. The name is the command id of the library, see
 /// [`lib::NumberCommand::name`], also for a command that this driver does not know: that command
-/// is not supported (501).
+/// sends nothing and is answered OK, see [`unknown`].
 pub fn parse(cmd: lib::NumberCommand) -> (&'static str, Result<NumberOp, ServiceError>) {
     use lib::NumberCommand as C;
     let name = cmd.name();
@@ -193,14 +193,29 @@ pub fn parse(cmd: lib::NumberCommand) -> (&'static str, Result<NumberOp, Service
         C::SetValue { value, .. } => NumberOp::Set(value),
         C::Increment { step, .. } => NumberOp::Increment(step),
         C::Decrement { step, .. } => NumberOp::Decrement(step),
-        _ => return crate::entities::not_supported(name),
+        _ => return unknown(name),
     };
     (name, Ok(op))
+}
+
+/// The parse of a command of the library that this driver does not know.
+fn unknown(name: &'static str) -> (&'static str, Result<NumberOp, ServiceError>) {
+    crate::entities::no_command(name)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command of the library that this driver does not know is `Blocked`: the answer is OK.
+    #[test]
+    fn an_unknown_command_answers_ok() {
+        let (name, op) = unknown("new_command");
+        assert_eq!("new_command", name);
+        let e = op.expect_err("no operation");
+        assert_eq!(crate::entities::media_player::no_command("new_command"), e);
+        assert!(e.answers_ok());
+    }
 
     #[test]
     fn definition_has_the_range_of_the_main_zone() {
@@ -255,8 +270,11 @@ mod tests {
             NumberOp::Increment(Some(2.0)),
             NumberOp::Decrement(Some(2.0)),
         ] {
-            assert!(
-                matches!(change(op, None), Err(ServiceError::Blocked(_))),
+            assert_eq!(
+                Some(ServiceError::Blocked(
+                    "The level is not known, so a step above 1 is not possible".into()
+                )),
+                change(op, None).err(),
                 "{op:?}"
             );
         }

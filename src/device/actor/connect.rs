@@ -23,7 +23,7 @@ use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 use ucr_integration::supervisor::RetryPolicy;
 
 /// A disconnect waits at most this long for a command that is running.
-const DISCONNECT_WAIT: Duration = Duration::from_secs(2);
+pub(super) const DISCONNECT_WAIT: Duration = Duration::from_secs(2);
 
 impl DenonActor {
     /// The status and the attempt of a running connect that starts a new count of attempts: the
@@ -309,7 +309,7 @@ impl DenonActor {
         }
         // No `..`: a new timer field must be handled here.
         let Timers {
-            // Cancelled by `cancel_connect` above.
+            // Canceled by `cancel_connect` above.
             connect: _,
             // Kept: a planned reconnect is not part of the connection.
             reconnect: _,
@@ -320,7 +320,7 @@ impl DenonActor {
             refresh,
             pages,
             telnet,
-            // Cancelled at the start of `close`.
+            // Canceled at the start of `close`.
             names: _,
             heos_limit,
             start_limit,
@@ -350,48 +350,6 @@ impl DenonActor {
         self.on_probe(ProbeEvent::Closed, ctx);
     }
 
-    /// Cancel the timers and reads of the receiver connection. It does not reset the flags of the
-    /// reads: call `close` first. It ends the wait for HEOS and sends nothing.
-    fn cancel_timers(&mut self, ctx: &mut Ctx<Self>) {
-        // No `..`: a new timer field must be handled here.
-        let Timers {
-            connect,
-            reconnect,
-            poll,
-            poll_read,
-            signal,
-            signal_read,
-            refresh,
-            pages,
-            telnet,
-            names,
-            heos_limit,
-            start_limit,
-        } = std::mem::take(&mut self.timers);
-        // The time limit of the wait for HEOS is cancelled below: the wait ends here, so that
-        // it cannot stop the sends.
-        self.first_emit &= !HEOS_PENDING;
-        for handle in [
-            connect,
-            reconnect,
-            poll,
-            poll_read,
-            signal,
-            signal_read,
-            refresh,
-            pages,
-            telnet.map(|(handle, _)| handle),
-            names,
-            heos_limit,
-            start_limit,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            ctx.cancel(handle);
-        }
-    }
-
     /// Connect again after the [`retry_policy`] delay for the failed attempts in a row, counted
     /// with this one. The delay counts from `since`, the start of the connect that failed. The
     /// wait is at least the [`RetryPolicy::min_gap`] of that policy.
@@ -399,7 +357,8 @@ impl DenonActor {
         if !self.want {
             return;
         }
-        self.cancel_timers(ctx);
+        // A connect starts only after this timer has run or was canceled.
+        debug_assert!(self.timers.reconnect.is_none());
         self.attempts = self.attempts.saturating_add(1);
         let wait = reconnect_wait(self.attempts, since.elapsed(), jitter());
         debug!("[{}] reconnect in {} ms", self.cfg.name, wait.as_millis());
@@ -510,9 +469,12 @@ impl DenonActor {
 
     /// Start a connect for a command if there is no connection. While a `Disconnect` waits for
     /// a running command, the connection is kept.
+    ///
+    /// While a retry after a failed connect is pending, a command starts no connect and fails at
+    /// once. A receiver that is off is the normal case, so a key press must not start connect
+    /// tries. The retry timer or a `Connect` of the Remote brings the connection back.
     pub(super) fn connect_for_command(&mut self, ctx: &mut Ctx<Self>) {
-        // The core can send a command before `exit_standby`. While a retry after a failed connect
-        // is pending, the receiver is not reachable: the command fails at once.
+        // The core can send a command before `exit_standby`.
         let backoff = self.want && self.timers.reconnect.is_some();
         if self.avr.is_none() && self.status == DeviceStatus::Disconnected && !backoff {
             debug!("[{}] command while disconnected, connecting", self.cfg.name);

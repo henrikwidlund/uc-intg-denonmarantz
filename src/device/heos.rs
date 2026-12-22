@@ -1,9 +1,9 @@
 // Copyright (c) 2026 Henrik Widlund
 // SPDX-License-Identifier: MPL-2.0
 
-//! HEOS player of a receiver: what plays on network audio, and play, pause, stop, next and
-//! previous for it. Volume and mute are not in HEOS: the zones share its volume. The library opens
-//! the connection, finds the player and tries a failed first connect again.
+//! HEOS player of a receiver: what plays on network audio, and play, pause, stop, next, previous,
+//! repeat and shuffle for it. Volume and mute are not in HEOS: the zones share its volume. The
+//! library opens the connection, finds the player and tries a failed first connect again.
 
 use crate::errors::ServiceError;
 #[cfg(test)]
@@ -168,6 +168,30 @@ mod tests {
         let pid = heos.players()[0].pid();
         let link = Link::of(&heos, pid);
         (heos, link)
+    }
+
+    /// A change of a player concerns only that player. A change of the list of players concerns
+    /// every player. A queue change and a playback error concern no player.
+    #[test]
+    fn a_change_concerns_its_player_and_the_list_every_player() {
+        let (own, other) = (PlayerId(1), PlayerId(2));
+        for of in [
+            Change::PlayState,
+            Change::NowPlaying,
+            Change::Progress,
+            Change::PlayMode,
+        ] {
+            assert!(concerns(own, &of(own)), "{:?}", of(own));
+            assert!(!concerns(own, &of(other)), "{:?}", of(other));
+        }
+        assert!(concerns(own, &Change::Players));
+        assert!(concerns(own, &Change::PlayersNotRead));
+        assert!(!concerns(own, &Change::Queue(own)));
+        let error = Change::PlaybackError {
+            pid: own,
+            error: "failed".into(),
+        };
+        assert!(!concerns(own, &error));
     }
 
     #[test]

@@ -4,7 +4,6 @@
 //! Media player entity.
 
 use crate::config_store::{DeviceConfig, Feature};
-use crate::driver::position::{PlayerChange, Position as Pair};
 use crate::entities::sensor::{self, absolute_volume};
 use crate::entities::{
     Attributes, EntityKind, View, drop_same, entity_name, is_off, select, simple_commands, store,
@@ -27,28 +26,31 @@ const MAX_VOLUME: f32 = Volume::MAX.db_above_min();
 /// Longest text that is sent to the receiver as it is. The same limit as in the Python integration.
 pub(crate) const MAX_RAW_LEN: usize = 28;
 
-/// Simple commands of the remote entity for every receiver, in the names of the Python
-/// integration. Commands that need a parameter are left out: a simple command has none.
-pub const BASE_COMMANDS: &[&str] = &[
-    "play_pause",
-    "stop",
-    "next",
-    "previous",
-    "volume_up",
-    "volume_down",
-    "mute_toggle",
-    "mute",
-    "unmute",
-    "cursor_up",
-    "cursor_down",
-    "cursor_left",
-    "cursor_right",
-    "cursor_enter",
-    "back",
-    "menu",
-    "context_menu",
-    "info",
-];
+/// A position pair: the position in whole seconds, and the time at which the receiver was at
+/// that position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Position {
+    pub seconds: u32,
+    /// `None` without a time: the position pre-filter of the link then uses the time of now.
+    pub at: Option<jiff::Timestamp>,
+}
+
+/// Changed attributes of the media player. The position pre-filter of the link adds the state,
+/// the length and the position to [`Self::update`], see `driver::position`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PlayerChange {
+    /// The other attributes. `None` if none of them changed. It must not hold the state, the
+    /// length or the position: the pre-filter would not see them.
+    pub update: Option<lib::MediaPlayerUpdate>,
+    /// Clear the attributes that describe the media with [`lib::MediaPlayerUpdate::clear_media`].
+    /// The state, the length and the position of this change are set after the clear. Media
+    /// attributes in `update` are cleared too.
+    pub clear_media: bool,
+    pub state: Option<lib::MediaPlayerState>,
+    /// Length in whole seconds. 0 for no length.
+    pub duration: Option<u32>,
+    pub position: Option<Position>,
+}
 
 /// Entity state of the media player.
 pub fn state(v: &View<'_>) -> lib::MediaPlayerState {
@@ -100,7 +102,7 @@ pub struct PlayerAttrs {
     pub duration: Option<u32>,
     /// Never stored and never dropped as the same: each pair goes to the position pre-filter of
     /// the link.
-    pub position: Option<Pair>,
+    pub position: Option<Position>,
 }
 
 impl Attributes for PlayerAttrs {
@@ -343,12 +345,12 @@ pub fn attributes(v: &View<'_>) -> PlayerAttrs {
         let position = match heos {
             Some(media) if has_text(media) => v
                 .position
-                .or_else(|| (!v.keep_position).then(Position::default)),
+                .or_else(|| (!v.keep_position).then(ShownPosition::default)),
             _ if !off && heos_player(v).is_some() => v.position,
-            _ => Some(Position::default()),
+            _ => Some(ShownPosition::default()),
         };
         if let Some(position) = position {
-            out.position = Some(Pair {
+            out.position = Some(Position {
                 seconds: whole_seconds(position.position),
                 at: position.updated_at,
             });
@@ -464,11 +466,7 @@ const fn remote_repeat(mode: RepeatMode) -> lib::RepeatMode {
 
 /// Position in what plays on HEOS, in seconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[expect(
-    clippy::struct_field_names,
-    reason = "`position` is the value of `media_position`"
-)]
-pub struct Position {
+pub struct ShownPosition {
     pub position: u64,
     /// 0 for a live station.
     pub duration: u64,
@@ -507,7 +505,7 @@ fn media_type(v: &View<'_>) -> &'static str {
 }
 
 /// Action to run on the receiver.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     On,
     Off,
@@ -557,16 +555,16 @@ pub fn receiver_volume(volume: u8, scale: Option<ValueRange>) -> Volume {
 
 /// The error for a command name of the Remote that the receiver has no command for.
 pub fn no_command(name: &str) -> ServiceError {
-    ServiceError::Blocked(format!("the receiver has no command for {name}"))
+    ServiceError::Blocked(format!("The receiver has no command for {name}"))
 }
 
-/// Error "invalid parameter: {name}", as the library writes it.
+/// The error for a bad parameter `name` of a command.
 pub fn invalid_param(name: &str) -> ServiceError {
-    ServiceError::BadRequest(format!("invalid parameter: {name}"))
+    ServiceError::BadRequest(format!("Invalid parameter: {name}"))
 }
 
 /// The features of every media player, see [`entity`].
-const TYPED_FEATURES: &[lib::MediaPlayerFeature] = {
+const FEATURES: &[lib::MediaPlayerFeature] = {
     use lib::MediaPlayerFeature as T;
     &[
         T::OnOff,
@@ -606,7 +604,7 @@ const HEOS_FEATURES: [lib::MediaPlayerFeature; 4] = [
 pub fn entity(cfg: &DeviceConfig) -> lib::Entity<lib::MediaPlayer> {
     use lib::MediaPlayerFeature as T;
     let kind = EntityKind::MediaPlayer;
-    let features = TYPED_FEATURES
+    let features = FEATURES
         .iter()
         .copied()
         .chain(cfg.support_sound_mode.then_some(T::SelectSoundMode))
@@ -626,21 +624,18 @@ pub fn entity(cfg: &DeviceConfig) -> lib::Entity<lib::MediaPlayer> {
 
 /// Map the name of a media player command without parameters to an action, as the remote entity
 /// sends its commands: a command id of the Integration API, a command of the table or text for
-/// the receiver. The library reads the name, then [`parse`] maps it, so both entities share one
+/// the receiver. The library reads the name, then [`parse`] maps it, and other text goes through
+/// [`simple_text`] as a simple command of the media player does, so both entities share one
 /// mapping. The names `send_cmd`, `send_cmd_sequence` and `stop_send` are `Blocked`. A command
 /// that needs a parameter is a bad request with the text of the library: also `seek` and
 /// `play_media`, which need a parameter.
 pub fn named(name: &str) -> Result<Action, ServiceError> {
-    use uc_api::intg::IntgRemoteCommand as W;
-    if let Ok(W::SendCmd | W::SendCmdSequence | W::StopSend) = W::from_str(name) {
-        // Nothing is sent, and the answer is OK, see `ServiceError::answers_ok`.
-        return Err(no_command(name));
-    }
     // Not a command id of the API: the text is read here, so it is copied only for the receiver.
     if Cmd::from_str(name).is_err() {
         return match simple_text(name) {
             SimpleText::Entry(entry) => Ok(Action::Simple(entry)),
             SimpleText::Raw => Ok(Action::Raw(name.to_owned())),
+            SimpleText::RemoteCommand => Err(no_command(name)),
             SimpleText::Bad => Err(unknown_command(name)),
         };
     }
@@ -657,9 +652,10 @@ pub fn named(name: &str) -> Result<Action, ServiceError> {
 /// command that this driver does not support. For a simple command it is the name of the command
 /// of the table, or `"raw"` or `"simple"` for other text; the caller logs the text in their place.
 /// A command of the Integration API without a receiver command is `Blocked`: nothing is sent, and
-/// the answer is OK. A simple command that is not valid text, a digit above 9, a repeat mode that
-/// this driver does not know and a command that this driver does not know are not supported
-/// (501), as the library answers an unknown command id.
+/// the answer is OK. This is also the answer to a digit above 9, a repeat mode that this driver
+/// does not know, a command that this driver does not know and a simple command with a command
+/// name of the remote entity. A simple command that is not valid text is not supported (501), as
+/// the library answers an unknown command id.
 pub fn parse(cmd: lib::MediaPlayerCommand) -> (Cow<'static, str>, Result<Action, ServiceError>) {
     use lib::MediaPlayerCommand as C;
     let cmd = match cmd {
@@ -682,15 +678,13 @@ pub fn parse(cmd: lib::MediaPlayerCommand) -> (Cow<'static, str>, Result<Action,
         C::MuteToggle => Some(Action::MuteToggle),
         C::Mute => Some(Action::Mute(true)),
         C::Unmute => Some(Action::Mute(false)),
-        C::Repeat(mode) => {
-            let mode = match mode {
-                lib::RepeatMode::Off => RepeatMode::Off,
-                lib::RepeatMode::All => RepeatMode::OnAll,
-                lib::RepeatMode::One => RepeatMode::OnOne,
-                _ => return crate::entities::not_supported(name),
-            };
-            Some(Action::Repeat(mode))
-        }
+        C::Repeat(mode) => match mode {
+            lib::RepeatMode::Off => Some(Action::Repeat(RepeatMode::Off)),
+            lib::RepeatMode::All => Some(Action::Repeat(RepeatMode::OnAll)),
+            lib::RepeatMode::One => Some(Action::Repeat(RepeatMode::OnOne)),
+            // A repeat mode that this driver does not know.
+            _ => None,
+        },
         C::Shuffle(on) => Some(Action::Shuffle(on)),
         C::ChannelUp => Some(Action::ChannelUp),
         C::ChannelDown => Some(Action::ChannelDown),
@@ -705,28 +699,10 @@ pub fn parse(cmd: lib::MediaPlayerCommand) -> (Cow<'static, str>, Result<Action,
         C::Back => Some(Action::Back),
         C::SelectSource(source) => Some(Action::SelectSource(source)),
         C::SelectSoundMode(mode) => Some(Action::SelectSoundMode(mode)),
-        C::FastForward
-        | C::Rewind
-        | C::Seek { .. }
-        | C::Digit(0..=9)
-        | C::FunctionRed
-        | C::FunctionGreen
-        | C::FunctionYellow
-        | C::FunctionBlue
-        | C::Home
-        | C::Guide
-        | C::Record
-        | C::MyRecordings
-        | C::Live
-        | C::Eject
-        | C::OpenClose
-        | C::AudioTrack
-        | C::Subtitle
-        | C::Settings
-        | C::PlayMedia { .. }
-        | C::ClearPlaylist => None,
-        // A digit above 9, and a command that this driver does not know.
-        _ => return crate::entities::not_supported(name),
+        // A command of the Integration API that the receiver has no command for, for example
+        // `fast_forward`, `seek` and the digits, also a digit above 9, and a command that this
+        // driver does not know.
+        _ => None,
     };
     // A command of the Remote that the receiver does not have: nothing is sent, and the answer is
     // OK, see `ServiceError::answers_ok`.
@@ -740,14 +716,21 @@ enum SimpleText {
     Entry(&'static simple_commands::Entry),
     /// Text for the receiver: up to [`MAX_RAW_LEN`] characters of printable ASCII text.
     Raw,
+    /// A command name of the remote entity (`send_cmd`, `send_cmd_sequence`, `stop_send`): the
+    /// receiver has no command for it. Nothing is sent, and the answer is OK, see
+    /// `ServiceError::answers_ok`.
+    RemoteCommand,
     /// Other text, also empty text: not supported (501).
     Bad,
 }
 
 fn simple_text(name: &str) -> SimpleText {
+    use uc_api::intg::IntgRemoteCommand as W;
     simple_commands::get(name).map_or_else(
         || {
-            if name.is_empty()
+            if let Ok(W::SendCmd | W::SendCmdSequence | W::StopSend) = W::from_str(name) {
+                SimpleText::RemoteCommand
+            } else if name.is_empty()
                 || name.len() > MAX_RAW_LEN
                 || !name.bytes().all(|b| (0x20..=0x7e).contains(&b))
             {
@@ -762,7 +745,7 @@ fn simple_text(name: &str) -> SimpleText {
 
 /// The error for text that is not a simple command, see [`SimpleText::Bad`].
 fn unknown_command(name: &str) -> ServiceError {
-    ServiceError::NotSupported(format!("unknown command: {}", RemoteText(name)))
+    ServiceError::NotSupported(format!("Unknown command: {}", RemoteText(name)))
 }
 
 /// A simple command, see [`SimpleText`]. The names `"raw"` and `"simple"` reach no log: the
@@ -771,6 +754,7 @@ fn simple(name: String) -> (Cow<'static, str>, Result<Action, ServiceError>) {
     match simple_text(&name) {
         SimpleText::Entry(entry) => (Cow::Borrowed(entry.name), Ok(Action::Simple(entry))),
         SimpleText::Raw => (Cow::Borrowed("raw"), Ok(Action::Raw(name))),
+        SimpleText::RemoteCommand => (Cow::Borrowed("simple"), Err(no_command(&name))),
         SimpleText::Bad => (Cow::Borrowed("simple"), Err(unknown_command(&name))),
     }
 }

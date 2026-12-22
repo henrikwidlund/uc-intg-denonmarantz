@@ -262,15 +262,15 @@ sequenceDiagram
   sets its `connect_wait` to zero. The actor waits for the connect.
 - At most 8 commands of a receiver wait for the connect or the commands before them
   (`MAX_WAITING_CMDS`), so that a burst of key presses is not sent late. A further command or
-  the start of a hold is refused before a connect starts and does not end the runs. It answers
+  the start of a hold is dropped before a connect starts and does not end the runs. It answers
   OK, and the log has a warning. HEOS commands, remote commands with more than one step and the
-  release or stop of a hold are not counted and never refused.
+  release or stop of a hold are not counted and never dropped.
 - A command that does not read the receiver state does not wait for the end of the connect. It
   is sent when the running connect has a receiver that takes commands.
 - A command that was surely not sent (no receiver yet, or the library answers `NotConnected`)
   is sent once more (`send_again`).
-- A refusal that the user can send again (`ServiceError::answers_ok`) answers OK: blocked, not
-  connected, service unavailable or timeout. The log has the reason.
+- An error that the user can send again (`ServiceError::answers_ok`) answers OK: blocked, not
+  connected, service unavailable, timeout or too many commands waiting. The log has the reason.
 - A remote command with more than one step runs in the background. Any new command that can be
   sent, a `Disconnect` (standby of the Remote) or a closed connection ends it. A command past its
   deadline does not. Without press-and-hold, `stop_send` is not supported.
@@ -283,8 +283,8 @@ sequenceDiagram
   ends with ` UP` or ` DOWN` and that is not a toggle (`Entry::is_level_step`, 108 entries).
   Each other command is a tap, and its release does nothing. A hold that the parse refuses
   gets the error of its tap and does not reach the actor.
-- The release of a refused hold still reaches the actor and ends the runs that started before
-  the hold, as a new command does. A refused tap does not end them.
+- The release of a refused or dropped hold still reaches the actor and ends the runs that
+  started before the hold, as a new command does. A refused or dropped tap does not end them.
 - The first send of a hold runs as any other command. When it worked, the actor starts the
   repeat (`commands::repeat_action`): it sends the action again, each send one pace after the
   start of the one before and only after that one ended, with the command lock for each send

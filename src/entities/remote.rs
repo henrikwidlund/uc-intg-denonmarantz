@@ -24,6 +24,9 @@ pub(crate) const MAX_REPEAT: u64 = 20;
 pub(crate) const MAX_DELAY_MS: u64 = 5_000;
 /// Most commands in one sequence.
 pub(crate) const MAX_SEQUENCE: usize = 100;
+/// Most presses of one sequence run: the number of commands in the sequence times the repeat
+/// count that is used.
+pub(crate) const MAX_PRESSES: u64 = 200;
 
 /// Button mapping and UI pages, from `resources/remote_ui.json`.
 struct Ui {
@@ -113,7 +116,7 @@ impl Attributes for RemoteAttrs {
 }
 
 /// Actions of a remote or media player command.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RemoteRun {
     /// Actions to run in order.
     pub actions: Vec<Action>,
@@ -149,7 +152,30 @@ impl RemoteRun {
 static BUTTONS: LazyLock<Vec<lib::ui::ButtonMapping>> =
     LazyLock::new(|| serde_json::from_value(UI.buttons.clone()).unwrap_or_default());
 
-/// Commands of buttons that are not in [`media_player::BASE_COMMANDS`]. The library takes only
+/// Simple commands of the remote entity for every receiver, in the names of the Python
+/// integration. Commands that need a parameter are left out: a simple command has none.
+const BASE_COMMANDS: &[&str] = &[
+    "play_pause",
+    "stop",
+    "next",
+    "previous",
+    "volume_up",
+    "volume_down",
+    "mute_toggle",
+    "mute",
+    "unmute",
+    "cursor_up",
+    "cursor_down",
+    "cursor_left",
+    "cursor_right",
+    "cursor_enter",
+    "back",
+    "menu",
+    "context_menu",
+    "info",
+];
+
+/// Commands of buttons that are not in [`BASE_COMMANDS`]. The library takes only
 /// simple commands and commands of the remote entity as commands of a button.
 const BUTTON_COMMANDS: [&str; 2] = ["channel_up", "channel_down"];
 
@@ -157,7 +183,7 @@ const BUTTON_COMMANDS: [&str; 2] = ["channel_up", "channel_down"];
 /// the library: a held button comes as one hold and one release, see [`parse_held`].
 pub fn entity(cfg: &DeviceConfig, press_and_hold: bool) -> lib::Entity<lib::Remote> {
     let kind = EntityKind::Remote;
-    let simple = media_player::BASE_COMMANDS
+    let simple = BASE_COMMANDS
         .iter()
         .copied()
         .chain(BUTTON_COMMANDS)
@@ -223,7 +249,7 @@ pub fn hold_pace(action: &Action) -> Option<HoldPace> {
 
 /// A command of the remote entity that the library sends only to an entity with the
 /// press-and-hold feature.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PressAndHold {
     /// A button is held: the run of its command, with a [`RemoteRun::hold_pace`] if it repeats.
     /// One [`Self::Release`] follows.
@@ -262,8 +288,9 @@ pub fn parse_held(
 /// checked the parameters and limits them to its own maximums. This applies the limits of this
 /// driver and the `repeat: 4` rule, see [`limit_repeat`]. The `hold` time of `send_cmd` is not used: a
 /// receiver command has no long press. The name is the command id of the library, see
-/// [`lib::RemoteCommand::name`], also for a command that this driver does not know: that command
-/// is not supported (501).
+/// [`lib::RemoteCommand::name`], also for a command that is refused. A hold, a release and a stop
+/// are not supported (501): they belong to the press-and-hold feature, see [`parse_held`]. A
+/// command that this driver does not know sends nothing and is answered OK, see [`unknown`].
 pub fn parse(cmd: lib::RemoteCommand) -> (&'static str, Result<RemoteRun, ServiceError>) {
     use lib::RemoteCommand as C;
     let name = cmd.name();
@@ -283,9 +310,17 @@ pub fn parse(cmd: lib::RemoteCommand) -> (&'static str, Result<RemoteRun, Servic
             delay,
             ..
         } => send_sequence(&sequence, repeat, delay),
-        _ => return crate::entities::not_supported(name),
+        C::Hold { .. } | C::Release { .. } | C::Stop { .. } => {
+            return crate::entities::not_supported(name);
+        }
+        _ => return unknown(name),
     };
     (name, run)
+}
+
+/// The parse of a command of the library that this driver does not know.
+fn unknown(name: &'static str) -> (&'static str, Result<RemoteRun, ServiceError>) {
+    crate::entities::no_command(name)
 }
 
 /// The run of `send_cmd`.
@@ -301,8 +336,9 @@ fn send(command: &str, repeat: u32, delay: Option<Duration>) -> Result<RemoteRun
     })
 }
 
-/// The run of `send_cmd_sequence`, with at most [`MAX_SEQUENCE`] commands. The library gives a
-/// sequence with at least one command.
+/// The run of `send_cmd_sequence`, with at most [`MAX_SEQUENCE`] commands and at most
+/// [`MAX_PRESSES`] presses. The library gives a sequence with at least one command.
+/// A sequence with a name that has no receiver command is not run.
 fn send_sequence(
     sequence: &[String],
     repeat: u32,
@@ -310,35 +346,51 @@ fn send_sequence(
 ) -> Result<RemoteRun, ServiceError> {
     if sequence.is_empty() || sequence.len() > MAX_SEQUENCE {
         return Err(ServiceError::BadRequest(format!(
-            "a sequence must have 1 to {MAX_SEQUENCE} commands"
+            "A sequence must have 1 to {MAX_SEQUENCE} commands"
         )));
     }
-    let actions = sequence
-        .iter()
-        .map(|c| {
-            if c.is_empty() {
-                Err(ServiceError::BadRequest(
-                    "invalid command in sequence".into(),
-                ))
-            } else {
-                named_command(c)
-            }
-        })
-        .collect::<Result<_, _>>()?;
+    let repeat = limit_repeat(repeat);
+    let presses = u64::try_from(sequence.len())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(repeat);
+    if presses > MAX_PRESSES {
+        return Err(ServiceError::BadRequest(format!(
+            "Sequence too long: {presses} presses, the limit is {MAX_PRESSES}"
+        )));
+    }
+    let mut actions = Vec::with_capacity(sequence.len());
+    // The first error that the Remote gets is returned. Without one, the first error that is
+    // answered with OK is returned.
+    let mut answered_ok = None;
+    for command in sequence {
+        if command.is_empty() {
+            return Err(ServiceError::BadRequest(
+                "Invalid command in sequence".into(),
+            ));
+        }
+        match named_command(command) {
+            Ok(action) => actions.push(action),
+            Err(e) if e.answers_ok() => answered_ok = answered_ok.or(Some(e)),
+            Err(e) => return Err(e),
+        }
+    }
+    if let Some(e) = answered_ok {
+        return Err(e);
+    }
     Ok(RemoteRun {
         actions,
-        repeat: limit_repeat(repeat),
+        repeat,
         delay: limit_delay(delay),
         hold_pace: None,
     })
 }
 
 /// Map a command name, see [`media_player::named`]. A name of an entity command of the Remote
-/// (`remote.on`) is not supported.
+/// (`remote.on`) is a bad request (400).
 fn named_command(command: &str) -> Result<Action, ServiceError> {
     if command.starts_with("remote.") {
         return Err(ServiceError::BadRequest(format!(
-            "unsupported command: {}",
+            "Unsupported command: {}",
             RemoteText(command)
         )));
     }
@@ -349,7 +401,7 @@ fn named_command(command: &str) -> Result<Action, ServiceError> {
 /// Remote sends 4 for a held button: this is changed to 1 until the Remote is fixed.
 fn limit_repeat(repeat: u32) -> u64 {
     match u64::from(repeat) {
-        0 | 4 => 1,
+        4 => 1,
         r => r.min(MAX_REPEAT),
     }
 }
@@ -365,6 +417,16 @@ fn limit_delay(delay: Option<Duration>) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command of the library that this driver does not know is `Blocked`: the answer is OK.
+    #[test]
+    fn an_unknown_command_answers_ok() {
+        let (name, op) = unknown("new_command");
+        assert_eq!("new_command", name);
+        let e = op.expect_err("no operation");
+        assert_eq!(media_player::no_command("new_command"), e);
+        assert!(e.answers_ok());
+    }
 
     #[test]
     fn the_ui_matches_the_python_integration() {
@@ -460,5 +522,22 @@ mod tests {
         assert!(has_stop(false, "0210", None));
         assert!(has_stop(false, "", None));
         assert!(has_stop(false, "", Some(ReceiverGeneration::Avr)));
+    }
+
+    /// The entity has the press-and-hold feature only when it is asked for. The rest of the
+    /// definition is the same.
+    #[test]
+    fn press_and_hold_feature_follows_the_switch() {
+        let cfg = crate::entities::tests::cfg(true, true);
+        let mut off = entity(&cfg, false).definition();
+        let mut on = entity(&cfg, true).definition();
+        assert_eq!(json!(["send_cmd", "on_off", "toggle"]), off["features"]);
+        assert_eq!(
+            json!(["send_cmd", "on_off", "toggle", "stop_send"]),
+            on["features"]
+        );
+        off["features"].take();
+        on["features"].take();
+        assert_eq!(off, on);
     }
 }

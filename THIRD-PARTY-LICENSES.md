@@ -4,11 +4,10 @@ The Denon and Marantz integration driver contains third-party software under the
 This file is generated from the dependencies of the release builds (`cargo about`, see
 `about.toml`); do not edit it. Run `tools/third-party-licenses.sh` to write it again.
 
-- MIT License (156)
+- MIT License (155)
 - Unicode License v3 (45)
 - ISC License (18)
 - Apache License 2.0 (6)
-- zlib License (4)
 - BSD 3-Clause "New" or "Revised" License (2)
 
 ## Apache License 2.0
@@ -1957,7 +1956,6 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 - [heck 0.5.0](https://github.com/withoutboats/heck)
-- [unicode-xid 0.2.6](https://github.com/unicode-rs/unicode-xid)
 
 ```
 Copyright (c) 2015 The Rust Project Developers
@@ -4627,57 +4625,5 @@ SPDX-License-Identifier: Unicode-3.0
 Portions of ICU4X may have been adapted from ICU4C and/or ICU4J.
 ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 
-```
-
-## zlib License
-
-Used by:
-- [const_format 0.2.37](https://github.com/rodrimati1992/const_format_crates/)
-- [const_format_proc_macros 0.2.37](https://github.com/rodrimati1992/const_format_crates/)
-
-```
-Copyright (c) 2020 Matias Rodriguez.
-
-This software is provided 'as-is', without any express or implied
-warranty. In no event will the authors be held liable for any damages
-arising from the use of this software.
-
-Permission is granted to anyone to use this software for any purpose,
-including commercial applications, and to alter it and redistribute it
-freely, subject to the following restrictions:
-
-1. The origin of this software must not be misrepresented; you must not
-   claim that you wrote the original software. If you use this software
-   in a product, an acknowledgment in the product documentation would be
-   appreciated but is not required.
-2. Altered source versions must be plainly marked as such, and must not be
-   misrepresented as being the original software.
-3. This notice may not be removed or altered from any source distribution.
-```
-
-## zlib License
-
-Used by:
-- [konst 0.2.20](https://github.com/rodrimati1992/konst/)
-- [konst_macro_rules 0.2.19](https://github.com/rodrimati1992/konst/)
-
-```
-Copyright (c) 2021 Matias Rodriguez.
-
-This software is provided 'as-is', without any express or implied
-warranty. In no event will the authors be held liable for any damages
-arising from the use of this software.
-
-Permission is granted to anyone to use this software for any purpose,
-including commercial applications, and to alter it and redistribute it
-freely, subject to the following restrictions:
-
-1. The origin of this software must not be misrepresented; you must not
-   claim that you wrote the original software. If you use this software
-   in a product, an acknowledgment in the product documentation would be
-   appreciated but is not required.
-2. Altered source versions must be plainly marked as such, and must not be
-   misrepresented as being the original software.
-3. This notice may not be removed or altered from any source distribution.
 ```
 

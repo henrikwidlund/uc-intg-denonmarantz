@@ -45,6 +45,15 @@ pub struct Entry {
     setting: Option<Toggle>,
 }
 
+/// Two entries with the same name are equal: the table has each name once.
+impl PartialEq for Entry {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+
+impl Eq for Entry {}
+
 static ENTRIES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
     TABLE
         .lines()
@@ -207,31 +216,11 @@ mod tests {
 
     fn cfg(use_telnet: bool, is_denon: bool) -> DeviceConfig {
         DeviceConfig {
-            id: "S".into(),
-            id_kind: crate::config_store::IdKind::Serial,
-            serial: None,
-            mac: None,
-            name: "N".into(),
-            address: "h".into(),
-            host: None,
-            support_sound_mode: true,
-            show_all_inputs: false,
             use_telnet,
             is_denon,
             is_dirac_supported: None,
             signal_poll_secs: Some(0),
-            volume_step: crate::config_store::VolumeStep::Half,
-            receiver_type: None,
-            update_method: None,
-            comm_api_version: None,
-            has_tuner: None,
-            tuner_presets_lettered: None,
-            tuner: None,
-            tuner_preset_names: Vec::new(),
-            network_favorite_names: Vec::new(),
-            values: crate::config_store::ReceiverValues::default(),
-            missing: denon_marantz::MissingSources::default(),
-            unknown: crate::config_store::UnknownFields::default(),
+            ..crate::entities::tests::base_cfg()
         }
     }
 

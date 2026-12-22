@@ -20,7 +20,7 @@ Contributions must also follow the other rules in this document.
 Please do:
 
 - **DO** follow the style of the file you change, even if it differs from the general guidelines.
-- **DO** run `cargo fmt` and `cargo clippy` before you push.
+- **DO** run `tools/fmt-comments.sh` (needs nightly rustfmt, see the README) and `cargo clippy` before you push.
 - **DO** keep discussions focused. For a new topic, open a new issue.
 
 Please do not:
@@ -47,6 +47,8 @@ Describe breaking changes in the PR and explain why they are needed.
     - Use a name that shows the purpose, for example `githubhandle/bug-description` or `githubhandle/feat-issue_id`.
 4. Make your changes on the branch.
     - See [Build](README.md#build) for how to build.
+    - Plan a change that is not trivial as an OpenSpec change first. See [docs/workflow.md](docs/workflow.md).
+    - If you work with a coding agent, it follows [AGENTS.md](AGENTS.md).
 5. Add tests for your change, if applicable.
     - A test that waits uses `until`, `until_with` or `until_async` and `WAIT_LIMIT` from `src/test_support.rs`. `src/wait_limit_tests.rs` checks this.
     - Add a line under `## [Unreleased]` in `CHANGELOG.md` for a change that users can see.

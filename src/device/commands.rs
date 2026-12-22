@@ -394,7 +394,7 @@ pub async fn run(
 
 /// The error for an operation of another entity kind than its command.
 fn mismatch(kind: EntityKind) -> ServiceError {
-    ServiceError::InternalServerError(format!("the operation does not fit the {kind:?} entity"))
+    ServiceError::InternalServerError(format!("The operation does not fit the {kind:?} entity"))
 }
 
 /// The main zone is in standby.
@@ -411,13 +411,13 @@ async fn select_command(
     kind: SelectKind,
     op: &SelectOp,
 ) -> Result<(), ServiceError> {
-    let choices = select::choices(view, kind);
+    let choices = || select::choices(view, kind);
     let option = match op {
         SelectOp::Option(option) => return select::select_option(avr, view, kind, option).await,
-        SelectOp::First => choices.options.first().cloned().ok_or_else(no_option)?,
-        SelectOp::Last => choices.options.last().cloned().ok_or_else(no_option)?,
-        SelectOp::Next { cycle } => step(&choices, true, *cycle).ok_or_else(no_option)?,
-        SelectOp::Previous { cycle } => step(&choices, false, *cycle).ok_or_else(no_option)?,
+        SelectOp::First => choices().options.first().cloned().ok_or_else(no_option)?,
+        SelectOp::Last => choices().options.last().cloned().ok_or_else(no_option)?,
+        SelectOp::Next { cycle } => step(&choices(), true, *cycle).ok_or_else(no_option)?,
+        SelectOp::Previous { cycle } => step(&choices(), false, *cycle).ok_or_else(no_option)?,
     };
     select::select_option(avr, view, kind, &option).await
 }
@@ -425,7 +425,7 @@ async fn select_command(
 /// The error of a select command that finds no option to select: the list is empty, or a step
 /// without `cycle` is at the end of the list. The answer is OK, see `ServiceError::answers_ok`.
 fn no_option() -> ServiceError {
-    ServiceError::Blocked("no option to select".into())
+    ServiceError::Blocked("No option to select".into())
 }
 
 /// The option after or before the current one.
@@ -457,7 +457,7 @@ async fn send(avr: &Avr, command: Command<'_>) -> Result<(), ServiceError> {
 
 /// What the commands read of the state. They do not read the active sound mode or HEOS. A group is
 /// a valid sound mode while the receiver gave no list.
-const fn command_view<'a>(state: &'a State, cfg: &'a DeviceConfig) -> View<'a> {
+pub(crate) const fn command_view<'a>(state: &'a State, cfg: &'a DeviceConfig) -> View<'a> {
     View {
         state,
         cfg,
@@ -514,7 +514,7 @@ pub async fn heos_run(
             Action::Previous => heos.previous().await,
             Action::Repeat(repeat) => heos.set_repeat(*repeat).await,
             Action::Shuffle(shuffle) => heos.set_shuffle(*shuffle).await,
-            _ => Err(ServiceError::NotSupported("not a HEOS action".into())),
+            _ => Err(ServiceError::NotSupported("Not a HEOS action".into())),
         }
     };
     tokio::time::timeout_at(end, run)
@@ -537,15 +537,11 @@ async fn heos_transport(
     Some(heos_run(heos, action, deadline).await)
 }
 
-/// Read a value of the state. The state is not copied, and the borrow ends before any wait. The
-/// state is locked while `f` runs: keep it short and call no method of the receiver in it.
-fn read<T>(avr: &Avr, f: impl FnOnce(&State) -> T) -> T {
-    avr.with_state(f)
-}
-
 /// The main zone plays the HD Radio tuner.
 fn on_hd_radio(avr: &Avr) -> bool {
-    read(avr, |s| s.main_playing_kind() == Some(PlayingKind::HdRadio))
+    // The state is not copied, and the borrow ends before any wait. The state is locked while
+    // the closure runs: keep it short and call no method of the receiver in it.
+    avr.with_state(|s| s.main_playing_kind() == Some(PlayingKind::HdRadio))
 }
 
 /// Run a simple command that does not toggle. The typed call of the library checks the state and
@@ -605,7 +601,7 @@ async fn action_run(
         // Sent as a toggle above.
         Action::Toggle | Action::Menu => {}
         Action::PlayPause => {
-            if read(avr, |s| s.device().now_playing.is_playing()) == Some(true) {
+            if avr.with_state(|s| s.device().now_playing.is_playing()) == Some(true) {
                 send(avr, Command::Pause).await?;
             } else {
                 send(avr, Command::Play).await?;
@@ -625,7 +621,7 @@ async fn action_run(
         Action::MuteToggle => {
             let muted = expected
                 .mute()
-                .or_else(|| read(avr, |s| s.zone(Zone::Main).muted))
+                .or_else(|| avr.with_state(|s| s.zone(Zone::Main).muted))
                 .unwrap_or(false);
             zone.set_mute(!muted).await?;
             expected.set_mute(!muted);
@@ -683,7 +679,7 @@ async fn action_run(
         }
         Action::Repeat(_) | Action::Shuffle(_) => {
             return Err(ServiceError::Blocked(
-                "repeat and shuffle work only while HEOS plays".into(),
+                "Repeat and shuffle work only while HEOS plays".into(),
             ));
         }
     }
@@ -917,7 +913,7 @@ mod tests {
             let view = command_view(&state, &cfg);
             let result = select_command(&avr, &view, SelectKind::EcoMode, &op).await;
             assert_eq!(
-                Err(ServiceError::Blocked("no option to select".into())),
+                Err(ServiceError::Blocked("No option to select".into())),
                 result,
                 "{line} {op:?}"
             );

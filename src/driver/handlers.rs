@@ -46,8 +46,7 @@ impl CommandHandler<MediaPlayer> for MediaPlayerHandler {
 pub struct RemoteHandler {
     pub actor: DeviceAddr,
     /// The entity has the press-and-hold feature: the hold, release and stop commands of the
-    /// library go to the device actor. Without it they are not supported (501), as each command
-    /// that this driver does not know.
+    /// library go to the device actor. Without it they are not supported (501).
     pub press_and_hold: bool,
 }
 

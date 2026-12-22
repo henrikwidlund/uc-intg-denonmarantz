@@ -25,7 +25,7 @@ use ucr_integration_testing::TestRemote;
 
 /// Time limit of the wait-until loops of the tests: [`until`], [`until_with`] and [`until_async`].
 /// Also for `timeout(WAIT_LIMIT, ..)` and `set_read_timeout(Some(WAIT_LIMIT))` where no loop is
-/// needed, for each wait for a message of the Remote simulator of [`TestDriver::remote`], and as
+/// needed, for each wait for a message of the test Remote of [`TestDriver::remote`], and as
 /// a limit given to the code under test that the test does not expect it to reach. A loaded CI
 /// machine with coverage can be many times slower than a local run. Any other limit in a
 /// `timeout`, a deadline, a read timeout or an `elapsed() >` check outside an `assert` (a limit
@@ -34,23 +34,35 @@ use ucr_integration_testing::TestRemote;
 /// `assert` needs no comment.
 pub const WAIT_LIMIT: Duration = Duration::from_secs(15);
 
-/// Runs of the measured code in [`alloc_count`].
-pub const ALLOC_RUNS: u64 = 100;
+/// Allocation counts for the `alloc_` tests.
+pub mod alloc_count {
+    /// Runs of the measured code in each test.
+    pub const RUNS: u64 = 100;
 
-/// Runs `warm_up` once, then `f` [`ALLOC_RUNS`] times. Returns the mean allocations and bytes of
-/// one run of `f`, rounded up. Only the allocations of the calling thread count, so these tests
-/// can run with the other tests.
-pub fn alloc_count(warm_up: impl FnOnce(), mut f: impl FnMut()) -> (u64, u64) {
-    warm_up();
-    let info = allocation_counter::measure(|| {
-        for _ in 0..ALLOC_RUNS {
-            f();
-        }
-    });
-    (
-        info.count_total.div_ceil(ALLOC_RUNS),
-        info.bytes_total.div_ceil(ALLOC_RUNS),
-    )
+    /// Mean allocations of one run, rounded up.
+    #[derive(Debug, Clone, Copy)]
+    pub struct Allocs {
+        pub blocks: u64,
+        pub bytes: u64,
+    }
+
+    /// Runs `f` once to warm up, then [`RUNS`] times. Returns the result of the last run and the
+    /// mean allocations of one measured run. Each run must do the work of one real event: when `f`
+    /// changes state that later runs read, change its input in each run. Only the allocations of
+    /// the calling thread count, so these tests can run with the other tests.
+    pub fn measure<R>(mut f: impl FnMut() -> R) -> (R, Allocs) {
+        let mut result = f();
+        let info = allocation_counter::measure(|| {
+            for _ in 0..RUNS {
+                result = f();
+            }
+        });
+        let allocs = Allocs {
+            blocks: info.count_total.div_ceil(RUNS),
+            bytes: info.bytes_total.div_ceil(RUNS),
+        };
+        (result, allocs)
+    }
 }
 
 /// How often [`until`], [`until_with`] and [`until_async`] check their condition.
@@ -115,7 +127,7 @@ pub fn local<F: Future>(test: F) -> impl Future<Output = F::Output> {
 /// A driver of `ucr-integration` that runs in the background on a free local port, with the
 /// metadata of `resources/driver.json`. It is not advertised with mDNS.
 ///
-/// Tests with it run in real time: the waits of the Remote simulator and of the library use tokio
+/// Tests with it run in real time: the waits of the test Remote and of the library use tokio
 /// time, so with paused time they can end while real socket IO is still under way.
 pub struct TestDriver {
     addr: SocketAddr,
@@ -135,8 +147,8 @@ impl TestDriver {
     /// It starts from [`configuration::builder`], with the settings of the driver.
     ///
     /// A setup has no time limit, and `configure` can set one. A valid `UC_SETUP_TIMEOUT`
-    /// overrides it, so a test run must not set it. Each wait of the Remote ends after
-    /// [`WAIT_LIMIT`].
+    /// overrides it, so a test run must not set it. Each wait of the test Remote ends
+    /// after [`WAIT_LIMIT`].
     ///
     /// The library reads its environment variables at the start: an invalid
     /// `UC_INTEGRATION_HTTP_PORT`, `UC_INTEGRATION_INTERFACE` or `UC_SETUP_TIMEOUT` makes the start

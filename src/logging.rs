@@ -43,8 +43,9 @@ impl fmt::Display for RemoteText<'_> {
 /// separators U+2028 and U+2029 are escaped, so it stays on one line. An escape is longer than
 /// its character. `...` follows a text that was cut. The full text is not built first.
 ///
-/// The `Display` of [`ServiceError`](crate::errors::ServiceError) writes its text through this
-/// type, so a log line needs no wrapper for it. Other error types and `{:?}` texts need one.
+/// The `Display` and the `Debug` of [`ServiceError`](crate::errors::ServiceError) write their
+/// text through this type, so a log line needs no wrapper for it. Other error types need one,
+/// and so do their `{:?}` texts.
 pub struct RemoteError<'a, T>(pub &'a T);
 
 impl<T: fmt::Display> fmt::Display for RemoteError<'_, T> {

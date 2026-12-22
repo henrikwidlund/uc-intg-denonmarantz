@@ -103,7 +103,7 @@ fn target(op: SwitchOp, current: Option<bool>) -> Result<bool, ServiceError> {
         SwitchOp::Off => Ok(false),
         SwitchOp::Toggle => current
             .map(|on| !on)
-            .ok_or_else(|| ServiceError::Blocked("the state of the switch is not known".into())),
+            .ok_or_else(|| ServiceError::Blocked("The state of the switch is not known".into())),
     }
 }
 
@@ -143,7 +143,7 @@ pub enum SwitchOp {
 
 /// Map a switch command of the library to its name for the log and its operation. The name is the
 /// command id of the library, see [`lib::SwitchCommand::name`], also for a command that this
-/// driver does not know: that command is not supported (501).
+/// driver does not know: that command sends nothing and is answered OK, see [`unknown`].
 pub fn parse(cmd: lib::SwitchCommand) -> (&'static str, Result<SwitchOp, ServiceError>) {
     use lib::SwitchCommand as C;
     let name = cmd.name();
@@ -151,14 +151,29 @@ pub fn parse(cmd: lib::SwitchCommand) -> (&'static str, Result<SwitchOp, Service
         C::On => SwitchOp::On,
         C::Off => SwitchOp::Off,
         C::Toggle => SwitchOp::Toggle,
-        _ => return crate::entities::not_supported(name),
+        _ => return unknown(name),
     };
     (name, Ok(op))
+}
+
+/// The parse of a command of the library that this driver does not know.
+fn unknown(name: &'static str) -> (&'static str, Result<SwitchOp, ServiceError>) {
+    crate::entities::no_command(name)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command of the library that this driver does not know is `Blocked`: the answer is OK.
+    #[test]
+    fn an_unknown_command_answers_ok() {
+        let (name, op) = unknown("new_command");
+        assert_eq!("new_command", name);
+        let e = op.expect_err("no operation");
+        assert_eq!(crate::entities::media_player::no_command("new_command"), e);
+        assert!(e.answers_ok());
+    }
 
     #[test]
     fn on_and_off_ignore_the_current_state() {
@@ -176,9 +191,11 @@ mod tests {
 
     #[test]
     fn toggle_of_an_unknown_state_is_blocked() {
-        assert!(matches!(
-            target(SwitchOp::Toggle, None),
-            Err(ServiceError::Blocked(_))
-        ));
+        assert_eq!(
+            Err(ServiceError::Blocked(
+                "The state of the switch is not known".into()
+            )),
+            target(SwitchOp::Toggle, None)
+        );
     }
 }

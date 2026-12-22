@@ -4,7 +4,7 @@
 //! Tests of connect, reconnect, look up and close against a fake receiver.
 
 use super::DenonActor;
-use super::connect::{TelnetWake, jitter, reconnect_wait, retry_policy};
+use super::connect::{DISCONNECT_WAIT, TelnetWake, jitter, reconnect_wait, retry_policy};
 use super::ctx::Ctx;
 use super::tests::Event;
 use super::tests::test_hooks::{
@@ -363,7 +363,8 @@ async fn a_connect_during_the_disconnect_wait_keeps_the_connection_like_a_new_on
 }
 
 /// A disconnect, a connect and a disconnect while a command runs: only the wait of the last
-/// disconnect closes the connection.
+/// disconnect closes the connection. The close comes after [`DISCONNECT_WAIT`], while the command
+/// still holds the command lock.
 #[tokio::test]
 async fn the_wait_of_an_earlier_disconnect_does_not_close_the_connection() {
     local(async {
@@ -371,7 +372,7 @@ async fn the_wait_of_an_earlier_disconnect_does_not_close_the_connection() {
         until("the first read", || rig.telnet.count("SLP?") >= 1).await;
         let disconnected = status_count(&rig.events, DeviceStatus::Disconnected);
         rig.actor
-            .send(HoldCommandLock(Duration::from_secs(4)))
+            .send(HoldCommandLock(Duration::from_secs(30)))
             .await
             .expect("hold");
         rig.actor
@@ -381,6 +382,7 @@ async fn the_wait_of_an_earlier_disconnect_does_not_close_the_connection() {
         // Part of the time check: the second wait starts 1 s after the first one.
         tokio::time::sleep(Duration::from_secs(1)).await;
         rig.actor.send(DeviceMsg::Connect).await.expect("connect");
+        let second = Instant::now();
         rig.actor
             .send(DeviceMsg::Disconnect)
             .await
@@ -397,6 +399,10 @@ async fn the_wait_of_an_earlier_disconnect_does_not_close_the_connection() {
             status_count(&rig.events, DeviceStatus::Disconnected) > disconnected
         })
         .await;
+        // The close comes at the limit of the second wait, long before the lock is free.
+        let waited = second.elapsed();
+        assert!(waited >= DISCONNECT_WAIT, "{waited:?}");
+        assert!(!lock_free(&rig).await, "the close waited for the lock");
     })
     .await;
 }

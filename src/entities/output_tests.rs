@@ -4,9 +4,10 @@
 //! Tests of the attributes that the entities show. The expected values are the ones of the Python
 //! integration.
 
+use super::tests::definition;
 use super::{
     EntityKind, NumberKind, SelectKind, SensorKind, SwitchKind, View, attributes, media_player,
-    number, remote, select, sensor, switch,
+    select, sensor,
 };
 use crate::config_store::{
     CommApiVersion, DeviceConfig, ReceiverGeneration, read_with_quick_selects,
@@ -16,18 +17,6 @@ use denon_marantz::proto::telnet::Message;
 use denon_marantz::{State, Zone};
 use serde_json::json;
 use serde_json::{Map, Value};
-
-/// The definition of the entity `kind` of `cfg`, as the Remote gets it.
-fn definition(cfg: &DeviceConfig, kind: EntityKind) -> Value {
-    match kind {
-        EntityKind::MediaPlayer => media_player::entity(cfg).definition(),
-        EntityKind::Remote => remote::entity(cfg, false).definition(),
-        EntityKind::Select(k) => select::entity(cfg, k).definition(),
-        EntityKind::Sensor(k) => sensor::entity(cfg, k).definition(),
-        EntityKind::Switch(k) => switch::entity(cfg, k).definition(),
-        EntityKind::Number(k) => number::entity(cfg, k).definition(),
-    }
-}
 
 /// The features of the definition `def`.
 fn feature_names(def: &Value) -> Vec<String> {
@@ -41,31 +30,8 @@ fn feature_names(def: &Value) -> Vec<String> {
 
 fn cfg() -> DeviceConfig {
     DeviceConfig {
-        id: "SERIAL0000001".into(),
-        id_kind: crate::config_store::IdKind::Serial,
-        serial: None,
-        mac: None,
-        name: "AVR".into(),
-        address: "192.0.2.1".into(),
-        host: None,
-        support_sound_mode: true,
-        show_all_inputs: false,
-        use_telnet: true,
-        is_denon: true,
-        is_dirac_supported: Some(true),
         signal_poll_secs: Some(0),
-        volume_step: crate::config_store::VolumeStep::Half,
-        receiver_type: None,
-        update_method: None,
-        comm_api_version: None,
-        has_tuner: None,
-        tuner_presets_lettered: None,
-        tuner: None,
-        tuner_preset_names: Vec::new(),
-        network_favorite_names: Vec::new(),
-        values: crate::config_store::ReceiverValues::default(),
-        missing: denon_marantz::MissingSources::default(),
-        unknown: crate::config_store::UnknownFields::default(),
+        ..super::tests::base_cfg()
     }
 }
 
@@ -423,7 +389,7 @@ async fn heos_shows_a_station_as_radio_with_the_station_as_album() {
     let player = heos_player(crate::test_support::HeosItem::station()).await;
     let state = state(&["PWON", "SINET"]);
     let time: jiff::Timestamp = "2026-12-10T13:46:50.25Z".parse().expect("time");
-    let position = media_player::Position {
+    let position = media_player::ShownPosition {
         position: 65,
         duration: 0,
         updated_at: Some(time),
@@ -544,7 +510,7 @@ async fn heos_that_plays_an_item_without_text_gives_only_a_known_position() {
     };
     let state = state(&["PWON", "SINET"]);
     let mut player = heos_player(crate::test_support::HeosItem::song()).await;
-    let position = media_player::Position {
+    let position = media_player::ShownPosition {
         position: 65,
         duration: 200,
         updated_at: None,
@@ -816,6 +782,50 @@ fn sources_with_the_same_name_get_their_telnet_name() {
     );
 }
 
+/// A source name that is equal to the name of another source with its telnet name: all options
+/// differ, and each option selects its source.
+#[test]
+fn a_source_name_equal_to_another_name_with_its_telnet_name_stays_selectable() {
+    use denon_marantz::Source;
+    let cfg = cfg();
+    let state = state(&[
+        "PWON",
+        "SIMPLAY",
+        "SSFUNGAME TV (SAT/CBL)",
+        "SSFUNSAT/CBL TV",
+        "SSFUNMPLAY TV",
+    ]);
+    let v = view(&state, &cfg);
+    let expected = [
+        (Source::Game, "TV (SAT/CBL) (GAME)"),
+        (Source::SatCbl, "TV (SAT/CBL) (SAT/CBL)"),
+        (Source::MediaPlayer, "TV (MPLAY)"),
+    ];
+    let options: Vec<String> = select::source_options(&v)
+        .map(|(_, label)| label.into_owned())
+        .collect();
+    for (source, label) in &expected {
+        assert_eq!(
+            1,
+            options.iter().filter(|o| o == label).count(),
+            "{label}: {options:?}"
+        );
+        assert_eq!(Ok(source), select::find_source(&v, label), "{label}");
+        assert_eq!(*label, select::source_label(&v, source));
+    }
+    let mut unique = options.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(options.len(), unique.len(), "{options:?}");
+    let input = select(&v, SelectKind::InputSource);
+    assert_eq!(json!(options), input["options"]);
+    assert_eq!(json!("TV (MPLAY)"), input["current_option"]);
+    assert_eq!(
+        json!("TV (MPLAY)"),
+        sensor(&v, SensorKind::InputSource)["value"]
+    );
+}
+
 #[test]
 fn a_hidden_current_source_with_a_shown_name_gets_its_telnet_name() {
     let cfg = cfg();
@@ -964,6 +974,32 @@ fn the_dirac_filter_shows_the_names_of_the_slots() {
     let dirac = select(&view(&same, &cfg), SelectKind::DiracFilter);
     assert_eq!(
         json!(["Cinema (Slot 1)", "Cinema (Slot 2)", "Slot 3", "Off"]),
+        dirac["options"]
+    );
+    // A name that is equal to another name with its slot label: all options differ.
+    let nested = state(&[
+        "PWON",
+        "OPDLSSL1NAME A (Slot 2)",
+        "OPDLSSL2NAME A",
+        "OPDLSSL3NAME A",
+        "PSDIRAC 2",
+    ]);
+    let dirac = select(&view(&nested, &cfg), SelectKind::DiracFilter);
+    assert_eq!(
+        json!([
+            "A (Slot 2) (Slot 1)",
+            "A (Slot 2) (Slot 2)",
+            "A (Slot 3)",
+            "Off"
+        ]),
+        dirac["options"]
+    );
+    assert_eq!(json!("A (Slot 2) (Slot 2)"), dirac["current_option"]);
+    // Names that differ only in the case of a letter are two options.
+    let case = state(&["PWON", "OPDLSSL1NAME cinema", "OPDLSSL2NAME Cinema"]);
+    let dirac = select(&view(&case, &cfg), SelectKind::DiracFilter);
+    assert_eq!(
+        json!(["cinema", "Cinema", "Slot 3", "Off"]),
         dirac["options"]
     );
     // A blank name shows the slot label, a padded name is trimmed.

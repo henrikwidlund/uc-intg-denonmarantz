@@ -48,7 +48,8 @@ async fn run() -> io::Result<()> {
     // that a failure to listen for a signal is logged.
     let signal = ShutdownSignal::new();
     info!("Starting {} {APP_VERSION}", built_info::PKG_NAME);
-    if configuration::read_press_and_hold() {
+    let press_and_hold = configuration::read_press_and_hold();
+    if press_and_hold {
         info!(
             "Press-and-hold of the remote entity is on ({})",
             configuration::ENV_PRESS_AND_HOLD
@@ -78,10 +79,15 @@ async fn run() -> io::Result<()> {
         .map_err(io::Error::other)?;
     info!("Listening on: {}", integration.local_addr());
 
-    let manager = Manager::new(integration.handle(), store, Box::new(manager::make_denon))
-        .await
-        .inspect_err(|e| error!("Cannot add the receivers: {e}"))
-        .map_err(io::Error::other)?;
+    let manager = Manager::new(
+        integration.handle(),
+        store,
+        Box::new(manager::make_denon),
+        press_and_hold,
+    )
+    .await
+    .inspect_err(|e| error!("Cannot add the receivers: {e}"))
+    .map_err(io::Error::other)?;
     tokio::task::spawn_local(manager.run(requests));
 
     // Ctrl-C or SIGTERM stops the driver: the library closes each Remote connection with the

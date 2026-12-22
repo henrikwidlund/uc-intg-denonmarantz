@@ -19,7 +19,7 @@ pub mod pages;
 use crate::config_store::{
     AddressField, DeviceConfig, ProbeResult, clean_serial, cleaned_serial, is_ip, merge,
 };
-use crate::device::discovery::NotUsed;
+use crate::device::discovery::{NotUsed, is_link_local};
 use crate::logging;
 use denon_marantz::{Error as AvrError, ReceiverIds};
 use host::{HostProbe, ManagerHost};
@@ -27,6 +27,7 @@ use log::{info, warn};
 use network::{Entered, Found, Network, Receivers, StoredIds};
 use pages::Options;
 use std::borrow::Cow;
+use std::net::IpAddr;
 use ucr_integration::config::DeviceStore;
 use ucr_integration::i18n::{Catalog, CatalogError};
 use ucr_integration::setup::{
@@ -136,27 +137,39 @@ pub struct DenonSetup<N = Receivers> {
 /// control characters.
 pub const ADDRESS_ECHO_LEN: usize = 60;
 
-/// Address of a setup page. An empty text is no address. An IPv6 address is stored without
-/// brackets, as `Info::host` gives it: a connect compares the stored address with it.
+/// Address of a setup page. An empty text is no address. An IPv6 address can have square brackets
+/// around it. It is stored without them, as `Info::host` gives it: a connect compares the stored
+/// address with it.
 ///
 /// Refused: a text that fails [`is_address_text`](crate::config_store::is_address_text) (white
-/// space, control characters, too long), `/` (a URL or a prefix length), and `:` in a text that
-/// is not an IP address (a port after the address).
+/// space, control characters, too long), `/` (a URL or a prefix length), `:` in a text that is
+/// not an IP address (a port after the address), and `[` or `]` that are not the brackets around
+/// an IPv6 address. A link-local IPv6 address (`fe80::/10`) without a zone is refused too: a
+/// connect to it needs the zone.
 pub fn parse_address(value: Option<&str>) -> Result<Option<String>, String> {
     let v = match value.map(str::trim) {
         None | Some("") => return Ok(None),
         Some(v) => v,
     };
+    if !crate::config_store::is_address_text(v) {
+        return Err(format!("Invalid address: {}", echo(v)));
+    }
+    // An IP address with `:` is an IPv6 address.
     let bare = v
         .strip_prefix('[')
         .and_then(|v| v.strip_suffix(']'))
+        .filter(|inner| inner.contains(':') && is_ip(inner))
         .unwrap_or(v);
-    if bare.is_empty() || !crate::config_store::is_address_text(v) {
-        return Err(format!("Invalid address: {}", echo(v)));
-    }
-    if bare.contains('/') || (bare.contains(':') && !is_ip(bare)) {
+    if bare.contains(['/', '[', ']']) || (bare.contains(':') && !is_ip(bare)) {
         return Err(format!(
             "Enter only an IP address or a host name, without a port or a path: {}",
+            echo(v)
+        ));
+    }
+    // An address with a zone is not an `IpAddr`.
+    if bare.parse::<IpAddr>().is_ok_and(is_link_local) {
+        return Err(format!(
+            "A link-local IPv6 address needs a zone, for example fe80::1%eth0: {}",
             echo(v)
         ));
     }

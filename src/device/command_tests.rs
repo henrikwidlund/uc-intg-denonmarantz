@@ -4,11 +4,11 @@
 //! Entity commands against a fake receiver: the commands that the library sends.
 
 use super::Command;
-use super::commands::{Expected, Job, run, run_steps};
+use super::commands::{Expected, Job, command_view, run, run_steps};
 use crate::config_store::DeviceConfig;
 use crate::entities::command::DeviceOp;
 use crate::entities::{
-    EntityKind, NumberKind, SelectKind, SwitchKind, View, media_player, remote, select,
+    EntityKind, NumberKind, SelectKind, SwitchKind, media_player, remote, select,
 };
 use crate::errors::ServiceError;
 use crate::test_support::{Fake, test_cfg as cfg};
@@ -199,19 +199,7 @@ async fn a_source_with_a_shared_name_is_selected_by_its_label() {
         state.apply_message(&message);
     }
     let cfg = cfg();
-    let view = View {
-        state: &state,
-        cfg: &cfg,
-        connected: true,
-        artwork_url: None,
-        paused: false,
-        sound_mode: None,
-        sound_groups: true,
-        heos: None,
-        position: None,
-        play_state_pending: false,
-        keep_position: false,
-    };
+    let view = command_view(&state, &cfg);
     let fake = Fake::start(true).await;
     let avr = fake.avr().await;
     for (label, expected) in [("TV (KITCHEN)", "SIKITCHEN"), ("TV (GAME)", "SIGAME")] {
@@ -380,7 +368,7 @@ async fn a_step_command_of_a_select_without_options_sends_nothing() {
         let msg = Command::api(favorite, cmd, None);
         let result = run(&avr, None, &cfg, &Expected::default(), &Job::single(msg)).await;
         assert_eq!(
-            Err(ServiceError::Blocked("no option to select".into())),
+            Err(ServiceError::Blocked("No option to select".into())),
             result,
             "{cmd}"
         );
@@ -402,19 +390,7 @@ async fn the_media_player_sends_power_on_before_the_source() {
     let avr = crate::device::discovery::GatedAvr::from(fake.avr().await);
     let cfg = cfg();
     let state = avr.avr().snapshot();
-    let view = View {
-        state: &state,
-        cfg: &cfg,
-        connected: true,
-        artwork_url: None,
-        paused: false,
-        sound_mode: None,
-        sound_groups: true,
-        heos: None,
-        position: None,
-        play_state_pending: false,
-        keep_position: false,
-    };
+    let view = command_view(&state, &cfg);
     let choices = select::choices(&view, SelectKind::InputSource);
     let source = choices.options.first().expect("a source");
     let source = params(&json!({ "source": source }));
@@ -479,19 +455,7 @@ async fn the_media_player_source_list_has_no_main_source() {
     let mut cfg = cfg();
     cfg.show_all_inputs = true;
     let state = avr.avr().snapshot();
-    let view = View {
-        state: &state,
-        cfg: &cfg,
-        connected: true,
-        artwork_url: None,
-        paused: false,
-        sound_mode: None,
-        sound_groups: true,
-        heos: None,
-        position: None,
-        play_state_pending: false,
-        keep_position: false,
-    };
+    let view = command_view(&state, &cfg);
     let list = media_player::attributes(&view)
         .source_list
         .expect("source list");
@@ -653,19 +617,7 @@ async fn a_tuner_preset_uses_the_saved_form() {
     state.apply_message(&message);
     let mut cfg = cfg();
     cfg.tuner_presets_lettered = Some(true);
-    let view = View {
-        state: &state,
-        cfg: &cfg,
-        connected: true,
-        artwork_url: None,
-        paused: false,
-        sound_mode: None,
-        sound_groups: true,
-        heos: None,
-        position: None,
-        play_state_pending: false,
-        keep_position: false,
-    };
+    let view = command_view(&state, &cfg);
     let fake = Fake::start(true).await;
     let avr = fake.avr().await;
     let known = fake.commands().len();

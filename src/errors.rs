@@ -7,14 +7,18 @@
 
 use crate::device::DEVICE_STOPPED;
 use crate::logging::{RemoteError, error_text};
+use std::fmt;
 use ucr_integration::entity::CommandError;
 
 /// Errors of a command. Before the answer, a command handler sends them as [`CommandError`].
 ///
-/// The `Display` text is safe for a log line: each variant writes its text through
+/// The `Display` and `Debug` texts are safe for a log line: each variant writes its text through
 /// [`RemoteError`], which cuts it and escapes control characters. A new variant with a text must
-/// do the same. The `Debug` text and the inner text are raw.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+/// do the same. The inner text is raw.
+///
+/// A text of the driver starts with a capital letter and has no period at the end. An error text
+/// of a library is passed on as it is.
+#[derive(Clone, PartialEq, Eq, thiserror::Error, strum::IntoStaticStr)]
 #[cfg_attr(test, derive(strum::EnumIter))]
 pub enum ServiceError {
     #[error("Internal server error: {}", RemoteError(.0))]
@@ -32,14 +36,39 @@ pub enum ServiceError {
     ServiceUnavailable(String),
     #[error("Timeout")]
     Timeout,
+    /// Too many commands wait for the receiver, so the command was dropped.
+    #[error("Too many commands are waiting for the receiver")]
+    TooManyWaiting,
+    /// The command is not supported (501): text that is not a simple command and cannot be sent,
+    /// and a hold, release or stop for a remote entity without press-and-hold. The text is
+    /// `Unknown command: ` and the name. Also a request that the library reports as not
+    /// supported by the receiver, with the text of the library.
     #[error("Not supported: {}", RemoteError(.0))]
     NotSupported(String),
     /// The state of the receiver does not allow the command, for example a Dirac filter blocks the
     /// tone control. Also an option that is not in the list, a select with no option to step to,
-    /// and a command name without a receiver command. The text says why. For the receiver, nothing
-    /// was sent. HEOS can have got the command and refused it.
-    #[error("Not possible now: {}", RemoteError(.0))]
+    /// a command name without a receiver command, and a command of the library that the driver
+    /// does not know. The text says why. For the receiver, nothing was sent. HEOS can have got the
+    /// command and refused it.
+    #[error("Not possible: {}", RemoteError(.0))]
     Blocked(String),
+}
+
+impl fmt::Debug for ServiceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The name of the variant.
+        let name: &'static str = self.into();
+        // No `_` arm: a new variant must be added to one of the two arms.
+        match self {
+            Self::InternalServerError(e)
+            | Self::BadRequest(e)
+            | Self::NotFound(e)
+            | Self::ServiceUnavailable(e)
+            | Self::NotSupported(e)
+            | Self::Blocked(e) => write!(f, "{name}({})", RemoteError(e)),
+            Self::NotConnected | Self::Timeout | Self::TooManyWaiting => f.write_str(name),
+        }
+    }
 }
 
 impl ServiceError {
@@ -54,21 +83,24 @@ impl ServiceError {
             Self::InternalServerError(_)
             | Self::NotConnected
             | Self::ServiceUnavailable(_)
-            | Self::Timeout => false,
+            | Self::Timeout
+            | Self::TooManyWaiting => false,
         }
     }
 
     /// True if the command was not done and the user can send it again: it is `Blocked`
-    /// (see the variant), the receiver is not connected, it is `ServiceUnavailable`, or the time
-    /// was over. The Remote shows an error for each answer that is not OK, and the user must close
+    /// (see the variant), the receiver is not connected, it is `ServiceUnavailable`, the time
+    /// was over, or too many commands were waiting for the receiver. The Remote shows an error for each answer that is not OK, and the user must close
     /// it. So the answer to such a command is OK, and the log says why it was not done. After
     /// `Timeout` the command can still run.
     pub const fn answers_ok(&self) -> bool {
         // No `_` arm: a new variant must be added to one of the two arms.
         match self {
-            Self::Blocked(_) | Self::NotConnected | Self::ServiceUnavailable(_) | Self::Timeout => {
-                true
-            }
+            Self::TooManyWaiting
+            | Self::Blocked(_)
+            | Self::NotConnected
+            | Self::ServiceUnavailable(_)
+            | Self::Timeout => true,
             Self::NotSupported(_)
             | Self::BadRequest(_)
             | Self::NotFound(_)
@@ -95,7 +127,9 @@ impl From<ServiceError> for CommandError {
             ServiceError::InternalServerError(text) => Self::Failed(error_text(text)),
             ServiceError::BadRequest(text) => Self::BadRequest(error_text(text)),
             ServiceError::NotFound(text) => Self::NotFound(error_text(text)),
-            ServiceError::NotConnected => Self::ServiceUnavailable(e.to_string()),
+            ServiceError::NotConnected | ServiceError::TooManyWaiting => {
+                Self::ServiceUnavailable(e.to_string())
+            }
             ServiceError::ServiceUnavailable(text) => Self::ServiceUnavailable(error_text(text)),
             ServiceError::Timeout => Self::Timeout,
             ServiceError::NotSupported(text) => Self::NotImplemented(error_text(text)),
@@ -183,7 +217,7 @@ mod tests {
     #[test]
     fn device_stopped_error() {
         assert_eq!(
-            CommandError::ServiceUnavailable("the receiver is not available".into()),
+            CommandError::ServiceUnavailable("The receiver is not available".into()),
             device_stopped()
         );
     }
@@ -274,6 +308,7 @@ mod tests {
             ServiceError::NotConnected,
             ServiceError::ServiceUnavailable(text()),
             ServiceError::Timeout,
+            ServiceError::TooManyWaiting,
         ] {
             assert!(!e.is_refusal(), "{e:?}");
         }
@@ -420,6 +455,12 @@ mod tests {
                     CommandError::ServiceUnavailable(cut.clone()),
                 ),
                 ServiceError::Timeout => (ServiceError::Timeout, CommandError::Timeout),
+                ServiceError::TooManyWaiting => (
+                    ServiceError::TooManyWaiting,
+                    CommandError::ServiceUnavailable(
+                        "Too many commands are waiting for the receiver".into(),
+                    ),
+                ),
                 ServiceError::NotSupported(_) => (
                     ServiceError::NotSupported(long.clone()),
                     CommandError::NotImplemented(cut.clone()),
@@ -430,6 +471,48 @@ mod tests {
                 ),
             };
             assert_eq!(expected, CommandError::from(e));
+        }
+    }
+
+    #[test]
+    fn the_debug_text_is_short_and_on_one_line() {
+        use strum::IntoEnumIterator;
+        assert_eq!("NotConnected", format!("{:?}", ServiceError::NotConnected));
+        assert_eq!(
+            "BadRequest(a)",
+            format!("{:?}", ServiceError::BadRequest("a".into()))
+        );
+        let long = format!("a\nb\u{2028}{}", "x".repeat(400));
+        for e in ServiceError::iter() {
+            // No `_` arm: a new variant must be added here.
+            let e = match e {
+                ServiceError::InternalServerError(_) => {
+                    ServiceError::InternalServerError(long.clone())
+                }
+                ServiceError::BadRequest(_) => ServiceError::BadRequest(long.clone()),
+                ServiceError::NotFound(_) => ServiceError::NotFound(long.clone()),
+                ServiceError::ServiceUnavailable(_) => {
+                    ServiceError::ServiceUnavailable(long.clone())
+                }
+                ServiceError::NotSupported(_) => ServiceError::NotSupported(long.clone()),
+                ServiceError::Blocked(_) => ServiceError::Blocked(long.clone()),
+                e @ (ServiceError::NotConnected
+                | ServiceError::Timeout
+                | ServiceError::TooManyWaiting) => {
+                    let name: &str = (&e).into();
+                    assert_eq!(name, format!("{e:?}"));
+                    continue;
+                }
+            };
+            let debug = format!("{e:?}");
+            assert!(!debug.chars().any(breaks_line), "{debug}");
+            let name: &str = (&e).into();
+            assert!(
+                debug.starts_with(&format!("{name}(a\\nb\\u{{2028}}x")),
+                "{debug}"
+            );
+            assert!(debug.ends_with("x...)"), "{debug}");
+            assert!(debug.len() < long.len(), "{debug}");
         }
     }
 
@@ -452,8 +535,10 @@ mod tests {
                 ServiceError::NotSupported(_) => {
                     Some(("Not supported: ", ServiceError::NotSupported))
                 }
-                ServiceError::Blocked(_) => Some(("Not possible now: ", ServiceError::Blocked)),
-                ServiceError::NotConnected | ServiceError::Timeout => None,
+                ServiceError::Blocked(_) => Some(("Not possible: ", ServiceError::Blocked)),
+                ServiceError::NotConnected
+                | ServiceError::Timeout
+                | ServiceError::TooManyWaiting => None,
             }
         };
         // `iter` gives each variant once.
