@@ -66,21 +66,12 @@ jobs:
 
       - name: Release notes
         # The section of CHANGELOG.md for the tag, without the link lines at the end of the file.
+        # tools/release.sh fails when the section is missing or has no text. It checks the tag
+        # first, as the step "Check the tag" does.
         env:
-          VERSION: ${{ github.ref_name }}
+          TAG: ${{ github.ref_name }}
         run: |
-          version="${VERSION#v}"
-          # The same awk as in tools/release.sh and .github/workflows/docker.yml.
-          awk -v head="## [$version]" '
-            /^## \[/ { if (found) exit; if (index($0, head) == 1) { found = 1; next } }
-            # Link lines like `[1.0.0]: https://...` are not part of a section.
-            /^\[[^]]+\]: / { next }
-            found
-          ' CHANGELOG.md > release-notes.md
-          if ! grep -q '[^[:space:]]' release-notes.md; then
-            echo "::error::CHANGELOG.md has no section for $version"
-            exit 1
-          fi
+          tools/release.sh --check-notes "$TAG" release-notes.md
           cat release-notes.md
 
       # Without an archive, the artifact is named after its file.

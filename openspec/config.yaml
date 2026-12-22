@@ -51,6 +51,7 @@ context: |
   with `--no-default-features` and with `--features sensitive-logs`;
   `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items`;
   `tools/third-party-licenses.sh --check`; `tools/spdx-check.sh`;
+  `tools/release.sh --check-notes <tag of the newest released section of CHANGELOG.md>`;
   `cargo test --locked --no-fail-fast`; the fmt, doc and test commands and the plain clippy
   command with `--manifest-path tools/remote-sim/Cargo.toml`;
   `cargo check --locked --all-targets` with the minimum supported Rust version

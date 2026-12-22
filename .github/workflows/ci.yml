@@ -46,6 +46,19 @@ jobs:
       - name: SPDX header check
         run: tools/spdx-check.sh
 
+      # The release and Docker workflows call tools/release.sh --check-notes only for a version
+      # tag. This step runs it on each change: the newest released section of CHANGELOG.md must
+      # pass, and a version without a section must fail. The mode reads no git data, so it needs
+      # no tags and no history.
+      - name: Release notes check
+        run: |
+          version="$(awk -F'[][]' '/^## \[[0-9]/ { print $2; exit }' CHANGELOG.md)"
+          tools/release.sh --check-notes "v$version"
+          if tools/release.sh --check-notes v0.0.0-none 2>/dev/null; then
+            echo "::error::tools/release.sh --check-notes passes for a version without a section"
+            exit 1
+          fi
+
       - name: Install Rust
         run: rustup toolchain install && rustup component add rustfmt clippy
 

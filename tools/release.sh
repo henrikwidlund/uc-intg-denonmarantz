@@ -4,6 +4,7 @@
 #
 # Usage: tools/release.sh [--dry-run] 1.2.0   (or v1.2.0, 1.2.0-pre01)
 #        tools/release.sh --check-tag v1.2.0
+#        tools/release.sh --check-notes v1.2.0 [<file>]
 #
 # --dry-run shows the change to CHANGELOG.md and changes nothing. The checks
 # of the branch and the working tree only warn.
@@ -11,6 +12,13 @@
 # --check-tag only checks the format and the length of a tag and changes
 # nothing. The release and Docker workflows use it, so that a tag pushed by
 # hand gets the same checks.
+#
+# --check-notes runs the checks of --check-tag and then checks that
+# CHANGELOG.md has a section with text for the version of the tag. It prints
+# nothing when the section is fine. With <file>, it writes the text of the
+# section to that file; a relative path starts at the repository root. The
+# release workflow takes the release notes from that file, and the Docker
+# workflow runs the check without a file.
 #
 # For a stable version, the sections of its pre-releases (1.2.0-*) are merged
 # with [Unreleased] into one section, ordered by heading, and then removed.
@@ -31,19 +39,23 @@ die() {
 }
 
 dry_run=0
-check_tag=0
+# release, check-tag or check-notes.
+mode=release
 case "${1:-}" in
 --dry-run)
     dry_run=1
     shift
     ;;
---check-tag)
-    check_tag=1
+--check-tag | --check-notes)
+    mode="${1#--}"
     shift
     ;;
 esac
-[ $# -eq 1 ] || die "usage: tools/release.sh [--dry-run] <version> | --check-tag <tag>"
-[ "$check_tag" = 0 ] || [[ "$1" == v* ]] || die "the tag '$1' does not start with v"
+# --check-notes takes a file for the notes as an optional second argument.
+[ $# -eq 1 ] || { [ "$mode" = check-notes ] && [ $# -eq 2 ]; } ||
+    die "usage: tools/release.sh [--dry-run] <version> | --check-tag <tag> |" \
+        "--check-notes <tag> [<file>]"
+[ "$mode" = release ] || [[ "$1" == v* ]] || die "the tag '$1' does not start with v"
 version="${1#v}"
 tag="v$version"
 # A semantic version without build metadata: no leading zeros in numbers, no empty parts.
@@ -60,9 +72,34 @@ stable=1
 max_length=$((stable ? 14 : 15))
 [ ${#version} -le $max_length ] ||
     die "'$version' is longer than $max_length characters, so dev builds after it do not fit the 20 characters the Remote accepts"
-[ "$check_tag" = 0 ] || exit 0
+[ "$mode" != check-tag ] || exit 0
 
 changelog=CHANGELOG.md
+# Writes the section of $version in $changelog to the file $1, without the link lines at the
+# end of $changelog. Stops when the section is missing or has no text.
+write_notes() {
+    local status=0
+    awk -v head="## [$version]" '
+        /^## \[/ { if (found) exit; if (index($0, head) == 1) { found = 1; next } }
+        # Link lines like `[1.0.0]: https://...` are not part of a section.
+        /^\[[^]]+\]: / { next }
+        found
+        END { if (!found) exit 3 }
+    ' "$changelog" >"$1" || status=$?
+    [ "$status" != 3 ] || die "$changelog has no section for $version"
+    [ "$status" = 0 ] || die "could not read $changelog"
+    grep -q '[^[:space:]]' "$1" || die "the section for $version in $changelog is empty"
+}
+if [ "$mode" = check-notes ]; then
+    notes="${2:-}"
+    if [ -z "$notes" ]; then
+        notes=$(mktemp)
+        trap 'rm -f "$notes"' EXIT
+    fi
+    write_notes "$notes"
+    exit 0
+fi
+
 # Stops the release. In a dry run, only warns.
 check_failed() {
     if [ "$dry_run" = 1 ]; then
@@ -232,14 +269,9 @@ cp "$tmp" "$changelog"
 
 "${VISUAL:-${EDITOR:-vi}}" "$changelog" || die "editor exited with an error"
 
-# The same check as the release notes step in .github/workflows/build.yml and the
-# changelog step in .github/workflows/docker.yml.
-awk -v head="## [$version]" '
-    /^## \[/ { if (found) exit; if (index($0, head) == 1) { found = 1; next } }
-    /^\[[^]]+\]: / { next }
-    found
-' "$changelog" >"$tmp"
-grep -q '[^[:space:]]' "$tmp" || die "the section for $version is empty"
+# The check that --check-notes runs in .github/workflows/build.yml and
+# .github/workflows/docker.yml.
+write_notes "$tmp"
 
 git --no-pager diff --stat -- "$changelog"
 git add -- "$changelog"

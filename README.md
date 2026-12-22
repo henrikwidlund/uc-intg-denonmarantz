@@ -777,7 +777,8 @@ Linux host with `RUSTFLAGS="-C target-cpu=cortex-a55"`, the CPU of the Remote Tw
 - A version tag, for example `v1.2.0`, creates a GitHub release with the archive for the Remote and binaries for
   Linux and Windows, for amd64 and arm64.
 - A tag with `-`, for example `v1.2.0-beta.1`, creates a pre-release.
-- The release notes are the section of the tag in `CHANGELOG.md`. The build fails when the section is missing or has no text.
+- The release notes are the section of the tag in `CHANGELOG.md`. The build fails when the section is missing or has
+  no text. Both workflows check it with `tools/release.sh --check-notes <tag>`.
 - The tag commit must be on `main`: push `main` before the tag.
 - A tag that is not a version like `v1.2.0` or `v1.2.0-pre01`, or that is too long (see below), stops the
   build, the GitHub release and the Docker images. Both workflows check it with
@@ -832,6 +833,7 @@ rustup toolchain install "$(tools/fmt-comments.sh --toolchain)" --profile minima
 cargo install cargo-llvm-cov cargo-audit cargo-deny
 git config core.hooksPath .githooks # optional: turns the pre-commit hook on
 tools/spdx-check.sh
+tools/release.sh --check-notes "v$(awk -F'[][]' '/^## \[[0-9]/ { print $2; exit }' CHANGELOG.md)" # newest release
 cargo fmt --all --check
 tools/fmt-comments.sh --check
 cargo clippy --locked --all-targets -- -D warnings

@@ -52,22 +52,12 @@ jobs:
             exit 1
           fi
 
-      # The same check as the release notes step in .github/workflows/build.yml and as in
-      # tools/release.sh.
-      - name: Check the changelog section
+      # The check of the release notes step in .github/workflows/build.yml: CHANGELOG.md has a
+      # section with text for the tag.
+      - name: Check the release notes
         env:
-          VERSION: ${{ github.ref_name }}
-        run: |
-          version="${VERSION#v}"
-          awk -v head="## [$version]" '
-            /^## \[/ { if (found) exit; if (index($0, head) == 1) { found = 1; next } }
-            /^\[[^]]+\]: / { next }
-            found
-          ' CHANGELOG.md > "${RUNNER_TEMP}/release-notes.md"
-          if ! grep -q '[^[:space:]]' "${RUNNER_TEMP}/release-notes.md"; then
-            echo "::error::CHANGELOG.md has no section for $version"
-            exit 1
-          fi
+          TAG: ${{ github.ref_name }}
+        run: tools/release.sh --check-notes "$TAG"
 
   build:
     # The check job is skipped for builds that are not tags. A skipped job does not stop this
