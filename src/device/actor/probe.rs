@@ -323,11 +323,12 @@ impl DenonActor {
 
     /// Store `probe` as a new result (see `DeviceConfig::add_probe`), set why a probe is due, and
     /// send the result to the device manager, with a new HEOS version (see
-    /// [`Self::refresh_probe_due`]). The only place in the actor that stores a new probe result.
+    /// [`Self::refresh_probe_due`]). All entities are sent: the result can change which ones the
+    /// receiver has. The only place in the actor that stores a new probe result.
     fn add_probe(&mut self, probe: ProbeResult) {
         Arc::make_mut(&mut self.cfg).add_probe(probe);
         self.refresh_probe_due();
         self.absent_changed();
-        self.send_config();
+        self.config_changed();
     }
 }

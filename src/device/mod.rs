@@ -9,6 +9,7 @@ mod command_tests;
 mod commands;
 pub mod discovery;
 pub mod heos;
+pub mod state;
 
 pub use actor::DenonActor;
 pub(crate) use actor::FIRST_EMIT_LIMIT;
@@ -119,6 +120,8 @@ pub enum DeviceMsg {
     /// an old time. After a step of the wall clock, the actor takes the HEOS position again. The
     /// link sends the position only if it gives the Remote something new.
     RefreshPosition,
+    /// Send all entities. The link asks for them after each change of the entities.
+    SendAll,
     /// Disconnect and stop the actor. The answers of the requests that wait are dropped: the
     /// callers that wait for them get [`DeviceStopped`].
     Stop,

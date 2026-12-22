@@ -4,6 +4,7 @@
 //! Sensor entities. Names, values and units are the ones of the Python integration.
 
 use crate::config_store::{BeforeRead, DeviceConfig, Feature};
+use crate::device::state::Dirty;
 use crate::entities::{
     Attributes, EntityKind, SelectKind, SensorKind, View, drop_same, entity_name, is_off, select,
     store, take_unknown,
@@ -246,6 +247,57 @@ fn is_empty_value(value: &SensorValue) -> bool {
     matches!(value, SensorValue::Text(text) if text == EMPTY)
 }
 
+/// The groups that a sensor reads.
+pub const fn groups(kind: SensorKind) -> Dirty {
+    use SensorKind as S;
+    match kind {
+        S::VolumeDb | S::VolumeAbsolute => Dirty::VOLUME,
+        // The signal gives the name of the sound, else the sound mode does.
+        S::SoundMode => Dirty::SIGNAL.or(Dirty::SOUND_MODE),
+        S::InputSource => Dirty::SOURCE.or(Dirty::SOURCES),
+        S::Mute => Dirty::MUTE,
+        S::Dimmer => Dirty::DIMMER,
+        S::EcoMode => Dirty::ECO,
+        S::SleepTimer => Dirty::SLEEP,
+        S::AudioSignal
+        | S::AudioSamplingRate
+        | S::VideoHdmiSignalIn
+        | S::VideoHdmiSignalOut
+        | S::InputChannels
+        | S::OutputChannels
+        | S::MaxResolution
+        | S::HdrInput
+        | S::HdrOutput
+        | S::PixelDepthInput
+        | S::PixelDepthOutput
+        | S::MaxFrlInput
+        | S::MaxFrlOutput
+        | S::ColorspaceInput
+        | S::ColorspaceOutput => Dirty::SIGNAL,
+        S::MonitorOutput => Dirty::VIDEO,
+        S::PictureMode => Dirty::PICTURE,
+        S::TunerFrequency => Dirty::TUNER,
+        S::AllZoneStereo => Dirty::ALL_ZONE_STEREO,
+        S::DigitalCodec => Dirty::DIGITAL_CODEC,
+        S::DiracFilter => Dirty::DIRAC,
+        S::AudioDelay
+        | S::ProLogicMode
+        | S::SurroundBackMode
+        | S::FrontHeight
+        | S::DynamicCompression
+        | S::AutoFlagDetect
+        | S::DialogLevelAdjust
+        | S::DialogLevel
+        | S::AudysseyDsx
+        | S::StageWidth
+        | S::StageHeight
+        | S::HeightGain => Dirty::SOUND_SETTINGS,
+        S::InstaPrevue => Dirty::INSTA_PREVUE,
+        S::BluetoothLevel => Dirty::BLUETOOTH,
+        S::SoundModeCategory => Dirty::SOUND_MODE,
+    }
+}
+
 /// The attributes of a sensor.
 pub fn attributes(v: &View<'_>, kind: SensorKind) -> SensorAttrs {
     let state = if v.connected {
@@ -357,7 +409,7 @@ fn value(v: &View<'_>, kind: SensorKind) -> (SensorValue, Option<&'static str>) 
         SensorKind::TunerFrequency => text(tuner_text(device)),
         SensorKind::AllZoneStereo => on_off(device.all_zone_stereo),
         SensorKind::DigitalCodec => text(device.digital_codec.map(|x| x.label())),
-        SensorKind::DiracFilter => text(select::choices(v, SelectKind::DiracFilter).current),
+        SensorKind::DiracFilter => text(select::current(v, SelectKind::DiracFilter)),
         SensorKind::ProLogicMode => text(sound.pro_logic_mode.map(|x| x.label())),
         SensorKind::SurroundBackMode => text(sound.surround_back_mode.map(|x| x.label())),
         SensorKind::FrontHeight => on_off(sound.front_height),

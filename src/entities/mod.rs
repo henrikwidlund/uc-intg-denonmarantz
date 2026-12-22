@@ -21,9 +21,12 @@ pub mod switch;
 #[cfg(test)]
 mod alloc_tests;
 #[cfg(test)]
+mod group_tests;
+#[cfg(test)]
 mod output_tests;
 
 use crate::config_store::DeviceConfig;
+use crate::device::state::Dirty;
 use crate::errors::ServiceError;
 use denon_marantz::State;
 use denon_marantz::heos::PlayerState;
@@ -333,25 +336,42 @@ fn take_unknown<T>(new: &mut Option<T>, known: Option<&T>, unknown: impl Fn(&T) 
 }
 
 /// All attributes of an entity.
+#[cfg(test)]
 pub fn attributes(v: &View<'_>, kind: EntityKind) -> Change {
-    match kind {
-        EntityKind::MediaPlayer => Change::MediaPlayer(Box::new(media_player::attributes(v))),
-        EntityKind::Remote => Change::Remote(remote::RemoteAttrs {
-            state: Some(remote::state(v)),
-        }),
-        EntityKind::Select(k) => Change::Select(k, select::attributes(v, k)),
-        EntityKind::Sensor(k) => Change::Sensor(k, sensor::attributes(v, k)),
-        EntityKind::Switch(k) => Change::Switch(k, switch::attributes(v, k)),
-        EntityKind::Number(k) => Change::Number(k, number::attributes(v, k)),
-    }
+    change(v, kind, Dirty::ALL).expect("all groups build every entity")
 }
 
-/// The attributes of an entity, but only the current option of a select with many options. See
-/// [`select::current_attributes`].
-pub fn current_attributes(v: &View<'_>, kind: EntityKind) -> Change {
+/// The entity shows a value of the dirty groups: [`change`] builds it. The check reads no
+/// configuration: callers make it before [`EntityKind::has`].
+pub const fn shows(kind: EntityKind, dirty: Dirty) -> bool {
+    dirty.any(match kind {
+        EntityKind::MediaPlayer => media_player::GROUPS,
+        EntityKind::Remote => Dirty::POWER,
+        EntityKind::Select(k) => select::all_groups(k),
+        EntityKind::Sensor(k) => sensor::groups(k),
+        EntityKind::Switch(k) => switch::groups(k),
+        EntityKind::Number(k) => number::groups(k),
+    })
+}
+
+/// The attributes of an entity that depend on the dirty groups. `None` if none of them changed,
+/// see [`shows`]. The media player and the selects build only the parts that the dirty groups
+/// can change.
+pub fn change(v: &View<'_>, kind: EntityKind, dirty: Dirty) -> Option<Change> {
+    if !shows(kind, dirty) {
+        return None;
+    }
     match kind {
-        EntityKind::Select(k) => Change::Select(k, select::current_attributes(v, k)),
-        _ => attributes(v, kind),
+        EntityKind::MediaPlayer => {
+            media_player::change(v, dirty).map(|attrs| Change::MediaPlayer(Box::new(attrs)))
+        }
+        EntityKind::Remote => Some(Change::Remote(remote::RemoteAttrs {
+            state: Some(remote::state(v)),
+        })),
+        EntityKind::Select(k) => select::change(v, k, dirty).map(|attrs| Change::Select(k, attrs)),
+        EntityKind::Sensor(k) => Some(Change::Sensor(k, sensor::attributes(v, k))),
+        EntityKind::Switch(k) => Some(Change::Switch(k, switch::attributes(v, k))),
+        EntityKind::Number(k) => Some(Change::Number(k, number::attributes(v, k))),
     }
 }
 

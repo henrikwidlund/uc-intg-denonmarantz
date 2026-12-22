@@ -87,4 +87,5 @@ what is currently in force. See [docs/workflow.md](../workflow.md) and
 | [0055](0055-receiver-quirks-wait-for-device-evidence-except-a-small-safe-fix.md) | Receiver quirks wait for device evidence, except a small safe fix | Accepted |
 | [0056](0056-only-first-party-steps-run-with-the-attestation-token.md) | Only first-party steps run with the attestation token | Accepted |
 | [0057](0057-comments-wrap-at-100-columns-with-nightly-rustfmt-of-a-fixed-date.md) | Comments wrap at 100 columns with nightly rustfmt of a fixed date | Accepted, supersedes part of 0041 |
+| [0058](0058-entities-are-built-from-dirty-groups.md) | Entities are built from dirty groups | Accepted |
 | [0059](0059-one-press-and-hold-switch-for-the-remote-entity-and-the-media-player.md) | One press-and-hold switch for the remote entity and the media player | Accepted |

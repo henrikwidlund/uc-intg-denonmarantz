@@ -4,6 +4,7 @@
 //! Switch entities: settings that are on or off.
 
 use crate::config_store::{BeforeRead, DeviceConfig};
+use crate::device::state::Dirty;
 use crate::entities::{Attributes, EntityKind, SwitchKind, View, drop_same, entity_name, store};
 use crate::errors::ServiceError;
 use denon_marantz::proto::Trigger;
@@ -81,6 +82,16 @@ impl Attributes for SwitchAttrs {
     fn store(self, known: &mut Self) {
         let Self { state } = self;
         store(state, &mut known.state);
+    }
+}
+
+/// The group that a switch reads.
+pub const fn groups(kind: SwitchKind) -> Dirty {
+    match kind {
+        SwitchKind::ToneControl => Dirty::TONE,
+        SwitchKind::DynamicEq => Dirty::DYNAMIC_EQ,
+        SwitchKind::Trigger1 | SwitchKind::Trigger2 | SwitchKind::Trigger3 => Dirty::TRIGGERS,
+        SwitchKind::BluetoothTransmitter => Dirty::BLUETOOTH,
     }
 }
 

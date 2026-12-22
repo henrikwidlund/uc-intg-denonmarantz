@@ -30,6 +30,7 @@ use crate::config_store::DeviceConfig;
 use crate::device::DeviceAddr;
 use crate::device::commands::Expected;
 use crate::device::discovery;
+use crate::device::state::Dirty;
 use crate::device::{
     DeviceEvent, DeviceMsg, DeviceStatus, DeviceStopped, EventSink, ProbeAnswer, heos,
 };
@@ -316,9 +317,13 @@ pub struct DenonActor {
     /// Incremented on each connect and disconnect. Results of older connections are ignored.
     generation: u64,
     connected_at: Option<Instant>,
-    /// What the first values of a connection wait for, as bits of `START_PENDING` and
-    /// `HEOS_PENDING`. Only `HEOS_PENDING` stops the sends. See `start_first_emit`.
-    first_emit: u8,
+    /// The answers of the start are not in: the sends are marked, see
+    /// `DenonActor::start_pending`. It stays set after the connection is closed: the last state
+    /// is not complete either. See `start_first_emit`.
+    start_wait: bool,
+    /// The first send of a connection waits for HEOS, see `DenonActor::heos_pending`. Nothing is
+    /// sent. See `start_first_emit`.
+    heos_wait: bool,
     /// The longest wait of the first send of a connection for HEOS.
     first_emit_limit: Duration,
     /// The end of the wait of the first send of the last connection for HEOS, see
@@ -328,13 +333,9 @@ pub struct DenonActor {
     start_answer_limit: Duration,
     /// An emit is scheduled.
     emit_due: bool,
-    /// All entities must be sent at the next emit.
-    dirty_full: bool,
-    /// The entities that show the changed settings, as bits of `part_bit`.
-    dirty_part: u8,
-    /// The options of the network favorite and tuner preset selects must be built at the next
-    /// emit. Without it, these selects give only their current option: they have up to 56 options.
-    dirty_labels: bool,
+    /// The groups that changed since the last send. The next emit builds the entities that
+    /// show them.
+    dirty: Dirty,
     /// A read of the values in `reload_queries` is planned.
     reload_due: bool,
     /// The values to read again, without duplicates.
@@ -421,14 +422,13 @@ impl DenonActor {
             connect_times: discovery::ConnectTimes::default(),
             generation: 0,
             connected_at: None,
-            first_emit: 0,
+            start_wait: false,
+            heos_wait: false,
             first_emit_limit: FIRST_EMIT_LIMIT,
             heos_wait_until: None,
             start_answer_limit: START_ANSWER_LIMIT,
             emit_due: false,
-            dirty_full: true,
-            dirty_part: 0,
-            dirty_labels: true,
+            dirty: Dirty::ALL,
             reload_due: false,
             reload_queries: Vec::new(),
             paused: false,
@@ -572,6 +572,7 @@ impl DenonActor {
             DeviceMsg::Connect => self.start_connect_for_remote(ctx),
             DeviceMsg::Disconnect => self.disconnect(ctx),
             DeviceMsg::RefreshPosition => self.refresh_position(ctx),
+            DeviceMsg::SendAll => self.emit(),
             DeviceMsg::Stop => {
                 self.want = false;
                 ctx.stop();

@@ -98,9 +98,11 @@ struct Started {
 }
 
 impl Started {
-    /// The names of the queued messages.
+    /// The names of the queued messages. [`DeviceMsg::SendAll`] is left out: the link sends it
+    /// when the entities change, and the fake actor sends no entities.
     fn messages(&mut self) -> Vec<String> {
         std::iter::from_fn(|| self.rx.try_recv().ok())
+            .filter(|msg| !matches!(msg, DeviceMsg::SendAll))
             .map(|msg| match msg {
                 DeviceMsg::Connect => "Connect".into(),
                 DeviceMsg::Disconnect => "Disconnect".into(),

@@ -21,7 +21,9 @@
 //!   entities change, every select, sensor, switch and number gets its known attributes: the
 //!   library sends nothing for values that an entity has already. [`Known`] forgets the attributes
 //!   of the kinds that the receiver does not have anymore, so that a kind that comes back gets no
-//!   old values.
+//!   old values. Then the link sends [`DeviceMsg::SendAll`] and the actor sends all entities: the
+//!   known attributes of an entity can be missing or not complete, and the actor sends an entity
+//!   only when one of its values changes.
 
 use crate::device::{DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus, FIRST_EMIT_LIMIT};
 use crate::driver::entity_set::{Entities, NUMBERS, SELECTS, SENSORS, SWITCHES};
@@ -196,7 +198,9 @@ impl DeviceLink {
                 changed = self.entities.changed(), if watching => {
                     if changed.is_ok() {
                         self.current = self.entities.borrow_and_update().clone();
-                        self.replay().await
+                        self.replay()
+                            .await
+                            .map(|()| self.actor.do_send(DeviceMsg::SendAll))
                     } else {
                         // The device manager has ended: the driver stops.
                         watching = false;
@@ -468,6 +472,7 @@ mod tests {
                 DeviceMsg::Connect => "Connect",
                 DeviceMsg::Disconnect => "Disconnect",
                 DeviceMsg::RefreshPosition => "RefreshPosition",
+                DeviceMsg::SendAll => "SendAll",
                 _ => "another message",
             }
         }
@@ -1131,6 +1136,10 @@ mod tests {
             };
             synced(&telnet, &http, "Removed").await;
             synced(&http, &telnet, "Added").await;
+            // The link asked the actor for all entities after each sync.
+            assert_eq!("SendAll", link.actor.next().await);
+            assert_eq!("SendAll", link.actor.next().await);
+            assert!(link.actor.idle());
             let new = sensor_text(Some(SensorState::On), "New");
             link.changes(Change::Sensor(sensor, new), false);
             // The first value of the entity after the sync is the new one.

@@ -4,6 +4,7 @@
 //! Select entities.
 
 use crate::config_store::{BeforeRead, DeviceConfig, Feature};
+use crate::device::state::Dirty;
 use crate::entities::sensor::EMPTY;
 use crate::entities::{
     Attributes, EntityKind, SelectKind, View, drop_same, entity_name, is_off, store, take_unknown,
@@ -291,20 +292,9 @@ pub fn attributes(v: &View<'_>, kind: SelectKind) -> SelectAttrs {
     }
 }
 
-/// The state and the current option of a select, without its options. For the selects with many
-/// options when only the current one can have changed.
-pub fn current_attributes(v: &View<'_>, kind: SelectKind) -> SelectAttrs {
-    let current = match kind {
-        _ if is_off(v) => None,
-        SelectKind::TunerPreset => v
-            .state
-            .device()
-            .tuner
-            .preset
-            .and_then(|n| tuner_preset_label(v, n)),
-        SelectKind::NetworkFavorite => None,
-        _ => choices(v, kind).current,
-    };
+/// The state and the current option of a select, without its options.
+fn current_attributes(v: &View<'_>, kind: SelectKind) -> SelectAttrs {
+    let current = if is_off(v) { None } else { current(v, kind) };
     SelectAttrs {
         state: Some(state(v)),
         current_option: Some(current.unwrap_or_else(|| EMPTY.to_owned())),
@@ -312,27 +302,96 @@ pub fn current_attributes(v: &View<'_>, kind: SelectKind) -> SelectAttrs {
     }
 }
 
+/// The groups that the state and the current option of a select read.
+pub const fn groups(kind: SelectKind) -> Dirty {
+    match kind {
+        SelectKind::SoundMode => Dirty::SOUND_MODE.or(Dirty::SOUND_MODES),
+        SelectKind::InputSource => Dirty::SOURCE.or(Dirty::SOURCES),
+        SelectKind::ReferenceLevelOffset => Dirty::REFERENCE_LEVEL,
+        SelectKind::DynamicVolume => Dirty::DYNAMIC_VOLUME,
+        SelectKind::Dimmer => Dirty::DIMMER,
+        SelectKind::EcoMode => Dirty::ECO,
+        SelectKind::MonitorOutput => Dirty::VIDEO,
+        SelectKind::SpeakerPreset => Dirty::SPEAKER_PRESET,
+        SelectKind::PictureMode => Dirty::PICTURE,
+        SelectKind::DigitalCodec => Dirty::DIGITAL_CODEC,
+        SelectKind::DiracFilter => Dirty::DIRAC,
+        SelectKind::MultiEq => Dirty::MULTI_EQ,
+        SelectKind::QuickSelect => Dirty::QUICK_SELECT,
+        SelectKind::TunerBand | SelectKind::TunerPreset => Dirty::TUNER,
+        SelectKind::BluetoothOutput => Dirty::BLUETOOTH,
+        // It has no current option.
+        SelectKind::NetworkFavorite => Dirty::POWER,
+    }
+}
+
+/// The groups that the options of a select read, with [`Dirty::POWER`]: the options of the other
+/// selects are fixed or come from the configuration.
+const fn list_groups(kind: SelectKind) -> Dirty {
+    let list = match kind {
+        SelectKind::SoundMode => Dirty::SOUND_MODES,
+        SelectKind::InputSource => Dirty::SOURCES,
+        SelectKind::DiracFilter => Dirty::DIRAC,
+        // `Manual` is an option only while it is active.
+        SelectKind::MultiEq => Dirty::MULTI_EQ,
+        SelectKind::QuickSelect => Dirty::QUICK_SELECT,
+        _ => Dirty::NONE,
+    };
+    list.or(Dirty::POWER)
+}
+
+/// The groups that a select reads.
+pub const fn all_groups(kind: SelectKind) -> Dirty {
+    groups(kind).or(list_groups(kind))
+}
+
+/// The attributes of a select that depend on the dirty groups. `None` if none of them changed.
+/// The options are built only if their groups are dirty.
+pub fn change(v: &View<'_>, kind: SelectKind, dirty: Dirty) -> Option<SelectAttrs> {
+    if dirty.any(list_groups(kind)) {
+        Some(attributes(v, kind))
+    } else if dirty.any(groups(kind)) {
+        Some(current_attributes(v, kind))
+    } else {
+        None
+    }
+}
+
+/// The current option of the select. Options that it does not need are not built.
+pub fn current(v: &View<'_>, kind: SelectKind) -> Option<String> {
+    build(v, kind, false).current
+}
+
 /// All options of the select and the current one.
+pub fn choices(v: &View<'_>, kind: SelectKind) -> Choices {
+    build(v, kind, true)
+}
+
+/// The current option of the select, and all its options if `with_options` is true. Without
+/// them, `options` can be empty.
 #[expect(
     clippy::too_many_lines,
     reason = "one match with an arm for each select kind"
 )]
-pub fn choices(v: &View<'_>, kind: SelectKind) -> Choices {
+fn build(v: &View<'_>, kind: SelectKind, with_options: bool) -> Choices {
     let zone = v.state.zone(Zone::Main);
     let device = v.state.device();
     match kind {
         SelectKind::SoundMode => {
-            let entries = device.sound_modes.as_slice();
-            let mut seen = std::collections::HashSet::with_capacity(entries.len());
-            let mut options: Vec<String> = Vec::with_capacity(entries.len());
-            for entry in entries {
-                if seen.insert(entry.name.as_str()) {
-                    options.push(entry.name.clone());
+            let mut options: Vec<String> = Vec::new();
+            if with_options {
+                let entries: &[SoundModeEntry] = device.sound_modes.as_slice();
+                let mut seen = std::collections::HashSet::with_capacity(entries.len());
+                options.reserve(entries.len());
+                for entry in entries {
+                    if seen.insert(entry.name.as_str()) {
+                        options.push(entry.name.clone());
+                    }
                 }
             }
             // Without telnet, or on a receiver without a list, the groups with a select code are
             // the choices.
-            if options.is_empty() && v.sound_groups {
+            if with_options && options.is_empty() && v.sound_groups {
                 options.extend(
                     SoundModeGroup::ALL
                         .iter()
@@ -351,9 +410,13 @@ pub fn choices(v: &View<'_>, kind: SelectKind) -> Choices {
         SelectKind::InputSource => {
             let current = zone.source.as_ref().map(|source| source_label(v, source));
             Choices {
-                options: source_options(v)
-                    .map(|(_, label)| label.into_owned())
-                    .collect(),
+                options: if with_options {
+                    source_options(v)
+                        .map(|(_, label)| label.into_owned())
+                        .collect()
+                } else {
+                    Vec::new()
+                },
                 current,
             }
         }
@@ -367,10 +430,11 @@ pub fn choices(v: &View<'_>, kind: SelectKind) -> Choices {
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| {
-                    device
-                        .dirac_slot(DIRAC_FILTERS[*i])
-                        .is_none_or(DiracSlot::has_filter)
-                        || position == Some(*i)
+                    with_options
+                        && (device
+                            .dirac_slot(DIRAC_FILTERS[*i])
+                            .is_none_or(DiracSlot::has_filter)
+                            || position == Some(*i))
                 })
                 .map(|(_, label)| label.clone())
                 .collect();
@@ -379,54 +443,90 @@ pub fn choices(v: &View<'_>, kind: SelectKind) -> Choices {
                 current: position.map(|i| labels[i].clone()),
             }
         }
-        SelectKind::SpeakerPreset => {
-            enum_choices(SpeakerPreset::ALL, device.speaker_preset, |x| match x {
+        SelectKind::SpeakerPreset => enum_choices(
+            with_options,
+            SpeakerPreset::ALL,
+            device.speaker_preset,
+            |x| match x {
                 SpeakerPreset::One => "1",
                 _ => "2",
-            })
-        }
+            },
+        ),
         SelectKind::ReferenceLevelOffset => enum_choices(
+            with_options,
             ReferenceLevelOffset::ALL,
             device.reference_level_offset,
             ReferenceLevelOffset::label,
         ),
         SelectKind::DynamicVolume => enum_choices(
+            with_options,
             DynamicVolume::ALL,
             device.dynamic_volume,
             DynamicVolume::label,
         ),
-        SelectKind::Dimmer => enum_choices(DimmerMode::ALL, device.dimmer, DimmerMode::label),
-        SelectKind::EcoMode => enum_choices(ECO_MODES, device.eco_mode, EcoMode::label),
+        SelectKind::Dimmer => enum_choices(
+            with_options,
+            DimmerMode::ALL,
+            device.dimmer,
+            DimmerMode::label,
+        ),
+        SelectKind::EcoMode => {
+            enum_choices(with_options, ECO_MODES, device.eco_mode, EcoMode::label)
+        }
         SelectKind::MonitorOutput => enum_choices(
+            with_options,
             HdmiOutput::ALL,
             device.video_settings.hdmi_output,
             HdmiOutput::label,
         ),
         SelectKind::PictureMode => enum_choices(
+            with_options,
             PictureMode::ALL,
             device.picture_settings.mode,
             PictureMode::label,
         ),
-        SelectKind::DigitalCodec => {
-            enum_choices(DigitalCodec::ALL, device.digital_codec, DigitalCodec::label)
-        }
+        SelectKind::DigitalCodec => enum_choices(
+            with_options,
+            DigitalCodec::ALL,
+            device.digital_codec,
+            DigitalCodec::label,
+        ),
         SelectKind::MultiEq => {
-            let mut c = enum_choices(MULTI_EQ_MODES, device.multi_eq, MultiEq::label);
+            let mut c = enum_choices(
+                with_options,
+                MULTI_EQ_MODES,
+                device.multi_eq,
+                MultiEq::label,
+            );
             // `Manual` cannot be selected, but it is shown while it is active.
-            if device.multi_eq == Some(MultiEq::Manual) {
+            if with_options && device.multi_eq == Some(MultiEq::Manual) {
                 c.options.push(MultiEq::Manual.label().to_owned());
             }
             c
         }
-        SelectKind::TunerBand => enum_choices(TUNER_BANDS, device.tuner.band, TunerBand::label),
+        SelectKind::TunerBand => enum_choices(
+            with_options,
+            TUNER_BANDS,
+            device.tuner.band,
+            TunerBand::label,
+        ),
         SelectKind::BluetoothOutput => enum_choices(
+            with_options,
             BluetoothOutputMode::ALL,
             device.bluetooth_output,
             BluetoothOutputMode::label,
         ),
         SelectKind::NetworkFavorite => Choices {
-            options: network_favorite_labels(v).map(|(_, label)| label).collect(),
+            options: if with_options {
+                network_favorite_labels(v).map(|(_, label)| label).collect()
+            } else {
+                Vec::new()
+            },
             current: None,
+        },
+        SelectKind::TunerPreset if !with_options => Choices {
+            options: Vec::new(),
+            current: device.tuner.preset.and_then(|n| tuner_preset_label(v, n)),
         },
         SelectKind::TunerPreset => {
             let current = device.tuner.preset;
@@ -567,9 +667,18 @@ fn preset_label(v: &View<'_>, n: u8, any: bool) -> Option<String> {
     }
 }
 
-fn enum_choices<T: Copy>(all: &[T], current: Option<T>, label: fn(T) -> &'static str) -> Choices {
+fn enum_choices<T: Copy>(
+    with_options: bool,
+    all: &[T],
+    current: Option<T>,
+    label: fn(T) -> &'static str,
+) -> Choices {
     Choices {
-        options: all.iter().map(|v| label(*v).to_owned()).collect(),
+        options: if with_options {
+            all.iter().map(|v| label(*v).to_owned()).collect()
+        } else {
+            Vec::new()
+        },
         current: current.map(|v| label(v).to_owned()),
     }
 }

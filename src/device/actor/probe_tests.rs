@@ -8,9 +8,9 @@ use super::tests::test_hooks::{
     CurrentAvr, HoldCommandLock, LoseProbe, RelinkSyncedNow, SkipLinkEvents,
 };
 use super::tests::{
-    QUICK, Rig, answers_all, cfg, configs, failed_connect_rig, fake_info, local, on_port,
-    probe_status, probed_cfg, rig, rig_of, rig_on, rig_on_timeout, rig_with, rig_with_telnet,
-    status_count, stored_info, until_probe_idle,
+    QUICK, Rig, all_entities_sent_after_the_last_config, answers_all, cfg, configs,
+    failed_connect_rig, fake_info, local, on_port, probe_status, probed_cfg, rig, rig_of, rig_on,
+    rig_on_timeout, rig_with, rig_with_telnet, status_count, stored_info, until_probe_idle,
 };
 use crate::config_store::{self, DeviceConfig};
 use crate::device::discovery::{self, GatedAvr, TEST_BUILDER, TestBuilder};
@@ -419,6 +419,20 @@ async fn a_probe_that_is_not_complete_is_not_made_again_in_the_same_connection()
         let status = until_probe_idle(&rig).await;
         assert!(status.due && status.finished, "{status:?}");
         assert_eq!(1, status.started);
+    })
+    .await;
+}
+
+/// A stored probe can change which entities the receiver has: all entities are sent after it.
+#[tokio::test]
+async fn a_stored_probe_sends_all_entities() {
+    local(async {
+        let (rig, _held) = held_probe_rig(Duration::from_millis(500)).await;
+        until("the probe", || stored_probe(&rig.events).is_some()).await;
+        until("the send of all entities", || {
+            all_entities_sent_after_the_last_config(&rig.events)
+        })
+        .await;
     })
     .await;
 }

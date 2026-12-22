@@ -5,7 +5,6 @@
 
 use super::ctx::Ctx;
 use super::probe::ProbeEvent;
-use super::state::HEOS_PENDING;
 use super::{Connected, Connecting, DenonActor, InternalMsg, OwnAddr, Timers};
 use crate::config_store::DeviceConfig;
 use crate::device::DeviceStatus;
@@ -281,8 +280,7 @@ impl DenonActor {
             self.save_names();
         }
         // After the names: their send waits for HEOS too.
-        let waited = self.first_emit & HEOS_PENDING != 0;
-        self.first_emit &= !HEOS_PENDING;
+        let waited = std::mem::take(&mut self.heos_wait);
         if waited && !self.want {
             self.emit();
         }

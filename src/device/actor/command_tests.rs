@@ -50,7 +50,8 @@ async fn a_command_sends_only_the_media_player_and_only_when_the_pause_changes()
             media_state(&rig.events) == Some("PLAYING".into())
         })
         .await;
-        // The new source reads the digital codec again later. Its answer sends all entities.
+        // The new source reads the digital codec again later. Its answer sends the entities of the
+        // digital codec.
         until("the codec after the source", || {
             rig.telnet.count("DC?") >= 2
         })

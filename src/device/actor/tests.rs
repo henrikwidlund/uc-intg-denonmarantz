@@ -846,6 +846,22 @@ pub(super) fn channel_actor() -> (DeviceAddr, mpsc::UnboundedReceiver<DeviceEven
     (actor, events)
 }
 
+/// The last configuration that the actor sent is followed by a send of all its entities.
+pub(super) fn all_entities_sent_after_the_last_config(events: &Mutex<Vec<Event>>) -> bool {
+    let events = events.lock().expect("lock");
+    let last = events
+        .iter()
+        .rposition(|event| matches!(event, Event::Config { .. }));
+    let Some((Event::Config { cfg, .. }, later)) = last.and_then(|at| events[at..].split_first())
+    else {
+        return false;
+    };
+    let all = EntityKind::all(cfg).count();
+    later
+        .iter()
+        .any(|event| matches!(event, Event::Changes { changes, .. } if changes.len() == all))
+}
+
 /// The statuses in `events`, with their `wanted` flag.
 fn statuses(events: &mut mpsc::UnboundedReceiver<DeviceEvent>) -> Vec<(DeviceStatus, bool)> {
     std::iter::from_fn(|| events.try_recv().ok())

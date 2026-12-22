@@ -1145,7 +1145,8 @@ async fn a_send_while_heos_plays_has_the_counted_position() {
         // 100.
         tokio::time::sleep(Duration::from_millis(1100)).await;
         let before = sends_with_title(&rig, "A Song").len();
-        rig.telnet.send("PSTONE CTRL ON");
+        // The media player shows the sound mode: its change sends the media player.
+        rig.telnet.send("MSMCH STEREO");
         until("the next send", || {
             sends_with_title(&rig, "A Song").len() > before
         })
@@ -1236,8 +1237,9 @@ async fn a_new_heos_item_gets_the_position_0_and_keeps_it_until_heos_reports_one
         assert_eq!(Some(&Value::from(0)), first.get("media_position"));
         assert_eq!(Some(&Value::from(0)), first.get("media_duration"));
         assert_eq!(None, first.get("media_position_updated_at"), "{first:?}");
-        // The next send of the same item has no position: the fake reports none.
-        rig.telnet.send("PSTONE CTRL ON");
+        // The next send of the same item has no position: the fake reports none. A sound mode
+        // change sends the media player.
+        rig.telnet.send("MSMCH STEREO");
         until("the next send", || {
             sends_with_title(&rig, "A Stream").len() > 1
         })

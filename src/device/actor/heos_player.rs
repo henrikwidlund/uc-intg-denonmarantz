@@ -7,8 +7,8 @@ use super::DenonActor;
 use super::command::{answer_to, command_name, sent};
 use super::ctx::Ctx;
 use super::probe::ProbeEvent;
-use super::state::{HEOS_PENDING, PART_PLAYER};
 use crate::device::commands;
+use crate::device::state::Dirty;
 use crate::device::{CommandReply, heos};
 use crate::entities::media_player;
 use crate::entities::media_player::Action;
@@ -184,7 +184,7 @@ impl DenonActor {
             return;
         }
         if self.heos_pending() {
-            self.first_emit |= HEOS_PENDING;
+            self.heos_wait = true;
         } else {
             self.end_heos_wait(ctx);
         }
@@ -198,8 +198,7 @@ impl DenonActor {
         self.heos = link;
         self.heos_position = None;
         self.update_position();
-        self.dirty_part |= PART_PLAYER;
-        self.arm_emit(ctx);
+        self.mark(Dirty::PLAYER, ctx);
     }
 
     /// Take the HEOS position if [`take_position`] is true. Returns true if the position changed:
@@ -291,9 +290,9 @@ impl DenonActor {
         let progress = matches!(change, Some(HeosChange::Progress(_)));
         let send = self.update_position() || !progress;
         if send {
-            self.dirty_part |= PART_PLAYER;
+            self.dirty |= Dirty::PLAYER;
         }
-        // After the flag: a first send that goes out here also covers this change.
+        // After the mark: a first send that goes out here also covers this change.
         self.check_heos_wait(ctx);
         if send {
             self.arm_emit(ctx);
@@ -316,8 +315,7 @@ impl DenonActor {
             .zip(self.avr.as_ref())
             .is_some_and(|(link, avr)| link.in_use(avr));
         if changed || in_use {
-            self.dirty_part |= PART_PLAYER;
-            self.arm_emit(ctx);
+            self.mark(Dirty::PLAYER, ctx);
         }
     }
 

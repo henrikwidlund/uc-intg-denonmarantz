@@ -3,18 +3,20 @@
 
 //! Tests of the saved values of the receiver against a fake receiver.
 
+use super::DenonActor;
 use super::config::read_differently;
 use super::connect::FailedPages;
+use super::ctx::Ctx;
 use super::tests::Event;
-use super::tests::test_hooks::TakeReceiverInfo;
+use super::tests::test_hooks::{Run, RunCtx, TakeReceiverInfo};
 use super::tests::{
     CHANNELS_PAGE, FAKE_MAC, FAKE_SERIAL, QUICK, VIDEO_PAGE, WEB_CONFIG, after_the_extra_values,
-    answers_all, cfg, configs, connect_http_only, entity_state, fake_info, http_actor_with_web,
-    local, media_state, older_receiver, on_port, probed_cfg, rig, rig_on, rig_with, status_count,
-    stored, stored_info,
+    answers_all, cfg, channel_actor, configs, connect_http_only, entity_state, fake_info,
+    http_actor_with_web, local, media_state, older_receiver, on_port, probed_cfg, rig, rig_on,
+    rig_with, status_count, stored, stored_info,
 };
 use crate::config_store::{self, CommApiVersion, DEFAULT_SIGNAL_SECS, DeviceConfig};
-use crate::device::{Command, DeviceAddr, DeviceMsg, DeviceStatus};
+use crate::device::{Command, DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus};
 use crate::entities::sensor::EMPTY;
 use crate::entities::{EntityKind, SelectKind, SensorKind};
 use crate::test_support::{Fake, FakeWeb, plain_listener, refused_web_http, until};
@@ -927,6 +929,59 @@ async fn missing_pages_are_saved_once_and_not_asked_after_a_reconnect() {
             (0, 0),
             (web.requests(VIDEO_PAGE), web.requests(CHANNELS_PAGE))
         );
+    })
+    .await;
+}
+
+/// New receiver values can change which entities the receiver has: all entities are sent after
+/// them, also without a new connect.
+#[tokio::test]
+async fn new_receiver_values_send_all_entities() {
+    local(async {
+        let info = fake_info().await;
+        let (actor, mut events) = channel_actor();
+        actor
+            .send(Run(|_: &mut DenonActor| ()))
+            .await
+            .expect("send");
+        while events.try_recv().is_ok() {}
+        let all = actor
+            .send(RunCtx(move |act: &mut DenonActor, ctx: &mut Ctx<_>| {
+                act.info_changed(info, act.cfg_version, ctx);
+                assert!(act.timers.connect.is_none(), "no new connect");
+                EntityKind::all(&act.cfg).count()
+            }))
+            .await
+            .expect("send");
+        let sent = std::iter::from_fn(|| events.try_recv().ok()).any(
+            |event| matches!(event, DeviceEvent::Changes { changes, .. } if changes.len() == all),
+        );
+        assert!(sent, "no send of all entities");
+    })
+    .await;
+}
+
+/// The link asks for all entities after each change of the entities.
+#[tokio::test]
+async fn send_all_sends_all_entities() {
+    local(async {
+        let (actor, mut events) = channel_actor();
+        actor
+            .send(Run(|_: &mut DenonActor| ()))
+            .await
+            .expect("send");
+        while events.try_recv().is_ok() {}
+        actor.do_send(DeviceMsg::SendAll);
+        let all = actor
+            .send(Run(|act: &mut DenonActor| {
+                EntityKind::all(&act.cfg).count()
+            }))
+            .await
+            .expect("send");
+        let sent = std::iter::from_fn(|| events.try_recv().ok()).any(
+            |event| matches!(event, DeviceEvent::Changes { changes, .. } if changes.len() == all),
+        );
+        assert!(sent, "no send of all entities");
     })
     .await;
 }

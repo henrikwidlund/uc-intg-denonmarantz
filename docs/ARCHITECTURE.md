@@ -32,7 +32,7 @@ flowchart LR
     link -- "Panicked" --> mgr
     lib_intg -- "entity command" --> handlers
     handlers -- "Command" --> dev
-    link -- "Connect, Disconnect,<br/>RefreshPosition" --> dev
+    link -- "Connect, Disconnect,<br/>RefreshPosition, SendAll" --> dev
     dev -- "DeviceEvent:<br/>Changes, Status" --> link
     link -- "entity updates, connection" --> lib_intg
     dev -- "connect, look up" --> disc
@@ -320,8 +320,13 @@ sequenceDiagram
 ## State changes
 
 - The library sends a `Change` for each changed receiver value. HEOS sends its own changes.
+- Each change marks its state groups in a set (`Dirty` in `src/device/state.rs`). A setting
+  that no entity shows marks nothing. The power of the main zone, a new connection status, lost
+  changes and a configuration change that can change the entities mark all groups
+  ([ADR 0058](adr/0058-entities-are-built-from-dirty-groups.md)).
 - The actor collects changes for 50 ms (`EMIT_DELAY`). Then it builds the attributes of the
-  entities that the changes can touch, from the library `State` (`View`, `build_changes`).
+  entities that show a marked group, from the library `State` (`View`, `entities::change`). The
+  media player and the selects build their lists only when a group of the list is marked.
 - After a connect, the actor sends all entities at once. The answers of the start take some
   seconds (`StartSynced`, or the end of the page reads without telnet). Until they are in, the
   actor marks its sends (`start_pending`) while the entities are available and the main zone
@@ -420,4 +425,4 @@ sequenceDiagram
   of the tuner presets and the names of tuner presets and network favorites. The manager stores
   it in `config.json` (see [Device manager and link](#device-manager-and-link)).
 - If the receiver can have other entities, the link forgets the known attributes of the kinds
-  that are gone.
+  that are gone. Then the link asks the actor for all entities (`DeviceMsg::SendAll`).

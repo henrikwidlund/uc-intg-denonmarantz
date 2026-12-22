@@ -66,9 +66,8 @@ impl DenonActor {
         // version: it goes out in the send below.
         self.refresh_probe_due();
         self.absent_changed();
-        self.send_config();
         // A sensor that is shown again gets its state.
-        self.emit();
+        self.config_changed();
     }
 
     /// Send the configuration to the device manager, which saves it. The version lets the device
@@ -79,6 +78,13 @@ impl DenonActor {
             version: self.cfg_version,
             cfg: Box::new(DeviceConfig::clone(&self.cfg)),
         });
+    }
+
+    /// Send a configuration that the actor changed to the device manager, and send all entities.
+    /// For a change of a value that decides which entities the receiver has or what they show.
+    pub(super) fn config_changed(&mut self) {
+        self.send_config();
+        self.emit();
     }
 
     /// Store the highest quick select that the receiver reported, if it is higher than the stored
@@ -171,9 +177,7 @@ impl DenonActor {
         if !changed {
             return;
         }
-        self.dirty_labels = true;
-        self.dirty_full = true;
-        self.flush_emit();
+        self.emit();
         self.send_config();
     }
 
@@ -264,7 +268,8 @@ impl DenonActor {
     /// answers 500. The two web interface flags are stored as the library gives them: it also
     /// clears them, see `MissingSources::web_interface`. A connect without the stored values starts
     /// with both flags off, so a stored flag is removed and the web interface is asked again. The
-    /// device manager saves them.
+    /// device manager saves them. Other missing sources can change which entities the receiver
+    /// has: all entities are sent.
     pub(super) fn note_http_reads(&mut self) {
         let Some(avr) = &self.avr else { return };
         let port = avr.info().web_interface_port.filter(|&p| {
@@ -293,8 +298,9 @@ impl DenonActor {
             cfg.missing = stored;
             info!("[{}] missing over HTTP: {:?}", cfg.name, cfg.missing);
         }
+        // A new port can clear stored missing pages, see `DeviceConfig::set_web_interface_port`.
         if port.is_some() || new_missing {
-            self.send_config();
+            self.config_changed();
         }
     }
 
@@ -302,7 +308,8 @@ impl DenonActor {
     /// not used: the entities become unavailable at once, as they show values of that receiver,
     /// and the receiver is looked up until it is found. Otherwise the values and the receiver
     /// kind are stored. A new type, `AppCommand` port or update method changes how the receiver is
-    /// read: it is connected again at once with them, see [`Self::reconnect_now`].
+    /// read: it is connected again at once with them, see [`Self::reconnect_now`]. Without a new
+    /// connect, all entities are sent: the values can change which ones the receiver has.
     pub(super) fn info_changed(&mut self, info: Info, version: u64, ctx: &mut Ctx<Self>) {
         if let Some(e) = other_receiver(&self.cfg, &info) {
             info!("[{}] {e}", self.cfg.name);
@@ -334,7 +341,12 @@ impl DenonActor {
             info.update_method
         );
         if self.update_receiver_info(&info, version) {
-            self.send_config();
+            // A new connect sends all entities.
+            if reconnect {
+                self.send_config();
+            } else {
+                self.config_changed();
+            }
         }
         if reconnect {
             self.reconnect_now(ctx);

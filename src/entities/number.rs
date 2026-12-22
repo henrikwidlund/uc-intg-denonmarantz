@@ -4,6 +4,7 @@
 //! Number entities: the bass and treble levels of the main zone.
 
 use crate::config_store::{BeforeRead, DeviceConfig};
+use crate::device::state::Dirty;
 use crate::entities::{
     Attributes, EntityKind, NumberKind, View, drop_same, entity_name, store, take_unknown,
 };
@@ -90,6 +91,13 @@ impl Attributes for NumberAttrs {
         let Self { state, value } = self;
         store(state, &mut known.state);
         store(value, &mut known.value);
+    }
+}
+
+/// The group that a number reads.
+pub const fn groups(kind: NumberKind) -> Dirty {
+    match kind {
+        NumberKind::Bass | NumberKind::Treble => Dirty::TONE,
     }
 }
 

@@ -10,8 +10,9 @@ use super::probe::ProbeEvent;
 use crate::config_store::DeviceConfig;
 use crate::device::DeviceEvent;
 use crate::device::discovery;
+use crate::device::state::Dirty;
 use crate::entities::media_player::Action;
-use crate::entities::{self, EntityKind, SelectKind, SensorKind, View, media_player, select};
+use crate::entities::{self, EntityKind, View, media_player, select};
 use denon_marantz::heos::PlayerState;
 use denon_marantz::proto::Power;
 use denon_marantz::proto::telnet::query_for_text;
@@ -46,27 +47,25 @@ pub(crate) const FIRST_EMIT_LIMIT: Duration = Duration::from_secs(1);
 /// [`DenonActor::start_first_emit`]. It is longer than the longest wait for the telnet
 /// answers of the start. A probe can make the start wait longer.
 pub(super) const START_ANSWER_LIMIT: Duration = Duration::from_secs(30);
-/// The answers of the start are not in: the sends are marked, see
-/// [`DenonActor::start_pending`]. The bit stays after the connection is closed: the last state
-/// is not complete either.
-pub(super) const START_PENDING: u8 = 1;
-/// The sends wait for HEOS, see [`DenonActor::heos_pending`]. Nothing is sent.
-pub(super) const HEOS_PENDING: u8 = 2;
+/// The groups that the kept option of the sound mode reads, see `DenonActor::sound_mode`.
+const SOUND_MODE_GROUPS: Dirty = Dirty::SOUND_MODE.or(Dirty::SOUND_MODES);
+/// The room for the entities of a send that does not have all of them.
+const PART_CAPACITY: usize = 4;
 
 impl DenonActor {
     /// Send the attributes of all entities to the link. It sends only the changed ones on.
     /// Nothing is sent while the first send of a connection waits for HEOS: that send has all
     /// entities.
     pub(super) fn emit(&mut self) {
-        if self.first_emit & HEOS_PENDING == 0 {
-            self.emit_now();
+        if !self.heos_wait {
+            self.emit_all();
         }
     }
 
     /// Send the attributes of all entities, also while the first send waits for HEOS.
-    fn emit_now(&mut self) {
-        self.dirty_labels = true;
-        self.emit_changed();
+    fn emit_all(&mut self) {
+        self.dirty = Dirty::NONE;
+        self.send_groups(Dirty::ALL);
     }
 
     /// Start the wait for HEOS and the mark of a new connection, and send the first values.
@@ -80,20 +79,21 @@ impl DenonActor {
     /// [`FIRST_EMIT_LIMIT`]. After a failed HEOS connect, the wait goes on only if the next try
     /// of the library comes before the limit.
     pub(super) fn start_first_emit(&mut self, ctx: &mut Ctx<Self>) {
-        self.first_emit = START_PENDING;
+        self.start_wait = true;
+        self.heos_wait = false;
         self.hold_play_state = self.player_state_sent;
         self.heos_wait_until = Some(tokio::time::Instant::now() + self.first_emit_limit);
         if self.heos_pending() {
-            self.first_emit |= HEOS_PENDING;
+            self.heos_wait = true;
         }
         let limit = ctx.run_later(self.first_emit_limit, |act, _| {
             act.timers.heos_limit = None;
-            if act.first_emit & HEOS_PENDING != 0 {
+            if act.heos_wait {
                 debug!(
                     "[{}] the first values are sent before HEOS is ready",
                     act.cfg.name
                 );
-                act.first_emit &= !HEOS_PENDING;
+                act.heos_wait = false;
                 act.first_send();
             }
         });
@@ -102,7 +102,7 @@ impl DenonActor {
         }
         let limit = ctx.run_later(self.start_answer_limit, |act, ctx| {
             act.timers.start_limit = None;
-            if act.first_emit & START_PENDING != 0 {
+            if act.start_wait {
                 debug!(
                     "[{}] the answers of the start are not in at the time limit",
                     act.cfg.name
@@ -113,7 +113,7 @@ impl DenonActor {
         if let Some(old) = self.timers.start_limit.replace(limit) {
             ctx.cancel(old);
         }
-        if self.first_emit & HEOS_PENDING == 0 {
+        if !self.heos_wait {
             self.first_send();
         }
     }
@@ -127,7 +127,7 @@ impl DenonActor {
                 at.elapsed().as_millis()
             );
         }
-        self.emit_now();
+        self.emit_all();
     }
 
     /// The answers of the start are in, or their time limit is over: send all entities without
@@ -135,10 +135,10 @@ impl DenonActor {
     /// the send. Returns true if it sent all entities.
     #[must_use]
     pub(super) fn start_answered(&mut self, ctx: &mut Ctx<Self>) -> bool {
-        if self.first_emit & START_PENDING == 0 {
+        if !self.start_wait {
             return false;
         }
-        self.first_emit &= !START_PENDING;
+        self.start_wait = false;
         // The sends below have the state.
         self.hold_play_state = false;
         if let Some(limit) = self.timers.start_limit.take() {
@@ -151,14 +151,14 @@ impl DenonActor {
                 at.elapsed().as_millis()
             );
         }
-        let waited = self.first_emit & HEOS_PENDING != 0;
+        let waited = self.heos_wait;
         self.check_heos_wait(ctx);
-        if self.first_emit != 0 {
+        if self.heos_wait {
             return false;
         }
         // The end of a wait for HEOS has sent all entities.
         if !waited {
-            self.emit_now();
+            self.emit_all();
         }
         true
     }
@@ -166,37 +166,27 @@ impl DenonActor {
     /// The wait for HEOS is over: send all entities. The time limit of the wait ends too: a
     /// later change does not start the wait again.
     pub(super) fn end_heos_wait(&mut self, ctx: &mut Ctx<Self>) {
-        if self.first_emit & HEOS_PENDING == 0 {
+        if !self.heos_wait {
             return;
         }
-        self.first_emit &= !HEOS_PENDING;
+        self.heos_wait = false;
         if let Some(limit) = self.timers.heos_limit.take() {
             ctx.cancel(limit);
         }
         self.first_send();
     }
 
-    /// Send the attributes of all entities. The selects with many options give only their current
-    /// option, unless their options changed.
-    fn emit_changed(&mut self) {
-        self.dirty_full = false;
-        self.dirty_part = 0;
-        let labels = std::mem::take(&mut self.dirty_labels);
-        self.emit_kinds(|_| true, labels, false);
-    }
-
-    /// Send the attributes of the entities that `keep` takes. Without `labels`, the selects with
-    /// many options give only their current option. With `levels`, the media player gives only
-    /// its volume and mute.
-    fn emit_kinds(&mut self, keep: impl Fn(EntityKind) -> bool, labels: bool, levels: bool) {
-        let with_player = keep(EntityKind::MediaPlayer);
+    /// Send the attributes of the entities that show a group of `dirty`, see [`entities::change`].
+    /// The media player is the first entity of the send. Nothing is sent if the receiver has
+    /// none of these entities.
+    fn send_groups(&mut self, dirty: Dirty) {
+        let media = media_player::reads_media(dirty);
         if let Some(avr) = &self.avr {
-            // Only the media player with all attributes shows the picture.
-            if with_player && !levels {
+            // Only the media player with its media attributes shows the picture.
+            if media {
                 self.last_artwork = avr.artwork_url();
             }
-            // The volume and the mute do not use the sound mode.
-            if !levels {
+            if dirty.any(SOUND_MODE_GROUPS) {
                 avr.with_state(
                     |state| match select::active_sound_mode(state, self.sound_groups) {
                         select::ActiveSoundMode::Option(mode)
@@ -210,43 +200,48 @@ impl DenonActor {
                 );
             }
         }
-        let player = |kind| kind == EntityKind::MediaPlayer;
-        // The media player is the first entity of the send.
-        let mut changes = Vec::new();
-        if with_player {
-            // Only the media player reads HEOS: the HEOS state is locked while it is built. The
-            // volume and the mute do not read it.
-            let built = self.heos.as_ref().filter(|_| !levels).and_then(|link| {
-                link.with_player(|heos| {
-                    self.build(Some(heos), player, labels, levels, &mut changes);
-                    // No copy of the item if it is the same one. An item without text (no item,
-                    // or an item with only a picture) is not taken: the item before it stays.
-                    heos.now_playing
-                        .as_ref()
-                        .filter(|now| {
-                            now.has_text()
-                                && self
-                                    .sent_item
-                                    .as_ref()
-                                    .is_none_or(|sent| !Arc::ptr_eq(sent, now))
-                        })
-                        .cloned()
-                })
-            });
-            match built {
-                Some(Some(item)) => self.sent_item = Some(item),
-                Some(None) => {}
-                None => self.build(None, player, labels, levels, &mut changes),
+        let capacity = if dirty == Dirty::ALL {
+            EntityKind::all(&self.cfg).count()
+        } else {
+            PART_CAPACITY
+        };
+        let mut changes = Vec::with_capacity(capacity);
+        // Only the media player reads HEOS: the HEOS state is locked while it is built. The
+        // volume and the mute do not read it.
+        let built = self.heos.as_ref().filter(|_| media).and_then(|link| {
+            link.with_player(|heos| {
+                self.build(Some(heos), dirty, true, &mut changes);
+                // No copy of the item if it is the same one. An item without text (no item,
+                // or an item with only a picture) is not taken: the item before it stays.
+                heos.now_playing
+                    .as_ref()
+                    .filter(|now| {
+                        now.has_text()
+                            && self
+                                .sent_item
+                                .as_ref()
+                                .is_none_or(|sent| !Arc::ptr_eq(sent, now))
+                    })
+                    .cloned()
+            })
+        });
+        match built {
+            Some(Some(item)) => self.sent_item = Some(item),
+            None if entities::shows(EntityKind::MediaPlayer, dirty) => {
+                self.build(None, dirty, true, &mut changes);
             }
+            Some(None) | None => {}
         }
-        let others = |kind| !player(kind) && keep(kind);
-        self.build(None, others, labels, levels, &mut changes);
+        self.build(None, dirty, false, &mut changes);
         if let Some(entities::Change::MediaPlayer(attrs)) = changes.first()
             && let Some(state) = attrs.state
         {
             use ucr_integration::entity::MediaPlayerState as S;
             self.hold_play_state = false;
             self.player_state_sent = matches!(state, S::On | S::Playing | S::Paused | S::Buffering);
+        }
+        if changes.is_empty() {
+            return;
         }
         self.events.send_event(DeviceEvent::Changes {
             changes,
@@ -267,7 +262,7 @@ impl DenonActor {
     fn start_pending(&self) -> bool {
         let main_on =
             |state: &State| state.zone(denon_marantz::Zone::Main).power == Some(Power::On);
-        self.first_emit & START_PENDING != 0
+        self.start_wait
             && self.available()
             && self
                 .avr
@@ -275,13 +270,13 @@ impl DenonActor {
                 .map_or_else(|| main_on(&self.last), |avr| avr.with_state(main_on))
     }
 
-    /// Add the attributes of the entities that `keep` takes to `out`. See [`build_changes`].
+    /// Add the attributes that depend on the groups `dirty` to `out`: of the media player if
+    /// `player` is true, else of the other entities. See [`push_changes`].
     fn build(
         &self,
         heos: Option<&PlayerState>,
-        keep: impl Fn(EntityKind) -> bool,
-        labels: bool,
-        levels: bool,
+        dirty: Dirty,
+        player: bool,
         out: &mut Vec<entities::Change>,
     ) {
         let connected = self.available();
@@ -289,10 +284,8 @@ impl DenonActor {
         let sound_mode = self.sound_mode.as_deref();
         if let Some(avr) = &self.avr {
             // See `View::play_state_pending`.
-            let keep_play_state = self.hold_play_state
-                && connected
-                && keep(EntityKind::MediaPlayer)
-                && avr.info().has_heos();
+            let keep_play_state =
+                self.hold_play_state && connected && player && avr.info().has_heos();
             // A borrow of the state: no copy. It is not held longer than this call.
             avr.with_state(|state| {
                 let view = View {
@@ -314,7 +307,7 @@ impl DenonActor {
                             })
                         }),
                 };
-                build_changes(&view, keep, labels, levels, out);
+                push_changes(&view, dirty, player, out);
             });
         } else {
             let view = View {
@@ -330,29 +323,21 @@ impl DenonActor {
                 play_state_pending: false,
                 keep_position: false,
             };
-            build_changes(&view, keep, labels, levels, out);
+            push_changes(&view, dirty, player, out);
         }
     }
 
-    /// Send what the changes since the last send can have changed. A volume, mute or title change
-    /// builds only the entities that show them: this is most of the events. A volume or mute
-    /// change alone builds only these two attributes of the media player. Nothing is sent if a
-    /// send since the change has sent all entities.
+    /// Send the entities that show a group that changed since the last send. Nothing is sent if
+    /// a send since the change has sent all entities.
     pub(super) fn flush_emit(&mut self) {
         // A first send that waits for HEOS has all entities.
-        if self.first_emit & HEOS_PENDING != 0 {
+        if self.heos_wait {
             return;
         }
-        if self.dirty_full {
-            self.emit_changed();
-            return;
+        let dirty = std::mem::take(&mut self.dirty);
+        if !dirty.is_empty() {
+            self.send_groups(dirty);
         }
-        let part = std::mem::take(&mut self.dirty_part);
-        if part == 0 {
-            return;
-        }
-        let levels = part & PART_PLAYER == 0;
-        self.emit_kinds(|kind| part_bit(kind) & part != 0, false, levels);
     }
 
     /// Changes do not come as events: the state is read over HTTP.
@@ -464,22 +449,25 @@ impl DenonActor {
 
     /// Send all entities soon.
     pub(super) fn schedule_emit(&mut self, ctx: &mut Ctx<Self>) {
-        self.dirty_full = true;
-        self.dirty_labels = true;
-        self.arm_emit(ctx);
+        self.mark(Dirty::ALL, ctx);
     }
 
-    /// Send the entities of a changed setting soon.
+    /// Send the entities that show a changed setting soon. A setting that no entity shows sends
+    /// nothing.
     fn schedule_emit_for(&mut self, change: Change, ctx: &mut Ctx<Self>) {
-        match setting_parts(change.setting) {
-            Some(part) => self.dirty_part |= part,
-            None => self.dirty_full = true,
+        let dirty = Dirty::of(change.setting, change.zone);
+        if !dirty.is_empty() {
+            self.mark(dirty, ctx);
         }
-        // The selects with many options have no options while the main zone is off. New names
-        // come with `save_names`.
-        if change.setting == Setting::Power && is_main(change.zone) {
-            self.dirty_labels = true;
-        }
+    }
+
+    /// Mark the groups `dirty` and send their entities soon.
+    pub(super) fn mark(&mut self, dirty: Dirty, ctx: &mut Ctx<Self>) {
+        debug_assert!(
+            dirty == Dirty::ALL || !dirty.any(Dirty::POWER),
+            "`POWER` is marked only as a part of `ALL`"
+        );
+        self.dirty |= dirty;
         self.arm_emit(ctx);
     }
 
@@ -657,71 +645,23 @@ impl DenonActor {
         let held = std::mem::take(&mut self.hold_play_state);
         if paused != self.paused || held {
             self.paused = paused;
-            self.dirty_part |= PART_PLAYER;
-            self.arm_emit(ctx);
+            self.mark(Dirty::PLAYER, ctx);
         }
     }
 }
 
-/// The entities that a volume, mute or title change can change, as bits.
-const fn setting_parts(setting: Setting) -> Option<u8> {
-    match setting {
-        Setting::Volume => Some(PART_LEVELS | PART_VOLUME_DB | PART_VOLUME_ABSOLUTE),
-        Setting::Muted => Some(PART_LEVELS | PART_MUTE),
-        Setting::NowPlaying => Some(PART_PLAYER),
-        _ => None,
+/// Add the attributes that depend on the groups `dirty` to `out`: of the media player if `player`
+/// is true, else of the other entities, in the order of [`EntityKind::all`].
+fn push_changes(view: &View<'_>, dirty: Dirty, player: bool, out: &mut Vec<entities::Change>) {
+    if player {
+        out.extend(entities::change(view, EntityKind::MediaPlayer, dirty));
+    } else {
+        // The group check comes first: it is cheaper than the check of the configuration.
+        let kinds = EntityKind::every().filter(|&kind| {
+            kind != EntityKind::MediaPlayer && entities::shows(kind, dirty) && kind.has(view.cfg)
+        });
+        out.extend(kinds.filter_map(|kind| entities::change(view, kind, dirty)));
     }
-}
-
-/// The media player with all attributes.
-pub(super) const PART_PLAYER: u8 = 1;
-const PART_VOLUME_DB: u8 = 2;
-const PART_VOLUME_ABSOLUTE: u8 = 4;
-const PART_MUTE: u8 = 8;
-/// The media player with its volume and mute only, see [`media_player::level_attributes`].
-/// `PART_PLAYER` includes them.
-const PART_LEVELS: u8 = 16;
-
-/// The bits of an entity in `setting_parts`. Zero: the entity is in no part.
-const fn part_bit(kind: EntityKind) -> u8 {
-    match kind {
-        EntityKind::MediaPlayer => PART_PLAYER | PART_LEVELS,
-        EntityKind::Sensor(SensorKind::VolumeDb) => PART_VOLUME_DB,
-        EntityKind::Sensor(SensorKind::VolumeAbsolute) => PART_VOLUME_ABSOLUTE,
-        EntityKind::Sensor(SensorKind::Mute) => PART_MUTE,
-        _ => 0,
-    }
-}
-
-/// The selects with many options: their options change only with the main-zone power or new
-/// stored names.
-const fn has_many_options(kind: EntityKind) -> bool {
-    matches!(
-        kind,
-        EntityKind::Select(SelectKind::NetworkFavorite | SelectKind::TunerPreset)
-    )
-}
-
-/// Add the attributes of the entities that `keep` takes to `out`. Without `labels`, the selects
-/// with many options give only their current option. With `levels`, the media player gives only
-/// its volume and mute: the link keeps its other attributes.
-fn build_changes(
-    view: &View<'_>,
-    keep: impl Fn(EntityKind) -> bool,
-    labels: bool,
-    levels: bool,
-    out: &mut Vec<entities::Change>,
-) {
-    let kinds = EntityKind::all(view.cfg).filter(|kind| keep(*kind));
-    out.extend(kinds.map(|kind| {
-        if levels && kind == EntityKind::MediaPlayer {
-            entities::Change::MediaPlayer(Box::new(media_player::level_attributes(view)))
-        } else if labels || !has_many_options(kind) {
-            entities::attributes(view, kind)
-        } else {
-            entities::current_attributes(view, kind)
-        }
-    }));
 }
 
 /// Whether a change is of the main zone or of the whole receiver.
@@ -847,8 +787,6 @@ fn signal_every(cfg: &DeviceConfig, poll: Duration) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::commands::command_view;
-    use denon_marantz::State;
 
     #[test]
     fn the_signal_timer_is_a_multiple_of_the_http_poll() {
@@ -875,118 +813,6 @@ mod tests {
         assert_eq!(secs(30), every(false, Some(30)));
     }
 
-    fn test_state(lines: &[&str]) -> State {
-        use denon_marantz::proto::telnet::Message;
-        let mut state = State::new(true);
-        for line in lines {
-            let message = Message::parse(line).expect("message");
-            state.apply_message(&message);
-        }
-        state
-    }
-
-    /// The entities whose attributes differ between two states.
-    fn changed_kinds(before: &State, after: &State) -> Vec<EntityKind> {
-        let cfg = DeviceConfig {
-            address: "192.0.2.1".into(),
-            ..crate::test_support::test_cfg()
-        };
-        let all = |state: &State| {
-            let mode = select::active_sound_mode(state, true).option();
-            let view = View {
-                sound_mode: mode,
-                ..command_view(state, &cfg)
-            };
-            let mut changes = Vec::new();
-            build_changes(&view, |_| true, true, false, &mut changes);
-            changes
-        };
-        all(before)
-            .into_iter()
-            .zip(all(after))
-            .filter(|(a, b)| a != b)
-            .map(|(a, _)| a.kind())
-            .collect()
-    }
-
-    /// A partial send must contain every entity that the change can change: a missed entity would
-    /// show an old value.
-    #[test]
-    fn a_partial_send_has_all_the_entities_that_the_change_changes() {
-        let base = [
-            "PWON",
-            "MV45",
-            "MUOFF",
-            "SINET",
-            "NSE0Now Playing",
-            "NSE1A Title",
-        ];
-        for (setting, change) in [
-            (Setting::Volume, "MV46"),
-            (Setting::Muted, "MUON"),
-            (Setting::NowPlaying, "NSE1Another Title"),
-            (Setting::NowPlaying, "NSE2An Artist"),
-        ] {
-            let before = test_state(&base);
-            let mut lines = base.to_vec();
-            lines.push(change);
-            let after = test_state(&lines);
-            let part = setting_parts(setting).expect("a partial setting");
-            let changed = changed_kinds(&before, &after);
-            assert!(!changed.is_empty(), "{change} changes nothing");
-            for kind in changed {
-                assert!(
-                    part_bit(kind) & part != 0,
-                    "{change} changes {kind:?}, which is not sent"
-                );
-            }
-        }
-    }
-
-    /// The media player of a volume or mute change has only the volume and the mute. They must be
-    /// all the attributes that such a change changes: the link keeps the other ones.
-    #[test]
-    fn a_volume_or_mute_change_changes_only_the_attributes_that_are_sent() {
-        let cfg = DeviceConfig {
-            address: "192.0.2.1".into(),
-            ..crate::test_support::test_cfg()
-        };
-        let player = |state: &State, levels: bool| {
-            let view = command_view(state, &cfg);
-            let mut changes = Vec::new();
-            let keep = |kind| kind == EntityKind::MediaPlayer;
-            build_changes(&view, keep, false, levels, &mut changes);
-            assert_eq!(1, changes.len());
-            let change = changes.pop().expect("the media player");
-            assert_eq!(EntityKind::MediaPlayer, change.kind());
-            entities::tests::json(&change)
-        };
-        let base = ["PWON", "MV45", "MUOFF", "SINET"];
-        for (setting, change) in [(Setting::Volume, "MV46"), (Setting::Muted, "MUON")] {
-            let part = setting_parts(setting).expect("a partial setting");
-            assert_eq!(0, part & PART_PLAYER, "{change}");
-            assert_ne!(0, part & PART_LEVELS, "{change}");
-            let before = test_state(&base);
-            let mut lines = base.to_vec();
-            lines.push(change);
-            let after = test_state(&lines);
-            let (old, new) = (player(&before, false), player(&after, false));
-            let sent = player(&after, true);
-            let keys: Vec<&str> = sent.keys().map(String::as_str).collect();
-            assert_eq!(vec!["muted", "volume"], keys);
-            let mut changed = 0;
-            for (key, value) in &new {
-                if old.get(key) != Some(value) {
-                    assert_eq!(Some(value), sent.get(key), "{change} changes {key}");
-                    changed += 1;
-                }
-            }
-            assert_eq!(1, changed, "{change}");
-        }
-        // A title change sends all attributes.
-        assert_eq!(Some(PART_PLAYER), setting_parts(Setting::NowPlaying));
-    }
-
     #[test]
     fn only_the_actions_that_end_or_flip_a_pause_change_it() {
         assert_eq!(Some(PauseChange::Flip), pause_change(&Action::PlayPause));
@@ -1001,18 +827,6 @@ mod tests {
         }
         for action in [Action::On, Action::VolumeUp, Action::Mute(true)] {
             assert_eq!(None, pause_change(&action), "{action:?}");
-        }
-    }
-
-    #[test]
-    fn other_settings_send_all_entities() {
-        for setting in [
-            Setting::Power,
-            Setting::Source,
-            Setting::SoundMode,
-            Setting::Signal,
-        ] {
-            assert_eq!(None, setting_parts(setting), "{setting:?}");
         }
     }
 

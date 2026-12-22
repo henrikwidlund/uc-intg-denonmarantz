@@ -14,6 +14,7 @@ use super::tests::{
     leaves_out_the_dynamic_eq, local, media_state, older_receiver, rig, rig_of, rig_on,
     status_count, until_probe_idle, until_quiet, wants,
 };
+use super::tests::{changes_count, kinds_of};
 use crate::config_store::DeviceConfig;
 use crate::device::discovery::{TEST_BUILDER, TestBuilder};
 use crate::device::{Command, DeviceAddr, DeviceMsg, DeviceStatus};
@@ -486,8 +487,8 @@ async fn a_volume_or_mute_change_sends_only_these_attributes_of_the_media_player
             entity_state(&rig.events, player, "volume") == Some(serde_json::json!(45))
         })
         .await;
-        // The source of the start reads the codec again, after a wait. Its answer sends all
-        // attributes.
+        // The source of the start reads the codec again, after a wait. Its answer sends the
+        // entities of the digital codec.
         stable_count(&rig, "DC?", RELOAD_DELAY + Duration::from_millis(300)).await;
         until_quiet(&rig.events).await;
         for (line, attr, value) in [
@@ -506,6 +507,52 @@ async fn a_volume_or_mute_change_sends_only_these_attributes_of_the_media_player
             assert_eq!(vec!["muted", "volume"], keys, "{line}");
             until_quiet(&rig.events).await;
         }
+    })
+    .await;
+}
+
+/// A send has only the entities that show the changed setting, the media player first. A
+/// setting that no entity shows sends nothing.
+#[tokio::test]
+async fn a_change_sends_only_the_entities_that_show_it() {
+    local(async {
+        let rig = rig(answers_all, QUICK).await;
+        until("the first read", || rig.telnet.count("SLP?") >= 1).await;
+        for line in ["PWON", "MV45", "MUOFF", "DIM BRI"] {
+            rig.telnet.send(line);
+        }
+        let player = EntityKind::MediaPlayer;
+        until("the volume", || {
+            entity_state(&rig.events, player, "volume") == Some(serde_json::json!(45))
+        })
+        .await;
+        // The source of the start reads the codec again, after a wait. Its answer sends the
+        // entities of the digital codec.
+        stable_count(&rig, "DC?", RELOAD_DELAY + Duration::from_millis(300)).await;
+        until_quiet(&rig.events).await;
+        let dimmer = vec![
+            EntityKind::Select(SelectKind::Dimmer),
+            EntityKind::Sensor(SensorKind::Dimmer),
+        ];
+        let volume = vec![
+            player,
+            EntityKind::Sensor(SensorKind::VolumeDb),
+            EntityKind::Sensor(SensorKind::VolumeAbsolute),
+        ];
+        let sends = changes_count(&rig.events);
+        // No entity shows the channel level.
+        let lines = [
+            ("CVFL 50", None),
+            ("DIM DAR", Some(dimmer)),
+            ("MV46", Some(volume)),
+        ];
+        for (line, kinds) in lines {
+            rig.telnet.send(line);
+            let Some(kinds) = kinds else { continue };
+            until(line, || kinds_of(&last_changes(&rig.events)) == kinds).await;
+            until_quiet(&rig.events).await;
+        }
+        assert_eq!(sends + 2, changes_count(&rig.events));
     })
     .await;
 }

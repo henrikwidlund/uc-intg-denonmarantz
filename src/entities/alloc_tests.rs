@@ -2,18 +2,19 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Allocations of the entity update path. Every burst of events of the receiver builds the
-//! attributes of all entities. The counter counts only the allocations of the current thread, so
-//! these tests run with the other tests. The measured code runs on the test thread.
-//! The link part of a send (`apply`) is measured in `src/driver/link.rs`.
+//! attributes of the entities that show a changed group. The counter counts only the allocations of
+//! the current thread, so these tests run with the other tests. The measured code runs on the test
+//! thread. The link part of a send (`apply`) is measured in `src/driver/link.rs`.
 //! Run `cargo test --locked alloc_ -- --nocapture` to see the measured values.
 //! The limits are a little above the measured counts, and about 5 % above the measured bytes. The
 //! margin covers changes in std or in the libraries, other targets and Rust versions.
 
-use super::{Change, EntityKind, SensorKind, View, attributes, media_player};
+use super::{EntityKind, View, change, shows};
 use crate::config_store::DeviceConfig;
+use crate::device::state::Dirty;
 use crate::test_support::alloc_count::{Allocs, measure};
-use denon_marantz::State;
 use denon_marantz::proto::telnet::Message;
+use denon_marantz::{Setting, State, Zone};
 
 fn cfg() -> DeviceConfig {
     DeviceConfig {
@@ -46,20 +47,9 @@ fn state() -> State {
     state
 }
 
-/// The attributes of all entities. Returns the number of entities.
-fn build(state: &State, cfg: &DeviceConfig) -> usize {
-    build_some(state, cfg, |_| true, false)
-}
-
-/// The attributes of the entities that `keep` takes, as `emit` builds them. With `levels`, the
-/// media player gives only its volume and mute, as in a volume step. Returns the number of
-/// entities.
-fn build_some(
-    state: &State,
-    cfg: &DeviceConfig,
-    keep: impl Fn(EntityKind) -> bool,
-    levels: bool,
-) -> usize {
+/// The attributes of the entities that show a group of `dirty`, as the actor builds them. Returns
+/// the number of entities.
+fn build(state: &State, cfg: &DeviceConfig, dirty: Dirty) -> usize {
     let view = View {
         state,
         cfg,
@@ -73,16 +63,21 @@ fn build_some(
         play_state_pending: false,
         keep_position: false,
     };
-    let changes: Vec<_> = EntityKind::all(cfg)
-        .filter(|k| keep(*k))
-        .map(|kind| {
-            if levels && kind == EntityKind::MediaPlayer {
-                Change::MediaPlayer(Box::new(media_player::level_attributes(&view)))
-            } else {
-                attributes(&view, kind)
-            }
-        })
-        .collect();
+    // The start size of the actor, see `DenonActor::send_groups`. The actor builds nothing when
+    // no group is dirty.
+    let capacity = if dirty == Dirty::ALL {
+        EntityKind::all(cfg).count()
+    } else if dirty.is_empty() {
+        0
+    } else {
+        4
+    };
+    let mut changes = Vec::with_capacity(capacity);
+    changes.extend(
+        EntityKind::every()
+            .filter(|&kind| shows(kind, dirty) && kind.has(cfg))
+            .filter_map(|kind| change(&view, kind, dirty)),
+    );
     std::hint::black_box(&changes);
     changes.len()
 }
@@ -92,14 +87,14 @@ fn alloc_update_path() {
     let (state, cfg) = (state(), cfg());
     // The warm-up builds the tables that are built once.
     let ((), Allocs { blocks, bytes }) = measure(|| {
-        std::hint::black_box(build(&state, &cfg));
+        std::hint::black_box(build(&state, &cfg, Dirty::ALL));
     });
     println!(
         "entities {}, per update: {blocks} allocations, {bytes} bytes",
         EntityKind::all(&cfg).count(),
     );
     assert!(
-        blocks <= 360 && bytes <= 31_400,
+        blocks <= 325 && bytes <= 18_900,
         "{blocks} allocations, {bytes} bytes"
     );
 }
@@ -117,22 +112,65 @@ fn alloc_state_copy() {
     );
 }
 
+/// The entities and the measured allocations of a send of the groups `dirty`.
+fn measure_groups(dirty: Dirty) -> (usize, Allocs) {
+    let (state, cfg) = (state(), cfg());
+    let entities = build(&state, &cfg, dirty);
+    let ((), allocs) = measure(|| {
+        std::hint::black_box(build(&state, &cfg, dirty));
+    });
+    (entities, allocs)
+}
+
 #[test]
 fn alloc_volume_update() {
-    let (state, cfg) = (state(), cfg());
-    let keep = |kind| {
-        matches!(
-            kind,
-            EntityKind::MediaPlayer
-                | EntityKind::Sensor(SensorKind::VolumeDb | SensorKind::VolumeAbsolute)
-        )
-    };
-    let ((), Allocs { blocks, bytes }) = measure(|| {
-        std::hint::black_box(build_some(&state, &cfg, keep, true));
-    });
-    println!("per volume update: {blocks} allocations, {bytes} bytes");
+    let (entities, Allocs { blocks, bytes }) = measure_groups(Dirty::VOLUME);
+    println!("per volume update: {entities} entities, {blocks} allocations, {bytes} bytes");
+    assert_eq!(3, entities);
     assert!(
         blocks <= 3 && bytes <= 540,
         "{blocks} allocations, {bytes} bytes"
     );
+}
+
+#[test]
+fn alloc_title_update() {
+    let (entities, Allocs { blocks, bytes }) = measure_groups(Dirty::PLAYER);
+    println!("per title update: {entities} entities, {blocks} allocations, {bytes} bytes");
+    assert_eq!(1, entities);
+    assert!(
+        blocks <= 6 && bytes <= 565,
+        "{blocks} allocations, {bytes} bytes"
+    );
+}
+
+#[test]
+fn alloc_setting_update() {
+    let (entities, Allocs { blocks, bytes }) = measure_groups(Dirty::DIMMER);
+    println!("per dimmer update: {entities} entities, {blocks} allocations, {bytes} bytes");
+    assert_eq!(2, entities);
+    assert!(
+        blocks <= 3 && bytes <= 280,
+        "{blocks} allocations, {bytes} bytes"
+    );
+}
+
+/// The group with the most entities.
+#[test]
+fn alloc_signal_update() {
+    let (entities, Allocs { blocks, bytes }) = measure_groups(Dirty::SIGNAL);
+    println!("per signal update: {entities} entities, {blocks} allocations, {bytes} bytes");
+    assert_eq!(16, entities);
+    assert!(
+        blocks <= 20 && bytes <= 1_920,
+        "{blocks} allocations, {bytes} bytes"
+    );
+}
+
+/// A setting that no entity shows builds nothing.
+#[test]
+fn alloc_hidden_setting_update() {
+    let dirty = Dirty::of(Setting::ChannelVolumes, Some(Zone::Main));
+    let (entities, Allocs { blocks, .. }) = measure_groups(dirty);
+    assert_eq!((0, 0), (entities, blocks));
 }

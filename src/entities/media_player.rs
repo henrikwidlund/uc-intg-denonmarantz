@@ -4,11 +4,12 @@
 //! Media player entity.
 
 use crate::config_store::{DeviceConfig, Feature};
+use crate::device::state::Dirty;
 use crate::entities::remote::{PressAndHold, RemoteRun, hold_pace};
 use crate::entities::sensor::{self, absolute_volume};
 use crate::entities::{
-    Attributes, EntityKind, View, drop_same, entity_name, is_off, select, simple_commands, store,
-    take_unknown,
+    Attributes, EntityKind, SelectKind, View, drop_same, entity_name, is_off, select,
+    simple_commands, store, take_unknown,
 };
 use crate::errors::ServiceError;
 use crate::logging::RemoteText;
@@ -298,7 +299,7 @@ const fn level(volume: f64) -> u8 {
 
 /// The volume and the mute only. They need no list and no text. A value that is not known is left
 /// out: the library cannot send a volume or a mute of null.
-pub fn level_attributes(v: &View<'_>) -> PlayerAttrs {
+fn level_attributes(v: &View<'_>) -> PlayerAttrs {
     let zone = v.state.zone(Zone::Main);
     PlayerAttrs {
         volume: zone.volume.map(|volume| level(absolute_volume(volume))),
@@ -307,8 +308,51 @@ pub fn level_attributes(v: &View<'_>) -> PlayerAttrs {
     }
 }
 
+/// The groups of the source list.
+const SOURCE_LIST_GROUPS: Dirty = Dirty::SOURCES.or(Dirty::POWER);
+/// The groups of the sound mode list.
+const SOUND_MODE_LIST_GROUPS: Dirty = Dirty::SOUND_MODES.or(Dirty::POWER);
+/// The groups of the attributes other than the volume, the mute and the two lists. The name of
+/// the source is the title of a source without a title, and the tuner gives the title of the
+/// tuner.
+const MEDIA_GROUPS: Dirty = Dirty::PLAYER
+    .or(Dirty::SOURCE)
+    .or(Dirty::SOURCES)
+    .or(Dirty::SOUND_MODE)
+    .or(Dirty::SOUND_MODES)
+    .or(Dirty::TUNER)
+    .or(Dirty::POWER);
+
+/// The groups that the media player reads.
+pub const GROUPS: Dirty = MEDIA_GROUPS.or(Dirty::VOLUME).or(Dirty::MUTE);
+
+/// [`change`] builds more than the volume and the mute for these dirty groups. It then reads
+/// the HEOS player and the picture.
+pub const fn reads_media(dirty: Dirty) -> bool {
+    dirty.any(MEDIA_GROUPS)
+}
+
+/// The attributes that depend on the dirty groups. `None` if none of them changed. A volume or
+/// mute change alone gives only these two. The two lists are built only if their groups are
+/// dirty.
+pub fn change(v: &View<'_>, dirty: Dirty) -> Option<PlayerAttrs> {
+    if reads_media(dirty) {
+        Some(build(v, dirty))
+    } else if dirty.any(GROUPS) {
+        Some(level_attributes(v))
+    } else {
+        None
+    }
+}
+
 /// All attributes.
+#[cfg(test)]
 pub fn attributes(v: &View<'_>) -> PlayerAttrs {
+    build(v, Dirty::ALL)
+}
+
+/// All attributes, but the two lists only if their groups are dirty.
+fn build(v: &View<'_>, dirty: Dirty) -> PlayerAttrs {
     let device = v.state.device();
     let off = is_off(v);
     let mut out = level_attributes(v);
@@ -317,18 +361,28 @@ pub fn attributes(v: &View<'_>) -> PlayerAttrs {
         out.state = Some(state(v));
     }
 
-    let choices = select::choices(v, crate::entities::SelectKind::InputSource);
-    out.source_list = Some(choices.options);
+    let source = if dirty.any(SOURCE_LIST_GROUPS) {
+        let choices = select::choices(v, SelectKind::InputSource);
+        out.source_list = Some(choices.options);
+        choices.current
+    } else {
+        select::current(v, SelectKind::InputSource)
+    };
     // The source and the media are empty while the receiver is off.
     let source = if off {
         String::new()
     } else {
-        choices.current.unwrap_or_default()
+        source.unwrap_or_default()
     };
     if v.cfg.support_sound_mode {
-        let choices = select::choices(v, crate::entities::SelectKind::SoundMode);
-        out.sound_mode_list = Some(choices.options);
-        out.sound_mode = Some(choices.current.unwrap_or_default());
+        let mode = if dirty.any(SOUND_MODE_LIST_GROUPS) {
+            let choices = select::choices(v, SelectKind::SoundMode);
+            out.sound_mode_list = Some(choices.options);
+            choices.current
+        } else {
+            select::current(v, SelectKind::SoundMode)
+        };
+        out.sound_mode = Some(mode.unwrap_or_default());
     }
 
     let text = |value: Option<String>| -> Option<String> {
