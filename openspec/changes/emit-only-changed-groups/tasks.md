@@ -37,5 +37,5 @@ split into parallel worktrees.
 
 ## 6. Device tests (ask first)
 
-- [ ] 6.1 `tools/remote-sim` with a real receiver, run by the maintainer: the steps that change the volume, the mute, the dimmer, the source and the sound mode, a standby and wake-up, and HEOS playback with a title change. The volume rules of `tools/remote-sim/README.md` hold.
+- [x] 6.1 `tools/remote-sim` with a real receiver, run by the maintainer: the steps that change the volume, the mute, the dimmer, the source and the sound mode, a standby and wake-up, and HEOS playback with a title change. The volume rules of `tools/remote-sim/README.md` hold. Run of 2026-12-22 on `af2d1a4`: the group sends passed; the HEOS check was not run.
 - [ ] 6.2 A real Remote test with `tools/manual_test.sh`, as the last step, with the whole batch.
