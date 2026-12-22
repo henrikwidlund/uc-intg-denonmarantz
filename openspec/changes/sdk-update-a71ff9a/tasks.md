@@ -23,4 +23,4 @@
 ## 5. Verification
 
 - [x] 5.1 The checks of the project context.
-- [ ] 5.2 `tools/remote-sim` with a real receiver and `UC_PRESS_AND_HOLD=1`: the `hold` check. Ask first.
+- [x] 5.2 `tools/remote-sim` with a real receiver and `UC_PRESS_AND_HOLD=1`: the `hold` check. Ask first.
