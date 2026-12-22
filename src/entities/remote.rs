@@ -247,8 +247,8 @@ pub fn hold_pace(action: &Action) -> Option<HoldPace> {
     }
 }
 
-/// A command of the remote entity that the library sends only to an entity with the
-/// press-and-hold feature.
+/// A command of the remote entity or the media player that the library sends only to an entity
+/// with the press-and-hold feature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PressAndHold {
     /// A button is held: the run of its command, with a [`RemoteRun::hold_pace`] if it repeats.
@@ -257,7 +257,8 @@ pub enum PressAndHold {
     /// The hold ended, for any reason: end the repeat of the hold and the remote runs, see
     /// [`DeviceOp::EndRuns`](crate::entities::command::DeviceOp::EndRuns).
     Release,
-    /// The Remote asks to stop sending while no button is held: end the runs that run or wait.
+    /// The Remote asks the remote entity to stop sending while no button is held: end the runs
+    /// that run or wait.
     Stop,
 }
 

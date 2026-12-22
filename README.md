@@ -152,14 +152,14 @@ answers OK and writes the reason to the log:
 
 The driver answers a command at once, before it is sent to the receiver. An error that comes after the answer is
 only written to the log. A command that the driver cannot read, for example an unknown command or a bad
-parameter, gets an error answer. Without press-and-hold, `stop_send` of the remote entity is not supported: a
-repeat of a remote command ends by itself.
+parameter, gets an error answer. Without press-and-hold, `stop_send` of the remote entity and of the media player
+is not supported: a repeat of a remote command ends by itself.
 
 ### Press-and-hold
 
-With `UC_PRESS_AND_HOLD` set to `1` or `true`, the remote entity has the feature `press_and_hold`. The Remote needs
-firmware with Integration API 0.22: an older Remote sends a held button as repeats. A held button then repeats its
-command until you release it:
+With `UC_PRESS_AND_HOLD` set to `1` or `true`, the remote entity and the media player have the feature
+`press_and_hold`. The Remote needs firmware with Integration API 0.22: an older Remote sends a held button as
+repeats. A held button then repeats its command until you release it, on both entities by the same rules:
 
 - These commands repeat: volume up and down, the cursor keys, and each simple command whose receiver command
   ends with ` UP` or ` DOWN` (108 commands). These are the level steps: the channel levels (for example
@@ -172,14 +172,22 @@ command until you release it:
 - Each other command is sent once when the hold starts, for example the tuner frequency and preset, page up
   and down, the network and surround mode steps, and channel up and down.
 - The release, a `stop_send`, a new command, standby of the Remote and a lost connection end the repeat.
-- A `stop_send` while no button is held ends a remote sequence or repeat that still runs.
+- A `stop_send` for the remote entity while no button is held ends a remote sequence or repeat that still runs.
+  A `stop_send` for the media player while no button of the media player is held does nothing and is answered
+  OK, also while a button of the remote entity is held.
+- A held button of one entity ends the hold of the other entity of the same receiver.
+- A held media player command that the driver does not send as a tap is not sent as a hold, with the same answer.
+  The library holds a media player command only if it is a simple command or has no parameters, and not `on`,
+  `off` and `toggle`: these are sent as taps.
 - While a held button repeats, the driver reads no other values from the receiver: these reads wait while a
   command is sent and for 250 ms after it. With HTTP only, the driver reads the values that a command changed at
   the latest 2 seconds after the first command, so the shown volume can change during a long hold. A start after
   a wake-up of the Remote ends after the release.
 
 It is off by default: the Remote firmware sends a tap at the press of a physical button before the hold
-(remote-ui#127), so a held button gives one extra step.
+(remote-ui#127), so a held button gives one extra step. A held command that is sent once, for example
+`mute_toggle`, `play_pause` or `next`, can then run twice. It is not checked yet that a Remote sends a held media
+player button as a hold. If it does not, the button works as a tap, as without `UC_PRESS_AND_HOLD`.
 
 ## Compared to the Python integration
 
@@ -378,7 +386,7 @@ After the driver starts, add it on the Remote:
 | `UC_SETUP_TIMEOUT`         | no limit          | Setup timeout in seconds. `0`: no limit.                        |
 | `UC_API_MSG_TRACING`       | off               | Log text messages at debug level: `all`, `in` or `out`.         |
 | `UC_LOG_LEVEL`             | `info`            | Log level: `trace`, `debug`, `info`, `warn` or `error`.         |
-| `UC_PRESS_AND_HOLD`        | off               | `1` or `true`: [press-and-hold](#press-and-hold) of the remote. |
+| `UC_PRESS_AND_HOLD`        | off               | `1` or `true`: [press-and-hold](#press-and-hold).               |
 | `RUST_LOG`                 | none              | Level and levels per target: `info,denon_marantz=debug`.        |
 
 `ucr-integration` reads the `UC_` variables, except `UC_PRESS_AND_HOLD`, which the driver reads once at the start.

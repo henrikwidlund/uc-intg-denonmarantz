@@ -10,6 +10,11 @@ A section without text stops the release.
 
 ## [Unreleased]
 
+### Added
+
+- With `UC_PRESS_AND_HOLD`, the media player has the feature `press_and_hold` too: a held volume,
+  level or cursor button of the media player repeats until the release, as on the remote entity.
+
 ### Changed
 
 - The version of every build fits the 20 characters that the Remote allows. A commit after a tag

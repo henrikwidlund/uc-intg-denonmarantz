@@ -714,6 +714,126 @@ fn without_press_and_hold_the_hold_commands_are_not_supported() {
     }
 }
 
+/// The hold of the media player command `cmd_id`, as the library gives it to an entity with
+/// press-and-hold.
+fn media_hold(cmd_id: &str) -> lib::MediaPlayerCommand {
+    lib::MediaPlayer::held(cmd_id.into(), None).expect("a hold")
+}
+
+/// The release of the hold of the media player command `cmd_id`.
+fn media_release(cmd_id: &str, reason: lib::ReleaseReason) -> lib::MediaPlayerCommand {
+    lib::MediaPlayer::held(cmd_id.into(), Some(reason)).expect("a release")
+}
+
+/// The media player command `cmd_id` without parameters: a tap.
+fn media_tap(cmd_id: &str) -> lib::MediaPlayerCommand {
+    lib::MediaPlayer::parse_command(cmd_id, Map::new()).expect("a tap")
+}
+
+/// With press-and-hold, a hold of the media player is the run of its command, once, with the
+/// pace of a button that repeats, and with the log name of its tap. A release, for any reason,
+/// ends the runs. Other commands parse as without press-and-hold.
+#[test]
+fn media_player_press_and_hold_parses_the_hold_and_the_release() {
+    use lib::ReleaseReason as R;
+    let entry = |name| Action::Simple(crate::entities::simple_commands::get(name).expect("entry"));
+    for (cmd_id, action, pace) in [
+        ("volume_up", Action::VolumeUp, Some(remote::HoldPace::Level)),
+        (
+            "volume_down",
+            Action::VolumeDown,
+            Some(remote::HoldPace::Level),
+        ),
+        (
+            "cursor_down",
+            Action::CursorDown,
+            Some(remote::HoldPace::Cursor),
+        ),
+        (
+            "FRONT_LEFT_UP",
+            entry("FRONT_LEFT_UP"),
+            Some(remote::HoldPace::Level),
+        ),
+        ("mute_toggle", Action::MuteToggle, None),
+        ("play_pause", Action::PlayPause, None),
+        ("TUNER_PRESET_UP", entry("TUNER_PRESET_UP"), None),
+        ("PWON", Action::Raw("PWON".into()), None),
+    ] {
+        let (name, op) = EntityCommand::MediaPlayerPressAndHold(media_hold(cmd_id)).parse();
+        assert_eq!(cmd_id, name);
+        let (tap_name, _) = EntityCommand::MediaPlayer(media_tap(cmd_id)).parse();
+        assert_eq!(
+            matches!(tap_name, Cow::Borrowed(_)),
+            matches!(name, Cow::Borrowed(_)),
+            "{cmd_id}"
+        );
+        let expected = RemoteRun {
+            hold_pace: pace,
+            ..RemoteRun::once(action)
+        };
+        assert_eq!(Ok(DeviceOp::Run(expected)), op, "{cmd_id}");
+    }
+    for reason in [
+        R::Released,
+        R::KeepAliveTimeout,
+        R::RemoteGone,
+        R::Replaced,
+        R::Removed,
+        R::Shutdown,
+    ] {
+        let release = media_release("volume_up", reason);
+        let (name, op) = EntityCommand::MediaPlayerPressAndHold(release).parse();
+        assert!(matches!(name, Cow::Borrowed("stop_send")), "{name:?}");
+        assert_eq!(Ok(DeviceOp::EndRuns), op, "{reason:?}");
+    }
+    // A tap and the other commands keep their parse.
+    for cmd in [
+        media_tap("volume_up"),
+        media_tap("PWON"),
+        lib::MediaPlayerCommand::On,
+        lib::MediaPlayerCommand::Volume(40),
+    ] {
+        let tap = EntityCommand::MediaPlayer(cmd.clone()).parse();
+        assert!(matches!(tap.1, Ok(DeviceOp::Run(_))), "{tap:?}");
+        assert_eq!(tap, EntityCommand::MediaPlayerPressAndHold(cmd).parse());
+    }
+    let cmd = EntityCommand::MediaPlayerPressAndHold(media_hold("volume_up"));
+    assert_eq!(EntityKind::MediaPlayer, cmd.kind());
+}
+
+/// A hold of a media player command that the driver refuses as a tap gets the same name and the
+/// same error: it does not reach the actor.
+#[test]
+fn a_media_player_hold_is_refused_as_its_tap() {
+    for cmd_id in ["fast_forward", "send_cmd", "caf\u{e9}", "digit_3"] {
+        let tap = EntityCommand::MediaPlayer(media_tap(cmd_id)).parse();
+        assert!(tap.1.is_err(), "{cmd_id}: {tap:?}");
+        let held = EntityCommand::MediaPlayerPressAndHold(media_hold(cmd_id)).parse();
+        assert_eq!(tap, held, "{cmd_id}");
+    }
+}
+
+/// Without press-and-hold, the parse of the media player has no receiver command for a hold and
+/// a release: `Blocked`. The library does not send them to an entity without the feature.
+#[test]
+fn without_press_and_hold_the_media_player_parse_blocks_a_hold_and_a_release() {
+    for (cmd, name) in [
+        (media_hold("volume_up"), "volume_up"),
+        (
+            media_release("volume_up", lib::ReleaseReason::Released),
+            "stop_send",
+        ),
+    ] {
+        let blocked = media_player::no_command(name);
+        assert_eq!(
+            (Cow::Borrowed(name), Err(blocked.clone())),
+            media_player::parse(cmd.clone())
+        );
+        let (parsed_name, op) = EntityCommand::MediaPlayer(cmd).parse();
+        assert_eq!((name, Err(blocked)), (&*parsed_name, op));
+    }
+}
+
 /// Text that is not a simple command and not valid text for the receiver is not supported, also
 /// in a sequence: too long, not ASCII, or a control character.
 #[test]
@@ -1089,8 +1209,8 @@ mod props {
     ];
 
     /// Known and unknown command ids with known and unknown parameters, for each entity kind
-    /// with commands, also for a remote with press-and-hold, and a hold or release of the id:
-    /// no panic for the commands that the library takes.
+    /// with commands, also for a remote and a media player with press-and-hold, and a hold or
+    /// release of the id: no panic for the commands that the library takes.
     #[proptest]
     fn parse_never_panics(
         #[strategy(cmd_id())] cmd_id: String,
@@ -1098,8 +1218,15 @@ mod props {
         #[strategy(prop::sample::select(RELEASES.to_vec()))] release: Option<lib::ReleaseReason>,
     ) {
         let held = lib::Remote::held(cmd_id.clone(), release).ok_or(());
+        let media_held = lib::MediaPlayer::held(cmd_id.clone(), release).ok_or(());
         let commands = [
             held.map(EntityCommand::PressAndHold).map_err(drop),
+            media_held
+                .map(EntityCommand::MediaPlayerPressAndHold)
+                .map_err(drop),
+            lib::MediaPlayer::parse_command(&cmd_id, map.clone())
+                .map(EntityCommand::MediaPlayerPressAndHold)
+                .map_err(drop),
             lib::MediaPlayer::parse_command(&cmd_id, map.clone())
                 .map(EntityCommand::MediaPlayer)
                 .map_err(drop),
@@ -1135,6 +1262,31 @@ mod props {
             "[\\x00-\\x7f]{0,40}",
             "\\PC{0,40}",
         ]
+    }
+
+    /// The hold of any media player command that the library holds equals its tap: the same
+    /// name, the same error, or the same run with the pace of its action. A tap for an entity
+    /// with press-and-hold parses as for one without.
+    #[proptest]
+    fn a_media_player_hold_equals_its_tap(#[strategy(media_cmd_id())] cmd_id: String) {
+        let tap = lib::MediaPlayer::parse_command(&cmd_id, Map::new());
+        let Some(hold) = lib::MediaPlayer::held(cmd_id, None) else {
+            return Ok(());
+        };
+        let tap = tap.expect("the library holds only a command that it takes");
+        let (tap_name, tap_op) = EntityCommand::MediaPlayer(tap.clone()).parse();
+        let with_switch = EntityCommand::MediaPlayerPressAndHold(tap).parse();
+        prop_assert_eq!((&tap_name, &tap_op), (&with_switch.0, &with_switch.1));
+        let (name, op) = EntityCommand::MediaPlayerPressAndHold(hold).parse();
+        prop_assert_eq!(tap_name, name);
+        let expected = tap_op.map(|op| match op {
+            DeviceOp::Run(mut run) => {
+                run.hold_pace = run.actions.last().and_then(remote::hold_pace);
+                DeviceOp::Run(run)
+            }
+            other => other,
+        });
+        prop_assert_eq!(expected, op);
     }
 
     /// Text that a media player command or `send_cmd` sends to the receiver as it is: printable

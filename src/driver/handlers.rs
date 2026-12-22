@@ -26,6 +26,9 @@ use ucr_integration::entity::{
 /// The command handler of the media player entity.
 pub struct MediaPlayerHandler {
     pub actor: DeviceAddr,
+    /// The entity has the press-and-hold feature: the hold and release commands of the library
+    /// go to the device actor.
+    pub press_and_hold: bool,
 }
 
 impl CommandHandler<MediaPlayer> for MediaPlayerHandler {
@@ -34,11 +37,12 @@ impl CommandHandler<MediaPlayer> for MediaPlayerHandler {
         entity: &EntityHandle<MediaPlayer>,
         command: MediaPlayerCommand,
     ) -> impl Future<Output = Result<(), CommandError>> + Send {
-        std::future::ready(send(
-            &self.actor,
-            entity,
-            EntityCommand::MediaPlayer(command),
-        ))
+        let command = if self.press_and_hold {
+            EntityCommand::MediaPlayerPressAndHold(command)
+        } else {
+            EntityCommand::MediaPlayer(command)
+        };
+        std::future::ready(send(&self.actor, entity, command))
     }
 }
 

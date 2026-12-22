@@ -490,7 +490,7 @@ The menu selection moves down several lines while cursor down is held, about 5 p
 the release, at most one line later.
 At the press of a physical button the Remote firmware sends one tap before the hold (remote-ui#127):
 one step at the press, a short pause (about 0.6 s), then the repeats. This extra step is expected.
-The log shows 'Press-and-hold of the remote entity is on' and one line 'hold ended, repeats sent'
+The log shows 'Press-and-hold is on' and one line 'hold ended, repeats sent'
 for each hold." \
 "$hold_command"
 else

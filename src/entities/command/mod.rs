@@ -23,6 +23,9 @@ use ucr_integration::entity as lib;
 pub enum EntityCommand {
     /// A command of the media player entity.
     MediaPlayer(lib::MediaPlayerCommand),
+    /// A command of a media player entity with the press-and-hold feature: a hold and a release go
+    /// to [`media_player::parse_held`], each other command as [`Self::MediaPlayer`].
+    MediaPlayerPressAndHold(lib::MediaPlayerCommand),
     /// A command of the remote entity.
     Remote(lib::RemoteCommand),
     /// A command of a remote entity with the press-and-hold feature: a hold, a release and a stop
@@ -48,8 +51,9 @@ pub enum DeviceOp {
     Switch(SwitchOp),
     /// A command of a number entity.
     Number(NumberOp),
-    /// The release of a held button or a stop of the remote entity: end the repeat of a hold and
-    /// the remote runs that run or wait. Always answered OK.
+    /// The release of a held button of the remote entity or the media player, or a stop of the
+    /// remote entity: end the repeat of a hold and the remote runs that run or wait. Always
+    /// answered OK.
     EndRuns,
 }
 
@@ -57,7 +61,7 @@ impl EntityCommand {
     /// The entity kind of the command.
     pub const fn kind(&self) -> EntityKind {
         match self {
-            Self::MediaPlayer(_) => EntityKind::MediaPlayer,
+            Self::MediaPlayer(_) | Self::MediaPlayerPressAndHold(_) => EntityKind::MediaPlayer,
             Self::Remote(_) | Self::PressAndHold(_) => EntityKind::Remote,
             Self::Select(kind, _) => EntityKind::Select(*kind),
             Self::Switch(kind, _) => EntityKind::Switch(*kind),
@@ -67,11 +71,19 @@ impl EntityCommand {
 
     /// The name for the log and the parse of the command. It needs no receiver.
     ///
-    /// The name is the text of a simple media player command and the command of a remote
-    /// `send_cmd` or hold (see [`text_name`]), else the name that the parse of the entity gives.
+    /// The name is the text of a simple media player command, also of a held one, and the
+    /// command of a remote `send_cmd` or hold (see [`text_name`]), else the name that the parse of
+    /// the entity gives.
     pub fn parse(self) -> (Cow<'static, str>, Result<DeviceOp, ServiceError>) {
         let text = match &self {
+            Self::MediaPlayerPressAndHold(lib::MediaPlayerCommand::Hold { command, .. }) => {
+                match &**command {
+                    lib::MediaPlayerCommand::Simple(text) => Some(text_name(text)),
+                    _ => None,
+                }
+            }
             Self::MediaPlayer(lib::MediaPlayerCommand::Simple(text))
+            | Self::MediaPlayerPressAndHold(lib::MediaPlayerCommand::Simple(text))
             | Self::Remote(lib::RemoteCommand::Send { command: text, .. })
             | Self::PressAndHold(
                 lib::RemoteCommand::Send { command: text, .. }
@@ -80,23 +92,18 @@ impl EntityCommand {
             _ => None,
         };
         let (name, op) = match self {
-            Self::MediaPlayer(cmd) => {
-                let (name, action) = media_player::parse(cmd);
-                (name, action.map(|a| DeviceOp::Run(RemoteRun::once(a))))
-            }
+            Self::MediaPlayer(cmd) => media_player_op(cmd),
+            Self::MediaPlayerPressAndHold(cmd) => match media_player::parse_held(cmd) {
+                Ok((name, held)) => (name, held.map(held_op)),
+                Err(cmd) => media_player_op(cmd),
+            },
             Self::Remote(cmd) => {
                 let (name, run) = remote::parse(cmd);
                 (Cow::Borrowed(name), run.map(DeviceOp::Run))
             }
             Self::PressAndHold(cmd) => {
                 let (name, op) = match remote::parse_held(cmd) {
-                    Ok((name, held)) => (
-                        name,
-                        held.map(|held| match held {
-                            PressAndHold::Hold(run) => DeviceOp::Run(run),
-                            PressAndHold::Release | PressAndHold::Stop => DeviceOp::EndRuns,
-                        }),
-                    ),
+                    Ok((name, held)) => (name, held.map(held_op)),
                     Err(cmd) => {
                         let (name, run) = remote::parse(cmd);
                         (name, run.map(DeviceOp::Run))
@@ -118,6 +125,23 @@ impl EntityCommand {
             }
         };
         (text.unwrap_or(name), op)
+    }
+}
+
+/// The name and the operation of a media player command that is not a hold or a release: a run
+/// of one action.
+fn media_player_op(
+    cmd: lib::MediaPlayerCommand,
+) -> (Cow<'static, str>, Result<DeviceOp, ServiceError>) {
+    let (name, action) = media_player::parse(cmd);
+    (name, action.map(|a| DeviceOp::Run(RemoteRun::once(a))))
+}
+
+/// The operation of a press-and-hold command.
+fn held_op(held: PressAndHold) -> DeviceOp {
+    match held {
+        PressAndHold::Hold(run) => DeviceOp::Run(run),
+        PressAndHold::Release | PressAndHold::Stop => DeviceOp::EndRuns,
     }
 }
 

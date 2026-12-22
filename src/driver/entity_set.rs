@@ -70,7 +70,8 @@ pub struct Synced {
 }
 
 /// Add the entities of the receiver of `cfg` to `device`, with the command handlers that send to
-/// `actor`. `press_and_hold`: the remote entity has the press-and-hold feature.
+/// `actor`. `press_and_hold`: the media player and the remote entity have the press-and-hold
+/// feature.
 pub async fn add_entities(
     device: &DeviceHandle,
     cfg: &DeviceConfig,
@@ -79,9 +80,10 @@ pub async fn add_entities(
 ) -> Result<Entities, Error> {
     let media_player = device
         .add_entity(
-            media_player::entity(cfg),
+            media_player::entity(cfg, press_and_hold),
             MediaPlayerHandler {
                 actor: actor.clone(),
+                press_and_hold,
             },
         )
         .await?;
@@ -113,7 +115,8 @@ pub async fn add_entities(
 /// redefine each other entity whose definition changed. The library keeps the attributes and
 /// subscriptions of a redefined entity. An error does not stop the other kinds: the first error is
 /// returned at the end, and `entities` has the entities that the library has. `press_and_hold`:
-/// the remote entity has the press-and-hold feature, as in [`add_entities`].
+/// the media player and the remote entity have the press-and-hold feature, as in
+/// [`add_entities`].
 pub async fn sync(
     device: &DeviceHandle,
     entities: &mut Entities,
@@ -224,7 +227,8 @@ async fn remove_one<K: LibKind>(slot: &mut Option<EntityHandle<K>>) -> Result<bo
 }
 
 /// Give the entity `kind` the definition of `new` when it differs from the one of `old`. Returns
-/// whether it did. `press_and_hold`: the remote entity has the press-and-hold feature.
+/// whether it did. `press_and_hold`: the media player and the remote entity have the
+/// press-and-hold feature.
 async fn redefine_kind(
     entities: &Entities,
     kind: EntityKind,
@@ -235,7 +239,10 @@ async fn redefine_kind(
     let e = entities;
     match kind {
         EntityKind::MediaPlayer => {
-            let (old, new) = (media_player::entity(old), media_player::entity(new));
+            let (old, new) = (
+                media_player::entity(old, press_and_hold),
+                media_player::entity(new, press_and_hold),
+            );
             redefine(Some(&e.media_player), old, new).await
         }
         EntityKind::Remote => {
@@ -360,8 +367,8 @@ mod tests {
         }
     }
 
-    /// The remote entity has the press-and-hold feature only with `press_and_hold`, also after a
-    /// new name redefined it.
+    /// The remote entity and the media player have the press-and-hold feature only with
+    /// `press_and_hold`, also after a new name redefined them.
     #[tokio::test]
     async fn the_remote_entity_gets_press_and_hold_from_the_switch() {
         let old = cfg(true, true);
@@ -369,7 +376,7 @@ mod tests {
             name: "Den".into(),
             ..old.clone()
         };
-        let id = EntityKind::Remote.entity_id(old.key());
+        let ids = [EntityKind::Remote, EntityKind::MediaPlayer].map(|k| k.entity_id(old.key()));
         for press_and_hold in [false, true] {
             let (tx, _actor) = mpsc::unbounded_channel();
             let actor = DeviceAddr::new(tx);
@@ -379,19 +386,22 @@ mod tests {
                 .expect("add the entities");
             let has_press_and_hold = async |remote: &mut TestRemote| {
                 let available = available(remote).await;
-                let entity = available
-                    .iter()
-                    .find(|e| e["entity_id"] == id.as_str())
-                    .expect("the remote entity");
-                let features = entity["features"].as_array().expect("features");
-                features.iter().any(|f| f == "press_and_hold")
+                ids.each_ref().map(|id| {
+                    let entity = available
+                        .iter()
+                        .find(|e| e["entity_id"] == id.as_str())
+                        .expect("the entity");
+                    let features = entity["features"].as_array().expect("features");
+                    features.iter().any(|f| f == "press_and_hold")
+                })
             };
-            assert_eq!(press_and_hold, has_press_and_hold(&mut remote).await);
+            assert_eq!([press_and_hold; 2], has_press_and_hold(&mut remote).await);
 
-            sync(&device, &mut entities, &old, &new, &actor, press_and_hold)
+            let synced = sync(&device, &mut entities, &old, &new, &actor, press_and_hold)
                 .await
                 .expect("sync");
-            assert_eq!(press_and_hold, has_press_and_hold(&mut remote).await);
+            assert!(synced.redefined.contains(&EntityKind::MediaPlayer));
+            assert_eq!([press_and_hold; 2], has_press_and_hold(&mut remote).await);
             stop(driver, remote).await;
         }
     }

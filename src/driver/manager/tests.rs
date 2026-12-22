@@ -534,21 +534,27 @@ async fn a_restore_keeps_the_actor_and_renames_the_entities() {
     .await;
 }
 
-/// Whether the remote entity of `key` has the `press_and_hold` feature.
+/// Whether the remote entity and the media player of `key` both have the `press_and_hold`
+/// feature.
 async fn has_press_and_hold(remote: &mut TestRemote, key: &str) -> bool {
-    let id = EntityKind::Remote.entity_id(key);
     let data = request(remote, "get_available_entities", None).await;
     let entities = data["available_entities"].as_array().expect("list");
-    let entity = entities
-        .iter()
-        .find(|e| e["entity_id"] == id.as_str())
-        .expect("the remote entity");
-    let features = entity["features"].as_array().expect("features");
-    features.iter().any(|f| f == "press_and_hold")
+    [EntityKind::Remote, EntityKind::MediaPlayer]
+        .into_iter()
+        .all(|kind| {
+            let id = kind.entity_id(key);
+            let entity = entities
+                .iter()
+                .find(|e| e["entity_id"] == id.as_str())
+                .expect("the entity");
+            let features = entity["features"].as_array().expect("features");
+            features.iter().any(|f| f == "press_and_hold")
+        })
 }
 
-/// A manager with press-and-hold gives the remote entity the `press_and_hold` feature when it
-/// loads the receiver, and keeps it when a new name defines the entity again.
+/// A manager with press-and-hold gives the remote entity and the media player the
+/// `press_and_hold` feature when it loads the receiver, and keeps it when a new name defines the
+/// entities again.
 #[tokio::test]
 async fn the_manager_passes_press_and_hold_to_the_remote_entity() {
     local(async {

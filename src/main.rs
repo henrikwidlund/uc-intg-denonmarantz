@@ -51,7 +51,7 @@ async fn run() -> io::Result<()> {
     let press_and_hold = configuration::read_press_and_hold();
     if press_and_hold {
         info!(
-            "Press-and-hold of the remote entity is on ({})",
+            "Press-and-hold is on ({})",
             configuration::ENV_PRESS_AND_HOLD
         );
     }

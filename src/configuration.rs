@@ -14,9 +14,9 @@ use std::env::VarError;
 use std::time::Duration;
 use ucr_integration::{DriverMetadata, Integration, IntegrationBuilder};
 
-/// Environment variable that turns on press-and-hold for the remote entity: a held button comes
-/// as one hold and one release. Off by default: the Remote sends a tap at the press of a physical
-/// button, before the hold (remote-ui#127).
+/// Environment variable that turns on press-and-hold for the remote entity and the media player:
+/// a held button comes as one hold and one release. Off by default: the Remote sends a tap at the
+/// press of a physical button, before the hold (remote-ui#127).
 pub const ENV_PRESS_AND_HOLD: &str = "UC_PRESS_AND_HOLD";
 
 /// The value of [`ENV_PRESS_AND_HOLD`]: `1` or `true` is on. Each value that [`env_switch`] does

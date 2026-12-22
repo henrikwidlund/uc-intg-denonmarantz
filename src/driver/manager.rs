@@ -167,7 +167,7 @@ pub struct Manager {
     panics: mpsc::UnboundedSender<Panicked>,
     panics_rx: mpsc::UnboundedReceiver<Panicked>,
     store: DeviceStore<DeviceConfig>,
-    /// The remote entities have the press-and-hold feature, see
+    /// The media players and the remote entities have the press-and-hold feature, see
     /// [`crate::configuration::ENV_PRESS_AND_HOLD`].
     press_and_hold: bool,
 }

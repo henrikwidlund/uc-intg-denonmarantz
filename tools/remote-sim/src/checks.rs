@@ -4020,25 +4020,36 @@ const VOLUME_STEP_DOWN: f64 = 2.0;
 /// How long `hold` holds `volume_down`.
 const HOLD_TIME: Duration = Duration::from_secs(1);
 
-/// Hold `volume_down` on the remote entity for [`HOLD_TIME`] with the press-and-hold requests of
-/// the Remote (`send_cmd` with `press` every 100 ms, then `stop_send`), and check that the
+/// Hold `volume_down` for [`HOLD_TIME`] with the press-and-hold requests of the Remote, first on
+/// the remote entity (`send_cmd` with `press` every 100 ms, then `stop_send`), then on the media
+/// player (`volume_down` with `press` every 100 ms, then `stop_send`). For each, check that the
 /// receiver volume went down a few steps and stopped at the release, with at most one volume step
-/// of the setup after it. The volume only goes down. The start volume is set back. Skips when
-/// the remote entity has no press-and-hold: start the tool with `UC_PRESS_AND_HOLD=1`, which the
-/// driver gets.
+/// of the setup after it. The volume only goes down. Each part reads its start volume from the
+/// receiver and sets it back, also after a failure. Skips when the remote entity has no
+/// press-and-hold: start the tool with `UC_PRESS_AND_HOLD=1`, which the driver gets. Fails when
+/// only the remote entity has it.
 pub async fn hold(ctx: &mut Ctx) -> Check {
-    let remote = ctx.remote();
+    let (remote, mp) = (ctx.remote(), ctx.mp());
     let entities = entity_list(ctx).await?;
-    let features = entities
-        .iter()
-        .find(|e| e["entity_id"] == json!(remote))
-        .map_or_default(|e| strings(&e["features"]));
-    if !features.iter().any(|f| f == "press_and_hold") {
+    let has_feature = |id: &str| {
+        entities
+            .iter()
+            .find(|e| e["entity_id"] == json!(id))
+            .is_some_and(|e| {
+                strings(&e["features"])
+                    .iter()
+                    .any(|f| f == "press_and_hold")
+            })
+    };
+    if !has_feature(&remote) {
         return Err(Fail::skip(
             "the remote entity has no press-and-hold: run the tool with UC_PRESS_AND_HOLD=1",
         ));
     }
-    let start = volume_start(ctx).await?;
+    ensure!(
+        has_feature(&mp),
+        "the remote entity has press-and-hold, the media player has not"
+    );
     // One repeat can be on its way at the release: one volume step of the setup.
     let config = read_config(ctx).await?;
     let step = if config_device(ctx, &config)?["volume_step"] == 1.0 {
@@ -4046,19 +4057,38 @@ pub async fn hold(ctx: &mut Ctx) -> Check {
     } else {
         0.5
     };
+    let held = json!({ "command": "volume_down", "repeat": 4, "press": true });
+    let on_remote = hold_volume_down(ctx, ("remote", &remote, "send_cmd", held), step).await?;
+    let held = json!({ "press": true });
+    let on_player = hold_volume_down(ctx, ("media_player", &mp, "volume_down", held), step).await?;
+    Ok(format!(
+        "remote entity: {on_remote}; media player: {on_player}"
+    ))
+}
+
+/// One part of [`hold`]: send the request `held` (entity type, entity id, command id, parameters)
+/// every 100 ms for [`HOLD_TIME`], then `stop_send`, and check the receiver volume against the
+/// start volume and the volume step `step`. The start volume is read from the receiver here, so
+/// that a volume that someone else set after an earlier part is the one that is set back. It is
+/// set back also after a failure. It skips like the `volume` check.
+async fn hold_volume_down(
+    ctx: &mut Ctx,
+    (entity_type, entity_id, cmd_id, held): (&str, &str, &str, Value),
+    step: f64,
+) -> Check {
+    let start = volume_start(ctx).await?;
     // The volume after the hold, for the undo.
     let mut lowest = None;
     let result = async {
-        let held = json!({ "command": "volume_down", "repeat": 4, "press": true });
         let end = Instant::now() + HOLD_TIME;
         while Instant::now() < end {
             ctx.client
-                .command_ok("remote", &remote, "send_cmd", held.clone())
+                .command_ok(entity_type, entity_id, cmd_id, held.clone())
                 .await?;
             ctx.client.listen_ms(100).await?;
         }
         ctx.client
-            .command_ok("remote", &remote, "stop_send", json!({}))
+            .command_ok(entity_type, entity_id, "stop_send", json!({}))
             .await?;
         let no_volume = || Fail::new("the receiver volume cannot be read");
         let released = receiver_volume(ctx).await?.ok_or_else(no_volume)?;

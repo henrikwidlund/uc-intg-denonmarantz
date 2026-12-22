@@ -26,12 +26,13 @@ const NUMBER: NumberKind = NumberKind::Bass;
 const SENSOR: SensorKind = SensorKind::VolumeDb;
 
 /// A driver with the entities of the test receiver, with handlers that send to `actor`, and a
-/// Remote. The remote entity has no press-and-hold feature.
+/// Remote. The remote entity and the media player have no press-and-hold feature.
 async fn driver(actor: DeviceAddr) -> (TestDriver, TestRemote) {
     driver_with(actor, false).await
 }
 
-/// [`driver`], with a remote entity that has press-and-hold if `press_and_hold` is set.
+/// [`driver`], with a remote entity and a media player that have press-and-hold if
+/// `press_and_hold` is set.
 async fn driver_with(actor: DeviceAddr, press_and_hold: bool) -> (TestDriver, TestRemote) {
     let driver = TestDriver::start().await;
     let cfg = cfg(true, true);
@@ -325,6 +326,19 @@ async fn without_press_and_hold_a_held_button_is_a_tap() {
     let answer = command(&mut remote, EntityKind::Remote, "stop_send", json!({})).await;
     assert_eq!(501, answer["code"], "{answer}");
     assert!(drain(&mut actor).await.is_empty());
+    // The media player.
+    let player = EntityKind::MediaPlayer;
+    for _ in 0..2 {
+        let answer = command(&mut remote, player, "volume_up", json!({ "press": true })).await;
+        assert_eq!(200, answer["code"], "{answer}");
+        let cmd = next(&mut actor).await;
+        assert_eq!((player, "volume_up"), (cmd.kind, cmd.name.as_ref()));
+        let once = DeviceOp::Run(RemoteRun::once(Action::VolumeUp));
+        assert_eq!(format!("{once:?}"), format!("{:?}", cmd.op));
+    }
+    let answer = command(&mut remote, player, "stop_send", json!({})).await;
+    assert_eq!(501, answer["code"], "{answer}");
+    assert!(drain(&mut actor).await.is_empty());
     stop(driver, remote).await;
 }
 
@@ -433,5 +447,145 @@ async fn a_refused_hold_is_not_sent_and_its_release_ends_the_runs() {
             assert_eq!(end, format!("{:?}", cmd.op), "{name}");
         }
     }
+    stop(driver, remote).await;
+}
+
+/// The kind, the log name and the operation of a command that reached the actor.
+fn seen(cmd: &Command) -> (EntityKind, &str, String) {
+    (cmd.kind, cmd.name.as_ref(), format!("{:?}", cmd.op))
+}
+
+/// The operation of a hold of `action` with `hold_pace`, as [`seen`] gives it.
+fn hold_run(action: Action, hold_pace: Option<remote::HoldPace>) -> String {
+    let run = RemoteRun {
+        hold_pace,
+        ..RemoteRun::once(action)
+    };
+    format!("{:?}", DeviceOp::Run(run))
+}
+
+/// With press-and-hold, a held media player button reaches the actor as one run with its pace,
+/// and the end of the hold as an end of the runs. A command that does not repeat is a tap at the
+/// hold. A `stop_send` while nothing is held is answered OK and does not reach the actor. `on`
+/// with `press`, a command with `press` and one more parameter, and a tap are commands.
+///
+/// Each hold has one request: the library ends a hold itself 300 ms after the last request, so
+/// the release can come before the `stop_send`.
+#[tokio::test]
+async fn media_player_press_and_hold_commands_go_to_the_actor() {
+    let (tx, mut actor) = mpsc::unbounded_channel();
+    let (driver, mut remote) = driver_with(DeviceAddr::new(tx), true).await;
+    let kind = EntityKind::MediaPlayer;
+    let press = || json!({ "press": true });
+    let end = format!("{:?}", DeviceOp::EndRuns);
+    let level_step = crate::entities::simple_commands::get("FRONT_LEFT_UP").expect("entry");
+    for (cmd_id, action, pace) in [
+        (
+            "volume_down",
+            Action::VolumeDown,
+            Some(remote::HoldPace::Level),
+        ),
+        (
+            "cursor_left",
+            Action::CursorLeft,
+            Some(remote::HoldPace::Cursor),
+        ),
+        (
+            "FRONT_LEFT_UP",
+            Action::Simple(level_step),
+            Some(remote::HoldPace::Level),
+        ),
+        ("mute_toggle", Action::MuteToggle, None),
+    ] {
+        let answer = command(&mut remote, kind, cmd_id, press()).await;
+        assert_eq!(200, answer["code"], "{answer}");
+        let answer = command(&mut remote, kind, "stop_send", json!({})).await;
+        assert_eq!(200, answer["code"], "{answer}");
+        let got = drain(&mut actor).await;
+        let got: Vec<_> = got.iter().map(seen).collect();
+        let expected = [
+            (kind, cmd_id, hold_run(action, pace)),
+            (kind, "stop_send", end.clone()),
+        ];
+        assert_eq!(expected.as_slice(), got, "{cmd_id}");
+    }
+    // Nothing is held now: the library answers the stop.
+    let answer = command(&mut remote, kind, "stop_send", json!({})).await;
+    assert_eq!(200, answer["code"], "{answer}");
+    assert!(drain(&mut actor).await.is_empty());
+    // Commands that the library does not hold, and a tap.
+    for (cmd_id, params, action) in [
+        ("on", press(), Action::On),
+        (
+            "volume",
+            json!({ "press": true, "volume": 40 }),
+            Action::Volume(40),
+        ),
+        ("volume_down", json!({}), Action::VolumeDown),
+    ] {
+        let answer = command(&mut remote, kind, cmd_id, params).await;
+        assert_eq!(200, answer["code"], "{answer}");
+        let got = drain(&mut actor).await;
+        let got: Vec<_> = got.iter().map(seen).collect();
+        assert_eq!([(kind, cmd_id, hold_run(action, None))].as_slice(), got);
+    }
+    stop(driver, remote).await;
+}
+
+/// A hold of a media player command that the driver refuses gets the answer of its tap and does
+/// not reach the actor. The release that the library sends for it ends the runs.
+#[tokio::test]
+async fn a_refused_media_player_hold_is_not_sent_and_its_release_ends_the_runs() {
+    let (tx, mut actor) = mpsc::unbounded_channel();
+    let (driver, mut remote) = driver_with(DeviceAddr::new(tx), true).await;
+    let kind = EntityKind::MediaPlayer;
+    let end = format!("{:?}", DeviceOp::EndRuns);
+    for (cmd_id, code) in [("fast_forward", 200), ("caf\u{e9}", 501), ("send_cmd", 200)] {
+        let tap = command(&mut remote, kind, cmd_id, json!({})).await;
+        assert_eq!(code, tap["code"], "{cmd_id}: {tap}");
+        let hold = command(&mut remote, kind, cmd_id, json!({ "press": true })).await;
+        assert_eq!(
+            (&tap["code"], &tap["msg_data"]),
+            (&hold["code"], &hold["msg_data"]),
+            "{cmd_id}"
+        );
+        let answer = command(&mut remote, kind, "stop_send", json!({})).await;
+        assert_eq!(200, answer["code"], "{answer}");
+        let got = drain(&mut actor).await;
+        let got: Vec<_> = got.iter().map(seen).collect();
+        assert_eq!(
+            [(kind, "stop_send", end.clone())].as_slice(),
+            got,
+            "{cmd_id}"
+        );
+    }
+    stop(driver, remote).await;
+}
+
+/// A hold of the media player while a button of the remote entity is held: the release of the
+/// first hold reaches the actor before the second hold.
+#[tokio::test]
+async fn a_media_player_hold_ends_the_hold_of_the_remote_entity() {
+    let (tx, mut actor) = mpsc::unbounded_channel();
+    let (driver, mut remote) = driver_with(DeviceAddr::new(tx), true).await;
+    let (player, entity) = (EntityKind::MediaPlayer, EntityKind::Remote);
+    let end = format!("{:?}", DeviceOp::EndRuns);
+    let answer = command(&mut remote, entity, "send_cmd", held("volume_up")).await;
+    assert_eq!(200, answer["code"], "{answer}");
+    let answer = command(&mut remote, player, "cursor_down", json!({ "press": true })).await;
+    assert_eq!(200, answer["code"], "{answer}");
+    let answer = command(&mut remote, player, "stop_send", json!({})).await;
+    assert_eq!(200, answer["code"], "{answer}");
+    let got = drain(&mut actor).await;
+    let got: Vec<_> = got.iter().map(seen).collect();
+    let level = Some(remote::HoldPace::Level);
+    let cursor = Some(remote::HoldPace::Cursor);
+    let expected = [
+        (entity, "volume_up", hold_run(Action::VolumeUp, level)),
+        (entity, "stop_send", end.clone()),
+        (player, "cursor_down", hold_run(Action::CursorDown, cursor)),
+        (player, "stop_send", end),
+    ];
+    assert_eq!(expected.as_slice(), got);
     stop(driver, remote).await;
 }

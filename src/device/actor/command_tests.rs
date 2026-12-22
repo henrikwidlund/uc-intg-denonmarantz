@@ -315,15 +315,25 @@ fn hold_ends() -> [Command; 2] {
 
 /// A rig with the receiver on and a hold of `volume_down` that has sent its first repeats.
 async fn hold_in_progress() -> Rig {
+    hold_in_progress_of(hold("volume_down")).await
+}
+
+/// A press-and-hold command of `volume_down` of the media player, as the handler sends it: the
+/// hold, or the release for `release`.
+fn media_player_held(release: Option<ucr_integration::entity::ReleaseReason>) -> Command {
+    use ucr_integration::entity::{EntityKind as _, MediaPlayer};
+    let cmd = MediaPlayer::held("volume_down".into(), release).expect("a hold or a release");
+    let cmd = crate::entities::command::EntityCommand::MediaPlayerPressAndHold(cmd);
+    Command::from_entity(cmd).unwrap_or_else(|(name, e)| panic!("{name}: {e}"))
+}
+
+/// [`hold_in_progress`] with `hold`, a hold of `volume_down` of any entity.
+async fn hold_in_progress_of(hold: Command) -> Rig {
     let rig = rig(answers_all, QUICK).await;
     until("the first read", || rig.telnet.count("SLP?") >= 1).await;
     rig.telnet.send("PWON");
     let before = rig.telnet.count("MVDOWN");
-    rig.actor
-        .send(hold("volume_down"))
-        .await
-        .expect("send")
-        .expect("hold");
+    rig.actor.send(hold).await.expect("send").expect("hold");
     until("the first send and 3 repeats", || {
         rig.telnet.count("MVDOWN") >= before + 4
     })
@@ -352,6 +362,19 @@ async fn a_held_button_repeats_until_the_release_or_a_stop() {
             assert_eq!(Ok(()), answer);
             the_hold_has_ended(&rig).await;
         }
+    })
+    .await;
+}
+
+/// A held volume button of the media player repeats until its release.
+#[tokio::test]
+async fn a_held_media_player_button_repeats_until_the_release() {
+    local(async {
+        let rig = hold_in_progress_of(media_player_held(None)).await;
+        let release = media_player_held(Some(ucr_integration::entity::ReleaseReason::Released));
+        let answer = rig.actor.send(release).await.expect("send");
+        assert_eq!(Ok(()), answer);
+        the_hold_has_ended(&rig).await;
     })
     .await;
 }

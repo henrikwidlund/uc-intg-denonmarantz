@@ -423,7 +423,7 @@ pub(crate) mod tests {
     /// The definition of the entity `kind` of `cfg`, as the Remote gets it.
     pub(crate) fn definition(cfg: &DeviceConfig, kind: EntityKind) -> Value {
         match kind {
-            EntityKind::MediaPlayer => media_player::entity(cfg).definition(),
+            EntityKind::MediaPlayer => media_player::entity(cfg, false).definition(),
             EntityKind::Remote => remote::entity(cfg, false).definition(),
             EntityKind::Select(k) => select::entity(cfg, k).definition(),
             EntityKind::Sensor(k) => sensor::entity(cfg, k).definition(),

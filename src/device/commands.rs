@@ -290,7 +290,7 @@ impl Job {
         &self.msg
     }
 
-    /// The action and the pace of a remote command that repeats while its button is held, see
+    /// The action and the pace of a command that repeats while its button is held, see
     /// [`remote::RemoteRun::hold_pace`].
     pub fn hold_repeat(&self) -> Option<(&Action, Duration)> {
         match &self.msg.op {

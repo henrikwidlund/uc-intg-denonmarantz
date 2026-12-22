@@ -4,6 +4,7 @@
 //! Media player entity.
 
 use crate::config_store::{DeviceConfig, Feature};
+use crate::entities::remote::{PressAndHold, RemoteRun, hold_pace};
 use crate::entities::sensor::{self, absolute_volume};
 use crate::entities::{
     Attributes, EntityKind, View, drop_same, entity_name, is_off, select, simple_commands, store,
@@ -591,8 +592,9 @@ const HEOS_FEATURES: [lib::MediaPlayerFeature; 4] = [
     lib::MediaPlayerFeature::Shuffle,
 ];
 
-/// The media player entity of a receiver.
-pub fn entity(cfg: &DeviceConfig) -> lib::Entity<lib::MediaPlayer> {
+/// The media player entity of a receiver. With `press_and_hold`, it has the press-and-hold
+/// feature of the library: a held button comes as one hold and one release, see [`parse_held`].
+pub fn entity(cfg: &DeviceConfig, press_and_hold: bool) -> lib::Entity<lib::MediaPlayer> {
     use lib::MediaPlayerFeature as T;
     let kind = EntityKind::MediaPlayer;
     let features = FEATURES
@@ -607,10 +609,16 @@ pub fn entity(cfg: &DeviceConfig) -> lib::Entity<lib::MediaPlayer> {
                 .into_iter()
                 .flatten(),
         );
-    lib::MediaPlayer::entity(kind.entity_id(cfg.key()), entity_name(&cfg.name, kind))
+    let entity = lib::MediaPlayer::entity(kind.entity_id(cfg.key()), entity_name(&cfg.name, kind))
         .with_device_class(lib::MediaPlayerDeviceClass::Receiver)
         .with_features(features)
-        .with_simple_commands(simple_commands::supported(cfg))
+        .with_simple_commands(simple_commands::supported(cfg));
+    // After `with_features`, which replaces the features.
+    if press_and_hold {
+        entity.with_press_and_hold()
+    } else {
+        entity
+    }
 }
 
 /// Map the name of a media player command without parameters to an action, as the remote entity
@@ -637,6 +645,32 @@ pub fn named(name: &str) -> Result<Action, ServiceError> {
         .and_then(|cmd| parse(cmd).1)
 }
 
+/// Map a press-and-hold command of the library to its name for the log and its
+/// [`PressAndHold`]. Another command is given back in `Err`: [`parse`] maps it.
+///
+/// The command of a hold is mapped by [`parse`], with the same name and the same error. Its run
+/// has the pace of [`hold_pace`] if the action repeats. The release does not use its command: the
+/// device actor knows what runs.
+pub fn parse_held(
+    cmd: lib::MediaPlayerCommand,
+) -> Result<(Cow<'static, str>, Result<PressAndHold, ServiceError>), lib::MediaPlayerCommand> {
+    use lib::MediaPlayerCommand as C;
+    match cmd {
+        C::Hold { command, .. } => {
+            let (name, action) = parse(*command);
+            let held = action.map(|action| {
+                PressAndHold::Hold(RemoteRun {
+                    hold_pace: hold_pace(&action),
+                    ..RemoteRun::once(action)
+                })
+            });
+            Ok((name, held))
+        }
+        cmd @ C::Release { .. } => Ok((cmd.name(), Ok(PressAndHold::Release))),
+        cmd => Err(cmd),
+    }
+}
+
 /// Map a media player command of the library to its name for the log and its action. The
 /// library has checked the parameters.
 ///
@@ -646,7 +680,8 @@ pub fn named(name: &str) -> Result<Action, ServiceError> {
 /// A command of the Integration API without a receiver command is `Blocked`: nothing is sent, and
 /// the answer is OK. This is also the answer to a digit above 9, a repeat mode that this driver
 /// does not know, a command that this driver does not know and a simple command with a command
-/// name of the remote entity. A simple command that is not valid text is not supported (501), as
+/// name of the remote entity, and to a hold and a release, which belong to the press-and-hold
+/// feature, see [`parse_held`]. A simple command that is not valid text is not supported (501), as
 /// the library answers an unknown command id.
 pub fn parse(cmd: lib::MediaPlayerCommand) -> (Cow<'static, str>, Result<Action, ServiceError>) {
     use lib::MediaPlayerCommand as C;
@@ -654,7 +689,7 @@ pub fn parse(cmd: lib::MediaPlayerCommand) -> (Cow<'static, str>, Result<Action,
         C::Simple(text) => return simple(text),
         cmd => cmd,
     };
-    // Not a simple command: the name is static.
+    // Not a simple command: the name is static, except for a hold of a simple command.
     let name = cmd.name();
     let action = match cmd {
         C::On => Some(Action::On),
@@ -787,6 +822,35 @@ mod tests {
             assert_eq!(expected, level(volume), "{volume}");
         }
         assert_eq!(100, level(120.0));
+    }
+
+    /// The entity has the press-and-hold feature only when it is asked for, as its last feature.
+    /// The rest of the definition is the same.
+    #[test]
+    fn press_and_hold_feature_follows_the_switch() {
+        let telnet = crate::entities::tests::cfg(true, true);
+        let no_sound_mode = DeviceConfig {
+            support_sound_mode: false,
+            ..crate::entities::tests::cfg(false, false)
+        };
+        for cfg in [telnet, no_sound_mode] {
+            let mut off = entity(&cfg, false).definition();
+            let mut on = entity(&cfg, true).definition();
+            let without = off["features"].take();
+            let with = on["features"].take();
+            let (without, with) = (
+                without.as_array().expect("features"),
+                with.as_array().expect("features"),
+            );
+            assert!(
+                !without.iter().any(|f| f == "press_and_hold"),
+                "{without:?}"
+            );
+            let (last, rest) = with.split_last().expect("features");
+            assert_eq!("press_and_hold", *last);
+            assert_eq!(without.as_slice(), rest);
+            assert_eq!(off, on);
+        }
     }
 
     /// Empty text is not sent: the receiver would get an empty line.

@@ -786,11 +786,14 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
   the driver again and, from the connect line of the driver on, sends `DIMMER_TOGGLE` with the remote entity
   every 2 s, 13 times. The result has a line with the time for each toggle, for each change of the dimmer
   sensor and for each change of the dimmer on the second connection. The dimmer is set back at the end.
-- `hold` runs only with `--only hold`. It needs press-and-hold on the remote entity: run the tool with
-  `UC_PRESS_AND_HOLD=1`, which the driver gets, else it skips. It holds `volume_down` for 1 s with the requests
-  of a held button (`send_cmd` with `press` every 100 ms, then `stop_send`). The receiver volume must go down
-  by at least 1.5 dB, never up, and after the release at most one volume step more (0.5 dB, or 1 dB with the
-  1 dB step of the setup). The start volume is set back. It skips like the `volume` check.
+- `hold` runs only with `--only hold`. It needs press-and-hold: run the tool with `UC_PRESS_AND_HOLD=1`, which
+  the driver gets, else it skips. It fails if only the remote entity has the feature. It holds `volume_down` for
+  1 s with the requests of a held button, first on the remote entity (`send_cmd` with `press` every 100 ms, then
+  `stop_send`), then on the media player (`volume_down` with `press` every 100 ms, then `stop_send`). In each
+  part the receiver volume must go down by at least 1.5 dB, never up, and after the release at most one volume
+  step more (0.5 dB, or 1 dB with the 1 dB step of the setup). Each part reads its start volume from the
+  receiver and sets it back, also after a failure. A failure in the first part ends the check. Each part skips
+  like the `volume` check.
 - `remote_commands` sends `DIMMER_TOGGLE` with the remote entity and sets the dimmer back after each part, also
   after a failure. The check is skipped if the start dimmer option is not known: the toggles could not be set
   back. The parts:
