@@ -19,6 +19,10 @@ command of its own.
 - **WHEN** the LFE level number shows a higher value after `decrement`
 - **THEN** the check fails and the tool sets the LFE level back to the start value with `set_value`
 
+#### Scenario: The receiver does not take the step
+- **WHEN** the LFE level number keeps its value for 6 seconds after `decrement`, for example while a Dirac filter is active
+- **THEN** the note says that the step did not change it, the tool sends no second step for the LFE level, and the check is skipped if no number changed
+
 #### Scenario: A run that stops in the check
 - **WHEN** a run stops after the first step of `sound_number_steps`
 - **THEN** `remote-sim-restore.txt` stays, and the next run sets the LFE level and the audio delay back at its start

@@ -8960,7 +8960,10 @@ fn step_change(number: &StepNumber, start: i64, moved: i64, up: bool) -> Result<
 /// changed if the driver does not offer it, if the entity has no range, if it has no value, if
 /// the second connection did not read its value, or if the range has only one value. A number
 /// whose driver value is not the value in the saved line of the second connection is not changed
-/// either, and the check fails, see [`same_start`].
+/// either, and the check fails, see [`same_start`]. A number that keeps its start value after the
+/// first step gets a note and no second step: the receiver does not take the step, for example
+/// while a Dirac filter is active. Such a number is still set back with `set_value`: the receiver
+/// can take the step late. The check is skipped if no number changed.
 ///
 /// The check sends through the driver `increment`, `decrement` and, in the set back, `set_value`
 /// with the start value, to these two numbers, and a power on if the receiver is off
@@ -9046,6 +9049,8 @@ pub async fn sound_number_steps(ctx: &mut Ctx) -> Check {
     restore::save(saved.lines()).await?;
     // The numbers that got a command: only these are set back through the driver.
     let mut sent = 0;
+    // The numbers that kept their start value after the first step.
+    let mut unchanged = 0;
     let waited = watched(
         ctx,
         volume,
@@ -9070,11 +9075,26 @@ pub async fn sound_number_steps(ctx: &mut Ctx) -> Check {
                 let moved = ctx
                     .client
                     .wait_attr(id, "value", 6, |v| whole_db(v).is_some_and(|v| v != *start))
-                    .await
-                    .map_err(|e| {
-                        Fail::new(format!("{}: {first} did not change it: {e}", number.label))
-                    })?;
-                let moved = whole_db(&moved).unwrap_or(*start);
+                    .await;
+                let moved = match moved {
+                    Ok(moved) => whole_db(&moved).unwrap_or(*start),
+                    // The receiver does not take the step, for example while a Dirac filter is
+                    // active: the number has its start value, so there is no step to check.
+                    Err(e)
+                        if e.to_string().contains("no expected value")
+                            && ctx.client.attr(id, "value").and_then(whole_db) == Some(*start) =>
+                    {
+                        unchanged += 1;
+                        notes.push(format!("{}: {first} did not change it", number.label));
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(Fail::new(format!(
+                            "{}: {first} did not change it: {e}",
+                            number.label
+                        )));
+                    }
+                };
                 let change = step_change(number, *start, moved, *up).map_err(Fail::new)?;
                 ctx.client
                     .command_ok("number", id, second, json!({}))
@@ -9107,7 +9127,9 @@ pub async fn sound_number_steps(ctx: &mut Ctx) -> Check {
             volume,
             "while the sound numbers were set back",
             async |ctx: &mut Ctx| {
-                let driver = steps_back(ctx, changed, result.is_err()).await;
+                // A number that kept its start value is set back too: the receiver can take the
+                // step late.
+                let driver = steps_back(ctx, changed, result.is_err() || unchanged > 0).await;
                 // The second connection reads the saved values and sends a line that differs.
                 let receiver = saved_back(avr, &saved).await;
                 join_errors(driver, receiver)
@@ -9117,6 +9139,9 @@ pub async fn sound_number_steps(ctx: &mut Ctx) -> Check {
     );
     let result = result.and_then(|()| {
         ensure!(different.is_empty(), "{}", notes.join(", "));
+        if unchanged == plans.len() {
+            return Err(Fail::skip(format!("nothing changed: {}", notes.join(", "))));
+        }
         Ok(notes.join(", "))
     });
     first_error(result, undo)

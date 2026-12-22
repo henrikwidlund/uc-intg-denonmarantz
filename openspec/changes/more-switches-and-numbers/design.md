@@ -168,9 +168,14 @@ an up and a down step (`steps!`, `:230`; `subwoofer_level_up`, `subwoofer_level_
     A number whose value in the driver differs from the value in the saved line of the second
     connection gets no command, and the check fails: a set back to the driver value could leave
     the number above its start on the receiver.
+    A number that keeps its start value for 6 s after the first step gets a note and no second
+    step: the receiver does not take the step, for example while a Dirac filter is active. The
+    check is skipped if no number changed.
     - Set back, as the other checks that change a setting (ADR 0035, rule 3): the start values
       and the source are saved to the restore file before the first step. After the steps, also
       after a failure, the check sets a changed number back with `set_value` through the driver.
+      A number that kept its start value after its step is set back too: the receiver can take
+      the step late.
       Then the second connection reads the saved values and sends a line that differs, only while
       the start source is selected, and the file is removed. After a stop, the next run sets the
       values back from the file.
@@ -338,7 +343,9 @@ not needed.
 
 - Decision 2: does a receiver report levels only for the subwoofers it has? The device test
   shows it for the test receiver.
-- Decision 5: the direction of `PSLFE UP` and the step size of `PSDELAY UP` are taken from the
-  library docs until `sound_number_steps` has run on a receiver.
+- Decision 5: `sound_number_steps` ran on a Denon AVC-A10H on 2026-12-22. `PSDELAY DOWN` and
+  `PSDELAY UP` moved the audio delay by 1 ms in the right direction. The receiver did not take
+  `PSLFE DOWN` (a Dirac filter was active), so the direction of `PSLFE UP` is still taken from
+  the library docs.
 - The Purpose text of the `number-entities` spec names only bass and treble. A delta cannot change
   it; fix it at archive time.

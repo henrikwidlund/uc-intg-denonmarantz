@@ -44,5 +44,5 @@
 
 ## 7. Verification
 
-- [ ] 7.1 The checks of the project context.
+- [x] 7.1 The checks of the project context.
 - [ ] 7.2 `tools/remote-sim` with a real receiver. Ask first: `sound_number_steps` changes the LFE level and the audio delay of the receiver and sets them back. Check that the new entities are listed, whether the test receiver answers `PSSWR ?` (if it answers neither `PSSWR ?` nor `CVSW`, the Subwoofer switch stays `UNKNOWN`: note it), that the new switches show the values of the receiver, that `config.json` has `reported_subwoofers` when the receiver reports a subwoofer level, and that `sound_number_steps` passes; note the measured audio delay step.

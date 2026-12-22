@@ -834,6 +834,10 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
     The LFE level must move by 1 dB. For the audio delay the note has the measured step in ms.
   - A number is not changed if the driver does not offer it, if the entity has no range, if it has no value,
     if the second connection did not read its value, or if the range has only one value.
+  - A number that keeps its start value for 6 s after the first step gets the note "did not change it" and
+    no second step: the receiver does not take the step, for example while a Dirac filter is active. The
+    number is still set back with `set_value`: the receiver can take the step late. The check is skipped if
+    no number changed.
   - A number whose value in the driver differs from the value that the second connection read is not changed,
     and the check fails with both values: a set back could leave the number above its start on the receiver.
   - What the check can send to the receiver, and nothing else: `PSLFE UP`, `PSLFE DOWN`, `PSDELAY UP` and
