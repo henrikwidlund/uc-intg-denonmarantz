@@ -483,6 +483,23 @@
       ]
     }
   },
+  "number.audio_delay.SERIAL0000001": {
+    "entity_id": "number.audio_delay.SERIAL0000001",
+    "entity_type": "number",
+    "features": [
+      "value"
+    ],
+    "name": {
+      "en": "AVR Audio Delay"
+    },
+    "options": {
+      "decimals": 0,
+      "max": 500.0,
+      "min": 0.0,
+      "step": 1.0,
+      "unit": "ms"
+    }
+  },
   "number.bass.SERIAL0000001": {
     "entity_id": "number.bass.SERIAL0000001",
     "entity_type": "number",
@@ -497,6 +514,107 @@
       "max": 6.0,
       "min": -6.0,
       "step": 1.0,
+      "unit": "dB"
+    }
+  },
+  "number.bass_sync.SERIAL0000001": {
+    "entity_id": "number.bass_sync.SERIAL0000001",
+    "entity_type": "number",
+    "features": [
+      "value"
+    ],
+    "name": {
+      "en": "AVR Bass Sync"
+    },
+    "options": {
+      "decimals": 0,
+      "max": 16.0,
+      "min": 0.0,
+      "step": 1.0
+    }
+  },
+  "number.center_level.SERIAL0000001": {
+    "entity_id": "number.center_level.SERIAL0000001",
+    "entity_type": "number",
+    "features": [
+      "value"
+    ],
+    "name": {
+      "en": "AVR Center Level"
+    },
+    "options": {
+      "decimals": 1,
+      "max": 12.0,
+      "min": -12.0,
+      "step": 0.5,
+      "unit": "dB"
+    }
+  },
+  "number.dialog_control.SERIAL0000001": {
+    "entity_id": "number.dialog_control.SERIAL0000001",
+    "entity_type": "number",
+    "features": [
+      "value"
+    ],
+    "name": {
+      "en": "AVR Dialog Control"
+    },
+    "options": {
+      "decimals": 0,
+      "max": 6.0,
+      "min": 0.0,
+      "step": 1.0,
+      "unit": "dB"
+    }
+  },
+  "number.dialog_level.SERIAL0000001": {
+    "entity_id": "number.dialog_level.SERIAL0000001",
+    "entity_type": "number",
+    "features": [
+      "value"
+    ],
+    "name": {
+      "en": "AVR Dialog Level"
+    },
+    "options": {
+      "decimals": 0,
+      "max": 12.0,
+      "min": -12.0,
+      "step": 1.0,
+      "unit": "dB"
+    }
+  },
+  "number.lfe_level.SERIAL0000001": {
+    "entity_id": "number.lfe_level.SERIAL0000001",
+    "entity_type": "number",
+    "features": [
+      "value"
+    ],
+    "name": {
+      "en": "AVR LFE Level"
+    },
+    "options": {
+      "decimals": 0,
+      "max": 0.0,
+      "min": -10.0,
+      "step": 1.0,
+      "unit": "dB"
+    }
+  },
+  "number.subwoofer_1_level.SERIAL0000001": {
+    "entity_id": "number.subwoofer_1_level.SERIAL0000001",
+    "entity_type": "number",
+    "features": [
+      "value"
+    ],
+    "name": {
+      "en": "AVR Subwoofer 1 Level"
+    },
+    "options": {
+      "decimals": 1,
+      "max": 12.0,
+      "min": -12.0,
+      "step": 0.5,
       "unit": "dB"
     }
   },
@@ -3859,6 +3977,18 @@
       "decimals": 1
     }
   },
+  "switch.audyssey_lfc.SERIAL0000001": {
+    "device_class": "switch",
+    "entity_id": "switch.audyssey_lfc.SERIAL0000001",
+    "entity_type": "switch",
+    "features": [
+      "on_off",
+      "toggle"
+    ],
+    "name": {
+      "en": "AVR Audyssey LFC"
+    }
+  },
   "switch.bluetooth_transmitter.SERIAL0000001": {
     "device_class": "switch",
     "entity_id": "switch.bluetooth_transmitter.SERIAL0000001",
@@ -3871,6 +4001,42 @@
       "en": "AVR Bluetooth Transmitter"
     }
   },
+  "switch.center_spread.SERIAL0000001": {
+    "device_class": "switch",
+    "entity_id": "switch.center_spread.SERIAL0000001",
+    "entity_type": "switch",
+    "features": [
+      "on_off",
+      "toggle"
+    ],
+    "name": {
+      "en": "AVR Center Spread"
+    }
+  },
+  "switch.cinema_eq.SERIAL0000001": {
+    "device_class": "switch",
+    "entity_id": "switch.cinema_eq.SERIAL0000001",
+    "entity_type": "switch",
+    "features": [
+      "on_off",
+      "toggle"
+    ],
+    "name": {
+      "en": "AVR Cinema EQ"
+    }
+  },
+  "switch.dialog_level_adjust.SERIAL0000001": {
+    "device_class": "switch",
+    "entity_id": "switch.dialog_level_adjust.SERIAL0000001",
+    "entity_type": "switch",
+    "features": [
+      "on_off",
+      "toggle"
+    ],
+    "name": {
+      "en": "AVR Dialog Level Adjust"
+    }
+  },
   "switch.dynamic_eq.SERIAL0000001": {
     "device_class": "switch",
     "entity_id": "switch.dynamic_eq.SERIAL0000001",
@@ -3881,6 +4047,126 @@
     ],
     "name": {
       "en": "AVR Dynamic EQ"
+    }
+  },
+  "switch.front_height.SERIAL0000001": {
+    "device_class": "switch",
+    "entity_id": "switch.front_height.SERIAL0000001",
+    "entity_type": "switch",
+    "features": [
+      "on_off",
+      "toggle"
+    ],
+    "name": {
+      "en": "AVR Front Height"
+    }
+  },
+  "switch.graphic_eq.SERIAL0000001": {
+    "device_class": "switch",
+    "entity_id": "switch.graphic_eq.SERIAL0000001",
+    "entity_type": "switch",
+    "features": [
+      "on_off",
+      "toggle"
+    ],
+    "name": {
+      "en": "AVR Graphic EQ"
+    }
+  },
+  "switch.headphone_eq.SERIAL0000001": {
+    "device_class": "switch",
+    "entity_id": "switch.headphone_eq.SERIAL0000001",
+    "entity_type": "switch",
+    "features": [
+      "on_off",
+      "toggle"
+    ],
+    "name": {
+      "en": "AVR Headphone EQ"
+    }
+  },
+  "switch.imax_subwoofer_mode.SERIAL0000001": {
+    "device_class": "switch",
+    "entity_id": "switch.imax_subwoofer_mode.SERIAL0000001",
+    "entity_type": "switch",
+    "features": [
+      "on_off",
+      "toggle"
+    ],
+    "name": {
+      "en": "AVR IMAX Subwoofer Mode"
+    }
+  },
+  "switch.loudness_management.SERIAL0000001": {
+    "device_class": "switch",
+    "entity_id": "switch.loudness_management.SERIAL0000001",
+    "entity_type": "switch",
+    "features": [
+      "on_off",
+      "toggle"
+    ],
+    "name": {
+      "en": "AVR Loudness Management"
+    }
+  },
+  "switch.neural_x.SERIAL0000001": {
+    "device_class": "switch",
+    "entity_id": "switch.neural_x.SERIAL0000001",
+    "entity_type": "switch",
+    "features": [
+      "on_off",
+      "toggle"
+    ],
+    "name": {
+      "en": "AVR Neural:X"
+    }
+  },
+  "switch.speaker_virtualizer.SERIAL0000001": {
+    "device_class": "switch",
+    "entity_id": "switch.speaker_virtualizer.SERIAL0000001",
+    "entity_type": "switch",
+    "features": [
+      "on_off",
+      "toggle"
+    ],
+    "name": {
+      "en": "AVR Speaker Virtualizer"
+    }
+  },
+  "switch.subwoofer.SERIAL0000001": {
+    "device_class": "switch",
+    "entity_id": "switch.subwoofer.SERIAL0000001",
+    "entity_type": "switch",
+    "features": [
+      "on_off",
+      "toggle"
+    ],
+    "name": {
+      "en": "AVR Subwoofer"
+    }
+  },
+  "switch.subwoofer_level_adjust.SERIAL0000001": {
+    "device_class": "switch",
+    "entity_id": "switch.subwoofer_level_adjust.SERIAL0000001",
+    "entity_type": "switch",
+    "features": [
+      "on_off",
+      "toggle"
+    ],
+    "name": {
+      "en": "AVR Subwoofer Level Adjust"
+    }
+  },
+  "switch.tactile_transducer.SERIAL0000001": {
+    "device_class": "switch",
+    "entity_id": "switch.tactile_transducer.SERIAL0000001",
+    "entity_type": "switch",
+    "features": [
+      "on_off",
+      "toggle"
+    ],
+    "name": {
+      "en": "AVR Tactile Transducer"
     }
   },
   "switch.tone_control.SERIAL0000001": {

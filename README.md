@@ -100,7 +100,18 @@ Audyssey. Please report problems as [issues](https://github.com/henrikwidlund/uc
 - **More entities** (with telnet, some also with HTTP only, see
   [HTTP connection mode](#http-connection-mode)):
   - Switches: tone control, Dynamic EQ, the three trigger outputs and the Bluetooth transmitter.
+  - Switches with telnet only: subwoofer (one switch for all subwoofers), subwoofer level adjust, Cinema EQ,
+    loudness management, speaker virtualizer, Neural:X, center spread, Audyssey LFC, graphic EQ, headphone EQ,
+    dialog level adjust, front height, auto flag detect, tactile transducer and IMAX subwoofer mode.
   - Numbers: bass and treble.
+  - Numbers with telnet only: the levels of subwoofer 1 to 4 and the center level (-12 to 12 dB in steps of
+    0.5), dialog level (-12 to 12 dB), dialog control (0 to 6 dB), LFE level (-10 to 0 dB), bass sync (0 to 16)
+    and audio delay (0 to 500 ms; receivers from before about 2016 take 0 to 200 ms).
+  - The level of subwoofer 2, 3 or 4 is offered after the receiver reported a level for that subwoofer or a
+    higher one. The driver stores the highest one, see [Values in config.json](#values-in-configjson).
+  - A subwoofer level change turns subwoofer level adjust on first when the receiver has reported it off, and
+    a dialog level change does the same with dialog level adjust: the receiver uses the levels only while it
+    is on. A receiver that does not report the setting gets only the level change.
   - Selects: the Audyssey MultEQ mode, the quick select (smart select on Marantz), the tuner band, the tuner
     preset and the Bluetooth output.
   - Sensors: the active Dirac filter, the Bluetooth level and the sound mode category (movie, music, game or
@@ -143,7 +154,9 @@ answers OK and writes the reason to the log:
   - a select option that is not in the list;
   - a select step past the end of the list with `cycle` set to false;
   - a switch toggle while the state of the switch is not known;
-  - a bass or treble step above 1 while the level is not known.
+  - a number step above one step of the number while its value is not known (for example a bass step of 2,
+    or a subwoofer level step of 1 dB);
+  - a number value outside the range that the receiver lists.
 - A HEOS command that HEOS refuses because it is busy is sent once more after 0.25 seconds. If HEOS is still
   busy, the command is not done, and the log has a warning.
 - A command is not done when the receiver is not connected or does not answer in time. The log has a
@@ -484,6 +497,9 @@ version is not used: choose the level again. `settings.json` can be deleted.
 - Restore: tick _Advanced setup_ on the first page and choose _Restore a backup_, in the menu or on the next
   page of a new setup. Paste the text.
 - A restore replaces all configured receivers. An empty list removes all receivers.
+- A receiver of the backup that is configured keeps the values that the driver learned from the receiver: the
+  newer probe result, the higher count of reported quick selects and the higher `reported_subwoofers`. The
+  driver writes them to `config.json` again, see [Values in config.json](#values-in-configjson).
 - The log level is not in the backup.
 - A backup of an earlier version cannot be restored: make a new backup after the update.
 - A restore refuses a backup with a receiver that is not an object, or with an id that is missing, not a
@@ -604,6 +620,9 @@ a file without them loads.
 - The receiver type, the HTTP read method and `CommApiVers` (the protocol generation).
 - Whether the receiver has a tuner.
 - The form and the names of the tuner presets, and the names of the network favorites.
+- `reported_subwoofers`: the highest subwoofer, 1 to 4, for which the receiver reported a level. The level
+  numbers of subwoofer 2 to 4 follow it. It only grows: after a subwoofer is removed, its level number stays
+  until the receiver is removed from the driver and added again.
 - `info`: what the last full connect found, with the web interface port.
 - `missing`: the HTTP sources and web interface pages that the receiver does not have.
 - `probe`: the result of the last probe.

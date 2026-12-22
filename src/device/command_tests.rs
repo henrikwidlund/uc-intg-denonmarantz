@@ -107,6 +107,23 @@ async fn the_switches_send_their_commands() {
         (SwitchKind::Trigger2, "off", "TR2%20OFF"),
         (SwitchKind::Trigger3, "on", "TR3%20ON"),
         (SwitchKind::BluetoothTransmitter, "on", "BTTX%20ON"),
+        (SwitchKind::Subwoofer, "on", "PSSWR%20ON"),
+        (SwitchKind::Subwoofer, "off", "PSSWR%20OFF"),
+        (SwitchKind::SubwooferLevelAdjust, "on", "PSSWL%20ON"),
+        (SwitchKind::SubwooferLevelAdjust, "off", "PSSWL%20OFF"),
+        (SwitchKind::CinemaEq, "on", "PSCINEMA%20EQ.ON"),
+        (SwitchKind::LoudnessManagement, "off", "PSLOM%20OFF"),
+        (SwitchKind::SpeakerVirtualizer, "on", "PSSPV%20ON"),
+        (SwitchKind::NeuralX, "off", "PSNEURAL%20OFF"),
+        (SwitchKind::CenterSpread, "on", "PSCES%20ON"),
+        (SwitchKind::AudysseyLfc, "on", "PSLFC%20ON"),
+        (SwitchKind::GraphicEq, "off", "PSGEQ%20OFF"),
+        (SwitchKind::HeadphoneEq, "on", "PSHEQ%20ON"),
+        (SwitchKind::DialogLevelAdjust, "on", "PSDIL%20ON"),
+        (SwitchKind::FrontHeight, "off", "PSFH:OFF"),
+        (SwitchKind::AutoFlagDetect, "on", "PSAFD%20ON"),
+        (SwitchKind::TactileTransducer, "on", "SSTTR%20ON"),
+        (SwitchKind::ImaxSubwooferMode, "off", "PSIMAXSWM%20OFF"),
     ] {
         assert_eq!(
             vec![expected.to_owned()],
@@ -165,6 +182,128 @@ async fn a_larger_number_step_sets_the_level() {
     )
     .await;
     assert_eq!(vec!["PSTONE%20CTRL%20ON", "PSBAS%2052"], commands);
+}
+
+/// The fake receiver reports none of these values.
+#[tokio::test]
+async fn the_sound_numbers_send_their_values() {
+    use NumberKind as N;
+    for (kind, value, expected) in [
+        (N::CenterLevel, json!(0.5), "PSCLV%20505"),
+        (N::CenterLevel, json!(-20), "PSCLV%2038"),
+        (N::DialogControl, json!(4), "PSDIC%2004"),
+        // The receiver counts the LFE level as dB below 0 dB.
+        (N::LfeLevel, json!(-3), "PSLFE%2003"),
+        (N::LfeLevel, json!(5), "PSLFE%2000"),
+        (N::BassSync, json!(5.4), "PSBSC%2005"),
+        (N::AudioDelay, json!(120), "PSDELAY%20120"),
+        (N::AudioDelay, json!(900), "PSDELAY%20500"),
+    ] {
+        let set = params(&json!({ "value": value }));
+        let commands = sent(EntityKind::Number(kind), "set_value", Some(&set)).await;
+        assert_eq!(vec![expected.to_owned()], commands, "{kind:?} {value}");
+    }
+    // One step is counted by the receiver.
+    for (kind, cmd, expected) in [
+        (N::CenterLevel, "increment", "PSCLV%20UP"),
+        (N::CenterLevel, "decrement", "PSCLV%20DOWN"),
+        (N::DialogControl, "increment", "PSDIC%20UP"),
+        (N::DialogControl, "decrement", "PSDIC%20DOWN"),
+        (N::LfeLevel, "increment", "PSLFE%20UP"),
+        (N::LfeLevel, "decrement", "PSLFE%20DOWN"),
+        (N::BassSync, "increment", "PSBSC%20UP"),
+        (N::BassSync, "decrement", "PSBSC%20DOWN"),
+        (N::AudioDelay, "increment", "PSDELAY%20UP"),
+        (N::AudioDelay, "decrement", "PSDELAY%20DOWN"),
+    ] {
+        let commands = sent(EntityKind::Number(kind), cmd, None).await;
+        assert_eq!(vec![expected.to_owned()], commands, "{kind:?} {cmd}");
+    }
+}
+
+/// The fake receiver does not report the level adjust of the subwoofer and dialog levels. A
+/// receiver without the setting does the same, so the driver sends only the level change.
+#[tokio::test]
+async fn a_level_with_an_unknown_level_adjust_sends_only_the_change() {
+    use NumberKind as N;
+    let set = params(&json!({ "value": -1.5 }));
+    for (kind, expected) in [
+        (N::Subwoofer1Level, "PSSWL%20485"),
+        (N::Subwoofer2Level, "PSSWL2%20485"),
+        (N::Subwoofer3Level, "PSSWL3%20485"),
+        (N::Subwoofer4Level, "PSSWL4%20485"),
+    ] {
+        let commands = sent(EntityKind::Number(kind), "set_value", Some(&set)).await;
+        assert_eq!(vec![expected], commands, "{kind:?}");
+    }
+    let commands = sent(EntityKind::Number(N::Subwoofer2Level), "increment", None).await;
+    assert_eq!(vec!["PSSWL2%20UP"], commands);
+    let commands = sent(EntityKind::Number(N::Subwoofer1Level), "decrement", None).await;
+    assert_eq!(vec!["PSSWL%20DOWN"], commands);
+    let three = params(&json!({ "value": 3 }));
+    let dialog = EntityKind::Number(N::DialogLevel);
+    let commands = sent(dialog, "set_value", Some(&three)).await;
+    assert_eq!(vec!["PSDIL%2053"], commands);
+    let commands = sent(dialog, "increment", None).await;
+    assert_eq!(vec!["PSDIL%20UP"], commands);
+    let commands = sent(dialog, "decrement", None).await;
+    assert_eq!(vec!["PSDIL%20DOWN"], commands);
+}
+
+/// A step above one step of the number needs the value. The fake receiver does not report it, so
+/// nothing is sent.
+#[tokio::test]
+async fn a_larger_step_of_a_sound_number_with_an_unknown_value_sends_nothing() {
+    use NumberKind as N;
+    let two = params(&json!({ "step": 2 }));
+    for kind in [
+        N::Subwoofer1Level,
+        N::DialogLevel,
+        N::CenterLevel,
+        N::DialogControl,
+        N::LfeLevel,
+        N::BassSync,
+        N::AudioDelay,
+    ] {
+        for cmd in ["increment", "decrement"] {
+            let (result, commands) = send(true, EntityKind::Number(kind), cmd, Some(&two)).await;
+            assert!(
+                matches!(result, Err(ServiceError::Blocked(_))),
+                "{kind:?} {cmd}: {result:?}"
+            );
+            assert!(commands.is_empty(), "{kind:?} {cmd}: {commands:?}");
+        }
+    }
+}
+
+/// A receiver can list a narrower range than the range of the number. A value outside it is
+/// refused by the library: nothing is sent.
+#[tokio::test]
+async fn a_value_outside_the_range_that_the_receiver_lists_sends_nothing() {
+    let fake = Fake::start_with_info(
+        b"<Device_Info><CommApiVers>0301</CommApiVers><ModelName>AVR-X1700H</ModelName>\
+        <DeviceZones>2</DeviceZones><MacAddress>0123456789AB</MacAddress>\
+        <DeviceCapabilities><Setup><AudioDelay><MinValue>0</MinValue><MaxValue>200</MaxValue>\
+        <StepValue>1</StepValue></AudioDelay></Setup></DeviceCapabilities></Device_Info>",
+    )
+    .await;
+    let avr = crate::device::discovery::GatedAvr::from(fake.avr().await);
+    let set = async |value: u16| {
+        let params = params(&json!({ "value": value }));
+        let kind = EntityKind::Number(NumberKind::AudioDelay);
+        let msg = Command::api(kind, "set_value", Some(params));
+        run(&avr, None, &cfg(), &Expected::default(), &Job::single(msg)).await
+    };
+    let known = fake.commands().len();
+    let result = set(300).await;
+    assert!(
+        matches!(result, Err(ServiceError::Blocked(_))),
+        "{result:?}"
+    );
+    assert!(result.is_err_and(|e| e.answers_ok()));
+    assert_eq!(known, fake.commands().len());
+    set(150).await.expect("a value in the range");
+    assert_eq!(vec!["PSDELAY%20150".to_owned()], fake.commands()[known..]);
 }
 
 #[tokio::test]
@@ -245,7 +384,19 @@ async fn an_unknown_option_is_refused_and_nothing_is_sent() {
 async fn nothing_is_sent_while_the_receiver_is_off() {
     let set = params(&json!({ "value": 2 }));
     let option = params(&json!({ "option": "Reference" }));
-    let cases: [Case<'_>; 3] = [
+    let cases: [Case<'_>; 7] = [
+        (EntityKind::Switch(SwitchKind::Subwoofer), "off", None),
+        (EntityKind::Switch(SwitchKind::CinemaEq), "on", None),
+        (
+            EntityKind::Number(NumberKind::Subwoofer1Level),
+            "set_value",
+            Some(&set),
+        ),
+        (
+            EntityKind::Number(NumberKind::DialogLevel),
+            "increment",
+            None,
+        ),
         (EntityKind::Switch(SwitchKind::ToneControl), "on", None),
         (
             EntityKind::Number(NumberKind::Bass),

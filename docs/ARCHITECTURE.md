@@ -87,11 +87,16 @@ connections to the receivers are not closed: they end with the process.
   the entities when the receiver can have other entities, and stores them.
 - Found values that the actor sent before its newest `UpdateConfig` (an older version) count
   only in part: the names of the tuner presets and favorites, the form of the tuner presets, a
-  newer probe and a higher reported quick select. The same holds in the store when another
-  writer, for example a setup, changed the stored receiver after the manager read it: the new
-  stored values win, in the store and then in memory. After a failed write, a found value is
-  stored only when the actor finds it again, for example at the next start. A setup write or a
-  later write of found values replaces it in memory.
+  newer probe, a higher reported quick select and a higher reported subwoofer. The same holds
+  in the store when another writer, for example a setup, changed the stored receiver after the
+  manager read it: the new stored values win, in the store and then in memory. After a failed
+  write, a found value is stored only when the actor finds it again, for example at the next
+  start. A setup write or a later write of found values replaces it in memory.
+- A stored configuration that lacks a learned value of the receiver in memory (a newer probe, a
+  higher reported quick select or a higher reported subwoofer), for example after a restore,
+  keeps it: the manager takes the value before it changes the entities, so no entity is removed,
+  and writes it to the store. A receiver that was removed and added again is new in memory and
+  gets no old value.
 - The manager answers the probes of the setup flow (`setup/host.rs`) through the actor, on a
   local task, so the manager does not wait. A receiver without an actor answers `NoLink`.
 - Before the library stores a receiver of a setup or a restore, the setup sends `StartAgain`. The

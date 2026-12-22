@@ -372,6 +372,7 @@ pub fn expected(state: &State) -> Vec<Expected> {
     };
     let zone = state.zone(Zone::Main);
     let device = state.device();
+    let sound = &device.sound_settings;
     // The name as the driver shows it, see `driver_name`. A source that is not in the list gets
     // its display name.
     let source_label = |source: &Source| {
@@ -456,6 +457,38 @@ pub fn expected(state: &State) -> Vec<Expected> {
         (
             "switch.bluetooth_transmitter",
             on_off(device.bluetooth_transmitter),
+        ),
+        ("switch.subwoofer", on_off(sound.subwoofer)),
+        (
+            "switch.subwoofer_level_adjust",
+            on_off(sound.subwoofer_level_adjust),
+        ),
+        ("switch.cinema_eq", on_off(sound.cinema_eq)),
+        (
+            "switch.loudness_management",
+            on_off(sound.loudness_management),
+        ),
+        (
+            "switch.speaker_virtualizer",
+            on_off(sound.speaker_virtualizer),
+        ),
+        ("switch.neural_x", on_off(sound.neural_x)),
+        ("switch.center_spread", on_off(sound.center_spread)),
+        ("switch.audyssey_lfc", on_off(device.lfc)),
+        ("switch.graphic_eq", on_off(sound.graphic_eq)),
+        ("switch.headphone_eq", on_off(sound.headphone_eq)),
+        (
+            "switch.dialog_level_adjust",
+            on_off(sound.dialog_level_adjust),
+        ),
+        ("switch.front_height", on_off(sound.front_height)),
+        (
+            "switch.tactile_transducer",
+            on_off(sound.tactile_transducer),
+        ),
+        (
+            "switch.imax_subwoofer_mode",
+            on_off(sound.imax_subwoofer_mode),
         ),
         ("number.bass", zone.bass.map(|l| l.db().to_string())),
         ("number.treble", zone.treble.map(|l| l.db().to_string())),

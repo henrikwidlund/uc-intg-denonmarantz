@@ -172,6 +172,12 @@ impl Queries {
         self.select(|query| texts.contains(&query))
     }
 
+    /// The queries of the list that are in `texts`, for [`read`]. A text that is not in the list
+    /// is left out.
+    pub fn any_of(&self, texts: &[&str]) -> Part<'_> {
+        self.select(|query| texts.contains(&query))
+    }
+
     /// The queries of the list for which `keep` returns true, in their order.
     fn select(&self, mut keep: impl FnMut(&'static str) -> bool) -> Part<'_> {
         Part {
@@ -2506,6 +2512,12 @@ mod tests {
     #[should_panic(expected = "is not a part of the queries")]
     fn only_takes_queries_of_the_list() {
         let _ = HEAD_QUERIES.only(&["PW?"]);
+    }
+
+    #[test]
+    fn any_of_leaves_out_a_query_that_is_not_in_the_list() {
+        let part = HEAD_QUERIES.any_of(&["PW?", "SI?"]);
+        assert_eq!(["SI?"], part.asked[..]);
     }
 
     #[test]

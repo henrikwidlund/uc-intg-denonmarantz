@@ -98,6 +98,17 @@ struct Started {
 }
 
 impl Started {
+    /// The configurations of the queued `UpdateConfig` messages. The other queued messages are
+    /// dropped.
+    fn updates(&mut self) -> Vec<DeviceConfig> {
+        std::iter::from_fn(|| self.rx.try_recv().ok())
+            .filter_map(|msg| match msg {
+                DeviceMsg::UpdateConfig(cfg) => Some(*cfg),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The names of the queued messages. [`DeviceMsg::SendAll`] is left out: the link sends it
     /// when the entities change, and the fake actor sends no entities.
     fn messages(&mut self) -> Vec<String> {
@@ -1045,6 +1056,243 @@ async fn an_older_higher_quick_select_changes_the_entities() {
         until("the stored values", || running.stored(&a.id) == expected).await;
         assert_eq!(Some(expected.clone()), running.device(&a.id).await);
         assert_eq!(entities_of(&expected), available(&mut remote).await);
+        running.stop([remote]).await;
+    })
+    .await;
+}
+
+/// The number of `Updated` changes of the store that `changes` holds, which are then taken.
+fn stored_updates(changes: &mut DeviceChanges<DeviceConfig>) -> usize {
+    let mut updates = 0;
+    while let Some(Some(change)) = changes.next().now_or_never() {
+        updates += usize::from(matches!(change, DeviceChange::Updated { .. }));
+    }
+    updates
+}
+
+/// A receiver in telnet mode whose learned values add entities: subwoofer 2 reported, and
+/// quick select 6 reported on a receiver that lists none.
+fn learned_receiver() -> DeviceConfig {
+    let mut a = crate::config_store::read_with_quick_selects(receiver(), Some(0));
+    assert!(a.raise_reported_quick_selects(6));
+    assert!(a.raise_reported_subwoofers(2));
+    a
+}
+
+/// A stored configuration with a lower learned value, for example from a restore, keeps the
+/// value of the manager: no entity is removed, the actor gets the learned values, and the store
+/// gets them again.
+#[tokio::test]
+async fn a_store_change_with_lower_learned_values_keeps_them() {
+    local(async {
+        let (actors, start) = fake_actors();
+        let a = learned_receiver();
+        let running = Running::start("lower-learned", &[&a], start).await;
+        let a = running.stored(&a.id);
+        let mut remote = running.driver.remote().await;
+        let mut no_subwoofers = a.clone();
+        no_subwoofers.reported_subwoofers = None;
+        let mut no_quick_selects = a.clone();
+        no_quick_selects.edit_info(|info| info.reported_quick_selects = 0);
+        for (seconds, lower) in (5..).zip([no_subwoofers, no_quick_selects]) {
+            assert_ne!(
+                entities_of(&a),
+                entities_of(&lower),
+                "the test needs a change"
+            );
+            // Another setting, so the actor gets a message.
+            let restored = DeviceConfig {
+                signal_poll_secs: Some(seconds),
+                ..lower
+            };
+            let expected = DeviceConfig {
+                signal_poll_secs: Some(seconds),
+                ..a.clone()
+            };
+            running
+                .devices
+                .replace(vec![restored])
+                .await
+                .expect("restored");
+            until("the stored values", || running.stored(&a.id) == expected).await;
+            assert_eq!(Some(expected.clone()), running.device(&a.id).await);
+            assert_eq!(entities_of(&a), available(&mut remote).await);
+            // One message: the store change of the learned values is not a new configuration.
+            assert_eq!(vec![expected], actors.borrow_mut()[0].updates());
+        }
+        // The same configuration without a learned value changes only the store.
+        let mut lower = running.stored(&a.id);
+        let expected = lower.clone();
+        lower.reported_subwoofers = None;
+        running
+            .devices
+            .replace(vec![lower])
+            .await
+            .expect("restored");
+        until("the stored values", || running.stored(&a.id) == expected).await;
+        assert_eq!(Some(expected), running.device(&a.id).await);
+        assert_eq!(entities_of(&a), available(&mut remote).await);
+        assert_eq!(Vec::<DeviceConfig>::new(), actors.borrow_mut()[0].updates());
+        assert_eq!(1, actors.borrow().len());
+        running.stop([remote]).await;
+    })
+    .await;
+}
+
+/// A new configuration that lacks no learned value changes the store once: a second reader of
+/// the store changes sees one `Updated`. The test does not show that the manager skips
+/// `store_learned`: a store update that changes nothing sends no change.
+#[tokio::test]
+async fn a_store_change_that_lacks_nothing_is_not_stored_again() {
+    local(async {
+        let (actors, start) = fake_actors();
+        let a = learned_receiver();
+        let running = Running::start("lacks-nothing", &[&a], start).await;
+        let a = running.stored(&a.id);
+        let mut changes = running.devices.changes();
+        assert_eq!(0, stored_updates(&mut changes));
+        let setup = DeviceConfig {
+            signal_poll_secs: Some(5),
+            ..a.clone()
+        };
+        running
+            .devices
+            .add_or_update(setup.clone())
+            .await
+            .expect("stored");
+        until("the new configuration", || {
+            actors.borrow_mut()[0].updates() == [setup.clone()]
+        })
+        .await;
+        // The manager has handled the change.
+        assert_eq!(Some(setup.clone()), running.device(&a.id).await);
+        assert_eq!(1, stored_updates(&mut changes));
+        assert_eq!(setup, running.stored(&a.id));
+        running.stop([]).await;
+    })
+    .await;
+}
+
+/// A stored configuration with an older probe result, for example from a restore, keeps the
+/// probe result of the manager, and the store gets it again. One with a newer probe result
+/// wins and changes the store once.
+#[tokio::test]
+async fn a_store_change_keeps_the_newer_probe_result() {
+    local(async {
+        let (actors, start) = fake_actors();
+        let without = learned_receiver();
+        let mut a = without.clone();
+        a.add_probe(ProbeResult::default());
+        let running = Running::start("newer-probe", &[&a], start).await;
+        let a = running.stored(&a.id);
+        assert_eq!(Some(1), a.probe().map(|probe| probe.number));
+        // Another setting, so the actor gets a message.
+        let restored = DeviceConfig {
+            signal_poll_secs: Some(5),
+            ..without
+        };
+        let expected = DeviceConfig {
+            signal_poll_secs: Some(5),
+            ..a.clone()
+        };
+        running
+            .devices
+            .replace(vec![restored])
+            .await
+            .expect("restored");
+        until("the stored probe result", || {
+            running.stored(&a.id) == expected
+        })
+        .await;
+        assert_eq!(Some(expected.clone()), running.device(&a.id).await);
+        assert_eq!(vec![expected.clone()], actors.borrow_mut()[0].updates());
+
+        let mut changes = running.devices.changes();
+        assert_eq!(0, stored_updates(&mut changes));
+        let mut newer = expected;
+        newer.add_probe(ProbeResult::default());
+        assert_eq!(Some(2), newer.probe().map(|probe| probe.number));
+        running
+            .devices
+            .replace(vec![newer.clone()])
+            .await
+            .expect("restored");
+        until("the newer probe result", || {
+            actors.borrow_mut()[0].updates() == [newer.clone()]
+        })
+        .await;
+        // The manager has handled the change.
+        assert_eq!(Some(newer.clone()), running.device(&a.id).await);
+        assert_eq!(1, stored_updates(&mut changes));
+        assert_eq!(newer, running.stored(&a.id));
+        running.stop([]).await;
+    })
+    .await;
+}
+
+/// A receiver that is removed and added again starts without the learned values of before.
+#[tokio::test]
+async fn a_removed_receiver_that_is_added_again_has_no_old_learned_values() {
+    local(async {
+        let (actors, start) = fake_actors();
+        let a = learned_receiver();
+        let running = Running::start("learned-added-again", &[&a], start).await;
+        let mut remote = running.driver.remote().await;
+        running.devices.remove(&a.id).await.expect("removed");
+        until_async(
+            "no entities",
+            async || available(&mut remote).await,
+            Vec::is_empty,
+        )
+        .await;
+        let mut fresh = receiver();
+        fresh.id.clone_from(&a.id);
+        assert_eq!(None, fresh.reported_subwoofers);
+        running
+            .devices
+            .add_or_update(fresh.clone())
+            .await
+            .expect("stored");
+        until_async(
+            "the new entities",
+            async || available(&mut remote).await,
+            |entities| *entities == entities_of(&fresh),
+        )
+        .await;
+        assert_ne!(entities_of(&a), entities_of(&fresh));
+        assert_eq!(Some(fresh.clone()), running.device(&a.id).await);
+        assert_eq!(fresh, running.stored(&a.id));
+        assert_eq!(2, actors.borrow().len());
+        assert_eq!(fresh, actors.borrow()[1].cfg);
+        running.stop([remote]).await;
+    })
+    .await;
+}
+
+/// Found values with a higher reported subwoofer change the entities: the receiver gets the
+/// level number of that subwoofer, and the value is stored.
+#[tokio::test]
+async fn a_found_higher_subwoofer_changes_the_entities() {
+    local(async {
+        let (actors, start) = fake_actors();
+        let a = receiver();
+        let running = Running::start("found-subwoofer", &[&a], start).await;
+        let a = running.stored(&a.id);
+        let mut remote = running.driver.remote().await;
+        assert_eq!(entities_of(&a), available(&mut remote).await);
+        let level =
+            EntityKind::Number(crate::entities::NumberKind::Subwoofer2Level).entity_id(a.key());
+        let has_level = |entities: &[(String, String)]| entities.iter().any(|(id, _)| *id == level);
+        assert!(!has_level(&entities_of(&a)));
+        let mut expected = a.clone();
+        assert!(expected.raise_reported_subwoofers(2));
+        actors.borrow()[0].found_at(0, expected.clone());
+        until("the stored values", || running.stored(&a.id) == expected).await;
+        assert_eq!(Some(2), running.stored(&a.id).reported_subwoofers);
+        assert_eq!(Some(expected.clone()), running.device(&a.id).await);
+        let entities = available(&mut remote).await;
+        assert!(has_level(&entities), "{entities:?}");
+        assert_eq!(entities_of(&expected), entities);
         running.stop([remote]).await;
     })
     .await;

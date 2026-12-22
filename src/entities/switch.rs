@@ -8,7 +8,7 @@ use crate::device::state::Dirty;
 use crate::entities::{Attributes, EntityKind, SwitchKind, View, drop_same, entity_name, store};
 use crate::errors::ServiceError;
 use denon_marantz::proto::Trigger;
-use denon_marantz::{Avr, Query, State};
+use denon_marantz::{Avr, Query, State, Toggle};
 use ucr_integration::entity as lib;
 
 pub const fn name(kind: SwitchKind) -> &'static str {
@@ -19,6 +19,21 @@ pub const fn name(kind: SwitchKind) -> &'static str {
         SwitchKind::Trigger2 => "Trigger 2",
         SwitchKind::Trigger3 => "Trigger 3",
         SwitchKind::BluetoothTransmitter => "Bluetooth Transmitter",
+        SwitchKind::Subwoofer => "Subwoofer",
+        SwitchKind::SubwooferLevelAdjust => "Subwoofer Level Adjust",
+        SwitchKind::CinemaEq => "Cinema EQ",
+        SwitchKind::LoudnessManagement => "Loudness Management",
+        SwitchKind::SpeakerVirtualizer => "Speaker Virtualizer",
+        SwitchKind::NeuralX => "Neural:X",
+        SwitchKind::CenterSpread => "Center Spread",
+        SwitchKind::AudysseyLfc => "Audyssey LFC",
+        SwitchKind::GraphicEq => "Graphic EQ",
+        SwitchKind::HeadphoneEq => "Headphone EQ",
+        SwitchKind::DialogLevelAdjust => "Dialog Level Adjust",
+        SwitchKind::FrontHeight => "Front Height",
+        SwitchKind::AutoFlagDetect => "Auto Flag Detect",
+        SwitchKind::TactileTransducer => "Tactile Transducer",
+        SwitchKind::ImaxSubwooferMode => "IMAX Subwoofer Mode",
     }
 }
 
@@ -29,19 +44,48 @@ pub(super) const fn query(kind: SwitchKind) -> Query {
         SwitchKind::DynamicEq => Query::DynamicEq,
         SwitchKind::Trigger1 | SwitchKind::Trigger2 | SwitchKind::Trigger3 => Query::Trigger,
         SwitchKind::BluetoothTransmitter => Query::BluetoothTransmitter,
+        SwitchKind::Subwoofer => Query::Subwoofer,
+        SwitchKind::SubwooferLevelAdjust => Query::SubwooferLevel,
+        SwitchKind::CinemaEq => Query::CinemaEq,
+        SwitchKind::LoudnessManagement => Query::LoudnessManagement,
+        SwitchKind::SpeakerVirtualizer => Query::SpeakerVirtualizer,
+        SwitchKind::NeuralX => Query::NeuralX,
+        SwitchKind::CenterSpread => Query::CenterSpread,
+        SwitchKind::AudysseyLfc => Query::Lfc,
+        SwitchKind::GraphicEq => Query::GraphicEq,
+        SwitchKind::HeadphoneEq => Query::HeadphoneEq,
+        SwitchKind::DialogLevelAdjust => Query::DialogLevel,
+        SwitchKind::FrontHeight => Query::FrontHeight,
+        SwitchKind::AutoFlagDetect => Query::AutoFlagDetect,
+        SwitchKind::TactileTransducer => Query::TactileTransducer,
+        SwitchKind::ImaxSubwooferMode => Query::ImaxSubwooferMode,
     }
 }
 
 /// The receiver may have the value (see `DeviceConfig::offers_query`), and the driver gets it (see
-/// `DeviceConfig::reads_value`).
+/// `DeviceConfig::reads_value`). The subwoofer has two forms, see [`subwoofer_available`].
 pub fn available(cfg: &DeviceConfig, kind: SwitchKind) -> bool {
+    if kind == SwitchKind::Subwoofer {
+        return subwoofer_available(cfg);
+    }
     let query = query(kind);
     cfg.offers_query(query) && cfg.reads_value(query, BeforeRead::Hidden)
+}
+
+/// The receiver may have the subwoofer setting in one of its two forms (see
+/// `DeviceConfig::offers_toggle`), and the driver gets the value of one form: some stereo
+/// receivers report it with `CVSW` in the `CV?` answer, not with `PSSWR`.
+fn subwoofer_available(cfg: &DeviceConfig) -> bool {
+    cfg.offers_toggle(Toggle::Subwoofer)
+        && [Query::Subwoofer, Query::ChannelVolume]
+            .into_iter()
+            .any(|query| cfg.reads_value(query, BeforeRead::Hidden))
 }
 
 /// The setting is on or off. `None` if the receiver did not report it.
 pub const fn value(state: &State, kind: SwitchKind) -> Option<bool> {
     let device = state.device();
+    let sound = &device.sound_settings;
     match kind {
         SwitchKind::ToneControl => device.tone_control,
         SwitchKind::DynamicEq => device.dynamic_eq,
@@ -49,6 +93,21 @@ pub const fn value(state: &State, kind: SwitchKind) -> Option<bool> {
         SwitchKind::Trigger2 => device.trigger(Trigger::Two),
         SwitchKind::Trigger3 => device.trigger(Trigger::Three),
         SwitchKind::BluetoothTransmitter => device.bluetooth_transmitter,
+        SwitchKind::Subwoofer => sound.subwoofer,
+        SwitchKind::SubwooferLevelAdjust => sound.subwoofer_level_adjust,
+        SwitchKind::CinemaEq => sound.cinema_eq,
+        SwitchKind::LoudnessManagement => sound.loudness_management,
+        SwitchKind::SpeakerVirtualizer => sound.speaker_virtualizer,
+        SwitchKind::NeuralX => sound.neural_x,
+        SwitchKind::CenterSpread => sound.center_spread,
+        SwitchKind::AudysseyLfc => device.lfc,
+        SwitchKind::GraphicEq => sound.graphic_eq,
+        SwitchKind::HeadphoneEq => sound.headphone_eq,
+        SwitchKind::DialogLevelAdjust => sound.dialog_level_adjust,
+        SwitchKind::FrontHeight => sound.front_height,
+        SwitchKind::AutoFlagDetect => sound.auto_flag_detect,
+        SwitchKind::TactileTransducer => sound.tactile_transducer,
+        SwitchKind::ImaxSubwooferMode => sound.imax_subwoofer_mode,
     }
 }
 
@@ -92,6 +151,22 @@ pub const fn groups(kind: SwitchKind) -> Dirty {
         SwitchKind::DynamicEq => Dirty::DYNAMIC_EQ,
         SwitchKind::Trigger1 | SwitchKind::Trigger2 | SwitchKind::Trigger3 => Dirty::TRIGGERS,
         SwitchKind::BluetoothTransmitter => Dirty::BLUETOOTH,
+        SwitchKind::AudysseyLfc => Dirty::LFC,
+        // `CVSW` also changes the sound settings, see `subwoofer_available`.
+        SwitchKind::Subwoofer
+        | SwitchKind::SubwooferLevelAdjust
+        | SwitchKind::CinemaEq
+        | SwitchKind::LoudnessManagement
+        | SwitchKind::SpeakerVirtualizer
+        | SwitchKind::NeuralX
+        | SwitchKind::CenterSpread
+        | SwitchKind::GraphicEq
+        | SwitchKind::HeadphoneEq
+        | SwitchKind::DialogLevelAdjust
+        | SwitchKind::FrontHeight
+        | SwitchKind::AutoFlagDetect
+        | SwitchKind::TactileTransducer
+        | SwitchKind::ImaxSubwooferMode => Dirty::SOUND_SETTINGS,
     }
 }
 
@@ -122,6 +197,7 @@ fn target(op: SwitchOp, current: Option<bool>) -> Result<bool, ServiceError> {
 pub async fn command(avr: &Avr, kind: SwitchKind, op: SwitchOp) -> Result<(), ServiceError> {
     let current = avr.with_state(|state| value(state, kind));
     let on = target(op, current)?;
+    let sound = avr.sound();
     match kind {
         SwitchKind::ToneControl => avr.tone().set_enabled(on).await?,
         SwitchKind::DynamicEq => avr.audyssey().set_dynamic_eq(on).await?,
@@ -129,6 +205,21 @@ pub async fn command(avr: &Avr, kind: SwitchKind, op: SwitchOp) -> Result<(), Se
         SwitchKind::Trigger2 => avr.device().set_trigger(Trigger::Two, on).await?,
         SwitchKind::Trigger3 => avr.device().set_trigger(Trigger::Three, on).await?,
         SwitchKind::BluetoothTransmitter => avr.device().set_bluetooth_transmitter(on).await?,
+        SwitchKind::Subwoofer => sound.set_subwoofer(on).await?,
+        SwitchKind::SubwooferLevelAdjust => sound.set_subwoofer_level_adjust(on).await?,
+        SwitchKind::CinemaEq => sound.set_cinema_eq(on).await?,
+        SwitchKind::LoudnessManagement => sound.set_loudness_management(on).await?,
+        SwitchKind::SpeakerVirtualizer => sound.set_speaker_virtualizer(on).await?,
+        SwitchKind::NeuralX => sound.set_neural_x(on).await?,
+        SwitchKind::CenterSpread => sound.set_center_spread(on).await?,
+        SwitchKind::AudysseyLfc => avr.audyssey().set_lfc(on).await?,
+        SwitchKind::GraphicEq => sound.set_graphic_eq(on).await?,
+        SwitchKind::HeadphoneEq => sound.set_headphone_eq(on).await?,
+        SwitchKind::DialogLevelAdjust => sound.set_dialog_level_adjust(on).await?,
+        SwitchKind::FrontHeight => sound.set_front_height(on).await?,
+        SwitchKind::AutoFlagDetect => sound.set_auto_flag_detect(on).await?,
+        SwitchKind::TactileTransducer => sound.set_tactile_transducer(on).await?,
+        SwitchKind::ImaxSubwooferMode => sound.set_imax_subwoofer_mode(on).await?,
     }
     Ok(())
 }

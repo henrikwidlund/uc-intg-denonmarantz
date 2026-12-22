@@ -302,30 +302,62 @@ impl Manager {
     /// has these values already gets no message. A receiver without an actor starts again with
     /// the new configuration before its entities change, see [`Self::start_again`]: a command
     /// during the change waits in the queue of the new actor, and the new link sees the change.
-    async fn updated(&mut self, new: DeviceConfig) -> Result<(), Error> {
+    ///
+    /// A `new` that lacks a learned value of the receiver in memory (see
+    /// [`DeviceConfig::lacks_learned`]), for example from a restore, keeps that value, so no
+    /// entity is removed for it. The store then gets the value again, see
+    /// [`Self::store_learned`].
+    async fn updated(&mut self, mut new: DeviceConfig) -> Result<(), Error> {
         let Some(device) = self.devices.get_mut(new.id.as_str()) else {
             // An earlier add failed.
             return self.add(new).await;
         };
+        let lacks_learned = new.lacks_learned(&device.cfg);
+        if lacks_learned {
+            new.keep_learned(&device.cfg);
+        }
         if new == device.cfg {
+            if lacks_learned {
+                self.store_learned(&new).await;
+            }
             return Ok(());
         }
         info!("[{}] configuration changed", new.name);
         let old = std::mem::replace(&mut device.cfg, new);
-        if let Some(run) = &mut device.run {
+        let result = if let Some(run) = &mut device.run {
             device
                 .actor
                 .do_send(DeviceMsg::UpdateConfig(Box::new(device.cfg.clone())));
             run.cfg_version += 1;
-            return device.sync_entities(&old, self.press_and_hold).await;
-        }
-        let started = self.start_again(&old.id).await;
-        let synced = match self.devices.get(old.id.as_str()) {
-            Some(device) => device.sync_entities(&old, self.press_and_hold).await,
-            None => Ok(()),
+            device.sync_entities(&old, self.press_and_hold).await
+        } else {
+            let started = self.start_again(&old.id).await;
+            let synced = match self.devices.get(old.id.as_str()) {
+                Some(device) => device.sync_entities(&old, self.press_and_hold).await,
+                None => Ok(()),
+            };
+            // The first error.
+            started.and(synced)
         };
-        // The first error.
-        started.and(synced)
+        if let Some(device) = self.devices.get(old.id.as_str()).filter(|_| lacks_learned) {
+            let learned = device.cfg.clone();
+            self.store_learned(&learned).await;
+        }
+        result
+    }
+
+    /// The stored receiver lacks a learned value that `learned`, the receiver in memory, has: the
+    /// stored receiver takes it with [`DeviceConfig::keep_learned`]. The store change that
+    /// follows has the values of the memory, so [`Self::updated`] ends there. A failed write is
+    /// logged: the memory keeps the value, and the next found value or setup stores it.
+    async fn store_learned(&self, learned: &DeviceConfig) {
+        info!("[{}] storing the learned values again", learned.name);
+        let update = |stored: &mut DeviceConfig| {
+            stored.keep_learned(learned);
+        };
+        if let Err(e) = self.store.update(&learned.id, update).await {
+            warn!("Saving the configuration failed: {e}");
+        }
     }
 
     /// Start the receiver with `key` again for a setup, if it has no actor (see

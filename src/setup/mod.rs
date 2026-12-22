@@ -256,6 +256,7 @@ fn new_config(
         tuner_presets_lettered: None,
         tuner_preset_names: Vec::new(),
         network_favorite_names: Vec::new(),
+        reported_subwoofers: None,
         // A new setup asks all sources again.
         missing: denon_marantz::MissingSources::default(),
         values: crate::config_store::ReceiverValues::default(),
@@ -284,7 +285,8 @@ fn new_config(
 /// Copy from the configured receiver `old` the fields that the setup does not read from the
 /// receiver: the id and its kind, the names and the form of the tuner presets that the receiver
 /// reported, the names of the network favorites, a newer probe result, a higher reported quick
-/// select (see `DeviceConfig::keep_learned`) and the fields that this version does not know.
+/// select and a higher reported subwoofer (see `DeviceConfig::keep_learned`) and the fields that
+/// this version does not know.
 fn keep_stored(cfg: &mut DeviceConfig, old: &DeviceConfig) {
     cfg.id_kind = old.id_kind;
     cfg.tuner_presets_lettered = old.tuner_presets_lettered;

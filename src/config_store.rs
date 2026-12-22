@@ -35,6 +35,9 @@ const POLL_READS: HttpReads = HttpReads::UPDATE
 /// `POLL_READS` with a signal time of 0.
 const POLL_READS_NO_PAGES: HttpReads = HttpReads::UPDATE.union(HttpReads::SIGNAL_AND_SETTINGS);
 
+/// The highest subwoofer number of a receiver.
+pub const MAX_SUBWOOFERS: u8 = 4;
+
 /// Signal time without a value in the configuration.
 pub const DEFAULT_SIGNAL_SECS: u16 = 5;
 /// Lowest signal time above 0: the library check must be above its answer wait of 2 s.
@@ -127,6 +130,11 @@ pub struct DeviceConfig {
     /// The names of the network favorites. The first is favorite 1, empty if it has no name.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub network_favorite_names: Vec<String>,
+    /// The highest subwoofer, 1 to 4, whose level the receiver reported. It only grows. `None`
+    /// until the receiver reported a subwoofer level. Use [`Self::reported_subwoofers`] to read
+    /// it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reported_subwoofers: Option<u8>,
     /// The receiver values and the result of the last telnet probe (`info` and `probe` in the
     /// file).
     #[serde(flatten)]
@@ -331,6 +339,10 @@ fn read_device(
         tuner_presets_lettered: fields.parsed("tuner_presets_lettered"),
         tuner_preset_names: fields.parsed("tuner_preset_names").unwrap_or_default(),
         network_favorite_names: fields.parsed("network_favorite_names").unwrap_or_default(),
+        reported_subwoofers: fields.get("reported_subwoofers", |v| {
+            let count = v.as_u64().and_then(|count| u8::try_from(count).ok());
+            count.filter(|count| (1..=MAX_SUBWOOFERS).contains(count))
+        }),
         values,
         missing: fields.parsed("missing").unwrap_or_default(),
         id,
@@ -1102,6 +1114,28 @@ impl DeviceConfig {
         }
     }
 
+    /// The highest subwoofer whose level the receiver reported, 0 if none.
+    pub fn reported_subwoofers(&self) -> u8 {
+        self.reported_subwoofers.unwrap_or(0)
+    }
+
+    /// Store `reported` as the highest subwoofer whose level the receiver reported, if it is
+    /// higher than the stored value. Returns true if it was stored.
+    pub fn raise_reported_subwoofers(&mut self, reported: u8) -> bool {
+        let reported = reported.min(MAX_SUBWOOFERS);
+        let higher = reported > self.reported_subwoofers();
+        if higher {
+            self.reported_subwoofers = Some(reported);
+        }
+        higher
+    }
+
+    /// The receiver has the subwoofer `number`, counted from 1. Always true for subwoofer 1: its
+    /// level number follows only the value of the receiver. A higher one needs a reported level.
+    pub fn has_subwoofer(&self, number: u8) -> bool {
+        number == 1 || (2..=self.reported_subwoofers()).contains(&number)
+    }
+
     /// The receiver has this quick select slot, counted from 1: the slot is at most
     /// [`Self::quick_select_slots`] without telnet names.
     pub fn has_quick_select(&self, slot: u8) -> bool {
@@ -1300,9 +1334,10 @@ impl DeviceConfig {
     }
 
     /// Take what the receiver showed to `old` and this configuration can lack: a newer probe
-    /// result (see [`Self::keep_newer_probe`]) and a higher `Info::reported_quick_selects`. The
-    /// higher value needs receiver values: set them first. Returns true if the absent values or
-    /// the number of quick selects changed.
+    /// result (see [`Self::keep_newer_probe`]), a higher `Info::reported_quick_selects` and a
+    /// higher `reported_subwoofers`. The higher quick select needs receiver values: set them
+    /// first. Returns true if the absent values, the number of quick selects or the subwoofers
+    /// with a level number changed.
     ///
     /// The setup numbers a probe of its own connection from its stored copy. If the actor raised
     /// its number once in the meantime, the two probes have the same number, and neither is
@@ -1316,7 +1351,14 @@ impl DeviceConfig {
         if let Some(info) = old.info() {
             self.raise_reported_quick_selects(info.reported_quick_selects);
         }
-        new_absent || self.quick_select_slots(0) != slots
+        let new_subwoofers = self.raise_subwoofer_numbers(old.reported_subwoofers());
+        new_absent || self.quick_select_slots(0) != slots || new_subwoofers
+    }
+
+    /// [`Self::raise_reported_subwoofers`]. Returns true if another subwoofer gets a level
+    /// number, see [`Self::has_subwoofer`].
+    fn raise_subwoofer_numbers(&mut self, reported: u8) -> bool {
+        self.raise_reported_subwoofers(reported) && self.reported_subwoofers() > 1
     }
 
     /// Returns true if `old` has something that [`Self::keep_learned`] would take.
@@ -1324,6 +1366,7 @@ impl DeviceConfig {
         let reported = |cfg: &Self| cfg.info().map(|info| info.reported_quick_selects);
         old.probe().is_some_and(|probe| self.values.is_newer(probe))
             || (self.info().is_some() && reported(old) > reported(self))
+            || old.reported_subwoofers() > self.reported_subwoofers()
     }
 
     /// The receiver may have the setting of `toggle`, see `Info::offers_toggle`. Before the
@@ -1350,18 +1393,19 @@ impl DeviceConfig {
     }
 
     /// Take what a device actor found on the receiver: the address and the host name, the
-    /// receiver kind, the ids, the receiver values, a newer probe result with its absent values
-    /// and a higher reported quick select (see [`Self::keep_learned`]), the missing sources, the
-    /// form of the tuner presets and the names of the presets and favorites. The other fields are
-    /// settings and keep their values. `None` if nothing changed, else whether the receiver kind,
-    /// the receiver values, the absent values, the number of quick selects or, in HTTP mode, the
-    /// entities of the missing sources changed: then the receiver can have other entities. A new
-    /// web interface port alone does not count. A higher reported quick select counts only if the
-    /// number of quick selects changes.
+    /// receiver kind, the ids, the receiver values, a newer probe result with its absent values,
+    /// a higher reported quick select and a higher reported subwoofer (see
+    /// [`Self::keep_learned`]), the missing sources, the form of the tuner presets and the names
+    /// of the presets and favorites. The other fields are settings and keep their values. `None`
+    /// if nothing changed, else whether the receiver kind, the receiver values, the absent
+    /// values, the number of quick selects, the subwoofers with a level number or, in HTTP mode,
+    /// the entities of the missing sources changed: then the receiver can have other entities. A
+    /// new web interface port alone does not count. A higher reported quick select counts only if
+    /// the number of quick selects changes.
     ///
     /// Without `current`, `found` was sent before the newest setup: only the names, the form of
-    /// the tuner presets, a newer probe result and a higher reported quick select are taken, since
-    /// a setup does not set them.
+    /// the tuner presets, a newer probe result, a higher reported quick select and a higher
+    /// reported subwoofer are taken, since a setup does not set them.
     pub fn take_found(&mut self, found: Self, current: bool) -> Option<bool> {
         let new_form = found.tuner_presets_lettered.is_some()
             && self.tuner_presets_lettered != found.tuner_presets_lettered;
@@ -1395,6 +1439,7 @@ impl DeviceConfig {
             mac_address: found.mac.as_deref(),
         });
         let slots = self.quick_select_slots(0);
+        let reported_subwoofers = found.reported_subwoofers();
         let ReceiverValues { info, probe } = found.values;
         // The absent values of the receiver values are the ones of the probe that is kept.
         let absent = probe
@@ -1433,6 +1478,7 @@ impl DeviceConfig {
             && !new_form
             && !new_presets
             && !new_favorites
+            && reported_subwoofers <= self.reported_subwoofers()
         {
             return None;
         }
@@ -1463,7 +1509,8 @@ impl DeviceConfig {
             !crate::entities::EntityKind::all(self).eq(before.iter().copied())
         });
         let new_slots = self.quick_select_slots(0) != slots;
-        Some(new_kind || new_values || new_absent || new_entities || new_slots)
+        let new_subwoofers = self.raise_subwoofer_numbers(reported_subwoofers);
+        Some(new_kind || new_values || new_absent || new_entities || new_slots || new_subwoofers)
     }
 
     pub const fn kind(&self) -> ReceiverKind {
@@ -1748,8 +1795,9 @@ pub enum AddressField {
 /// - The serial number and the MAC address: if the chosen one is missing, the other one, and with a
 ///   new id the ones of the old id. A missing serial number or MAC address never removes a stored
 ///   one: the driver finds the receiver by its ids.
-/// - The receiver values (`info`) compare without what a probe sets in them. The newer probe result
-///   and the higher reported quick select of both are kept, see [`DeviceConfig::keep_learned`].
+/// - The receiver values (`info`) compare without what a probe sets in them. The newer probe
+///   result, the higher reported quick select and the higher reported subwoofer of both are kept,
+///   see [`DeviceConfig::keep_learned`].
 pub fn merge(
     before: Option<&DeviceConfig>,
     stored: &DeviceConfig,
@@ -1779,6 +1827,7 @@ pub fn merge(
         tuner_presets_lettered,
         tuner_preset_names,
         network_favorite_names,
+        reported_subwoofers,
         mut values,
         missing,
         unknown,
@@ -1814,6 +1863,8 @@ pub fn merge(
         tuner_presets_lettered: kept!(tuner_presets_lettered),
         tuner_preset_names: kept!(tuner_preset_names),
         network_favorite_names: kept!(network_favorite_names),
+        // `keep_learned` below takes a higher stored value.
+        reported_subwoofers,
         values,
         missing: kept!(missing),
         unknown: kept!(unknown),
@@ -2106,6 +2157,7 @@ mod tests {
             tuner: None,
             tuner_preset_names: Vec::new(),
             network_favorite_names: Vec::new(),
+            reported_subwoofers: None,
             missing: MissingSources::default(),
             values: ReceiverValues::default(),
             unknown: UnknownFields::default(),
@@ -2548,6 +2600,118 @@ mod tests {
         assert!(!cfg.lacks_learned(&lower));
         assert!(!cfg.keep_learned(&lower));
         assert!(cfg.has_quick_select(6));
+    }
+
+    #[test]
+    fn a_file_without_the_reported_subwoofers_loads() {
+        let read: Vec<DeviceConfig> = serde_json::from_str(PYTHON_CONFIG).expect("read");
+        assert_eq!(None, read[0].reported_subwoofers);
+        assert_eq!(0, read[0].reported_subwoofers());
+        assert!(read[0].has_subwoofer(1));
+        assert!(!read[0].has_subwoofer(2));
+        // Without a value, the field is not written.
+        let json = serde_json::to_value(&read[0]).expect("json");
+        assert_eq!(None, json.get("reported_subwoofers"));
+    }
+
+    #[test]
+    fn the_reported_subwoofers_are_stored_and_read_back() {
+        let mut cfg = device();
+        assert!(cfg.raise_reported_subwoofers(2));
+        let json = serde_json::to_value(&cfg).expect("json");
+        assert_eq!(Some(&serde_json::json!(2)), json.get("reported_subwoofers"));
+        let read: DeviceConfig = serde_json::from_value(json.clone()).expect("read");
+        assert_eq!(cfg, read);
+        assert_eq!(2, read.reported_subwoofers());
+        // A value that is not 1 to 4 is dropped.
+        for bad in [
+            serde_json::json!(0),
+            serde_json::json!(5),
+            serde_json::json!(-1),
+            serde_json::json!(2.5),
+            serde_json::json!("2"),
+        ] {
+            let mut json = json.clone();
+            json["reported_subwoofers"] = bad.clone();
+            let read: DeviceConfig = serde_json::from_value(json).expect("read");
+            assert_eq!(None, read.reported_subwoofers, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_reported_subwoofers_only_grow() {
+        let mut cfg = device();
+        assert!(!cfg.raise_reported_subwoofers(0));
+        assert_eq!(None, cfg.reported_subwoofers);
+        assert!(cfg.raise_reported_subwoofers(1));
+        assert!(!cfg.has_subwoofer(2));
+        assert!(cfg.raise_reported_subwoofers(3));
+        assert!(!cfg.raise_reported_subwoofers(3));
+        assert!(!cfg.raise_reported_subwoofers(2));
+        assert_eq!(Some(3), cfg.reported_subwoofers);
+        assert!(cfg.has_subwoofer(1) && cfg.has_subwoofer(2) && cfg.has_subwoofer(3));
+        assert!(!cfg.has_subwoofer(4) && !cfg.has_subwoofer(0));
+        // The receiver has at most 4.
+        assert!(cfg.raise_reported_subwoofers(9));
+        assert_eq!(Some(MAX_SUBWOOFERS), cfg.reported_subwoofers);
+        assert!(!cfg.has_subwoofer(5));
+    }
+
+    #[test]
+    fn a_higher_reported_subwoofer_is_kept_as_a_learned_value() {
+        let mut old = device();
+        old.raise_reported_subwoofers(2);
+        let mut cfg = device();
+        assert!(cfg.lacks_learned(&old));
+        assert!(cfg.keep_learned(&old));
+        assert!(!cfg.lacks_learned(&old));
+        assert_eq!(Some(2), cfg.reported_subwoofers);
+        // A lower value does not lower it.
+        assert!(!cfg.lacks_learned(&device()));
+        assert!(!cfg.keep_learned(&device()));
+        assert_eq!(Some(2), cfg.reported_subwoofers);
+        // Subwoofer 1 has its level number without the value: no other entities.
+        let mut one = device();
+        one.raise_reported_subwoofers(1);
+        let mut cfg = device();
+        assert!(cfg.lacks_learned(&one));
+        assert!(!cfg.keep_learned(&one));
+        assert_eq!(Some(1), cfg.reported_subwoofers);
+    }
+
+    #[test]
+    fn a_found_higher_subwoofer_is_taken_and_changes_the_entities() {
+        use crate::entities::{EntityKind, NumberKind};
+        let device = || crate::entities::tests::cfg(true, false);
+        let found = |count: u8| {
+            let mut found = device();
+            found.raise_reported_subwoofers(count);
+            found
+        };
+        let entities = |cfg: &DeviceConfig| -> Vec<EntityKind> { EntityKind::all(cfg).collect() };
+        let level = |number| EntityKind::Number(number);
+        for current in [true, false] {
+            let mut cfg = device();
+            let before = entities(&cfg);
+            assert!(before.contains(&level(NumberKind::Subwoofer1Level)));
+            assert_eq!(None, cfg.take_found(device(), current), "{current}");
+            // Subwoofer 1 is stored, and the entities stay.
+            assert_eq!(Some(false), cfg.take_found(found(1), current), "{current}");
+            assert_eq!(Some(1), cfg.reported_subwoofers);
+            assert_eq!(before, entities(&cfg));
+            assert_eq!(Some(true), cfg.take_found(found(3), current), "{current}");
+            assert_eq!(Some(3), cfg.reported_subwoofers);
+            let after = entities(&cfg);
+            assert_eq!(before.len() + 2, after.len());
+            assert!(after.contains(&level(NumberKind::Subwoofer2Level)));
+            assert!(after.contains(&level(NumberKind::Subwoofer3Level)));
+            assert!(!after.contains(&level(NumberKind::Subwoofer4Level)));
+            // A lower or equal value is no change.
+            assert_eq!(None, cfg.take_found(found(3), current), "{current}");
+            assert_eq!(None, cfg.take_found(found(2), current), "{current}");
+            assert_eq!(None, cfg.take_found(device(), current), "{current}");
+            assert_eq!(Some(3), cfg.reported_subwoofers);
+        }
     }
 
     /// Two probes with the same number: neither is newer, so the configuration keeps its own.
@@ -3625,6 +3789,7 @@ mod tests {
             tuner_presets_lettered: Some(true),
             tuner_preset_names: vec!["FM 1".into()],
             network_favorite_names: vec!["Radio".into()],
+            reported_subwoofers: Some(2),
             missing: MissingSources {
                 web_pages: WebPages::of(VIDEO_PAGE),
                 ..MissingSources::default()
@@ -3640,7 +3805,7 @@ mod tests {
         };
         // Each field with a value of the wrong type, and the change that it then gives.
         let bad = json!([[]]);
-        let cases: [(&str, Change); 23] = [
+        let cases: [(&str, Change); 24] = [
             ("id_kind", |c| c.id_kind = IdKind::Serial),
             ("serial", |c| c.serial = None),
             ("mac", |c| c.mac = None),
@@ -3666,6 +3831,7 @@ mod tests {
             ("network_favorite_names", |c| {
                 c.network_favorite_names.clear();
             }),
+            ("reported_subwoofers", |c| c.reported_subwoofers = None),
             ("probe", |c| c.values = ReceiverValues::default()),
             ("missing", |c| c.missing = MissingSources::default()),
         ];
@@ -4441,6 +4607,7 @@ mod tests {
             tuner_presets_lettered,
             tuner_preset_names,
             network_favorite_names,
+            reported_subwoofers,
             values,
             missing,
             unknown,
@@ -4474,6 +4641,7 @@ mod tests {
             tuner_presets_lettered: flip(tuner_presets_lettered),
             tuner_preset_names: [tuner_preset_names.as_slice(), &["FM 9".into()]].concat(),
             network_favorite_names: [network_favorite_names.as_slice(), &["Radio".into()]].concat(),
+            reported_subwoofers: Some(reported_subwoofers.map_or(1, |count| count % 4 + 1)),
             values: ReceiverValues::default(),
             missing: MissingSources {
                 tone_control: !missing.tone_control,
@@ -4640,6 +4808,7 @@ mod tests {
             tuner_presets_lettered: Some(true),
             tuner_preset_names: vec!["FM 1".into()],
             network_favorite_names: vec!["Radio".into()],
+            reported_subwoofers: Some(3),
             values,
             missing: MissingSources {
                 web_pages: WebPages::of(VIDEO_PAGE),
@@ -4755,6 +4924,7 @@ mod tests {
             of(any::<bool>()),
             of(any::<u16>()),
             select(&[VolumeStep::Half, VolumeStep::One][..]),
+            of(1..=MAX_SUBWOOFERS),
         );
         let kind = (
             of(select(
@@ -4781,7 +4951,7 @@ mod tests {
             move |(
                 (id_kind, serial, mac, name, address, host),
                 [support_sound_mode, show_all_inputs, use_telnet, is_denon],
-                (is_dirac_supported, signal_poll_secs, volume_step),
+                (is_dirac_supported, signal_poll_secs, volume_step, reported_subwoofers),
                 (
                     receiver_type,
                     update_method,
@@ -4814,6 +4984,7 @@ mod tests {
                 tuner,
                 tuner_preset_names,
                 network_favorite_names,
+                reported_subwoofers,
                 values: ReceiverValues { info: None, probe },
                 missing: MissingSources::default(),
                 unknown: UnknownFields::default(),
@@ -4886,6 +5057,7 @@ mod tests {
         "tuner_presets_lettered",
         "tuner_preset_names",
         "network_favorite_names",
+        "reported_subwoofers",
         "info",
         "probe",
         "missing",
@@ -4893,6 +5065,28 @@ mod tests {
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// The device manager stores the learned values again while a configuration lacks one:
+        /// after `keep_learned` it lacks none.
+        #[test]
+        fn a_configuration_that_kept_the_learned_values_lacks_none(
+            new in device_config("ID".into()),
+            old in device_config("ID".into()),
+            reported in proptest::array::uniform2(proptest::option::of(any::<u8>())),
+        ) {
+            // With receiver values and their reported quick select count, or without them.
+            let read = |cfg: DeviceConfig, reported: Option<u8>| match reported {
+                Some(count) => {
+                    let mut cfg = read_with_version(cfg, "0301");
+                    cfg.edit_info(|info| info.reported_quick_selects = count);
+                    cfg
+                }
+                None => cfg,
+            };
+            let (mut new, old) = (read(new, reported[0]), read(old, reported[1]));
+            new.keep_learned(&old);
+            prop_assert!(!new.lacks_learned(&old));
+        }
 
         #[test]
         fn any_valid_receiver_list_round_trips(devices in device_configs()) {

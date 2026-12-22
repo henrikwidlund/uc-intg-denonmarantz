@@ -94,7 +94,7 @@ fn alloc_update_path() {
         EntityKind::all(&cfg).count(),
     );
     assert!(
-        blocks <= 325 && bytes <= 18_900,
+        blocks <= 325 && bytes <= 20_340,
         "{blocks} allocations, {bytes} bytes"
     );
 }
@@ -155,7 +155,7 @@ fn alloc_setting_update() {
     );
 }
 
-/// The group with the most entities.
+/// The group with the most allocations.
 #[test]
 fn alloc_signal_update() {
     let (entities, Allocs { blocks, bytes }) = measure_groups(Dirty::SIGNAL);
@@ -163,6 +163,19 @@ fn alloc_signal_update() {
     assert_eq!(16, entities);
     assert!(
         blocks <= 20 && bytes <= 1_920,
+        "{blocks} allocations, {bytes} bytes"
+    );
+}
+
+/// The group with the most entities: sensors, switches and numbers of the sound settings. A
+/// switch and a number allocate nothing.
+#[test]
+fn alloc_sound_settings_update() {
+    let (entities, Allocs { blocks, bytes }) = measure_groups(Dirty::SOUND_SETTINGS);
+    println!("per sound settings update: {entities} entities, {blocks} allocations, {bytes} bytes");
+    assert_eq!(33, entities);
+    assert!(
+        blocks <= 20 && bytes <= 8_360,
         "{blocks} allocations, {bytes} bytes"
     );
 }

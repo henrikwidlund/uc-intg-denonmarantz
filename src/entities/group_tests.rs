@@ -117,6 +117,27 @@ const LINES: &[&str] = &[
     "SPPR 2",
     "MNZST ON",
     "MNPRV ON",
+    "PSSWR ON",
+    "CVSW OFF",
+    "PSSWL ON",
+    "PSSWL 505",
+    "PSSWL2 495",
+    "PSSWL3 50",
+    "PSSWL4 485",
+    "PSCINEMA EQ.ON",
+    "PSLOM ON",
+    "PSSPV ON",
+    "PSNEURAL ON",
+    "PSCES ON",
+    "PSLFC ON",
+    "PSGEQ ON",
+    "PSHEQ ON",
+    "SSTTR ON",
+    "PSIMAXSWM ON",
+    "PSCLV 505",
+    "PSDIC 02",
+    "PSLFE 03",
+    "PSBSC 10",
     // No entity shows these.
     "CVFL 50",
     "MNMEN ON",
@@ -126,10 +147,11 @@ const LINES: &[&str] = &[
 ];
 
 fn cfg() -> DeviceConfig {
-    DeviceConfig {
+    // With the level numbers of all subwoofers.
+    super::tests::four_subwoofers(DeviceConfig {
         signal_poll_secs: Some(0),
         ..super::tests::base_cfg()
-    }
+    })
 }
 
 fn message(line: &str) -> Message<'_> {
@@ -308,6 +330,7 @@ const GROUPS: &[(&str, Dirty)] = &[
     ("SPEAKER_PRESET", Dirty::SPEAKER_PRESET),
     ("ALL_ZONE_STEREO", Dirty::ALL_ZONE_STEREO),
     ("INSTA_PREVUE", Dirty::INSTA_PREVUE),
+    ("LFC", Dirty::LFC),
 ];
 
 /// Each line in the order of the list. The list must have a line for every group, and a line

@@ -897,7 +897,7 @@ impl Missing {
 
 /// Values that the driver reads after the connect, in addition to the ones of the library. The
 /// entities need them. The picture mode is last.
-pub(crate) const EXTRA_QUERIES: [Query; 18] = [
+pub(crate) const EXTRA_QUERIES: [Query; 22] = [
     Query::Sleep,
     Query::HdmiOutput,
     Query::SpeakerPreset,
@@ -916,6 +916,11 @@ pub(crate) const EXTRA_QUERIES: [Query; 18] = [
     Query::SubwooferLevel,
     Query::Imax,
     Query::TactileChannel,
+    // The numbers of these show the value.
+    Query::CenterLevel,
+    Query::DialogControl,
+    Query::LfeLevel,
+    Query::BassSync,
     Query::PictureMode,
 ];
 

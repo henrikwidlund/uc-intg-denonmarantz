@@ -293,6 +293,7 @@ pub fn test_cfg() -> DeviceConfig {
         tuner: None,
         tuner_preset_names: Vec::new(),
         network_favorite_names: Vec::new(),
+        reported_subwoofers: None,
         values: ReceiverValues::default(),
         missing: MissingSources::default(),
         unknown: crate::config_store::UnknownFields::default(),

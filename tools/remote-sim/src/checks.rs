@@ -8850,6 +8850,325 @@ async fn tone_back(
     join_errors(tone_result, bass_result)
 }
 
+/// A number that [`sound_number_steps`] changes by one step.
+struct StepNumber {
+    /// The name in the entity id.
+    name: &'static str,
+    /// The name in the notes.
+    label: &'static str,
+    /// The start of the telnet line with the value.
+    line: &'static str,
+    unit: &'static str,
+    /// One step must change the value by exactly 1.
+    one: bool,
+    /// The telnet line has the value without its minus sign.
+    negative: bool,
+}
+
+/// The numbers of [`sound_number_steps`].
+const STEP_NUMBERS: [StepNumber; 2] = [
+    StepNumber {
+        name: "lfe_level",
+        label: "LFE level",
+        line: "PSLFE ",
+        unit: "dB",
+        one: true,
+        negative: true,
+    },
+    StepNumber {
+        name: "audio_delay",
+        label: "audio delay",
+        line: "PSDELAY ",
+        unit: "ms",
+        one: false,
+        negative: false,
+    },
+];
+
+/// The queries that [`sound_number_steps`] saves: the source and the values of [`STEP_NUMBERS`].
+const STEP_QUERIES: [&str; 3] = ["SI?", "PSLFE ?", "PSDELAY ?"];
+
+/// A number that [`sound_number_steps`] changes: its entity id, the value at the start and the
+/// direction of the first step.
+struct StepPlan {
+    number: &'static StepNumber,
+    id: String,
+    start: i64,
+    up: bool,
+}
+
+/// The first step of a number goes down (`true`) or up, from the value `start` in the range `min`
+/// to `max`. Down first, then back up: the number is never above its start. Only at the lowest
+/// value the first step goes up. `None` if the range has no other value: the number is not
+/// changed.
+fn first_step_down(start: i64, min: i64, max: i64) -> Option<bool> {
+    if start > min {
+        Some(true)
+    } else if start < max {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The value of `number` in its saved telnet line `line`, for example -3 for `PSLFE 03` and 120
+/// for `PSDELAY 120`. `None` if the line is not the line of the number with only digits.
+fn saved_value(number: &StepNumber, line: &str) -> Option<i64> {
+    let digits = line.strip_prefix(number.line)?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let value: i64 = digits.parse().ok()?;
+    Some(if number.negative { -value } else { value })
+}
+
+/// Error with both values unless the receiver line `line` has the value `driver` that the driver
+/// shows. A set back to another value than the one of the receiver could leave the number above
+/// its real start.
+fn same_start(number: &StepNumber, driver: i64, line: &str) -> Result<(), String> {
+    if saved_value(number, line) == Some(driver) {
+        return Ok(());
+    }
+    let (label, unit) = (number.label, number.unit);
+    Err(format!(
+        "{label}: the driver shows {driver} {unit}, the receiver has `{line}`"
+    ))
+}
+
+/// The change of the value after the first step, from `start` to `moved`. Error if the value went
+/// the other way, or if a number with [`StepNumber::one`] changed by more than 1.
+fn step_change(number: &StepNumber, start: i64, moved: i64, up: bool) -> Result<i64, String> {
+    let change = moved.saturating_sub(start);
+    let (label, unit) = (number.label, number.unit);
+    let way = if up { "increment" } else { "decrement" };
+    if (change > 0) != up || change == 0 {
+        return Err(format!("{label}: {way} changed {start} to {moved} {unit}"));
+    }
+    if number.one && change.abs() != 1 {
+        return Err(format!(
+            "{label}: {way} changed {start} to {moved} {unit}, not by 1"
+        ));
+    }
+    Ok(change)
+}
+
+/// Check the direction and the size of one step of the LFE level and the audio delay numbers
+/// ([`STEP_NUMBERS`]): send `decrement`, wait for the new value, send `increment` and wait for the
+/// start value. The number is never above its start value, except at its lowest value: then it
+/// steps up first, see [`first_step_down`]. If a step goes the wrong way or does not return to
+/// the start value, the number can be above its start value until the set back. A number is not
+/// changed if the driver does not offer it, if the entity has no range, if it has no value, if
+/// the second connection did not read its value, or if the range has only one value. A number
+/// whose driver value is not the value in the saved line of the second connection is not changed
+/// either, and the check fails, see [`same_start`].
+///
+/// The check sends through the driver `increment`, `decrement` and, in the set back, `set_value`
+/// with the start value, to these two numbers, and a power on if the receiver is off
+/// ([`ensure_on`]): that lowers a volume above the limit or above the start volume of the run,
+/// and mutes the receiver if the volume cannot be read after the power on. After a rise of the
+/// volume, the volume watch lowers the volume through the driver, see [`lower_volume`]. The full
+/// list of what the check can send is in the README of the tool, section "Checks", at
+/// `sound_number_steps`. The start values and the source are saved to the restore file first (see
+/// [`restore::save`]): after a stop, the next run sets them back. At the end the saved lines are
+/// compared on the second connection, and a line that differs is sent again with
+/// [`restore::write`], only while the start source is selected. The changes and the set back are
+/// watched with the start volume from [`setting_start`], see [`watched`]: a rise is lowered and
+/// fails.
+pub async fn sound_number_steps(ctx: &mut Ctx) -> Check {
+    ensure_on(ctx).await?;
+    // A copy that shares the connection: `watched_any` needs `ctx` while the set back uses it.
+    let Some(oracle) = ctx.oracle.clone() else {
+        return Err(Fail::skip("needs the second connection"));
+    };
+    restore::ensure_nothing_left()?;
+    let volume = setting_start(ctx).await?;
+    let avr = oracle.avr();
+    let queries = restore::Queries::for_commands(&avr.info(), ["PSLFE UP", "PSDELAY UP"]);
+    let mut saved = restore::read_for_save(avr, &queries.any_of(&STEP_QUERIES)).await?;
+    restore::ensure_source(saved.lines())?;
+    saved.keep_sendable();
+    // The check does not change the source. A marked line is never sent, so a file left by a stop
+    // never selects a source.
+    saved.mark_source();
+
+    let entities = entity_list(ctx).await?;
+    let mut notes = Vec::new();
+    // The numbers whose driver value is not the value of the receiver: the check fails.
+    let mut different = Vec::new();
+    let mut plans = Vec::new();
+    for number in &STEP_NUMBERS {
+        let label = number.label;
+        let id = format!("number.{}.{}", number.name, ctx.key);
+        let Some(entity) = entities.iter().find(|e| e["entity_id"] == id.as_str()) else {
+            notes.push(format!("{label}: not offered"));
+            continue;
+        };
+        let range = |name: &str| whole_db(&entity["options"][name]);
+        let (Some(min), Some(max)) = (range("min"), range("max")) else {
+            notes.push(format!("{label}: no range"));
+            continue;
+        };
+        let Some(start) = ctx.client.attr(&id, "value").and_then(whole_db) else {
+            notes.push(format!("{label}: no value"));
+            continue;
+        };
+        // Without a saved line, a stop could leave the value changed.
+        let Some(line) = saved.lines().iter().find(|l| l.starts_with(number.line)) else {
+            notes.push(format!("{label}: not read on the second connection"));
+            continue;
+        };
+        if let Err(differs) = same_start(number, start, line) {
+            notes.push(differs.clone());
+            different.push(differs);
+            continue;
+        }
+        match first_step_down(start, min, max) {
+            Some(down) => plans.push(StepPlan {
+                number,
+                id,
+                start,
+                up: !down,
+            }),
+            None => notes.push(format!(
+                "{label}: {start} {} is the only value of the range",
+                number.unit
+            )),
+        }
+    }
+    if plans.is_empty() {
+        ensure!(
+            different.is_empty(),
+            "nothing changed: {}",
+            notes.join(", ")
+        );
+        return Err(Fail::skip(format!("nothing changed: {}", notes.join(", "))));
+    }
+    restore::save(saved.lines()).await?;
+    // The numbers that got a command: only these are set back through the driver.
+    let mut sent = 0;
+    let waited = watched(
+        ctx,
+        volume,
+        "while a sound number was changed",
+        async |ctx: &mut Ctx| {
+            for plan in &plans {
+                let StepPlan {
+                    number,
+                    id,
+                    start,
+                    up,
+                } = plan;
+                let (first, second) = if *up {
+                    ("increment", "decrement")
+                } else {
+                    ("decrement", "increment")
+                };
+                sent += 1;
+                ctx.client
+                    .command_ok("number", id, first, json!({}))
+                    .await?;
+                let moved = ctx
+                    .client
+                    .wait_attr(id, "value", 6, |v| whole_db(v).is_some_and(|v| v != *start))
+                    .await
+                    .map_err(|e| {
+                        Fail::new(format!("{}: {first} did not change it: {e}", number.label))
+                    })?;
+                let moved = whole_db(&moved).unwrap_or(*start);
+                let change = step_change(number, *start, moved, *up).map_err(Fail::new)?;
+                ctx.client
+                    .command_ok("number", id, second, json!({}))
+                    .await?;
+                ctx.client
+                    .wait_attr(id, "value", 6, |v| whole_db(v) == Some(*start))
+                    .await
+                    .map_err(|e| {
+                        Fail::new(format!(
+                            "{}: {second} did not go back to {start}: {e}",
+                            number.label
+                        ))
+                    })?;
+                notes.push(format!(
+                    "{}: {first} {start} -> {moved} {unit} (step {change}), \
+                     {second} back to {start}",
+                    number.label,
+                    unit = number.unit
+                ));
+            }
+            Ok(())
+        },
+    )
+    .await;
+    let result = with_rise(waited);
+    let changed = &plans[..sent];
+    let undo = with_rise(
+        watched_any(
+            ctx,
+            volume,
+            "while the sound numbers were set back",
+            async |ctx: &mut Ctx| {
+                let driver = steps_back(ctx, changed, result.is_err()).await;
+                // The second connection reads the saved values and sends a line that differs.
+                let receiver = saved_back(avr, &saved).await;
+                join_errors(driver, receiver)
+            },
+        )
+        .await,
+    );
+    let result = result.and_then(|()| {
+        ensure!(different.is_empty(), "{}", notes.join(", "));
+        Ok(notes.join(", "))
+    });
+    first_error(result, undo)
+}
+
+/// Set each number of `changed` back to its start value with `set_value` through the driver.
+/// Without `force`, a value that the driver shows as the start value is not sent. All numbers are
+/// tried, also after an error.
+async fn steps_back(ctx: &mut Ctx, changed: &[StepPlan], force: bool) -> Result<(), Fail> {
+    ctx.client.listen_ms(300).await?;
+    let mut result = Ok(());
+    for plan in changed {
+        let StepPlan { id, start, .. } = plan;
+        let back = async {
+            if force || ctx.client.attr(id, "value").and_then(whole_db) != Some(*start) {
+                ctx.client
+                    .command_ok("number", id, "set_value", json!({ "value": start }))
+                    .await?;
+                ctx.client
+                    .wait_attr(id, "value", 6, |v| whole_db(v) == Some(*start))
+                    .await?;
+            }
+            Ok(())
+        }
+        .await;
+        result = join_errors(result, back);
+    }
+    result
+}
+
+/// Compare the saved lines of [`sound_number_steps`] with the receiver and send the lines that
+/// differ, see [`restore::write`]. The restore file is removed when the receiver has all saved
+/// values. Else it stays, and the error names the lines.
+async fn saved_back(avr: &denon_marantz::Avr, saved: &restore::Saved<'_>) -> Result<(), Fail> {
+    let missed = restore::write(avr, saved, restore::SourceSend::Never).await?;
+    if let Some(why) = missed.stopped() {
+        return Err(Fail::new(format!(
+            "the set back stopped: {why}. The values stay in {}",
+            restore::FILE.display()
+        )));
+    }
+    let late = missed.late_note();
+    let missed = missed.into_lines();
+    ensure!(
+        missed.is_empty(),
+        "{missed:?}{late}. The values stay in {}",
+        restore::FILE.display()
+    );
+    restore::forget().await;
+    Ok(())
+}
+
 /// The position may differ this much from the one of the second HEOS connection, in seconds.
 const HEOS_POSITION_SLACK: i64 = 4;
 
@@ -11239,6 +11558,62 @@ mod tests {
         assert_eq!(Some(-4), bass_lower(-2, 2, -6));
         assert_eq!(None, bass_lower(-5, 2, -6));
         assert_eq!(None, bass_lower(i64::MIN, 1, i64::MIN));
+    }
+
+    #[test]
+    fn a_sound_number_steps_down_first_unless_it_is_at_the_bottom() {
+        assert_eq!(Some(true), first_step_down(-3, -10, 0));
+        assert_eq!(Some(true), first_step_down(0, -10, 0));
+        assert_eq!(Some(true), first_step_down(500, 0, 500));
+        assert_eq!(Some(true), first_step_down(1, 0, 500));
+        // At the lowest value the first step goes up.
+        assert_eq!(Some(false), first_step_down(-10, -10, 0));
+        assert_eq!(Some(false), first_step_down(0, 0, 500));
+        // A range with one value.
+        assert_eq!(None, first_step_down(0, 0, 0));
+    }
+
+    #[test]
+    fn a_sound_number_is_changed_only_from_the_value_of_the_receiver() {
+        let [lfe, delay] = &STEP_NUMBERS;
+        assert_eq!(Some(-3), saved_value(lfe, "PSLFE 03"));
+        assert_eq!(Some(0), saved_value(lfe, "PSLFE 00"));
+        assert_eq!(Some(120), saved_value(delay, "PSDELAY 120"));
+        assert_eq!(Ok(()), same_start(lfe, -3, "PSLFE 03"));
+        assert_eq!(Ok(()), same_start(delay, 0, "PSDELAY 000"));
+        // Another value.
+        assert_eq!(
+            Err("LFE level: the driver shows -3 dB, the receiver has `PSLFE 05`".to_owned()),
+            same_start(lfe, -3, "PSLFE 05")
+        );
+        assert!(same_start(lfe, 3, "PSLFE 03").is_err());
+        assert!(same_start(delay, 100, "PSDELAY 120").is_err());
+        assert!(same_start(lfe, -3, "PSLFE 035").is_err());
+        // More digits with the same value.
+        assert_eq!(Some(-3), saved_value(lfe, "PSLFE 003"));
+        // Not the line of the number, or not only digits.
+        for line in ["PSLFE ", "PSLFE -3", "PSLFE 0.5", "PSLFE UP", "PSDELAY 003"] {
+            assert_eq!(None, saved_value(lfe, line), "{line}");
+            assert!(same_start(lfe, -3, line).is_err(), "{line}");
+        }
+        assert_eq!(None, saved_value(delay, "PSDELAY +10"));
+    }
+
+    #[test]
+    fn a_step_of_a_sound_number_must_go_the_right_way() {
+        let [lfe, delay] = &STEP_NUMBERS;
+        assert_eq!(Ok(1), step_change(lfe, -3, -2, true));
+        assert_eq!(Ok(-1), step_change(lfe, 0, -1, false));
+        // The other way, no change, or more than 1 dB.
+        assert!(step_change(lfe, -3, -4, true).is_err());
+        assert!(step_change(lfe, 0, 1, false).is_err());
+        assert!(step_change(lfe, -3, -3, true).is_err());
+        assert!(step_change(lfe, -3, -1, true).is_err());
+        // The audio delay can have any step size.
+        assert_eq!(Ok(1), step_change(delay, 100, 101, true));
+        assert_eq!(Ok(5), step_change(delay, 100, 105, true));
+        assert!(step_change(delay, 100, 95, true).is_err());
+        assert!(step_change(delay, 100, 100, true).is_err());
     }
 
     #[test]

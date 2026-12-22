@@ -14,6 +14,15 @@ A section without text stops the release.
 
 - With `UC_PRESS_AND_HOLD`, the media player has the feature `press_and_hold` too: a held volume,
   level or cursor button of the media player repeats until the release, as on the remote entity.
+- Switches for the subwoofer (one for all subwoofers), subwoofer level adjust, Cinema EQ, loudness
+  management, speaker virtualizer, Neural:X, center spread, Audyssey LFC, graphic EQ, headphone EQ,
+  dialog level adjust, front height, auto flag detect, tactile transducer and IMAX subwoofer mode.
+  They need telnet.
+- Numbers for the levels of subwoofer 1 to 4, the center level, the dialog level, the dialog
+  control, the LFE level, the bass sync and the audio delay. They need telnet. The level of
+  subwoofer 2, 3 or 4 is offered after the receiver reported a level for that subwoofer or a higher
+  one; the driver stores the highest one as `reported_subwoofers` in `config.json`. A subwoofer or
+  dialog level change turns its level adjust on first when the receiver has reported it off.
 
 ### Changed
 
@@ -40,6 +49,9 @@ A section without text stops the release.
 
 ### Fixed
 
+- A backup restore with a lower count of reported quick selects keeps the quick selects that
+  the receiver reported, and their entities keep their values (before: they were missing until
+  the next start of the driver).
 - Select options with the same name (input sources, Dirac filters) always get different names,
   and a Dirac filter option selects the slot with exactly that name.
 - The media player simple commands `send_cmd` and `send_cmd_sequence` are not sent to the

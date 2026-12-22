@@ -121,6 +121,21 @@ pub enum SwitchKind {
     #[strum(serialize = "trigger_3")]
     Trigger3,
     BluetoothTransmitter,
+    Subwoofer,
+    SubwooferLevelAdjust,
+    CinemaEq,
+    LoudnessManagement,
+    SpeakerVirtualizer,
+    NeuralX,
+    CenterSpread,
+    AudysseyLfc,
+    GraphicEq,
+    HeadphoneEq,
+    DialogLevelAdjust,
+    FrontHeight,
+    AutoFlagDetect,
+    TactileTransducer,
+    ImaxSubwooferMode,
 }
 
 /// Number entities of a receiver. They are not in the Python integration.
@@ -131,6 +146,20 @@ pub enum SwitchKind {
 pub enum NumberKind {
     Bass,
     Treble,
+    #[strum(serialize = "subwoofer_1_level")]
+    Subwoofer1Level,
+    #[strum(serialize = "subwoofer_2_level")]
+    Subwoofer2Level,
+    #[strum(serialize = "subwoofer_3_level")]
+    Subwoofer3Level,
+    #[strum(serialize = "subwoofer_4_level")]
+    Subwoofer4Level,
+    DialogLevel,
+    CenterLevel,
+    DialogControl,
+    LfeLevel,
+    BassSync,
+    AudioDelay,
 }
 
 /// Sensor entities of a receiver. The names are the ones of the Python integration.
@@ -477,6 +506,7 @@ pub(crate) mod tests {
             tuner: None,
             tuner_preset_names: Vec::new(),
             network_favorite_names: Vec::new(),
+            reported_subwoofers: None,
             values: crate::config_store::ReceiverValues::default(),
             missing: denon_marantz::MissingSources::default(),
             unknown: crate::config_store::UnknownFields::default(),
@@ -489,6 +519,12 @@ pub(crate) mod tests {
             is_dirac_supported: Some(dirac),
             ..base_cfg()
         }
+    }
+
+    /// `c` after the receiver reported the levels of four subwoofers.
+    pub(crate) fn four_subwoofers(mut c: DeviceConfig) -> DeviceConfig {
+        c.raise_reported_subwoofers(4);
+        c
     }
 
     fn count(c: &DeviceConfig) -> (usize, usize) {
@@ -861,6 +897,225 @@ pub(crate) mod tests {
             "select.dirac_filter.SERIAL0000001",
         ] {
             assert!(ids.iter().any(|i| i == id), "{id}");
+        }
+    }
+
+    /// The switches and numbers of the sound settings.
+    fn sound_kinds() -> Vec<EntityKind> {
+        use strum::VariantArray;
+        let switches = SwitchKind::VARIANTS
+            .iter()
+            .filter(|k| (**k as u8) >= (SwitchKind::Subwoofer as u8))
+            .map(|&k| EntityKind::Switch(k));
+        let numbers = NumberKind::VARIANTS
+            .iter()
+            .filter(|k| (**k as u8) >= (NumberKind::Subwoofer1Level as u8))
+            .map(|&k| EntityKind::Number(k));
+        switches.chain(numbers).collect()
+    }
+
+    #[test]
+    fn the_sound_switches_and_numbers_have_their_ids_and_names() {
+        let c = cfg(true, true);
+        let expected = [
+            ("switch.subwoofer", "Subwoofer"),
+            ("switch.subwoofer_level_adjust", "Subwoofer Level Adjust"),
+            ("switch.cinema_eq", "Cinema EQ"),
+            ("switch.loudness_management", "Loudness Management"),
+            ("switch.speaker_virtualizer", "Speaker Virtualizer"),
+            ("switch.neural_x", "Neural:X"),
+            ("switch.center_spread", "Center Spread"),
+            ("switch.audyssey_lfc", "Audyssey LFC"),
+            ("switch.graphic_eq", "Graphic EQ"),
+            ("switch.headphone_eq", "Headphone EQ"),
+            ("switch.dialog_level_adjust", "Dialog Level Adjust"),
+            ("switch.front_height", "Front Height"),
+            ("switch.auto_flag_detect", "Auto Flag Detect"),
+            ("switch.tactile_transducer", "Tactile Transducer"),
+            ("switch.imax_subwoofer_mode", "IMAX Subwoofer Mode"),
+            ("number.subwoofer_1_level", "Subwoofer 1 Level"),
+            ("number.subwoofer_2_level", "Subwoofer 2 Level"),
+            ("number.subwoofer_3_level", "Subwoofer 3 Level"),
+            ("number.subwoofer_4_level", "Subwoofer 4 Level"),
+            ("number.dialog_level", "Dialog Level"),
+            ("number.center_level", "Center Level"),
+            ("number.dialog_control", "Dialog Control"),
+            ("number.lfe_level", "LFE Level"),
+            ("number.bass_sync", "Bass Sync"),
+            ("number.audio_delay", "Audio Delay"),
+        ];
+        let kinds = sound_kinds();
+        assert_eq!(expected.len(), kinds.len());
+        for (kind, (id, name)) in kinds.into_iter().zip(expected) {
+            assert_eq!(format!("{id}.SERIAL0000001"), kind.entity_id(c.key()));
+            assert_eq!(format!("AVR {name}"), entity_name(&c.name, kind));
+        }
+        // The ids before them stay.
+        for (kind, id) in [
+            (EntityKind::Switch(SwitchKind::Trigger1), "switch.trigger_1"),
+            (EntityKind::Number(NumberKind::Bass), "number.bass"),
+        ] {
+            assert_eq!(format!("{id}.SERIAL0000001"), kind.entity_id(c.key()));
+        }
+    }
+
+    #[test]
+    fn the_sound_switches_and_numbers_come_with_telnet_only() {
+        use denon_marantz::UpdateMethod;
+        let has = |c: &DeviceConfig, kind| EntityKind::all(c).any(|k| k == kind);
+        let telnet = four_subwoofers(cfg(true, true));
+        let read = crate::config_store::read_with_version(telnet.clone(), "0301");
+        // The command list of receivers with HEOS has no front height and no auto flag detect.
+        let older = [
+            EntityKind::Switch(SwitchKind::FrontHeight),
+            EntityKind::Switch(SwitchKind::AutoFlagDetect),
+        ];
+        for kind in sound_kinds() {
+            assert!(has(&telnet, kind), "{kind:?}");
+            assert_eq!(!older.contains(&kind), has(&read, kind), "{kind:?}");
+            // The HTTP reads of the driver do not give these values.
+            assert!(!has(&four_subwoofers(cfg(false, true)), kind), "{kind:?}");
+            for method in [UpdateMethod::AppCommand, UpdateMethod::StatusPages] {
+                let http = four_subwoofers(http_read(method, None));
+                assert!(!has(&http, kind), "{kind:?} {method:?}");
+            }
+        }
+        // Marantz has no query for the auto flag detect.
+        let marantz = DeviceConfig {
+            is_denon: false,
+            ..cfg(true, true)
+        };
+        assert!(!has(&marantz, older[1]));
+        assert!(has(&marantz, older[0]));
+    }
+
+    #[test]
+    fn a_value_that_the_receiver_does_not_answer_gives_no_switch_and_no_number() {
+        use crate::config_store::{ProbeResult, read_with_version};
+        use denon_marantz::{Query, QuerySet};
+        let without = |absent: QuerySet| -> Vec<EntityKind> {
+            let c = read_with_version(four_subwoofers(cfg(true, true)), "0301");
+            let c = c.with_probe(Some(ProbeResult {
+                absent,
+                ..Default::default()
+            }));
+            EntityKind::all(&c).collect()
+        };
+        let subwoofer = EntityKind::Switch(SwitchKind::Subwoofer);
+        let levels = [
+            EntityKind::Switch(SwitchKind::SubwooferLevelAdjust),
+            EntityKind::Number(NumberKind::Subwoofer1Level),
+            EntityKind::Number(NumberKind::Subwoofer2Level),
+            EntityKind::Number(NumberKind::Subwoofer3Level),
+            EntityKind::Number(NumberKind::Subwoofer4Level),
+        ];
+        let all = without(QuerySet::default());
+        assert!(all.contains(&subwoofer));
+        assert!(levels.iter().all(|k| all.contains(k)));
+        let no_levels = without(QuerySet::default().with(Query::SubwooferLevel));
+        assert!(no_levels.contains(&subwoofer));
+        assert!(
+            levels.iter().all(|k| !no_levels.contains(k)),
+            "{no_levels:?}"
+        );
+        // Without `PSSWR` the subwoofer can have the `CVSW` form.
+        let no_switch_query = without(QuerySet::default().with(Query::Subwoofer));
+        assert!(no_switch_query.contains(&subwoofer));
+        assert!(levels.iter().all(|k| no_switch_query.contains(k)));
+        let no_form = without(
+            QuerySet::default()
+                .with(Query::Subwoofer)
+                .with(Query::ChannelVolume),
+        );
+        assert!(!no_form.contains(&subwoofer));
+        // The dialog level and its level adjust have one query.
+        let no_dialog = without(QuerySet::default().with(Query::DialogLevel));
+        for kind in [
+            EntityKind::Switch(SwitchKind::DialogLevelAdjust),
+            EntityKind::Number(NumberKind::DialogLevel),
+        ] {
+            assert!(all.contains(&kind), "{kind:?}");
+            assert!(!no_dialog.contains(&kind), "{kind:?}");
+        }
+        for (query, kind) in [
+            (Query::CinemaEq, EntityKind::Switch(SwitchKind::CinemaEq)),
+            (Query::Lfc, EntityKind::Switch(SwitchKind::AudysseyLfc)),
+            (Query::LfeLevel, EntityKind::Number(NumberKind::LfeLevel)),
+            (
+                Query::AudioDelay,
+                EntityKind::Number(NumberKind::AudioDelay),
+            ),
+        ] {
+            assert!(all.contains(&kind), "{kind:?}");
+            let absent = without(QuerySet::default().with(query));
+            assert!(!absent.contains(&kind), "{kind:?}");
+        }
+    }
+
+    /// Subwoofer 1 has its level number with the plain rule. A higher subwoofer has one only after
+    /// the receiver reported its level.
+    #[test]
+    fn a_subwoofer_level_number_needs_a_reported_subwoofer() {
+        use NumberKind as N;
+        let levels = [
+            N::Subwoofer1Level,
+            N::Subwoofer2Level,
+            N::Subwoofer3Level,
+            N::Subwoofer4Level,
+        ];
+        let offered = |c: &DeviceConfig| -> Vec<bool> {
+            let has = |kind| EntityKind::all(c).any(|k| k == EntityKind::Number(kind));
+            levels.into_iter().map(has).collect()
+        };
+        for read in [false, true] {
+            let mut c = cfg(true, true);
+            if read {
+                c = crate::config_store::read_with_version(c, "0301");
+            }
+            assert_eq!(vec![true, false, false, false], offered(&c), "{read}");
+            for (reported, expected) in [
+                (1, [true, false, false, false]),
+                (2, [true, true, false, false]),
+                (4, [true, true, true, true]),
+                // The value does not go down.
+                (3, [true, true, true, true]),
+            ] {
+                c.raise_reported_subwoofers(reported);
+                assert_eq!(expected.to_vec(), offered(&c), "{read} {reported}");
+            }
+        }
+        // Without a read of the level, a reported subwoofer gives no number.
+        assert_eq!(vec![false; 4], offered(&four_subwoofers(cfg(false, true))));
+    }
+
+    /// A switch and a number show the value of the receiver, so the driver must ask for it after
+    /// the connect: in the start groups of the library or in its own extra queries.
+    #[test]
+    fn the_value_of_each_switch_and_number_is_asked_after_the_connect() {
+        use crate::device::discovery::{EXTRA_QUERIES, OLDER_QUERIES};
+        use denon_marantz::Brand;
+        use denon_marantz::proto::telnet::{QueryGroup, queries};
+        use strum::VariantArray;
+        for brand in [Brand::Denon, Brand::Marantz] {
+            let driver = EXTRA_QUERIES
+                .iter()
+                .chain(OLDER_QUERIES.iter())
+                .filter_map(|query| query.text(brand));
+            let asked: Vec<&str> = queries(brand, QueryGroup::START_ORDER)
+                .chain(driver)
+                .collect();
+            let switches = SwitchKind::VARIANTS
+                .iter()
+                .map(|&k| (EntityKind::Switch(k), switch::query(k)));
+            let numbers = NumberKind::VARIANTS
+                .iter()
+                .map(|&k| (EntityKind::Number(k), number::query(k)));
+            for (kind, query) in switches.chain(numbers) {
+                // `None`: the brand has no query for the value, so it has no entity.
+                if let Some(text) = query.text(brand) {
+                    assert!(asked.contains(&text), "{brand:?} {kind:?}: {text}");
+                }
+            }
         }
     }
 

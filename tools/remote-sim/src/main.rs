@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use ws::Client;
 
 /// All steps in the order of [`run`].
-const STEPS: [&str; 45] = [
+const STEPS: [&str; 46] = [
     "metadata",
     "setup",
     "entities",
@@ -71,6 +71,7 @@ const STEPS: [&str; 45] = [
     "broken_config",
     "select_sweep",
     "extra_entities",
+    "sound_number_steps",
     "settings_restore",
     "simple_commands",
     "receiver_restart",
@@ -1402,6 +1403,8 @@ async fn middle_steps(ctx: &mut Ctx) {
     ctx.step("broken_config", checks::broken_config).await;
     ctx.step("select_sweep", checks::select_sweep).await;
     ctx.step("extra_entities", checks::extra_entities).await;
+    ctx.step("sound_number_steps", checks::sound_number_steps)
+        .await;
     ctx.step("settings_restore", checks::settings_restore).await;
     ctx.step("simple_commands", checks::simple_commands).await;
     // Takes long, so only with `--only receiver_restart`.

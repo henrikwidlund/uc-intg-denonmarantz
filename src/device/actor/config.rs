@@ -105,6 +105,28 @@ impl DenonActor {
         }
     }
 
+    /// Store the highest subwoofer whose level the receiver reported, if it is higher than the
+    /// stored one. The device manager saves it. A higher value can add subwoofer level numbers.
+    pub(super) fn save_reported_subwoofers(&mut self) {
+        let Some(avr) = &self.avr else { return };
+        let reported = avr.with_state(|state| {
+            let levels = &state.device().sound_settings.subwoofer_levels;
+            levels
+                .iter()
+                .rposition(Option::is_some)
+                .map_or(0, |i| i + 1)
+        });
+        let reported = u8::try_from(reported).unwrap_or(u8::MAX);
+        // The check comes first: `make_mut` clones a configuration that is shared.
+        if reported <= self.cfg.reported_subwoofers() {
+            return;
+        }
+        if Arc::make_mut(&mut self.cfg).raise_reported_subwoofers(reported) {
+            debug!("[{}] subwoofers reported: {reported}", self.cfg.name);
+            self.send_config();
+        }
+    }
+
     /// Store the form of the tuner presets when the receiver shows a new one. The device manager
     /// saves it. A new connection does not know the form until the receiver reports a preset.
     pub(super) fn save_preset_form(&mut self) {
@@ -421,8 +443,8 @@ impl DenonActor {
         if old.tuner_presets_lettered.is_some() {
             cfg.tuner_presets_lettered = old.tuner_presets_lettered;
         }
-        // The actor stores the probes and the reported quick selects of its connection: the
-        // device manager can still have older ones.
+        // The actor stores the probes, the reported quick selects and the reported subwoofers of
+        // its connection: the device manager can still have older ones.
         cfg.keep_learned(old);
         let new_address = cfg.address != old.address;
         // A configuration without missing sources, for example a new setup, clears them and the

@@ -703,16 +703,96 @@ async fn a_command_that_the_state_of_the_receiver_does_not_allow_is_blocked() {
             entity_state(&rig.events, filter, "current_option") == Some(Value::from("Slot 2"))
         })
         .await;
-        let command = Command::api(EntityKind::Switch(SwitchKind::ToneControl), "on", None);
-        // The library refuses it and sends nothing. The command handler answers OK to the Remote.
-        let answer = rig.actor.send(command).await.expect("send");
-        assert!(
-            matches!(answer, Err(ServiceError::Blocked(_))),
-            "{answer:?}"
-        );
+        for kind in [SwitchKind::ToneControl, SwitchKind::AudysseyLfc] {
+            let command = Command::api(EntityKind::Switch(kind), "on", None);
+            // The library refuses it and sends nothing. The command handler answers OK to the
+            // Remote.
+            let answer = rig.actor.send(command).await.expect("send");
+            assert!(
+                matches!(answer, Err(ServiceError::Blocked(_))),
+                "{kind:?}: {answer:?}"
+            );
+        }
         // Time for a line that must not come.
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(0, rig.telnet.count("PSTONE CTRL ON"));
+        assert_eq!(0, rig.telnet.count("PSLFC ON"));
+    })
+    .await;
+}
+
+/// The receiver uses the dialog level and the subwoofer levels only while their level adjust is
+/// on. The driver turns it on before the change only when the receiver reported it off: a
+/// receiver without the setting never reports it.
+#[tokio::test]
+async fn a_level_change_turns_its_level_adjust_on_only_when_it_is_reported_off() {
+    use crate::entities::NumberKind;
+    local(async {
+        let rig = rig(answers_all, QUICK).await;
+        until("the first read", || rig.telnet.count("SLP?") >= 1).await;
+        rig.telnet.send("PWON");
+        for (adjust, number, name, up) in [
+            (
+                SwitchKind::DialogLevelAdjust,
+                NumberKind::DialogLevel,
+                "PSDIL",
+                "PSDIL UP",
+            ),
+            (
+                SwitchKind::SubwooferLevelAdjust,
+                NumberKind::Subwoofer2Level,
+                "PSSWL",
+                "PSSWL2 UP",
+            ),
+        ] {
+            let on = format!("{name} ON");
+            let shows = async |line: &str, state: &str| {
+                rig.telnet.send(line);
+                until(line, || {
+                    entity_state(&rig.events, EntityKind::Switch(adjust), "state")
+                        == Some(Value::from(state))
+                })
+                .await;
+            };
+            let increment = async |count: usize| {
+                let command = Command::api(EntityKind::Number(number), "increment", None);
+                rig.actor.send(command).await.expect("send").expect("step");
+                until(up, || rig.telnet.count(up) >= count).await;
+            };
+            // Not reported: only the change is sent.
+            increment(1).await;
+            assert_eq!(0, rig.telnet.count(&on), "{name}");
+            shows(&format!("{name} OFF"), "OFF").await;
+            increment(2).await;
+            assert_eq!(1, rig.telnet.count(&on), "{name}");
+            let received = rig.telnet.received();
+            let at = |line: &str| received.iter().rposition(|l| l == line);
+            assert!(at(&on) < at(up), "{name}: {received:?}");
+            shows(&on, "ON").await;
+            increment(3).await;
+            assert_eq!(1, rig.telnet.count(&on), "{name}");
+        }
+    })
+    .await;
+}
+
+/// Some stereo receivers report the subwoofer with `CVSW`. The switch then sends that form.
+#[tokio::test]
+async fn the_subwoofer_switch_sends_the_form_that_the_receiver_reported() {
+    local(async {
+        let rig = rig(answers_all, QUICK).await;
+        until("the first read", || rig.telnet.count("SLP?") >= 1).await;
+        rig.telnet.send("PWON");
+        rig.telnet.send("CVSW ON");
+        let subwoofer = EntityKind::Switch(SwitchKind::Subwoofer);
+        until("the subwoofer", || {
+            entity_state(&rig.events, subwoofer, "state") == Some(Value::from("ON"))
+        })
+        .await;
+        let command = Command::api(subwoofer, "off", None);
+        rig.actor.send(command).await.expect("send").expect("off");
+        until("the command", || rig.telnet.count("CVSW OFF") >= 1).await;
+        assert_eq!(0, rig.telnet.count("PSSWR OFF"));
     })
     .await;
 }

@@ -425,9 +425,9 @@ step "Setup: entities" \
 "Add all entities of the receiver. Open the media player and the remote. Open the sensors. Then turn
 the receiver off with the media player, look at the sensors again, and turn the receiver on again." \
 "All entities are available. The media player shows the source, the sound mode and the volume.
-With telnet the test receiver (Dirac, no tuner, no picture mode) has 13 selects, 30 sensors, 6 switches and 2
-numbers, besides the media player and the remote. A tuner adds 2 selects and 1 sensor. Without Dirac there
-is 1 select and 1 sensor less.
+With telnet the test receiver (Dirac, no tuner, no picture mode) has 13 selects and 30 sensors, besides the
+media player and the remote. The number of switches and numbers depends on the sound settings that the
+receiver has. A tuner adds 2 selects and 1 sensor. Without Dirac there is 1 select and 1 sensor less.
 A sensor with a whole number shows it without '.0', for example '20', not '20.0'.
 While the receiver is off, a sensor with a unit (for example dB) shows '--' without the unit, not
 '-- dB'." \

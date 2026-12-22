@@ -648,7 +648,7 @@ fn definitions_match_the_golden_definitions() {
     let cases = [
         (
             "telnet_denon",
-            entity_cfg(true, true),
+            crate::entities::tests::four_subwoofers(entity_cfg(true, true)),
             include_str!("golden/telnet_denon.json"),
         ),
         (
@@ -1174,6 +1174,85 @@ fn the_tone_numbers_show_db() {
     assert_eq!(json!(2.0), bass["value"]);
     let treble = attrs(&v, EntityKind::Number(NumberKind::Treble));
     assert_eq!(Some(&Value::Null), treble.get("value"));
+}
+
+#[test]
+fn the_sound_switches_show_the_value_of_the_receiver() {
+    use SwitchKind as K;
+    let cfg = cfg();
+    let cases = [
+        (K::Subwoofer, "PSSWR ON", "PSSWR OFF"),
+        (K::Subwoofer, "CVSW ON", "CVSW OFF"),
+        (K::SubwooferLevelAdjust, "PSSWL ON", "PSSWL OFF"),
+        (K::CinemaEq, "PSCINEMA EQ.ON", "PSCINEMA EQ.OFF"),
+        (K::LoudnessManagement, "PSLOM ON", "PSLOM OFF"),
+        (K::SpeakerVirtualizer, "PSSPV ON", "PSSPV OFF"),
+        (K::NeuralX, "PSNEURAL ON", "PSNEURAL OFF"),
+        (K::CenterSpread, "PSCES ON", "PSCES OFF"),
+        (K::AudysseyLfc, "PSLFC ON", "PSLFC OFF"),
+        (K::GraphicEq, "PSGEQ ON", "PSGEQ OFF"),
+        (K::HeadphoneEq, "PSHEQ ON", "PSHEQ OFF"),
+        (K::DialogLevelAdjust, "PSDIL ON", "PSDIL OFF"),
+        (K::FrontHeight, "PSFH:ON", "PSFH:OFF"),
+        (K::AutoFlagDetect, "PSAFD ON", "PSAFD OFF"),
+        (K::TactileTransducer, "SSTTR ON", "SSTTR OFF"),
+        (K::ImaxSubwooferMode, "PSIMAXSWM ON", "PSIMAXSWM OFF"),
+    ];
+    let shown = |lines: &[&str], kind| {
+        attrs(&view(&state(lines), &cfg), EntityKind::Switch(kind))["state"].clone()
+    };
+    for (kind, on, off) in cases {
+        assert_eq!(json!("UNKNOWN"), shown(&["PWON"], kind), "{kind:?}");
+        assert_eq!(json!("ON"), shown(&["PWON", on], kind), "{on}");
+        assert_eq!(json!("OFF"), shown(&["PWON", off], kind), "{off}");
+    }
+    // The channel of the tactile transducer is another setting.
+    assert_eq!(
+        json!("UNKNOWN"),
+        shown(&["PWON", "CVTTR ON"], K::TactileTransducer)
+    );
+    // A level does not change the level adjust.
+    for (kind, level) in [
+        (K::SubwooferLevelAdjust, "PSSWL 50"),
+        (K::DialogLevelAdjust, "PSDIL 50"),
+    ] {
+        assert_eq!(json!("UNKNOWN"), shown(&["PWON", level], kind), "{level}");
+    }
+}
+
+#[test]
+fn the_sound_numbers_show_the_value_of_the_receiver() {
+    use NumberKind as N;
+    let cfg = cfg();
+    let state = state(&[
+        "PWON",
+        "PSSWL 485",
+        "PSSWL2 50",
+        "PSDIL 47",
+        "PSCLV 515",
+        "PSDIC 02",
+        "PSLFE 10",
+        "PSBSC 16",
+        "PSDELAY 080",
+    ]);
+    let v = view(&state, &cfg);
+    let number = |kind| attrs(&v, EntityKind::Number(kind));
+    assert_eq!(json!(-1.5), number(N::Subwoofer1Level)["value"]);
+    assert_eq!(json!(0.0), number(N::Subwoofer2Level)["value"]);
+    assert_eq!(Some(&Value::Null), number(N::Subwoofer3Level).get("value"));
+    assert_eq!(json!(-3.0), number(N::DialogLevel)["value"]);
+    assert_eq!(json!(1.5), number(N::CenterLevel)["value"]);
+    assert_eq!(json!(2.0), number(N::DialogControl)["value"]);
+    assert_eq!(json!(-10.0), number(N::LfeLevel)["value"]);
+    assert_eq!(json!(16.0), number(N::BassSync)["value"]);
+    assert_eq!(json!(80.0), number(N::AudioDelay)["value"]);
+    assert_eq!(json!("ON"), number(N::AudioDelay)["state"]);
+    let mut gone = view(&state, &cfg);
+    gone.connected = false;
+    assert_eq!(
+        json!("UNAVAILABLE"),
+        attrs(&gone, EntityKind::Number(N::LfeLevel))["state"]
+    );
 }
 
 #[test]

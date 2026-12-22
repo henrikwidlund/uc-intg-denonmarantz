@@ -54,6 +54,8 @@ impl Dirty {
     pub const SPEAKER_PRESET: Self = Self(1 << 26);
     pub const ALL_ZONE_STEREO: Self = Self(1 << 27);
     pub const INSTA_PREVUE: Self = Self(1 << 28);
+    /// Audyssey LFC.
+    pub const LFC: Self = Self(1 << 29);
     pub const ALL: Self = Self(u32::MAX);
 
     /// Returns `true` if any group of `other` is dirty.
@@ -108,6 +110,7 @@ impl Dirty {
             Setting::SpeakerPreset => Self::SPEAKER_PRESET,
             Setting::AllZoneStereo => Self::ALL_ZONE_STEREO,
             Setting::InstaPrevue => Self::INSTA_PREVUE,
+            Setting::Lfc => Self::LFC,
             // No entity shows these.
             Setting::MaxVolume
             | Setting::HighPassFilter
@@ -130,7 +133,6 @@ impl Dirty {
             | Setting::VolumeDisplay
             | Setting::AutoStandby
             | Setting::SettingsMenu
-            | Setting::Lfc
             | Setting::ContainmentAmount
             | Setting::ZoneName
             | Setting::FriendlyName
@@ -177,7 +179,7 @@ mod tests {
 
     #[test]
     fn all_has_every_group() {
-        assert!(Dirty::ALL.any(Dirty::POWER) && Dirty::ALL.any(Dirty::INSTA_PREVUE));
+        assert!(Dirty::ALL.any(Dirty::POWER) && Dirty::ALL.any(Dirty::LFC));
     }
 
     #[test]

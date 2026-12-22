@@ -18,7 +18,7 @@ use super::tests::{
 use crate::config_store::{self, CommApiVersion, DEFAULT_SIGNAL_SECS, DeviceConfig};
 use crate::device::{Command, DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus};
 use crate::entities::sensor::EMPTY;
-use crate::entities::{EntityKind, SelectKind, SensorKind};
+use crate::entities::{EntityKind, NumberKind, SelectKind, SensorKind};
 use crate::test_support::{Fake, FakeWeb, plain_listener, refused_web_http, until};
 use denon_marantz::{ReceiverType, UpdateMethod, WebPages};
 use std::sync::{Arc, Mutex};
@@ -419,6 +419,39 @@ async fn a_higher_reported_quick_select_is_saved() {
         for lettered in after {
             assert_eq!(Some(true), lettered);
         }
+    })
+    .await;
+}
+
+/// The highest subwoofer whose level the receiver reported is saved, so its level number is
+/// offered.
+#[tokio::test]
+async fn a_higher_reported_subwoofer_is_saved() {
+    local(async {
+        let rig = rig(answers_all, QUICK).await;
+        after_the_extra_values(&rig).await;
+        let saved = || -> Vec<u8> {
+            let mut saved: Vec<u8> = configs(&rig.events)
+                .iter()
+                .filter_map(|cfg| cfg.reported_subwoofers)
+                .collect();
+            saved.dedup();
+            saved
+        };
+        assert_eq!(Vec::<u8>::new(), saved());
+        // The level adjust is not a level.
+        rig.telnet.send("PSSWL ON");
+        rig.telnet.send("PSSWL2 50");
+        until("subwoofer 2 saved", || saved() == [2]).await;
+        // A lower subwoofer does not save again, a higher one does.
+        rig.telnet.send("PSSWL 505");
+        rig.telnet.send("PSSWL4 485");
+        until("subwoofer 4 saved", || saved() == [2, 4]).await;
+        let level = EntityKind::Number(NumberKind::Subwoofer4Level);
+        until("the level", || {
+            entity_state(&rig.events, level, "value") == Some(serde_json::json!(-1.5))
+        })
+        .await;
     })
     .await;
 }

@@ -1566,6 +1566,7 @@ fn keep_stored_takes_what_the_setup_does_not_read() {
         ..test_cfg()
     });
     old.add_probe(complete_probe());
+    assert!(old.raise_reported_subwoofers(2));
     let mut cfg = DeviceConfig {
         id: "0005CD000001".into(),
         id_kind: IdKind::Mac,
@@ -1573,6 +1574,7 @@ fn keep_stored_takes_what_the_setup_does_not_read() {
         ..test_cfg()
     };
     keep_stored(&mut cfg, &old);
+    assert_eq!(Some(2), cfg.reported_subwoofers);
     assert_eq!(("SERIAL-1", IdKind::Serial), (cfg.id.as_str(), cfg.id_kind));
     assert_eq!(Some(true), cfg.tuner_presets_lettered);
     assert_eq!(old.tuner_preset_names, cfg.tuner_preset_names);

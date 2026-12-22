@@ -259,8 +259,9 @@ What is set back after such a stop:
 - The end steps set back only the power, the mute state and a volume above the start volume.
 - What the stopped check changed is not set back: for example the source, the sound mode, the dimmer, a
   select, the tone control, the bass, the sleep timer, or HEOS that plays or is paused. Check these by hand.
-- The settings and the source of `simple_commands` and `settings_restore` are in the
-  [restore file](#restore-file): the next run sets them back at its start.
+- The settings and the source of `simple_commands` and `settings_restore`, and the LFE level and the audio
+  delay of `sound_number_steps`, are in the [restore file](#restore-file): the next run sets them back at its
+  start.
 - If the stop comes while the mute guard has tried a select and has not checked the source, the guard holds its
   mute as in step 6 of the [mute guard](#mute-guard): `restore_power` does not unmute and does not switch the
   receiver on, and you unmute by hand.
@@ -356,7 +357,8 @@ A check that makes sound reads the receiver volume about every second while it w
   and while HEOS is paused at their end;
 - while a source that the check selected plays or is set back;
 - while `http_mode` changes the sound mode and the bass and sets them back;
-- while `sound_mode`, `select_sweep` and `extra_entities` change a setting and set it back;
+- while `sound_mode`, `select_sweep`, `extra_entities` and `sound_number_steps` change a setting and set it
+  back;
 - while `simple_commands` and `settings_restore` set the settings back;
 - while `simple_commands` compares the entities after its source commands and at the end.
 
@@ -380,7 +382,7 @@ What happens:
 ## Restore file
 
 The settings that the simple commands change and the source are saved in `remote-sim-restore.txt` in the
-repository folder first.
+repository folder first. `sound_number_steps` saves the LFE level, the audio delay and the source there.
 
 - If a run stops before they are set back, the next run sets them back at its start. After it connects, it
   builds its queries from the fixed list and the library query of each line of the file that the receiver may
@@ -522,7 +524,8 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
 `remote_commands`, `media_keys`, `mute`, `source`, `sound_mode`, `volume`, `power`, `abort_setup`,
 `setup_off`, `http_mode`, `configure_options`, `volume_step`, `hold`, `probe_again`, `backup_restore`,
 `unreachable`, `config_file`, `address_lookup`, `driver_restart`, `start_commands`, `debug_log`, `python_config`, `broken_config`,
-`select_sweep`, `extra_entities`, `settings_restore`, `simple_commands`, `receiver_restart`, `restore_power`, `log`.
+`select_sweep`, `extra_entities`, `sound_number_steps`, `settings_restore`, `simple_commands`, `receiver_restart`,
+`restore_power`, `log`.
 
 - `metadata` asks the driver for its version and metadata. The driver id must be `denonavr_rs` and the metadata
   must have a setup schema.
@@ -822,6 +825,32 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
   - Bass: it is lowered by one step first and then raised again, so it is never above its start value. At the
     lowest value it is not changed. The bass is changed only if tone control is on and the Dirac filter is
     off: else nothing is sent for it and the note says "bass not changed" with the reason.
+- `sound_number_steps` checks one step of the LFE level number and of the audio delay number: the direction,
+  the size, and that the step back gives the start value.
+  - For each number it sends `decrement`, waits for the new value, sends `increment` and waits for the start
+    value. The number is never above its start value, except at its lowest value (for example an audio
+    delay of 0 ms): then it steps up first, with `increment` and then `decrement`. If a step goes the wrong
+    way or does not return to the start value, the number can be above its start value until the set back.
+    The LFE level must move by 1 dB. For the audio delay the note has the measured step in ms.
+  - A number is not changed if the driver does not offer it, if the entity has no range, if it has no value,
+    if the second connection did not read its value, or if the range has only one value.
+  - A number whose value in the driver differs from the value that the second connection read is not changed,
+    and the check fails with both values: a set back could leave the number above its start on the receiver.
+  - What the check can send to the receiver, and nothing else: `PSLFE UP`, `PSLFE DOWN`, `PSDELAY UP` and
+    `PSDELAY DOWN` through the driver; in the set back `PSLFE` and `PSDELAY` with the start value, through the
+    driver (`set_value`) or on the second connection; the queries `SI?`, `PSLFE ?` and `PSDELAY ?`; one volume
+    read on the second connection before the first step; what the [volume watch](#volume-watch) sends (a
+    volume read, and a lower volume after a rise); and, only when the receiver is off at the start of the
+    check, a power on through the driver with the rules of the power on of the tool: it lowers a volume above
+    the limit or above the start volume of the run, and mutes the receiver if the volume cannot be read after
+    the power on. It sends no other volume command and no other mute command.
+  - The start values and the source are saved in the [restore file](#restore-file) before the first step. At
+    the end the second connection reads the values again and sends a saved line that differs, only while the
+    start source is selected. Then the file is removed.
+  - The check is skipped without the second connection, while a restore file is still there, if the source is
+    not read, and if the volume at its start is above -40 dB. It fails if the second connection cannot read the
+    volume (see [Safety rules for the volume](#safety-rules-for-the-volume)). The changes and the set back run
+    under the [volume watch](#volume-watch).
 - `probe_again` (with telnet only) ticks "Check again which settings the receiver has" on the configure page.
   It waits up to 330 s for the end of the setup.
   - The probe only reads values; nothing is turned on.
@@ -1037,8 +1066,8 @@ steps run in HTTP mode. `setup` fails if `config.json` still has telnet. Skipped
 
 - Without the second connection the volume cannot be read from the receiver, so the checks do not switch the
   receiver on: a check that needs a power on is skipped.
-- The `power`, `volume`, `sound_mode`, `select_sweep`, `extra_entities`, `settings_restore`, `simple_commands`,
-  `signal`, `media_info` and `media_keys` checks are also skipped.
+- The `power`, `volume`, `sound_mode`, `select_sweep`, `extra_entities`, `sound_number_steps`,
+  `settings_restore`, `simple_commands`, `signal`, `media_info` and `media_keys` checks are also skipped.
 - `heos` does not ask you to start HEOS Music, and no source is selected.
 - The `mute` check then uses the volume of the driver.
 - The set back of the restore file at the start still connects to the receiver.
