@@ -896,7 +896,7 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
   [Set back at the end](#set-back-at-the-end).
 - `log` fails on a panic or a line at level ERROR in the driver log, from the driver or another crate (except
   the line of the broken file check). It shows the lines at level WARN. Lines of a known kind are marked as
-  expected, with the reason: simple command names over 20 characters, and `connect failed` while a check uses an address where nothing answers. The list is `EXPECTED_WARNINGS` in
+  expected, with the reason: `connect failed` while a check uses an address where nothing answers. The list is `EXPECTED_WARNINGS` in
   `src/checks.rs`; a line matches by its target and a part of its message. Only if a line is of an unknown kind,
   it shows the unknown lines and asks once if all of them are expected: n + Enter fails the check. The report
   line names the count of expected and unknown lines, and your answer.

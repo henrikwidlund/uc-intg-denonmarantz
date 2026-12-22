@@ -178,6 +178,8 @@ async fn a_refused_command_is_not_sent() {
         (player, "fast_forward", json!({}), 200),
         // A volume above 100 (library).
         (player, "volume", json!({ "volume": 101 }), 400),
+        // A command id that the library refuses for a media player (library).
+        (player, "stop_send", json!({}), 501),
         (
             EntityKind::Remote,
             "send_cmd",

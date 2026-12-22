@@ -534,8 +534,8 @@ async fn a_restore_keeps_the_actor_and_renames_the_entities() {
     .await;
 }
 
-/// Whether the remote entity of `key` has the `stop_send` feature.
-async fn has_stop_send(remote: &mut TestRemote, key: &str) -> bool {
+/// Whether the remote entity of `key` has the `press_and_hold` feature.
+async fn has_press_and_hold(remote: &mut TestRemote, key: &str) -> bool {
     let id = EntityKind::Remote.entity_id(key);
     let data = request(remote, "get_available_entities", None).await;
     let entities = data["available_entities"].as_array().expect("list");
@@ -544,11 +544,11 @@ async fn has_stop_send(remote: &mut TestRemote, key: &str) -> bool {
         .find(|e| e["entity_id"] == id.as_str())
         .expect("the remote entity");
     let features = entity["features"].as_array().expect("features");
-    features.iter().any(|f| f == "stop_send")
+    features.iter().any(|f| f == "press_and_hold")
 }
 
-/// A manager with press-and-hold gives the remote entity the `stop_send` feature when it loads
-/// the receiver, and keeps it when a new name defines the entity again.
+/// A manager with press-and-hold gives the remote entity the `press_and_hold` feature when it
+/// loads the receiver, and keeps it when a new name defines the entity again.
 #[tokio::test]
 async fn the_manager_passes_press_and_hold_to_the_remote_entity() {
     local(async {
@@ -556,7 +556,10 @@ async fn the_manager_passes_press_and_hold_to_the_remote_entity() {
         let a = receiver();
         let running = Running::start_with("press-and-hold", &[&a], start, true, async |_| {}).await;
         let mut remote = running.driver.remote().await;
-        assert!(has_stop_send(&mut remote, &a.id).await, "after the load");
+        assert!(
+            has_press_and_hold(&mut remote, &a.id).await,
+            "after the load"
+        );
 
         let renamed = DeviceConfig {
             name: "Bedroom".into(),
@@ -573,7 +576,10 @@ async fn the_manager_passes_press_and_hold_to_the_remote_entity() {
             |entities| *entities == entities_of(&renamed),
         )
         .await;
-        assert!(has_stop_send(&mut remote, &a.id).await, "after the update");
+        assert!(
+            has_press_and_hold(&mut remote, &a.id).await,
+            "after the update"
+        );
         running.stop([remote]).await;
     })
     .await;

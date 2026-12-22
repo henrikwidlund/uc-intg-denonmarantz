@@ -4033,7 +4033,7 @@ pub async fn hold(ctx: &mut Ctx) -> Check {
         .iter()
         .find(|e| e["entity_id"] == json!(remote))
         .map_or_default(|e| strings(&e["features"]));
-    if !features.iter().any(|f| f == "stop_send") {
+    if !features.iter().any(|f| f == "press_and_hold") {
         return Err(Fail::skip(
             "the remote entity has no press-and-hold: run the tool with UC_PRESS_AND_HOLD=1",
         ));
@@ -6656,14 +6656,7 @@ const MOVED_LINE: &str = "The file was moved to";
 
 /// The WARN lines that the checks cause on purpose: the target, a part of the message, and why
 /// the line is expected.
-const EXPECTED_WARNINGS: [(&str, &str, &str); 2] = [
-    // The receiver has simple commands with long names. The library warns once per entity for
-    // its simple command names.
-    (
-        "ucr_integration::entity::rules",
-        "command names over 20 characters",
-        "long simple command names",
-    ),
+const EXPECTED_WARNINGS: [(&str, &str, &str); 1] = [
     // `unreachable`, `address_lookup` and `unused_receiver` use the documentation address
     // `UNUSED_ADDRESS`, where nothing answers.
     (
@@ -9651,14 +9644,6 @@ mod tests {
         assert_eq!(
             warn(connect, "[Denon AVC-X] connect failed: timeout"),
             Some(Some("a check uses an address where nothing answers"))
-        );
-        assert_eq!(
-            warn(
-                "ucr_integration::entity::rules",
-                "simple command names over 20 characters, longer than the Integration API \
-                 states entity=remote.a count=131 first=TACTILE_TRANSDUCER_TOGGLE"
-            ),
-            Some(Some("long simple command names"))
         );
         // The build keeps the version within 20 characters, so this line is not expected.
         assert_eq!(

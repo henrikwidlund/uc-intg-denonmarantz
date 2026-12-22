@@ -377,21 +377,21 @@ mod tests {
             let mut entities = add_entities(&device, &old, &actor, press_and_hold)
                 .await
                 .expect("add the entities");
-            let has_stop_send = async |remote: &mut TestRemote| {
+            let has_press_and_hold = async |remote: &mut TestRemote| {
                 let available = available(remote).await;
                 let entity = available
                     .iter()
                     .find(|e| e["entity_id"] == id.as_str())
                     .expect("the remote entity");
                 let features = entity["features"].as_array().expect("features");
-                features.iter().any(|f| f == "stop_send")
+                features.iter().any(|f| f == "press_and_hold")
             };
-            assert_eq!(press_and_hold, has_stop_send(&mut remote).await);
+            assert_eq!(press_and_hold, has_press_and_hold(&mut remote).await);
 
             sync(&device, &mut entities, &old, &new, &actor, press_and_hold)
                 .await
                 .expect("sync");
-            assert_eq!(press_and_hold, has_stop_send(&mut remote).await);
+            assert_eq!(press_and_hold, has_press_and_hold(&mut remote).await);
             stop(driver, remote).await;
         }
     }

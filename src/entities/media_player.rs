@@ -621,8 +621,9 @@ pub fn entity(cfg: &DeviceConfig) -> lib::Entity<lib::MediaPlayer> {
 /// that needs a parameter is a bad request with the text of the library: also `seek` and
 /// `play_media`, which need a parameter.
 pub fn named(name: &str) -> Result<Action, ServiceError> {
-    // Not a command id of the API: the text is read here, so it is copied only for the receiver.
-    if Cmd::from_str(name).is_err() {
+    // Not a command id of the API, or `stop_send`, which is also a command name of the remote
+    // entity: the text is read here, so it is copied only for the receiver.
+    if matches!(Cmd::from_str(name), Err(_) | Ok(Cmd::StopSend)) {
         return match simple_text(name) {
             SimpleText::Entry(entry) => Ok(Action::Simple(entry)),
             SimpleText::Raw => Ok(Action::Raw(name.to_owned())),

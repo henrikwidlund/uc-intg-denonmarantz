@@ -146,16 +146,24 @@ fn a_simple_command_is_a_table_command_or_text_for_the_receiver() {
     }
     // A command name of the remote entity as a simple command is not text for the receiver: it
     // is `Blocked`, as with `send_cmd` of the remote entity.
-    for text in ["send_cmd", "send_cmd_sequence", "stop_send"] {
+    for text in ["send_cmd", "send_cmd_sequence"] {
         let (name, op) = simple(text);
         assert_eq!(text, name);
         assert_eq!(Err(media_player::no_command(text)), op, "{text}");
+    }
+    for text in ["send_cmd", "send_cmd_sequence", "stop_send"] {
         assert_eq!(
             Err(media_player::no_command(text)),
             media_player::named(text),
             "{text}"
         );
     }
+    // `stop_send` is a command id of the media player that the library refuses (501).
+    let stop = parsed(EntityKind::MediaPlayer, "stop_send", json!({}));
+    assert!(
+        matches!(stop, Err(ServiceError::NotSupported(_))),
+        "{stop:?}"
+    );
     for text in [&"X".repeat(29), "caf\u{e9}", "PW\u{7f}"] {
         let (name, op) = simple(text);
         assert_eq!(text, name);
@@ -198,7 +206,8 @@ fn media_player_parameters_reach_the_action() {
 }
 
 /// A media player command id of the API is never sent to the receiver as text: it has an action,
-/// or it is `Blocked`. Its log name is the command id, without a copy.
+/// or it is `Blocked`, or the library refuses it (`stop_send`). Its log name is the command id,
+/// without a copy.
 #[test]
 fn a_media_player_command_id_is_an_action_or_blocked() {
     use strum::VariantNames;
@@ -236,7 +245,8 @@ fn a_media_player_command_id_is_an_action_or_blocked() {
     for name in WITH_ACTION {
         assert!(ids.contains(name), "{name}");
     }
-    for name in ids {
+    // The library refuses `stop_send` for a media player without press-and-hold.
+    for name in ids.iter().filter(|name| **name != "stop_send") {
         let (log_name, _) = typed(EntityKind::MediaPlayer, name, media_params());
         assert!(
             matches!(log_name, Cow::Borrowed(n) if n == *name),

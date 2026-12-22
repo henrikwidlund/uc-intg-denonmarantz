@@ -157,8 +157,9 @@ repeat of a remote command ends by itself.
 
 ### Press-and-hold
 
-With `UC_PRESS_AND_HOLD` set to `1` or `true`, the remote entity has the feature `stop_send`. A held button then
-repeats its command until you release it:
+With `UC_PRESS_AND_HOLD` set to `1` or `true`, the remote entity has the feature `press_and_hold`. The Remote needs
+firmware with Integration API 0.22: an older Remote sends a held button as repeats. A held button then repeats its
+command until you release it:
 
 - These commands repeat: volume up and down, the cursor keys, and each simple command whose receiver command
   ends with ` UP` or ` DOWN` (108 commands). These are the level steps: the channel levels (for example

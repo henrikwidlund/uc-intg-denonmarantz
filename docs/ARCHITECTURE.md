@@ -275,9 +275,9 @@ sequenceDiagram
   sent, a `Disconnect` (standby of the Remote) or a closed connection ends it. A command past its
   deadline does not. Without press-and-hold, `stop_send` is not supported.
 - Press-and-hold is off by default. `UC_PRESS_AND_HOLD` (`1` or `true`), read once at the start,
-  turns it on: the remote entity then has the feature `stop_send`, and the library sends a held
-  button as one hold and, when the hold ends, one release. A `stop_send` while nothing is held
-  is a stop. The handler sends the three to the device actor.
+  turns it on: the remote entity then has the feature `press_and_hold`, and the library sends a
+  held button as one hold and, when the hold ends, one release. A `stop_send` while nothing is
+  held is a stop. The handler sends the three to the device actor.
 - A hold is a command of one step. Its run has a pace (`hold_pace`) when the command repeats:
   volume up and down, the cursor keys and each entry of the command table whose receiver text
   ends with ` UP` or ` DOWN` and that is not a toggle (`Entry::is_level_step`, 108 entries).

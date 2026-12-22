@@ -27,13 +27,18 @@ A section without text stops the release.
   possible starts with "Not possible: ".
 - The text of the first setup page says "receivers" and "the Remote" (before: "Receivers" and
   "the remote").
+- With `UC_PRESS_AND_HOLD`, the remote entity has the feature `press_and_hold` (before:
+  `stop_send`), the name in Integration API 0.22. A Remote with older firmware does not know
+  this feature and sends a held button as repeats.
+- The log has no warning for simple command names over 20 characters: the Integration API
+  allows 60.
 
 ### Fixed
 
 - Select options with the same name (input sources, Dirac filters) always get different names,
   and a Dirac filter option selects the slot with exactly that name.
-- The media player simple commands `send_cmd`, `send_cmd_sequence` and `stop_send` are not sent
-  to the receiver as text.
+- The media player simple commands `send_cmd` and `send_cmd_sequence` are not sent to the
+  receiver as text. The media player command `stop_send` gets an error answer (501).
 - Setup: an address in square brackets is accepted only if it is an IPv6 address. Other text
   with "[" or "]" is refused.
 - Setup: a host name that resolves only to IPv6 link-local addresses (`fe80::/10`) is not stored
