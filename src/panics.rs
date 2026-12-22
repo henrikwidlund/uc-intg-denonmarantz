@@ -5,42 +5,41 @@
 //!
 //! The driver unwinds at a panic. The panic hook prints the message of each panic.
 //!
-//! - The library catches a panic of a command handler or of the setup and answers the Remote
-//!   with an error.
+//! - The library catches a panic of a command handler or of the setup and answers the Remote with
+//!   an error.
 //! - The device manager runs the actor and the link of a receiver with
 //!   [`PanicReport::spawn_local`]. A panic while the task runs or while it is dropped at its end
 //!   goes to the manager. A drop through the [`tokio::task::AbortHandle`], or at the end of the
-//!   driver, is not reported. A panic in a `Drop` while another panic unwinds aborts the
-//!   process, as Rust does.
+//!   driver, is not reported. A panic in a `Drop` while another panic unwinds aborts the process,
+//!   as Rust does.
 //! - The manager stops what is left of the actor and the link, and restarts the receiver: a new
-//!   actor with the configuration in memory, and a new link. The entities and their handlers
-//!   stay; their address sends to the new actor. Messages that come during the restart wait for
-//!   the new actor. After a panic of the actor, the requests in its queue and the requests until
-//!   the restart get an error, and commands until the restart answer 503; the other messages in
-//!   its queue are dropped. After a panic of the link, the old actor handles the messages that
-//!   come before its stop. The receiver gets a new key instance, so found values and panics of
-//!   the old actor and the old link are ignored.
-//! - The new actor sends its empty state at its start: the entities show it, unavailable, until
-//!   the actor connects. This does not depend on whether a Remote wants the receiver.
-//! - At most [`RESTARTS`] restarts in [`RESTART_WINDOW`] ([`Restarts`]). The next panic leaves
-//!   the receiver unreachable, without an actor: commands answer 503, and a probe of the setup
-//!   opens its own connection. Any saved setup of the receiver starts it again with new
-//!   restarts, also one with the same values; a driver restart does too. The setup asks for the
-//!   start when its pairing, its configure action or its restore check ends, before the library
-//!   stores the receiver. So the receiver also starts when nothing is stored after that: the
-//!   setup is aborted, the write fails, or the library refuses a paired receiver as configured
-//!   already. A restore that equals the configured receivers stores nothing and starts nothing.
-//! - Each restart after a panic, and each receiver that stays unreachable, is logged as an
-//!   error. A start by a setup is logged as info.
+//!   actor with the configuration in memory, and a new link. The entities and their handlers stay;
+//!   their address sends to the new actor. Messages that come during the restart wait for the new
+//!   actor. After a panic of the actor, the requests in its queue and the requests until the
+//!   restart get an error, and commands until the restart answer 503; the other messages in its
+//!   queue are dropped. After a panic of the link, the old actor handles the messages that come
+//!   before its stop. The receiver gets a new key instance, so found values and panics of the old
+//!   actor and the old link are ignored.
+//! - The new actor sends its empty state at its start: the entities show it, unavailable, until the
+//!   actor connects. This does not depend on whether a Remote wants the receiver.
+//! - At most [`RESTARTS`] restarts in [`RESTART_WINDOW`] ([`Restarts`]). The next panic leaves the
+//!   receiver unreachable, without an actor: commands answer 503, and a probe of the setup opens
+//!   its own connection. Any saved setup of the receiver starts it again with new restarts, also
+//!   one with the same values; a driver restart does too. The setup asks for the start when its
+//!   pairing, its configure action or its restore check ends, before the library stores the
+//!   receiver. So the receiver also starts when nothing is stored after that: the setup is aborted,
+//!   the write fails, or the library refuses a paired receiver as configured already. A restore
+//!   that equals the configured receivers stores nothing and starts nothing.
+//! - Each restart after a panic, and each receiver that stays unreachable, is logged as an error. A
+//!   start by a setup is logged as info.
 //! - A panic of the device manager stops the driver ([`abort_on_panic`]): all receivers need it.
 //!   The Remote then starts the driver again. The manager makes the actor and the link
 //!   (`DenonActor::new`, `DeviceLink::new`), so a panic there also stops the driver.
 //! - A panic in another task ends only that task, for example a task of the `denon-marantz`
-//!   library, or the end of a command send that keeps running after its time limit.
-//!   Two library tasks are exceptions: a panic in the start task of `denon-marantz` reaches the
-//!   actor, and the receiver restarts as after a panic of the actor. A panic in the server task
-//!   or the engine task of `ucr-integration`, outside a command handler or a setup page, ends the
-//!   driver.
+//!   library, or the end of a command send that keeps running after its time limit. Two library
+//!   tasks are exceptions: a panic in the start task of `denon-marantz` reaches the actor, and the
+//!   receiver restarts as after a panic of the actor. A panic in the server task or the engine task
+//!   of `ucr-integration`, outside a command handler or a setup page, ends the driver.
 
 use futures::FutureExt;
 use log::error;

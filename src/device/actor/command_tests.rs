@@ -1863,8 +1863,8 @@ async fn a_close_between_the_steps_of_a_remote_run_sends_no_step() {
 }
 
 /// When [`MAX_WAITING_CMDS`] commands wait, a tap and the hold of a button are dropped, and the
-/// answer to the Remote is OK. The dropped command does not end a remote run. The end of the runs still
-/// answers OK. The waiting commands are sent, and a later command passes again.
+/// answer to the Remote is OK. The dropped command does not end a remote run. The end of the runs
+/// still answers OK. The waiting commands are sent, and a later command passes again.
 #[tokio::test]
 async fn a_full_queue_drops_a_command_until_the_waiting_ones_are_sent() {
     local(async {

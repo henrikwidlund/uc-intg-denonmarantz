@@ -533,7 +533,8 @@ async fn a_change_after_the_time_limit_of_the_wait_for_heos_is_sent() {
 async fn the_time_limit_of_the_wait_for_heos_sends_all_states_after_the_end_of_the_start() {
     local(async {
         // Own limit: the wait for HEOS that the test lets end. The start ends before it, also on a
-        // slow machine. It is below `WAIT_LIMIT`, so that the wait for the states does not end first.
+        // slow machine. It is below `WAIT_LIMIT`, so that the wait for the states does not end
+        // first.
         let limit = Duration::from_secs(12);
         let (rig, _heos) = rig_without_ready_heos(limit).await;
         until_probe_idle(&rig).await;
@@ -658,9 +659,9 @@ async fn a_failed_heos_connect_with_a_try_in_the_time_limit_keeps_the_wait() {
             .with(|slot| slot.get())
             .expect("config")
             .connect_timeout;
-        // No state shows this end: the connect of the start has failed by then, also where a refused
-        // connect ends only at the connect timeout (Windows). A fixed wait: if the end comes late, the
-        // test checks less.
+        // No state shows this end: the connect of the start has failed by then, also where a
+        // refused connect ends only at the connect timeout (Windows). A fixed wait: if the end
+        // comes late, the test checks less.
         tokio::time::sleep(connect_timeout + Duration::from_millis(200)).await;
         assert!(
             states_after(&rig.events, DeviceStatus::Connected).is_none(),
@@ -686,16 +687,16 @@ async fn a_failed_heos_connect_with_a_try_in_the_time_limit_keeps_the_wait() {
 #[tokio::test]
 async fn a_heos_connect_that_keeps_failing_sends_the_first_states_at_the_time_limit() {
     local(async {
-        // Own limit: the wait for HEOS that the test lets end. HEOS is tried again in it. It is much
-        // longer than the connect, so states that do not wait come before `earliest`.
+        // Own limit: the wait for HEOS that the test lets end. HEOS is tried again in it. It is
+        // much longer than the connect, so states that do not wait come before `earliest`.
         let limit = Duration::from_secs(2);
         let (rig, _port, start) = rig_with_closed_heos(limit).await;
         until("the states of the connection", || {
             states_after(&rig.events, DeviceStatus::Connected).is_some()
         })
         .await;
-        // The wait starts after `start`. It ends at the limit, or at a failed connect whose next try
-        // comes after the limit.
+        // The wait starts after `start`. It ends at the limit, or at a failed connect whose next
+        // try comes after the limit.
         let earliest = limit.saturating_sub(TEST_HEOS_WAIT);
         assert!(start.elapsed() >= earliest, "{:?}", start.elapsed());
         assert_first_states_without_heos(&rig.events);
@@ -1140,7 +1141,8 @@ async fn a_send_while_heos_plays_has_the_counted_position() {
             sends_with_title(&rig, "A Song").iter().any(length)
         })
         .await;
-        // Part of the time check: HEOS reports no new position, so the next send counts on from 100.
+        // Part of the time check: HEOS reports no new position, so the next send counts on from
+        // 100.
         tokio::time::sleep(Duration::from_millis(1100)).await;
         let before = sends_with_title(&rig, "A Song").len();
         rig.telnet.send("PSTONE CTRL ON");
@@ -1415,9 +1417,9 @@ async fn a_failed_first_heos_connect_is_tried_again() {
         .await;
         rig.telnet.send("PWON");
         rig.telnet.send("SINET");
-        // No state shows this end: the connect of the start has failed by then, also where a refused
-        // connect ends only at the connect timeout (Windows). A fixed wait: if the end comes late, the
-        // test checks less.
+        // No state shows this end: the connect of the start has failed by then, also where a
+        // refused connect ends only at the connect timeout (Windows). A fixed wait: if the end
+        // comes late, the test checks less.
         tokio::time::sleep(config.connect_timeout + Duration::from_millis(200)).await;
         let heos = FakeHeos::start_at(port, "127.0.0.1", HeosItem::song()).await;
         let title = || entity_state(&rig.events, EntityKind::MediaPlayer, "media_title");
@@ -1493,10 +1495,10 @@ async fn a_disconnect_closes_heos_gracefully() {
 }
 
 /// A rig whose receiver holds the answer to the sound mode query of the start back: the start
-/// waits for it until the hold is released, at most about 4 s after the connect. The main zone is on if `power_on`. The first read over HTTP
-/// gives the network source if `net`. HEOS plays `item`. With `held_heos`, HEOS holds the answer
-/// to the player query back and does not get ready. The first send of the connection waits
-/// `limit` at most for HEOS.
+/// waits for it until the hold is released, at most about 4 s after the connect. The main zone is
+/// on if `power_on`. The first read over HTTP gives the network source if `net`. HEOS plays `item`.
+/// With `held_heos`, HEOS holds the answer to the player query back and does not get ready. The
+/// first send of the connection waits `limit` at most for HEOS.
 async fn heos_rig_with_held_start(
     power_on: bool,
     net: bool,

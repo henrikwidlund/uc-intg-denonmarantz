@@ -3,25 +3,25 @@
 
 //! The link of one receiver: connects the device actor to the device in `ucr-integration`.
 //!
-//! - A Remote starts to use the device ([`Wanted::woken`]): the position pre-filter sends the
-//!   next pair, and the actor gets [`DeviceMsg::Connect`] if the device is wanted at that
-//!   moment. When connected, the actor also gets [`DeviceMsg::RefreshPosition`].
+//! - A Remote starts to use the device ([`Wanted::woken`]): the position pre-filter sends the next
+//!   pair, and the actor gets [`DeviceMsg::Connect`] if the device is wanted at that moment. When
+//!   connected, the actor also gets [`DeviceMsg::RefreshPosition`].
 //! - The device is not wanted after a [`DeviceMsg::Connect`] of the link ([`Wanted::wait_for`]
 //!   `false`): the actor gets [`DeviceMsg::Disconnect`]. The link waits for the value, not for a
 //!   change, so a short wake that ends while the link handles an event is not missed.
 //! - [`DeviceEvent::Changes`]: [`apply`] keeps the attributes in [`Known`] and gives the update of
 //!   the values that changed. Each update goes to [`EntityHandle::update`], the one of the media
-//!   player through the position pre-filter, which gets each position pair of the actor. While
-//!   the start of a connection runs, a value that is not known does not replace a known one, see
+//!   player through the position pre-filter, which gets each position pair of the actor. While the
+//!   start of a connection runs, a value that is not known does not replace a known one, see
 //!   [`Attributes::keep_known`].
 //! - [`DeviceEvent::Status`]: [`DeviceHandle::set_connection`], see [`connection`]. A new
 //!   connection is shown after the next changes of the device, see [`CONNECTED_HOLD`]. Each
 //!   [`DeviceStatus::Connected`] also makes the pre-filter send the next pair.
 //! - New entities (see `entity_set::sync`) get the known attributes of their kind. Each time the
 //!   entities change, every select, sensor, switch and number gets its known attributes: the
-//!   library sends nothing for values that an entity has already. [`Known`] forgets the
-//!   attributes of the kinds that the receiver does not have anymore, so that a kind that comes
-//!   back gets no old values.
+//!   library sends nothing for values that an entity has already. [`Known`] forgets the attributes
+//!   of the kinds that the receiver does not have anymore, so that a kind that comes back gets no
+//!   old values.
 
 use crate::device::{DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus, FIRST_EMIT_LIMIT};
 use crate::driver::entity_set::{Entities, NUMBERS, SELECTS, SENSORS, SWITCHES};

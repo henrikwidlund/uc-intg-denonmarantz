@@ -19,10 +19,10 @@
 //! }
 //! ```
 //!
-//! - `rig.actor` is a [`DeviceAddr`]. `send` of a [`DeviceMsg`] answers when the actor has
-//!   handled it. `do_send` does not wait.
-//! - A test message of [`test_hooks`] (for example [`Wants`]) or [`Run`] / [`RunCtx`] answers
-//!   with its result. `do_send` takes them too.
+//! - `rig.actor` is a [`DeviceAddr`]. `send` of a [`DeviceMsg`] answers when the actor has handled
+//!   it. `do_send` does not wait.
+//! - A test message of [`test_hooks`] (for example [`Wants`]) or [`Run`] / [`RunCtx`] answers with
+//!   its result. `do_send` takes them too.
 //! - `rig.events` has each [`Event`] that the actor sent, see [`collector`].
 //! - `#[tokio::test(start_paused = true)]` only for tests without a fake receiver: the fakes use
 //!   real sockets.

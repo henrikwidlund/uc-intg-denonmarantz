@@ -286,8 +286,8 @@ pub fn parse_held(
 
 /// Map a remote command of the library to its name for the log and its run. The library has
 /// checked the parameters and limits them to its own maximums. This applies the limits of this
-/// driver and the `repeat: 4` rule, see [`limit_repeat`]. The `hold` time of `send_cmd` is not used: a
-/// receiver command has no long press. The name is the command id of the library, see
+/// driver and the `repeat: 4` rule, see [`limit_repeat`]. The `hold` time of `send_cmd` is not
+/// used: a receiver command has no long press. The name is the command id of the library, see
 /// [`lib::RemoteCommand::name`], also for a command that is refused. A hold, a release and a stop
 /// are not supported (501): they belong to the press-and-hold feature, see [`parse_held`]. A
 /// command that this driver does not know sends nothing and is answered OK, see [`unknown`].

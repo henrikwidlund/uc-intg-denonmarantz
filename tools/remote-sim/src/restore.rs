@@ -1341,8 +1341,8 @@ impl<'a> AuroRoute<'a> {
 /// - Else the lines before the Auro lines are sent, then the line of the way, if any. [`send`]
 ///   waits up to [`AURO_WAIT`] until the receiver reports an Auro mode. Without the report, the
 ///   Auro lines are not sent: [`AuroPass::NotReported`]. Else, after [`AURO_SETTLE`], the Auro
-///   lines are sent and read in the Auro mode, see [`read_in_auro`]. Then the saved sound mode
-///   line goes back if it is not an Auro mode, also after an error, and then the rest.
+///   lines are sent and read in the Auro mode, see [`read_in_auro`]. Then the saved sound mode line
+///   goes back if it is not an Auro mode, also after an error, and then the rest.
 async fn send(
     link: &impl Link,
     allow: &AllowLines,
@@ -3953,8 +3953,8 @@ mod tests {
                 &[Normal, Normal],
                 missed(2, &refused(NO_SAVED_MODE)),
             ),
-            // No saved sound mode, but the receiver is in an Auro mode: the lines are sent and read
-            // there.
+            // No saved sound mode, but the receiver is in an Auro mode: the lines are sent and
+            // read there.
             (in_auro, no_mode, &[Normal], fine(1)),
             (in_auro, no_mode, &[Ignores, Normal], fine(2)),
             (in_auro, no_mode, &[Ignores, Ignores], missed(2, "")),

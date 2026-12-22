@@ -33,7 +33,8 @@ use tokio::time::Instant;
 async fn the_actor_asks_for_the_groups_that_the_entities_need() {
     local(async {
         let rig = rig(answers_all, QUICK).await;
-        // Device: the sleep timer, the monitor output. Sound: the reference level. Picture: the mode.
+        // Device: the sleep timer, the monitor output. Sound: the reference level. Picture: the
+        // mode.
         for query in ["SLP?", "VSMONI ?", "PSREFLEV ?", "PV?"] {
             until(query, || rig.telnet.count(query) >= 1).await;
         }
@@ -276,8 +277,8 @@ async fn a_change_before_the_second_ask_leaves_its_queries_to_the_new_read() {
         let (slots, level) = (rig.telnet.count("OPDLS ?"), rig.telnet.count("PSREFLEV ?"));
         rig.telnet.send("SPPR 2");
         until("the first read", || rig.telnet.count("PSREFLEV ?") > level).await;
-        // The second ask of the first read is due in about 800 ms, the read of this change in 1.5 s.
-        // It reads the level, but not the slots.
+        // The second ask of the first read is due in about 800 ms, the read of this change in 1.5
+        // s. It reads the level, but not the slots.
         rig.telnet.send("PSDIRAC 2");
         // The slots: the first read and its second ask. The level: the first read, the new read and
         // the second ask of the new read.
@@ -396,7 +397,8 @@ async fn a_disconnect_ends_the_wait_for_the_answers_of_a_read_after_a_change() {
 #[tokio::test]
 async fn queries_that_the_receiver_does_not_answer_are_asked_for_again_once() {
     local(async {
-        // The retry comes one retry delay after the answers of the start are in: no page is missing.
+        // The retry comes one retry delay after the answers of the start are in: no page is
+        // missing.
         let rig = rig(leaves_out_the_dynamic_eq, Duration::from_millis(500)).await;
         let base = dynamic_eq_queries_after_the_start(&rig).await;
         until("the retry", || rig.telnet.count("PSDYNEQ ?") > base).await;
@@ -856,8 +858,8 @@ async fn the_signal_timer_starts_half_a_poll_time_after_the_connect() {
         let reads = http.audyssey_reads();
         tokio::time::sleep(Duration::from_millis(1600).saturating_sub(connected.elapsed())).await;
         assert_eq!(reads, http.audyssey_reads(), "a timer read before 2 s");
-        // The timer reads at about 2.1 s and 2.6 s; with a delay of a full poll time, at about 4.1 s
-        // and 4.6 s.
+        // The timer reads at about 2.1 s and 2.6 s; with a delay of a full poll time, at about 4.1
+        // s and 4.6 s.
         // Own limit: the reads must come before the reads of a full poll time.
         let end = Instant::now() + Duration::from_secs(2);
         while http.audyssey_reads() < reads + 2 {
@@ -973,8 +975,8 @@ async fn a_signal_time_of_0_reads_only_appcommand0300_in_http_mode() {
 #[tokio::test]
 async fn a_web_interface_that_does_not_answer_does_not_delay_the_http_poll() {
     local(async {
-        // The start reads the video page twice. Later reads of it are signal reads and get no answer
-        // until the test releases them. The state is read every 100 ms.
+        // The start reads the video page twice. Later reads of it are signal reads and get no
+        // answer until the test releases them. The state is read every 100 ms.
         let hold = Hold::held();
         let web = FakeWeb::start_held_after(200, hold.clone(), VIDEO_PAGE, 2).await;
         let (_actor, _events, http) =

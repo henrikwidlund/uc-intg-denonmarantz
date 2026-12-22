@@ -80,8 +80,8 @@ pub struct DeviceConfig {
     /// The address that the driver connects to: an IP address, or a host name (not resolved in the
     /// setup, or from an old configuration).
     pub address: String,
-    /// The host name from the setup, or an old `address` that was a host name. A connect resolves it
-    /// when the receiver does not answer at `address`.
+    /// The host name from the setup, or an old `address` that was a host name. A connect resolves
+    /// it when the receiver does not answer at `address`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     pub support_sound_mode: bool,
@@ -104,8 +104,8 @@ pub struct DeviceConfig {
     /// How the receiver is read over HTTP. It is found at the setup and checked at each connect.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update_method: Option<HttpReadMethod>,
-    /// `CommApiVers` of `Deviceinfo.xml`: the protocol generation. It decides HEOS and the commands
-    /// of older receivers. It is found at the setup and checked at each connect.
+    /// `CommApiVers` of `Deviceinfo.xml`: the protocol generation. It decides HEOS and the
+    /// commands of older receivers. It is found at the setup and checked at each connect.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comm_api_version: Option<CommApiVersion>,
     /// The receiver has a tuner. `None` if `Deviceinfo.xml` and the model name do not say. It is
@@ -116,8 +116,8 @@ pub struct DeviceConfig {
     /// receiver is set up with this driver.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tuner: Option<bool>,
-    /// The tuner presets are `A1` to `G8` (`true`) or `01` to `56` (`false`). The receiver shows it
-    /// in its preset answers. `None` until it did.
+    /// The tuner presets are `A1` to `G8` (`true`) or `01` to `56` (`false`). The receiver shows
+    /// it in its preset answers. `None` until it did.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tuner_presets_lettered: Option<bool>,
     /// The tuner presets as the select shows them: the name, or the frequency for a preset without
@@ -260,14 +260,13 @@ impl<'de> Deserialize<'de> for DeviceConfig {
 ///   empty id is read: the driver skips the receiver.
 /// - A name that is missing or not a text is replaced by the id.
 /// - An address that is missing, not a text or fails [`is_address_text`] is empty: a connect then
-///   looks the receiver up by its host name, MAC address or serial number. A host name that
-///   fails it is dropped.
-/// - Another field that cannot be used takes its default or is dropped. An unknown id kind is
-///   the serial number, as in files that do not have it. A MAC address that is not one is
-///   dropped. A serial number of only white space is dropped and not named: [`ReceiverIds::same`]
-///   ignores it.
-/// - A `null` field other than the name and the address takes its default and is not named, as
-///   in the Python integration.
+///   looks the receiver up by its host name, MAC address or serial number. A host name that fails
+///   it is dropped.
+/// - Another field that cannot be used takes its default or is dropped. An unknown id kind is the
+///   serial number, as in files that do not have it. A MAC address that is not one is dropped. A
+///   serial number of only white space is dropped and not named: [`ReceiverIds::same`] ignores it.
+/// - A `null` field other than the name and the address takes its default and is not named, as in
+///   the Python integration.
 /// - The learned texts are cleaned, see [`DeviceConfig::clean_learned`].
 /// - The fields of [`RETIRED_FIELDS`] are dropped and not named. Other fields that are not known
 ///   are kept.
@@ -614,10 +613,10 @@ pub struct ProbeResult {
     pub unknown: QuerySet,
     /// The receiver handled all queries before the time limit.
     pub complete: bool,
-    /// The highest quick select in the telnet quick select names (`Probe::quick_selects`). `Some(0)`
-    /// if the receiver did not answer the names query or reported no names. A stored result
-    /// with a value has at least the value of the stored result before it. `None` in a result of an older driver
-    /// version: a new probe is due, see [`DeviceConfig::probe_due`].
+    /// The highest quick select in the telnet quick select names (`Probe::quick_selects`).
+    /// `Some(0)` if the receiver did not answer the names query or reported no names. A stored
+    /// result with a value has at least the value of the stored result before it. `None` in a
+    /// result of an older driver version: a new probe is due, see [`DeviceConfig::probe_due`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quick_selects: Option<u8>,
 }
@@ -1743,15 +1742,14 @@ pub enum AddressField {
 /// Exceptions:
 ///
 /// - The id and its kind are always the ones of `edited`.
-/// - The address and the host name: a changed address takes the host name of `edited` too,
-///   so the two stay a pair. With the address unchanged, the host name has its own rule, so an
-///   empty address field ends the host name and keeps an address that the driver learned.
-/// - The serial number and the MAC address: if the chosen one is missing, the other one, and
-///   with a new id the ones of the old id. A missing serial number or MAC address never removes
-///   a stored one: the driver finds the receiver by its ids.
-/// - The receiver values (`info`) compare without what a probe sets in them. The newer probe
-///   result and the higher reported quick select of both are kept, see
-///   [`DeviceConfig::keep_learned`].
+/// - The address and the host name: a changed address takes the host name of `edited` too, so the
+///   two stay a pair. With the address unchanged, the host name has its own rule, so an empty
+///   address field ends the host name and keeps an address that the driver learned.
+/// - The serial number and the MAC address: if the chosen one is missing, the other one, and with a
+///   new id the ones of the old id. A missing serial number or MAC address never removes a stored
+///   one: the driver finds the receiver by its ids.
+/// - The receiver values (`info`) compare without what a probe sets in them. The newer probe result
+///   and the higher reported quick select of both are kept, see [`DeviceConfig::keep_learned`].
 pub fn merge(
     before: Option<&DeviceConfig>,
     stored: &DeviceConfig,

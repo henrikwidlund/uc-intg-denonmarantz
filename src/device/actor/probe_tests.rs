@@ -179,10 +179,10 @@ async fn a_refresh_waits_for_the_end_of_a_probe_on_the_same_connection() {
 #[tokio::test]
 async fn the_tries_of_a_probe_share_one_time_limit() {
     local(async {
-        // The receiver does not answer the power query of the probe: the try ends at its time limit.
-        // The first try gets all the time, so no time is left for more tries. Only the probe asks
-        // `VSVST ?`, once per try. On a slow test machine the first try can reach the limit before it
-        // asks `VSVST ?`. The logic of the tries is tested with paused time in
+        // The receiver does not answer the power query of the probe: the try ends at its time
+        // limit. The first try gets all the time, so no time is left for more tries. Only the probe
+        // asks `VSVST ?`, once per try. On a slow test machine the first try can reach the limit
+        // before it asks `VSVST ?`. The logic of the tries is tested with paused time in
         // `discovery::page_tests::the_tries_of_a_probe_share_the_time_limit`.
         let telnet = probe_telnet(without_stretch_and_level).await;
         let _held = telnet.hold_after("VSVST ?", "ZM?");
@@ -879,8 +879,8 @@ async fn a_connect_during_the_wait_of_a_disconnect_starts_a_waiting_setup_probe(
             .expect("disconnect");
         let probe = setup_probe(&rig);
         let keep = async {
-            // The ask must come during the disconnect wait (`DISCONNECT_WAIT`, 2 s): the command lock
-            // is held for 4 s. A later ask fails the test.
+            // The ask must come during the disconnect wait (`DISCONNECT_WAIT`, 2 s): the command
+            // lock is held for 4 s. A later ask fails the test.
             until_async(
                 "the setup probe to wait",
                 || probe_status(&rig),

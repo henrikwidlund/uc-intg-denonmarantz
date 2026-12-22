@@ -162,8 +162,8 @@ pub fn available(cfg: &DeviceConfig, kind: SelectKind) -> bool {
 
 /// The setup and the receiver allow the select: the Dirac filter needs the Dirac setup option, the
 /// quick select its first slot (see `DeviceConfig::has_quick_select`), the network favorites a
-/// receiver before HEOS, and the tuner band and presets a receiver that may have a tuner. The driver
-/// must get the value (see `DeviceConfig::reads_value`).
+/// receiver before HEOS, and the tuner band and presets a receiver that may have a tuner. The
+/// driver must get the value (see `DeviceConfig::reads_value`).
 fn allowed(cfg: &DeviceConfig, kind: SelectKind) -> bool {
     let setup = match kind {
         SelectKind::DiracFilter => cfg.has_dirac(),
@@ -341,8 +341,8 @@ pub fn choices(v: &View<'_>, kind: SelectKind) -> Choices {
                         .map(str::to_owned),
                 );
             }
-            // The receiver reports its own text for the active mode: `active_sound_mode` maps it to an
-            // option.
+            // The receiver reports its own text for the active mode: `active_sound_mode` maps it to
+            // an option.
             Choices {
                 options,
                 current: v.sound_mode.map(str::to_owned),

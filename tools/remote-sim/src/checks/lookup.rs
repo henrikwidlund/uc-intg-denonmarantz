@@ -34,9 +34,9 @@ const NO_MDNS: &str = "the receiver does not answer mDNS here (other subnet or n
 /// The stored address does not answer: the driver must find the receiver by the host name of
 /// `--host-name` (part "host name") and by a search for its MAC address or serial number (part
 /// "search"). The search part is skipped if the receiver does not answer a search of the tool, see
-/// [`receiver_answers`]. In the search part, a dimmer command with the current option is sent while the
-/// connect still runs: it must wait for the connect and work. At the end the saved `config.json`
-/// is written back and the driver is started again.
+/// [`receiver_answers`]. In the search part, a dimmer command with the current option is sent while
+/// the connect still runs: it must wait for the connect and work. At the end the saved
+/// `config.json` is written back and the driver is started again.
 pub async fn address_lookup(ctx: &mut Ctx) -> Check {
     let good = tokio::fs::read_to_string(ctx.driver.config_file()).await?;
     let config = read_config(ctx).await?;

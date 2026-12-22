@@ -171,8 +171,8 @@ impl DenonActor {
     /// - the setup is gone: the ask is dropped;
     /// - HTTP mode, or no connection and none wanted: [`ProbeAnswer::NoLink`], the setup may open
     ///   its own connection;
-    /// - a wanted connection with telnet up and the reads of its start done (as for a probe of
-    ///   the actor): the probe starts and ends a running probe of the actor;
+    /// - a wanted connection with telnet up and the reads of its start done (as for a probe of the
+    ///   actor): the probe starts and ends a running probe of the actor;
     /// - else (telnet down, the start reads run, a connect runs, a reconnect is planned, or a
     ///   [`Disconnect`] waits): wait for the next event, at most `probe_link_wait`.
     ///

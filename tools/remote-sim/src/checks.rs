@@ -4797,18 +4797,18 @@ fn owner_not_skipped(back: Result<SetBack, Fail>) -> Result<(), Fail> {
 struct HttpChanges {
     /// The source at the start and the start volume from [`start_volume`]. Set before a source
     /// change. `None` again when [`http_mode`] must not select the source: after a rise in the
-    /// source change or its set back that was not lowered or a failed volume read there, or after a
-    /// failed set back of [`http_checks`]. A stop in the sound mode change sets `stop` instead.
+    /// source change or its set back that was not lowered or a failed volume read there, or after
+    /// a failed set back of [`http_checks`]. A stop in the sound mode change sets `stop` instead.
     source: Option<(String, f64)>,
-    /// The start volume from [`start_volume`]. Set before a source change, or else before the sound
-    /// mode change, and kept when `source` is `None` again. The sound mode change and its set back
-    /// in [`http_mode`] are watched with it.
+    /// The start volume from [`start_volume`]. Set before a source change, or else before the
+    /// sound mode change, and kept when `source` is `None` again. The sound mode change and its
+    /// set back in [`http_mode`] are watched with it.
     volume: Option<f64>,
     /// A rise of the receiver volume in the sound mode change was not lowered, or a volume read
     /// failed: [`http_mode`] selects no source and asks the owner, see [`VOLUME_NOT_SAFE`].
     stop: bool,
-    /// The signal time at the start, as the setup page shows it (see [`signal_secs`]). Set before a
-    /// change of the signal time.
+    /// The signal time at the start, as the setup page shows it (see [`signal_secs`]). Set before
+    /// a change of the signal time.
     signal_secs: Option<u16>,
     /// The raw sound modes of the receiver (second connection) before and after the change in
     /// HTTP mode.
@@ -7933,7 +7933,8 @@ struct CommandVolume {
     start: Option<f64>,
     /// A volume read failed, or a volume above the limit was not lowered, also in a watched
     /// compare (see [`watched_compare`]): the volume can still be above the start volume, so the
-    /// set back selects no source. A stop of the mute guard ([`Switched::VolumeStop`]) sets it too.
+    /// set back selects no source. A stop of the mute guard ([`Switched::VolumeStop`]) sets it
+    /// too.
     stop: bool,
 }
 

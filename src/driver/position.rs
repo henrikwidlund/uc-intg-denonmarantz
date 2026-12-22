@@ -49,12 +49,10 @@ impl PositionFilter {
     /// - while `PLAYING` with a length (counted on), with a time: the position starts at the same
     ///   time as the sent one (time minus position is the same, see [`same_start`]). The Remote
     ///   counts on to the same values.
-    /// - while not counted on (a known state that is not `PLAYING`, or a length of 0 or no
-    ///   length), with or without a time: the position is the sent position. A new time changes
-    ///   nothing.
-    /// - while `PLAYING` with a length of 0 or no length, with a time: also a position that
-    ///   starts at the same time as the sent one, as the actor sends for a live station each
-    ///   second.
+    /// - while not counted on (a known state that is not `PLAYING`, or a length of 0 or no length),
+    ///   with or without a time: the position is the sent position. A new time changes nothing.
+    /// - while `PLAYING` with a length of 0 or no length, with a time: also a position that starts
+    ///   at the same time as the sent one, as the actor sends for a live station each second.
     ///
     /// After [`Self::forget_pair`] or a clear of the media, each position is new.
     fn same_position(

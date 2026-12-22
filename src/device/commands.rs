@@ -211,7 +211,8 @@ const fn action_toggle(action: &Action) -> Option<Toggle> {
     }
 }
 
-/// The power command of an action for the main zone. A run sends it and keeps it, see [`RunValues`].
+/// The power command of an action for the main zone. A run sends it and keeps it, see
+/// [`RunValues`].
 const fn power_command(action: &Action) -> Option<Command<'static>> {
     match action {
         Action::On => Some(Command::PowerOn),

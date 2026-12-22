@@ -254,8 +254,8 @@ pub struct DenonActor {
     /// replaces it, the start ends with another live receiver, or a close. The repeat of a hold
     /// that uses it stops then. See `DenonActor::set_early`.
     early_end: watch::Sender<()>,
-    /// The link or a command wants a connection. While connected, it is false only in the wait of a
-    /// [`DeviceMsg::Disconnect`].
+    /// The link or a command wants a connection. While connected, it is false only in the wait of
+    /// a [`DeviceMsg::Disconnect`].
     want: bool,
     /// The `wanted` value of the last [`DeviceEvent::Status`].
     shown_want: bool,

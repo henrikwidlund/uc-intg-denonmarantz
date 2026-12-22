@@ -90,9 +90,9 @@ impl ServiceError {
 
     /// True if the command was not done and the user can send it again: it is `Blocked`
     /// (see the variant), the receiver is not connected, it is `ServiceUnavailable`, the time
-    /// was over, or too many commands were waiting for the receiver. The Remote shows an error for each answer that is not OK, and the user must close
-    /// it. So the answer to such a command is OK, and the log says why it was not done. After
-    /// `Timeout` the command can still run.
+    /// was over, or too many commands were waiting for the receiver. The Remote shows an error for
+    /// each answer that is not OK, and the user must close it. So the answer to such a command is
+    /// OK, and the log says why it was not done. After `Timeout` the command can still run.
     pub const fn answers_ok(&self) -> bool {
         // No `_` arm: a new variant must be added to one of the two arms.
         match self {

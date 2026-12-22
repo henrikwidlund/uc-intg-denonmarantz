@@ -9,8 +9,8 @@
 //! devices of the driver to match. It stores the values that a device actor finds on the
 //! receiver ([`ConfigChanged`]) and waits for the write, so the store has them before the
 //! manager reads the next change. It applies each change before it reads the next one: the end
-//! of a setup waits for that (`DeviceStore::settled`). It also serves the probes and start requests of the setup
-//! flow, see [`HostRequests`].
+//! of a setup waits for that (`DeviceStore::settled`). It also serves the probes and start requests
+//! of the setup flow, see [`HostRequests`].
 //!
 //! A receiver has at most one running actor and one [`DeviceLink`] at a time, from when it is
 //! added until it is removed. After a panic of the link, the old actor can still be stopping. A

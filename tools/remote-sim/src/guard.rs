@@ -619,12 +619,12 @@ pub async fn select_telnet<V>(
 /// sends the select once with `io` and, on a [`Path::Driver`], the name of `target` in the driver;
 /// `path` tells how the guard waits until the receiver has the source.
 ///
-/// 1. The mute state and the source are asked. On a [`Path::Driver`], the names of `target` and
-///    of the previous source in the driver are looked up ([`Driver::label`]). If the receiver is
-///    not muted, the guard mutes it.
-/// 2. The guard selects `target` with `send` and waits (see [`send_and_wait`]). If nothing was
-///    sent (a refusal with [`RefusalIs::Done`] on the first try), it only unmutes as in step 4:
-///    the source did not change.
+/// 1. The mute state and the source are asked. On a [`Path::Driver`], the names of `target` and of
+///    the previous source in the driver are looked up ([`Driver::label`]). If the receiver is not
+///    muted, the guard mutes it.
+/// 2. The guard selects `target` with `send` and waits (see [`send_and_wait`]). If nothing was sent
+///    (a refusal with [`RefusalIs::Done`] on the first try), it only unmutes as in step 4: the
+///    source did not change.
 /// 3. The input levels of the new source are read with [`Receiver::levels`].
 /// 4. If the select worked and the levels pass, the guard unmutes, only if it sent the mute and
 ///    only as [`may_unmute`] allows.

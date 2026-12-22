@@ -118,7 +118,8 @@ impl DenonActor {
     /// Run the steps of a remote command in the background. It first waits for a running connect,
     /// until the deadline of `msg`. A new command ends the wait and the run (see
     /// [`Self::stop_runs`]). A close of the connection also stops the run. A run that still waits
-    /// for the connect then logs why it is not sent, see [`sent`]. A run in progress logs the number of sent steps at debug.
+    /// for the connect then logs why it is not sent, see [`sent`]. A run in progress logs the
+    /// number of sent steps at debug.
     fn spawn_run(
         &self,
         run: remote::RemoteRun,
