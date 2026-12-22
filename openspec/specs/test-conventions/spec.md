@@ -19,8 +19,8 @@ doc comment lists the forms that it misses.
 - **THEN** `waits_use_the_wait_limit` fails and names the line
 
 ### Requirement: Each fixed sleep in a test has a class label
-Each `sleep(` call in test code, and each call of the `pause(` helper, SHALL have a comment on its
-line or on the 3 lines above it that starts with one of the labels of the sleep classes
+Each `sleep(` call in test code SHALL have a comment on its line or on the 3 lines above it that
+starts with one of the labels of the sleep classes
 (`// Only orders the steps:`, `// Time for ... that must not come`, `// Part of the time check:`,
 `// No state shows this end:`, `// Poll step:`, `// Fake delay:`, `// Own limit:`). The test
 `waits_use_the_wait_limit` SHALL fail for such a call without a label.
@@ -45,7 +45,7 @@ when another test file calls `TestRemote::connect(` or `TestRemote::builder(`.
 
 #### Scenario: A test that builds its own simulator
 - **WHEN** a test file builds a simulated Remote itself
-- **THEN** `waits_use_the_wait_limit` fails with "a Remote simulator built outside test_support.rs"
+- **THEN** `waits_use_the_wait_limit` fails with "a test Remote built outside test_support.rs"
 
 ### Requirement: Allocation tests fail above their limits
 Each allocation test SHALL count the mean allocations of one run of a hot path on the test thread

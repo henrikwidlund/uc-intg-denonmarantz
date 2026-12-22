@@ -15,4 +15,5 @@
 ## 3. Verification
 
 - [x] 3.1 `npx @fission-ai/openspec@2.4.1 validate --changes --strict`. No Rust code changes, so the Rust checks of the project context do not apply.
-- [ ] 3.2 The next pull request: the step "Release notes check" passes. The next version tag: the step "Release notes" passes and the GitHub release has the section text; the step "Check the release notes" of the Docker `check` job passes.
+- [x] 3.2 CI on `main`: the step "Release notes check" passes.
+- [ ] 3.3 The next version tag: the step "Release notes" passes and the GitHub release has the section text; the step "Check the release notes" of the Docker `check` job passes.

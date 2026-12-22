@@ -36,9 +36,9 @@
 
 ## 5. Comment reformat (depends on 1 to 4)
 
-- [ ] 5.1 Reformat comments with `tools/fmt-comments.sh` in its own commit. Commit order: the commit of this change first, the reformat commit right after it, both in one push. The step "Comment wrap check" of CI fails on the first commit alone, and so does the pre-commit hook: turn the hook on after the reformat commit.
+- [x] 5.1 Reformat comments with `tools/fmt-comments.sh` in its own commit. Commit order: the commit of this change first, the reformat commit right after it, both in one push. The step "Comment wrap check" of CI fails on the first commit alone, and so does the pre-commit hook: turn the hook on after the reformat commit.
 
 ## 6. Verification (depends on 1 to 5)
 
-- [ ] 6.1 The checks of the project context, with `tools/fmt-comments.sh --check`.
-- [ ] 6.2 `tools/remote-sim` with a real receiver: the `states` step and the `log` check. Ask first. No check needs a real Remote.
+- [x] 6.1 The checks of the project context, with `tools/fmt-comments.sh --check`.
+- [x] 6.2 `tools/remote-sim` with a real receiver: the `states` step and the `log` check. Ask first. No check needs a real Remote.
