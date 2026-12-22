@@ -610,9 +610,11 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
     wake-up, the media player must get no empty title, artist, album or image and no state other than
     `PLAYING`. Until a new title comes, it must also get no position 0 (if the position was above 5 s
     before the standby) and no length 0 (if the length was known). Before the standby it waits up to 30 s for
-    a position above 5 s; after the wake-up it listens until the start of the driver has ended. Each position
+    a position above 5 s and then up to 10 s for the next position of the receiver, because the receiver needs
+    about a second to play again after a pause; after the wake-up it listens until the start of the driver has ended. Each position
     after the wake-up, also the one in the `get_entity_states` answer, must not be more than 1.5 s behind the
-    position that the Remote counted to. The note lists each position with its time.
+    position that the Remote counted to. The note lists each position with its time. An item that reaches
+    its length in this time starts again from 0: its positions from then on are not checked.
   - The question, the wait for HEOS and the compare while HEOS plays are watched (see the
     [volume watch](#volume-watch)).
   - When HEOS already plays at the start, the compare is also watched, and right after it a receiver volume
@@ -840,7 +842,9 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
 - `unused_receiver` adds a second receiver to `config.json`, with an address where nothing answers. The driver
   must not try to connect it without subscribed entities. It must try once an entity is subscribed, and stop
   when the last one is unsubscribed: the driver line "not used by an awake Remote, disconnecting". It writes the saved `config.json` back at the end.
-- `selects` changes the dimmer and the ECO mode select, checks the sensor of each and sets them back.
+- `selects` changes the dimmer and the ECO mode select, checks the sensor of each and sets them back. It
+  waits for the end of the driver start first: the receiver is slow to take a command while the driver reads
+  the start values. `remote_commands` waits in the same way.
 - `mute` mutes and unmutes. See [Safety rules for the volume](#safety-rules-for-the-volume) for when it runs.
 - `sound_mode` selects another sound mode and sets it back. The change is watched (see the
   [volume watch](#volume-watch)).

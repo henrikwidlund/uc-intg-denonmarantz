@@ -1663,6 +1663,16 @@ async fn heos_wake(ctx: &mut Ctx, mp: &str, title: &str) -> Check {
         Ok(_) => "position known before the standby",
         Err(_) => "no position before the standby, position 0 not checked",
     };
+    // The receiver needs about a second to play again after a pause, and the count of the Remote
+    // runs in that time. Wait for the next position of the receiver, at most 10 s, so that the
+    // count starts from a value of the receiver.
+    ctx.client.listen(2).await?;
+    let stamp = ctx.client.text(mp, "media_position_updated_at");
+    let newer = |v: &Value| v.as_str().is_some_and(|t| t != stamp);
+    let _ = ctx
+        .client
+        .wait_attr(mp, "media_position_updated_at", 10, newer)
+        .await;
     let number = |ctx: &Ctx, name| ctx.client.attr(mp, name).and_then(Value::as_f64);
     let position = number(ctx, "media_position");
     let duration = number(ctx, "media_duration");
@@ -1720,7 +1730,7 @@ async fn heos_wake(ctx: &mut Ctx, mp: &str, title: &str) -> Check {
         counts.push(("media_position_updated_at", answer.1.as_str()));
     }
     counts.extend_from_slice(&of_player);
-    let positions = position_steps(counted_from, &counts, title);
+    let positions = position_steps(counted_from, &counts, title, duration);
     if let Some(back) = positions.iter().find(|p| p.back > WAKE_BACK_LIMIT) {
         return Err(Fail::new(format!(
             "after a wake-up while HEOS played {title:?}: position {} s at {}, {:.1} s behind the count of the Remote; positions: [{}]; {first}",
@@ -1730,6 +1740,12 @@ async fn heos_wake(ctx: &mut Ctx, mp: &str, title: &str) -> Check {
             steps_text(&positions)
         )));
     }
+    // An item that reached its end while the check listened starts again from 0.
+    let ended = counted_from.zip(duration).is_some_and(|((p, at), d)| {
+        d > 0.0
+            && p + jiff::Timestamp::now().duration_since(at).as_secs_f64() >= d - WAKE_BACK_LIMIT
+    });
+    let position = if ended { None } else { position };
     if let Some(zero) = zero_after_wake(&of_player, title, position, duration) {
         return Err(Fail::new(format!(
             "after a wake-up while HEOS played {title:?}: {zero}; {first}"
@@ -1761,11 +1777,14 @@ fn time_of(text: &str) -> Option<jiff::Timestamp> {
 /// Each new time in `changes` (attribute name and value, in the order they came), with the
 /// position that the Remote counts from after it. `start` is the position and its time before
 /// the standby. The Remote counts on from the last position while the state is `PLAYING`. A title
-/// that is not empty and not `title` ends the list: a new item starts again.
+/// that is not empty and not `title` ends the list: a new item starts again. A time at which the
+/// count is within [`WAKE_BACK_LIMIT`] of `duration` or past it ends the list too: the item has
+/// ended, and it or the next one starts from 0.
 fn position_steps(
     start: Option<(f64, jiff::Timestamp)>,
     changes: &[(&str, &str)],
     title: &str,
+    duration: Option<f64>,
 ) -> Vec<PositionStep> {
     let mut steps = Vec::new();
     let Some((mut position, mut at)) = start else {
@@ -1785,6 +1804,9 @@ fn position_steps(
                 } else {
                     position
                 };
+                if duration.is_some_and(|d| d > 0.0 && counted >= d - WAKE_BACK_LIMIT) {
+                    break;
+                }
                 let new = pending.take().unwrap_or(counted);
                 steps.push(PositionStep {
                     position: new,
@@ -2240,6 +2262,8 @@ pub async fn receiver_restart(ctx: &mut Ctx) -> Check {
 
 pub async fn selects(ctx: &mut Ctx) -> Check {
     ensure_on(ctx).await?;
+    // The receiver is slow to take a command while the driver reads the start values.
+    wait_start_ended(ctx).await?;
     // The options before the change, for the set back.
     let mut changed: Vec<(&str, String)> = Vec::new();
     let result = async {
@@ -2391,6 +2415,8 @@ async fn stop_run(ctx: &mut Ctx, remote: &str, from: LogMark, command: &str) -> 
 pub async fn remote_commands(ctx: &mut Ctx) -> Check {
     const TOGGLE: &str = "DIMMER_TOGGLE";
     ensure_on(ctx).await?;
+    // The receiver is slow to take a command while the driver reads the start values.
+    wait_start_ended(ctx).await?;
     let remote = ctx.remote();
     let sensor = ctx.sensor("dimmer");
     let old = ctx.client.text(&ctx.select("dimmer"), "current_option");
@@ -9876,6 +9902,7 @@ mod tests {
                 ("media_position_updated_at", &t3),
             ],
             "Song",
+            None,
         );
         let backs: Vec<f64> = steps.iter().map(|s| s.back).collect();
         assert_eq!(vec![0.0, 4.0, 0.0], backs);
@@ -9884,6 +9911,7 @@ mod tests {
             start,
             &[("state", "PAUSED"), ("media_position_updated_at", &t1)],
             "Song",
+            None,
         );
         assert_eq!(100.0, paused[0].position);
         // A new item ends the list.
@@ -9895,9 +9923,28 @@ mod tests {
                 ("media_position_updated_at", &t1),
             ],
             "Song",
+            None,
         );
         assert!(new.is_empty());
-        assert!(position_steps(None, &[("media_position_updated_at", &t1)], "Song").is_empty());
+        assert!(
+            position_steps(None, &[("media_position_updated_at", &t1)], "Song", None).is_empty()
+        );
+        // The item ends at 110 s: a position 0 at that time is not behind the count.
+        let ended = position_steps(
+            start,
+            &[("media_position", "0"), ("media_position_updated_at", &t1)],
+            "Song",
+            Some(110.0),
+        );
+        assert!(ended.is_empty());
+        // The same position 0 in the middle of a longer item is behind the count.
+        let back = position_steps(
+            start,
+            &[("media_position", "0"), ("media_position_updated_at", &t1)],
+            "Song",
+            Some(200.0),
+        );
+        assert_eq!(vec![110.0], back.iter().map(|s| s.back).collect::<Vec<_>>());
     }
 
     #[test]
