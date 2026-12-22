@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use ws::Client;
 
 /// All steps in the order of [`run`].
-const STEPS: [&str; 44] = [
+const STEPS: [&str; 45] = [
     "metadata",
     "setup",
     "entities",
@@ -65,6 +65,7 @@ const STEPS: [&str; 44] = [
     "config_file",
     "address_lookup",
     "driver_restart",
+    "start_commands",
     "debug_log",
     "python_config",
     "broken_config",
@@ -83,7 +84,7 @@ const BASE_STEPS: [&str; 3] = ["setup", "entities", "states"];
 /// the driver log. They always run, also after a stop with a signal, see [`run`].
 const END_STEPS: [&str; 2] = ["restore_power", "log"];
 /// Steps that run only if `--only` names them.
-const OPT_IN_STEPS: [&str; 3] = ["hold", "receiver_restart", "setup_off"];
+const OPT_IN_STEPS: [&str; 4] = ["hold", "receiver_restart", "setup_off", "start_commands"];
 
 /// A step in [`END_STEPS`] always runs. Else `--skip` wins. Without `--only`, all steps except
 /// [`OPT_IN_STEPS`] run. With `--only`, the named steps and [`BASE_STEPS`] run.
@@ -1394,6 +1395,8 @@ async fn middle_steps(ctx: &mut Ctx) {
     ctx.step("config_file", checks::config_file).await;
     ctx.step("address_lookup", checks::address_lookup).await;
     ctx.step("driver_restart", checks::driver_restart).await;
+    // A measurement, so only with `--only start_commands`.
+    ctx.step("start_commands", checks::start_commands).await;
     ctx.step("debug_log", checks::debug_log).await;
     ctx.step("python_config", checks::python_config).await;
     ctx.step("broken_config", checks::broken_config).await;

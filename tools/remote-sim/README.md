@@ -521,7 +521,7 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
 `media_info`, `remote_ui`, `standby`, `remote_wake`, `quick_wake`, `unused_receiver`, `selects`,
 `remote_commands`, `media_keys`, `mute`, `source`, `sound_mode`, `volume`, `power`, `abort_setup`,
 `setup_off`, `http_mode`, `configure_options`, `volume_step`, `hold`, `probe_again`, `backup_restore`,
-`unreachable`, `config_file`, `address_lookup`, `driver_restart`, `debug_log`, `python_config`, `broken_config`,
+`unreachable`, `config_file`, `address_lookup`, `driver_restart`, `start_commands`, `debug_log`, `python_config`, `broken_config`,
 `select_sweep`, `extra_entities`, `settings_restore`, `simple_commands`, `receiver_restart`, `restore_power`, `log`.
 
 - `metadata` asks the driver for its version and metadata. The driver id must be `denonavr_rs` and the metadata
@@ -782,6 +782,10 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
   For each, it checks `config.json` and the size of one `volume_up` step on the `volume_db` sensor. The
   player must show the receiver volume rounded down (27.5 shows as 27). The volume starts 2 dB below the
   start value and stays below it. The option and the volume are set back. It skips like the `volume` check.
+- `start_commands` runs only with `--only start_commands`. It is a measurement and checks nothing. It starts
+  the driver again and, from the connect line of the driver on, sends `DIMMER_TOGGLE` with the remote entity
+  every 2 s, 13 times. The result has a line with the time for each toggle, for each change of the dimmer
+  sensor and for each change of the dimmer on the second connection. The dimmer is set back at the end.
 - `hold` runs only with `--only hold`. It needs press-and-hold on the remote entity: run the tool with
   `UC_PRESS_AND_HOLD=1`, which the driver gets, else it skips. It holds `volume_down` for 1 s with the requests
   of a held button (`send_cmd` with `press` every 100 ms, then `stop_send`). The receiver volume must go down
@@ -964,7 +968,7 @@ Only one receiver address is allowed. An unknown option is refused.
 - A check that is in both lists does not run.
 - `restore_power` and `log` always run at the end, also with `--only` and `--skip`.
 - If `metadata`, `setup`, `entities` or `states` fails, only `restore_power` and `log` run after it.
-- `hold`, `receiver_restart` and `setup_off` run only if `--only` names them.
+- `hold`, `receiver_restart`, `setup_off` and `start_commands` run only if `--only` names them.
 
 `--kinds` and `--avoid-sources`:
 

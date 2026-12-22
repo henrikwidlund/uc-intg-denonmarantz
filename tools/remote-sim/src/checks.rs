@@ -5985,6 +5985,127 @@ pub async fn driver_restart(ctx: &mut Ctx) -> Check {
     ))
 }
 
+/// Time between two toggles of `start_commands`.
+const START_SEND_GAP: Duration = Duration::from_secs(2);
+
+/// Number of toggles of `start_commands`: 25 s with [`START_SEND_GAP`].
+const START_SENDS: u32 = 13;
+
+/// How long `start_commands` watches for late changes after the last toggle.
+const START_LATE_WAIT: Duration = Duration::from_secs(10);
+
+/// The dimmer that the driver shows and the dimmer that the second connection has.
+fn dimmers(ctx: &Ctx, sensor: &str) -> (String, String) {
+    let receiver = ctx.oracle.as_ref().map_or_else(String::new, |oracle| {
+        format!("{:?}", oracle.with_state(|state| state.device().dimmer))
+    });
+    (ctx.client.text(sensor, "value"), receiver)
+}
+
+/// Read events until `until` and add a line for each change of [`dimmers`] to `lines`.
+async fn watch_dimmers(
+    ctx: &mut Ctx,
+    sensor: &str,
+    until: Instant,
+    zero: Instant,
+    last: &mut (String, String),
+    lines: &mut Vec<String>,
+) -> Result<(), Fail> {
+    while Instant::now() < until {
+        ctx.client.listen_ms(20).await?;
+        let now = dimmers(ctx, sensor);
+        if now.0 != last.0 {
+            lines.push(start_line(zero, format_args!("sensor: {}", now.0)));
+        }
+        if now.1 != last.1 {
+            lines.push(start_line(zero, format_args!("receiver: {}", now.1)));
+        }
+        *last = now;
+    }
+    Ok(())
+}
+
+/// A line of `start_commands`, with the time of day and the time since `zero`. It is also shown.
+fn start_line(zero: Instant, what: impl std::fmt::Display) -> String {
+    let line = format!(
+        "{} +{} ms {what}",
+        jiff::Timestamp::now(),
+        zero.elapsed().as_millis()
+    );
+    crate::say(&line);
+    line
+}
+
+/// Measure commands in the start phase of the driver. Runs only with `--only start_commands`.
+/// The driver is started again, and from its connect line on, `DIMMER_TOGGLE` is sent with the
+/// remote entity every [`START_SEND_GAP`], [`START_SENDS`] times. The note has a line for each
+/// toggle (with the answer code and time), for each change of the dimmer sensor and for each
+/// change of the dimmer on the second connection. Nothing is checked. The dimmer is set back to
+/// its start option, also after a failure. Skips if the start dimmer option is not known.
+pub async fn start_commands(ctx: &mut Ctx) -> Check {
+    ensure_on(ctx).await?;
+    wait_start_ended(ctx).await?;
+    let remote = ctx.remote();
+    let sensor = ctx.sensor("dimmer");
+    let old = ctx.client.text(&ctx.select("dimmer"), "current_option");
+    if old.is_empty() || old == EMPTY {
+        return Err(Fail::skip("the start dimmer option is not known"));
+    }
+    let mark = ctx.driver.log_size().await;
+    ctx.driver.stop().await;
+    let mut lines = Vec::new();
+    let result = async {
+        restart(ctx).await?;
+        subscribe_all(ctx).await?;
+        let wait = Instant::now();
+        while !ctx.driver.log_from(mark).await.driver_has(CONNECTED_LINE) {
+            ensure!(
+                wait.elapsed() < Duration::from_secs(30),
+                "no connect line of the driver in 30 s"
+            );
+            ctx.client.listen_ms(20).await?;
+        }
+        let zero = Instant::now();
+        let mut last = dimmers(ctx, &sensor);
+        lines.push(start_line(
+            zero,
+            format_args!("connected, sensor: {}, receiver: {}", last.0, last.1),
+        ));
+        for n in 1..=START_SENDS {
+            let sent = Instant::now();
+            let (response, took) = ctx
+                .client
+                .command(
+                    "remote",
+                    &remote,
+                    "send_cmd",
+                    json!({ "command": "DIMMER_TOGGLE" }),
+                )
+                .await?;
+            lines.push(start_line(
+                zero,
+                format_args!(
+                    "toggle {n}: code {} after {} ms",
+                    response["code"],
+                    took.as_millis()
+                ),
+            ));
+            let until = sent + START_SEND_GAP;
+            watch_dimmers(ctx, &sensor, until, zero, &mut last, &mut lines).await?;
+        }
+        let until = Instant::now() + START_LATE_WAIT;
+        watch_dimmers(ctx, &sensor, until, zero, &mut last, &mut lines).await
+    }
+    .await;
+    let undo = async {
+        wait_start_ended(ctx).await?;
+        set_option(ctx, "dimmer", &old, 10).await
+    }
+    .await;
+    first_error(result, undo)?;
+    Ok(format!("\n  {}", lines.join("\n  ")))
+}
+
 /// File of `ucr-integration` with the log level that was chosen in the setup. There is no file
 /// while the default level is chosen.
 const LEVEL_FILE: &str = "log_level.json";
