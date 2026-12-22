@@ -33,4 +33,4 @@
 
 ## 6. Archive
 
-- [ ] 6.1 At the archive: the Purpose of `openspec/specs/press-and-hold/spec.md` names the media player.
+- [x] 6.1 At the archive: the Purpose of `openspec/specs/press-and-hold/spec.md` names the media player.

@@ -93,9 +93,9 @@ seconds. It SHALL log an error that names the variable.
 
 ### Requirement: Press-and-hold is read once at the start
 The driver SHALL read `UC_PRESS_AND_HOLD` once when it starts. The values `1` and `true` SHALL turn
-press-and-hold of the remote entity on, and log that it is on. No value, an empty value, `0` and
-`false` SHALL leave it off. Any other value, also one that is not valid Unicode, SHALL leave it off
-and log a warning.
+press-and-hold of the remote entity and the media player on, and log that it is on. No value, an
+empty value, `0` and `false` SHALL leave it off. Any other value, also one that is not valid
+Unicode, SHALL leave it off and log a warning.
 
 #### Scenario: An unknown value
 - **WHEN** the driver starts with `UC_PRESS_AND_HOLD=yes`
@@ -103,7 +103,7 @@ and log a warning.
 
 #### Scenario: Switched on
 - **WHEN** the driver starts with `UC_PRESS_AND_HOLD=1`
-- **THEN** the log says that press-and-hold of the remote entity is on
+- **THEN** the log says that press-and-hold is on
 
 ### Requirement: The driver is announced with mDNS
 A build with the default features SHALL announce the driver with mDNS under the host name
