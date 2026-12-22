@@ -391,10 +391,10 @@ sequenceDiagram
     the ids can differ (`View::keep_position`, `same_shown_item`). Its position is left out,
     and the Remote keeps its pair, unless the state becomes `PLAYING` (`restamp`).
   - While HEOS is in use (`heos_in_use`) with an item without text, the position is left out.
-    An item without text has no song, station, album or artist (`has_text`); the library gives
-    it as no item when it has no picture either. The last item with text stays the item to
-    compare with. When HEOS reports a position for an item without text, it goes out with its
-    length.
+    An item without text has no song, station, album or artist (`NowPlaying::has_text`); the
+    library gives it as no item when it has no picture either. The last item with text stays the
+    item to compare with. When HEOS reports a position for an item without text, it goes out
+    with its length.
   - Without HEOS, for example when HEOS is stopped or another source plays, the position is 0.
   - After a send with the position 0 (another source, power off, HEOS stopped), the same item
     shows 0, with the time of the change to `PLAYING` (`restamp`), until HEOS gives the

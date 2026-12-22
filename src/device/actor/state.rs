@@ -224,7 +224,7 @@ impl DenonActor {
                     heos.now_playing
                         .as_ref()
                         .filter(|now| {
-                            media_player::has_text(now)
+                            now.has_text()
                                 && self
                                     .sent_item
                                     .as_ref()

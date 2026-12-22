@@ -47,7 +47,7 @@ impl Link {
     /// and gives `Ok`. The command was not done.
     fn done(&self, sent: Result<(), Error>) -> Result<(), Error> {
         match sent {
-            Err(e) if is_busy(&e) => {
+            Err(e) if e.is_busy() => {
                 let name = &self.name;
                 warn!("[{name}] HEOS is busy, command not done: {e}");
                 Ok(())
@@ -106,13 +106,6 @@ impl Link {
     pub async fn previous(&self) -> Result<(), ServiceError> {
         Ok(self.done(self.player.play_previous().await)?)
     }
-}
-
-/// True if HEOS answered that it is busy. `is_transient` is also true for errors without an
-/// answer, for example a timeout. `is_rejected` is true only for an answer, so both are true
-/// only for a busy answer.
-const fn is_busy(e: &Error) -> bool {
-    e.is_transient() && e.is_rejected()
 }
 
 /// Whether a change can change what the media player of `pid` shows.

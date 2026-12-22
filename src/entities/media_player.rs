@@ -343,7 +343,7 @@ pub fn attributes(v: &View<'_>) -> PlayerAttrs {
         // with an item without text, only a known position goes out. Without HEOS, the
         // position is 0.
         let position = match heos {
-            Some(media) if has_text(media) => v
+            Some(media) if media.has_text() => v
                 .position
                 .or_else(|| (!v.keep_position).then(ShownPosition::default)),
             _ if !off && heos_player(v).is_some() => v.position,
@@ -434,7 +434,7 @@ const fn is_radio(media_type: MediaType) -> bool {
 /// The two HEOS items look the same on the Remote: the song, the station, the album and the
 /// artist are the same, and both are radio or both are music (see [`content_type`]). White space
 /// at the start and the end of a text is ignored, and a blank station is the same as no station,
-/// as in [`has_text`]. The picture and the ids are not compared.
+/// as in [`NowPlaying::has_text`]. The picture and the ids are not compared.
 pub fn same_shown_item(a: &NowPlaying<'_>, b: &NowPlaying<'_>) -> bool {
     fn station<'a>(item: &'a NowPlaying<'_>) -> &'a str {
         item.station.as_deref().map_or("", str::trim)
@@ -444,15 +444,6 @@ pub fn same_shown_item(a: &NowPlaying<'_>, b: &NowPlaying<'_>) -> bool {
         && station(a) == station(b)
         && a.album.trim() == b.album.trim()
         && a.artist.trim() == b.artist.trim()
-}
-
-/// The HEOS item has a song, a station, an album or an artist. An item with only a picture has
-/// no text.
-pub fn has_text(item: &NowPlaying<'_>) -> bool {
-    !is_blank(&item.song)
-        || item.station.as_deref().is_some_and(|t| !is_blank(t))
-        || !is_blank(&item.album)
-        || !is_blank(&item.artist)
 }
 
 /// The repeat mode of HEOS for the Remote.

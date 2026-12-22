@@ -19,7 +19,7 @@ sensitive-logs = ["denon-marantz/sensitive-logs"]
 
 [dependencies]
 uc_api = { git = "https://github.com/unfoldedcircle/api-model-rs", tag = "v0.24.0" }
-denon-marantz = { git = "https://github.com/henrikwidlund/rusty-denon-marantz", rev = "8203005184a06eed96ac7b16a63fe5632a7c21f5", features = ["mdns", "serde", "heos", "https"] }
+denon-marantz = { git = "https://github.com/henrikwidlund/rusty-denon-marantz", rev = "95465f5ba81537d5989d964019c5d8ac21428330", features = ["mdns", "serde", "heos", "https"] }
 # The Integration API server, the setup flow, the device store and the log output. A commit of
 # `main`: no release has the crate yet.
 ucr-integration = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "a28f03b95d2f8e49144001a9521c5233eb4bdfb8", default-features = false, features = ["logging"] }

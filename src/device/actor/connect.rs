@@ -790,18 +790,8 @@ impl FailedPages {
     /// earlier connect too.
     pub(super) fn take(&mut self, failed: WebPages) -> WebPages {
         self.seen |= failed;
-        both(failed, self.before)
+        failed & self.before
     }
-}
-
-/// The pages that are in both sets.
-fn both(a: WebPages, b: WebPages) -> WebPages {
-    if !a.intersects(b) {
-        return WebPages::EMPTY;
-    }
-    a.paths()
-        .filter(|&path| b.contains(path))
-        .fold(WebPages::EMPTY, |set, path| set | WebPages::of(path))
 }
 
 /// An error if the receiver is not the one of the configuration. A receiver that gives neither id

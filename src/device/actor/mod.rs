@@ -220,7 +220,7 @@ pub struct DenonActor {
     /// `View::position`.
     heos_position: Option<heos_player::HeosPosition>,
     /// The HEOS item at the last send of the media player that read HEOS and found an item with
-    /// text (see `media_player::has_text`). A send without HEOS or without such an item keeps
+    /// text (see `NowPlaying::has_text`). A send without HEOS or without such an item keeps
     /// it. It stays after the connection is closed. See `View::keep_position`.
     sent_item: Option<Arc<NowPlaying<'static>>>,
     /// The last media player send with a state had the state of a main zone that is on (`ON`,

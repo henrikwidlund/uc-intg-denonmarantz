@@ -800,7 +800,7 @@ impl CommApiVersion {
         if text.len() != 4 || !text.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        text.parse().ok().map(Self)
+        denon_marantz::comm_api_number(text).map(Self)
     }
 }
 
@@ -2894,8 +2894,9 @@ mod tests {
     fn the_comm_api_version_is_four_digits_or_none() {
         let v = |text| CommApiVersion::parse(text);
         assert_eq!(Some(CommApiVersion(301)), v("0301"));
+        assert_eq!(Some(CommApiVersion(301)), v(" 0301 "));
         assert_eq!(Some(CommApiVersion::MISSING), v("none"));
-        for text in ["301", "03010", "03.1", "", "x301"] {
+        for text in ["301", "03010", "03.1", "", "x301", "+301"] {
             assert_eq!(None, v(text), "{text}");
         }
         for (version, text) in [
