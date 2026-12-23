@@ -863,7 +863,7 @@ async fn all_states_come_first_after_the_status_of_a_connection() {
     .await;
 }
 
-/// A rig whose receiver holds the answer to the sound mode query of the start back. The start
+/// A rig whose receiver holds the answer to the menu query of the start back. The start
 /// waits for the answer until the hold is released, at most `ANSWER_QUIET` (4 s) after the query.
 async fn rig_with_held_start() -> (Rig, crate::test_support::Hold) {
     held_start_rig(Fake::start(true).await, answers_all, |actor| actor).await

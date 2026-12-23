@@ -1496,7 +1496,7 @@ async fn a_disconnect_closes_heos_gracefully() {
     .await;
 }
 
-/// A rig whose receiver holds the answer to the sound mode query of the start back: the start
+/// A rig whose receiver holds the answer to the menu query of the start back: the start
 /// waits for it until the hold is released, at most about 4 s after the connect. The main zone is
 /// on if `power_on`. The first read over HTTP gives the network source if `net`. HEOS plays `item`.
 /// With `held_heos`, HEOS holds the answer to the player query back and does not get ready. The

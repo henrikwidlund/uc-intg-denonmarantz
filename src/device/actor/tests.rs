@@ -273,9 +273,9 @@ pub(super) async fn rig_with_telnet(
     }
 }
 
-/// A rig with this fake receiver whose telnet answers `answers` and holds the answer to the sound
-/// mode query of the start back. The start waits for the answer until the hold is released, at
-/// most `ANSWER_QUIET` (4 s) after the query.
+/// A rig with this fake receiver whose telnet answers `answers` and holds the answer to the menu
+/// query of the start back. The start waits for the answer until the hold is released, at most
+/// `ANSWER_QUIET` (4 s) after the query. Returns once the answer waits at the hold.
 /// `actor` makes the actor of the rig from the new one.
 pub(super) async fn held_start_rig(
     http: Fake,
@@ -286,9 +286,12 @@ pub(super) async fn held_start_rig(
     // library, as its settings need.
     ANSWER_QUIET.set(Some(Duration::from_secs(4)));
     let telnet = FakeTelnet::start(answers).await;
-    let hold = telnet.hold_after("PW?", "MS?");
+    // The start sends `MSQUICK ?` and then `MNMEN?`.
+    let hold = telnet.hold_after("MSQUICK ?", "MNMEN?");
     let timeout = quick_http().request_timeout;
     let rig = rig_with_telnet(http, telnet, |_| cfg(), timeout, actor).await;
+    // Fails if the start does not send the held query: the hold would hold nothing.
+    hold.until_waiting().await;
     (rig, hold)
 }
 
