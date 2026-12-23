@@ -9844,7 +9844,7 @@ fn heos_playing(
 }
 
 /// Time for the HEOS player to play after the owner started it, in seconds.
-const HEOS_START_SECS: u64 = 10;
+const HEOS_START_SECS: u64 = 30;
 
 /// HEOS does not play: switch the receiver on with [`ensure_on`], read the start values with
 /// [`heos_start`], ask the owner to start HEOS Music, then read the player again and wait for its
@@ -9937,10 +9937,10 @@ async fn start_heos(
 }
 
 /// Wait up to [`HEOS_START_SECS`] until the HEOS player `pid` plays. Returns its state and what it
-/// plays. Fails if it does not play in that time, or if the volume is above [`MAX_VOLUME`] once
-/// it plays (it is lowered with [`cap_volume`]). An error of [`cap_volume`] that is not a skip
-/// gives a [`Raised`] that was not lowered: the volume can still be above the limit. The caller
-/// watches the volume.
+/// plays. At the end of that time the player is read once more: a play event can be lost. Fails
+/// if it does not play then, or if the volume is above [`MAX_VOLUME`] once it plays (it is
+/// lowered with [`cap_volume`]). An error of [`cap_volume`] that is not a skip gives a [`Raised`]
+/// that was not lowered: the volume can still be above the limit. The caller watches the volume.
 async fn wait_heos_play(
     ctx: &mut Ctx,
     heos: &denon_marantz_heos::Heos,
@@ -9957,7 +9957,8 @@ async fn wait_heos_play(
 > {
     // A failed read is not a failure: the events of the player can still come.
     let deadline = Instant::now() + Duration::from_secs(HEOS_START_SECS);
-    let refresh = heos.refresh().await.err();
+    let mut refresh = heos.refresh().await.err();
+    let mut read_again = false;
     loop {
         // The state is copied only when HEOS plays.
         let playing = heos.with_player(pid, |p| heos_playing(p).map(|m| (p.clone(), m)));
@@ -9976,7 +9977,13 @@ async fn wait_heos_play(
                 }
             };
         }
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline && !read_again {
+            // A play event can be lost: the player is read once more before the check fails.
+            refresh = heos.refresh().await.err().or(refresh);
+            read_again = true;
+            continue;
+        }
+        if read_again {
             let state = heos.with_player(pid, |p| p.play_state).flatten();
             let refresh = refresh.map_or_else(String::new, |e| format!(", read failed: {e}"));
             return Err(Fail::new(format!(
