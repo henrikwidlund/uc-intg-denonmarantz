@@ -44,6 +44,9 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 - Introduce dependencies with licenses that `deny.toml` does not allow.
 - Raise the receiver volume noticeably or above -40 dB in a test
   ([volume rules](tools/remote-sim/README.md#safety-rules-for-the-volume)).
+- Change a speaker setting, or turn the subwoofers off, on a real receiver in a test while a Dirac
+  Live filter is active or its filter slots hold filters
+  ([Dirac Live rules](tools/remote-sim/README.md#safety-rules-for-dirac-live)).
 - Put device addresses or other home setup details into tracked files.
 - Enable the `sensitive-logs` feature in a release build.
 - Edit an accepted ADR; supersede it with a new one instead.
