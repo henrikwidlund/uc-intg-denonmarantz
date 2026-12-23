@@ -10,50 +10,60 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 
 ### Working with the user
 
-- Do only what was asked; questions get answers, not edits. Be brief. Disagree when wrong.
+- Do only what was asked; questions get answers, not edits. Be brief. Say so when you think the
+  user is wrong.
 - Commit, push or open a pull request only when asked.
-- Keep one feature's work and its checks on one branch or worktree. Flag real risks; once the
-  user decides, act on it.
+- Run the checks of a piece of work in the checkout that holds it.
+- Flag real risks. When the user has decided, follow the decision.
 - Report results as they are, including failed or skipped checks.
 
 ### Always
 
 - Keep changes small, focused, and traceable to a single feature, bug, or explicit request.
-- Match the existing code style and follow Rust best practices.
-- Keep performance high and allocations low. A change on a hot path keeps its allocation test
-  passing (`src/entities/alloc_tests.rs`).
-- Run the checks in [README.md](README.md#development) before opening a pull request.
-- Add a line under `## [Unreleased]` in `CHANGELOG.md` for a change that users notice.
+- Match the style of the file you change.
+- Keep allocations low on code that runs for each receiver event
+  ([ADR 0037](docs/adr/0037-allocation-tests-guard-hot-paths.md)): its allocation test in
+  `src/entities/alloc_tests.rs` keeps passing.
+- Use `ucr-integration` and `denon-marantz` first
+  ([ADR 0003](docs/adr/0003-run-on-the-ucr-integration-library-and-use-it-first.md)); a change that
+  belongs in a library is reported, not built in the driver.
+- Run the check commands in [README.md](README.md#development) (not its install lines) before you
+  say that code work is ready.
+- Add a line under `## [Unreleased]` in `CHANGELOG.md` for a change that users of the driver
+  notice.
 - Treat `tools/remote-sim` ([ADR 0034](docs/adr/0034-device-tests-run-in-remote-sim-first.md)),
   `tools/manual_test.sh` and other device test scripts as test tools, not production code: they get
-  no edge-case hardening and no review rounds of their own. Code in them that enforces the safety
-  rules of [ADR 0035](docs/adr/0035-device-tests-protect-the-receiver-and-the-room.md) is reviewed
-  like driver code, and so are the tests and fake devices of the driver.
+  no edge-case hardening and no review of their own. Code in them that enforces the safety rules of
+  [ADR 0035](docs/adr/0035-device-tests-protect-the-receiver-and-the-room.md) or the Dirac Live
+  rules of
+  [ADR 0061](docs/adr/0061-speaker-settings-are-not-changed-while-a-dirac-live-filter-is-active.md)
+  is reviewed like driver code, and so are the tests and fake devices of the driver.
 - Write code, comments and docs in short, simple American English. Comments describe the code as
   it is; they never refer to chats or to earlier versions of the code.
 
 ### Ask First
 
 - New crates and dependencies.
-- Large refactors or cross-cutting changes.
-- Breaking changes for users (`config.json`, entity ids, simple command names). They are allowed
-  until the first stable release, but they need approval and a new ADR that supersedes
+- Large refactors or changes that touch many modules.
+- Breaking changes for users of the driver (`config.json`, entity ids, simple command names). They
+  are allowed until the first stable release, but they need approval and a new ADR that supersedes
   [ADR 0002](docs/adr/0002-a-rust-driver-that-takes-over-python-receivers.md) (and
   [ADR 0008](docs/adr/0008-config-json-stays-python-compatible-and-is-checked-on-load.md) for
   `config.json`).
-- Any run against a real receiver or a real Remote (`tools/remote-sim`, `tools/manual_test.sh`).
-- Any command to a receiver that changes its state. Use read-only queries where you can.
+- Any contact with a real receiver or a real Remote: a run of `tools/remote-sim` or
+  `tools/manual_test.sh`, or a single command or query. Use read-only queries where you can.
 
 ### Never
 
 - Introduce dependencies with licenses that `deny.toml` does not allow.
-- Raise the receiver volume noticeably or above -40 dB in a test
+- Raise the volume of a real receiver above its value before your first command, or above -40 dB
   ([volume rules](tools/remote-sim/README.md#safety-rules-for-the-volume)).
-- Change a speaker setting on a real receiver in a test while a Dirac Live filter is active or not
-  known, or turn the subwoofers off while a filter slot holds a filter or the slots are not known
+- Change a speaker setting on a real receiver while a Dirac Live filter is active or not known, or
+  turn the subwoofers off while a filter slot holds a filter or the slots are not known
   ([Dirac Live rules](tools/remote-sim/README.md#safety-rules-for-dirac-live)).
 - Put device addresses or other home setup details into tracked files.
-- Enable the `sensitive-logs` feature in a release build.
+- Enable the `sensitive-logs` feature in a build that is released (release archive, Docker image),
+  or share a log made with it.
 - Edit an accepted ADR; supersede it with a new one instead.
 
 ---
@@ -69,8 +79,8 @@ Non-trivial work is planned as an **OpenSpec change** under
   in order and do not exceed its scope. Re-verify every `file:line` reference in `design.md`
   against the current source.
 - **Blocked?** If an Open Question in `design.md` blocks you, or an approval a task needs is
-  missing, stop and report it. Fix the change's artifacts in the same pull request; do not work
-  around them in code.
+  missing, stop and report it. When the code must differ from the artifacts, change the artifacts
+  in the same pull request; do not only change the code.
 - **Do not archive a change in its implementation pull request.** Archiving happens after the
   merge to `main`: it merges the requirements into the living specs under `openspec/specs/`.
 - **Durable decisions** become new, immutable ADRs in [docs/adr/](docs/adr/README.md). Anything
@@ -79,7 +89,7 @@ Non-trivial work is planned as an **OpenSpec change** under
   for a coding agent are installed per developer
   (`npx @fission-ai/openspec@2.4.1 init --tools <tool> --scope project`) and are not tracked.
 
-`openspec/config.yaml` carries the project's conventions and the CLI injects them into every
+`openspec/config.yaml` holds the project's conventions and the CLI injects them into every
 artifact.
 
 ---
