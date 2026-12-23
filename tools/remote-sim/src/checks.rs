@@ -2569,13 +2569,18 @@ const STANDBY_AFTER_MS: u64 = 1500;
 /// The driver stops the run when it gets the disconnect of the standby.
 const STANDBY_RUN_STOP_MS: u128 = 1500;
 
+/// Longest time in ms that [`standby_run`] waits, after the stop of the run, for the receiver to
+/// report the dimmer step that was sent before the stop.
+const STANDBY_REPORT_MS: u64 = 5000;
+
 /// The Remote goes to standby while a long run of the remote entity is active. Runs only with
 /// `--only standby_run`.
 ///
 /// A `send_cmd` with `DIMMER_TOGGLE`, repeat 20 and [`STOPPED_DELAY_MS`] between the steps is
 /// sent, and `enter_standby` [`STANDBY_AFTER_MS`] later. The driver must log the stop of the run
-/// (see [`wait_run_stopped`]) in less than [`STANDBY_RUN_STOP_MS`], and the dimmer on the second
-/// connection must not change in the time of one more step. Then the Remote wakes up and the
+/// (see [`wait_run_stopped`]) in less than [`STANDBY_RUN_STOP_MS`]. The check waits until the
+/// second connection shows the step that was sent (at most [`STANDBY_REPORT_MS`]); then the
+/// dimmer on the second connection must not change in the time of one more step. Then the Remote wakes up and the
 /// dimmer is set back to its start option, also after a failure. A run whose stop was not seen
 /// gets a new run before the dimmer is set back, see [`stop_run`]. Skips if the start dimmer
 /// option is not known: the toggles could not be set back.
@@ -2591,6 +2596,7 @@ pub async fn standby_run(ctx: &mut Ctx) -> Check {
         return Err(Fail::skip("the start dimmer option is not known"));
     }
     let mark = ctx.driver.line_end().await;
+    let (_, at_start) = dimmers(ctx, &sensor);
     // True while the stop of the run was not seen.
     let mut open_run = true;
     let mut asleep = false;
@@ -2617,6 +2623,17 @@ pub async fn standby_run(ctx: &mut Ctx) -> Check {
             "the run stopped {took} ms after enter_standby, limit {STANDBY_RUN_STOP_MS} ms"
         );
         ensure!(steps < 20, "the driver log says {steps} steps");
+        // The receiver can report a step that was sent before the stop late.
+        if steps > 0 && ctx.oracle.is_some() {
+            let deadline = Instant::now() + Duration::from_millis(STANDBY_REPORT_MS);
+            while dimmers(ctx, &sensor).1 == at_start {
+                ensure!(
+                    Instant::now() < deadline,
+                    "the receiver did not report the dimmer step in {STANDBY_REPORT_MS} ms"
+                );
+                ctx.client.listen_ms(100).await?;
+            }
+        }
         let (_, before) = dimmers(ctx, &sensor);
         // A run that goes on sends its next step in this time.
         ctx.client.listen_ms(STOPPED_DELAY_MS + 500).await?;
