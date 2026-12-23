@@ -16,5 +16,5 @@ tests.
 - **THEN** `alloc_hidden_setting_update` fails
 
 #### Scenario: A change of the sound settings
-- **WHEN** a change makes one update of the entities of the sound settings build another number of entities than 33, or allocate more than 20 times or more than 8,360 bytes
+- **WHEN** a change makes one update of the entities of the sound settings build another number of entities than 33, or allocate more than 14 times or more than 2,250 bytes
 - **THEN** `alloc_sound_settings_update` fails

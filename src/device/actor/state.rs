@@ -49,8 +49,31 @@ pub(crate) const FIRST_EMIT_LIMIT: Duration = Duration::from_secs(1);
 pub(super) const START_ANSWER_LIMIT: Duration = Duration::from_secs(30);
 /// The groups that the kept option of the sound mode reads, see `DenonActor::sound_mode`.
 const SOUND_MODE_GROUPS: Dirty = Dirty::SOUND_MODE.or(Dirty::SOUND_MODES);
-/// The room for the entities of a send that does not have all of them.
+/// The room for the entities of a send of a few groups. A set with a group of [`LARGE_GROUPS`]
+/// can build more entities, so its send counts them, see [`send_capacity`].
 const PART_CAPACITY: usize = 4;
+/// The groups that more than [`PART_CAPACITY`] entities show: the sound settings and the signal.
+/// A send of a set without them does not count its entities.
+const LARGE_GROUPS: Dirty = Dirty::SOUND_SETTINGS.or(Dirty::SIGNAL);
+
+/// The start size of the list of a send of the groups `dirty`: the count of the entities that the
+/// send can build (see [`sent_kinds`]) for a set with a group of [`LARGE_GROUPS`], which a send of
+/// all groups also is, else [`PART_CAPACITY`]. The count is one pass over the entity kinds, with
+/// no allocation.
+pub(crate) fn send_capacity(cfg: &DeviceConfig, dirty: Dirty) -> usize {
+    if dirty.any(LARGE_GROUPS) {
+        sent_kinds(cfg, dirty).count()
+    } else {
+        PART_CAPACITY
+    }
+}
+
+/// The entities of a receiver with this configuration that show a group of `dirty`: the ones
+/// that a send of these groups can build.
+fn sent_kinds(cfg: &DeviceConfig, dirty: Dirty) -> impl Iterator<Item = EntityKind> + '_ {
+    // The group check comes first: it is cheaper than the check of the configuration.
+    EntityKind::every().filter(move |&kind| entities::shows(kind, dirty) && kind.has(cfg))
+}
 
 impl DenonActor {
     /// Send the attributes of all entities to the link. It sends only the changed ones on.
@@ -202,12 +225,7 @@ impl DenonActor {
                 );
             }
         }
-        let capacity = if dirty == Dirty::ALL {
-            EntityKind::all(&self.cfg).count()
-        } else {
-            PART_CAPACITY
-        };
-        let mut changes = Vec::with_capacity(capacity);
+        let mut changes = Vec::with_capacity(send_capacity(&self.cfg, dirty));
         // Only the media player reads HEOS: the HEOS state is locked while it is built. The
         // volume and the mute do not read it.
         let built = self.heos.as_ref().filter(|_| media).and_then(|link| {
@@ -761,10 +779,7 @@ fn push_changes(view: &View<'_>, dirty: Dirty, player: bool, out: &mut Vec<entit
     if player {
         out.extend(entities::change(view, EntityKind::MediaPlayer, dirty));
     } else {
-        // The group check comes first: it is cheaper than the check of the configuration.
-        let kinds = EntityKind::every().filter(|&kind| {
-            kind != EntityKind::MediaPlayer && entities::shows(kind, dirty) && kind.has(view.cfg)
-        });
+        let kinds = sent_kinds(view.cfg, dirty).filter(|&kind| kind != EntityKind::MediaPlayer);
         out.extend(kinds.filter_map(|kind| entities::change(view, kind, dirty)));
     }
 }

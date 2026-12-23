@@ -277,7 +277,7 @@ jobs:
         with:
           node-version: 22
 
-      # The version is pinned, see openspec/README.md.
+      # The version is pinned, see openspec/README.md. Install scripts of the packages do not run.
       - name: Validate the open changes and the living specs
         env:
           # No usage statistics are sent from CI.

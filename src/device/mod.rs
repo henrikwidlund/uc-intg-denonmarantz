@@ -14,6 +14,8 @@ pub mod state;
 pub use actor::DenonActor;
 pub(crate) use actor::FIRST_EMIT_LIMIT;
 #[cfg(test)]
+pub(crate) use actor::send_capacity;
+#[cfg(test)]
 pub(crate) use actor::tests::test_hooks::TestFn;
 
 use crate::config_store::{DeviceConfig, ProbeResult};

@@ -813,10 +813,10 @@ fn a_media_player_hold_is_refused_as_its_tap() {
     }
 }
 
-/// Without press-and-hold, the parse of the media player has no receiver command for a hold and
-/// a release: `Blocked`. The library does not send them to an entity without the feature.
+/// Without press-and-hold, the parse of the media player does not support a hold and a release
+/// (501). The library does not send them to an entity without the feature.
 #[test]
-fn without_press_and_hold_the_media_player_parse_blocks_a_hold_and_a_release() {
+fn without_press_and_hold_the_media_player_parse_does_not_support_a_hold_and_a_release() {
     for (cmd, name) in [
         (media_hold("volume_up"), "volume_up"),
         (
@@ -824,13 +824,14 @@ fn without_press_and_hold_the_media_player_parse_blocks_a_hold_and_a_release() {
             "stop_send",
         ),
     ] {
-        let blocked = media_player::no_command(name);
+        let error = ServiceError::NotSupported(format!("Unknown command: {name}"));
+        assert!(!error.answers_ok());
         assert_eq!(
-            (Cow::Borrowed(name), Err(blocked.clone())),
+            (Cow::Borrowed(name), Err(error.clone())),
             media_player::parse(cmd.clone())
         );
         let (parsed_name, op) = EntityCommand::MediaPlayer(cmd).parse();
-        assert_eq!((name, Err(blocked)), (&*parsed_name, op));
+        assert_eq!((name, Err(error)), (&*parsed_name, op));
     }
 }
 

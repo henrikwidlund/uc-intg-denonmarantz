@@ -25,6 +25,9 @@
 //! setup, changed the stored receiver after the manager read it: the new stored values win, in
 //! the store and then in memory.
 //!
+//! A stored receiver that lacks a learned value of the receiver in memory, for example after a
+//! restore, keeps that value: in memory and then in the store, see [`Manager::updated`].
+//!
 //! [`DeviceLink`]: crate::driver::link::DeviceLink
 
 use crate::config_store::DeviceConfig;

@@ -13,6 +13,8 @@ remote-sim-restore.txt
 /tools/remote-sim/avoid-sources.txt
 /UCR3_logs*
 .idea/
+# Finder files would set the dirty mark of the version.
+.DS_Store
 
 # Coding agents
 # Claude Code: worktrees, local settings and the generated OpenSpec skills.

@@ -25,8 +25,8 @@ code). Project site and code: <https://openspec.dev> · <https://github.com/Fiss
 ```shell
 npx @fission-ai/openspec@2.4.1 new change <slug>      # start a change (or /openspec-propose)
 npx @fission-ai/openspec@2.4.1 status --change <slug> # which artifacts are done
-npx @fission-ai/openspec@2.4.1 validate --changes --strict   # open changes, every check
-npx @fission-ai/openspec@2.4.1 validate --specs --strict     # living specs
+OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --changes --strict --no-interactive   # open changes, every check
+OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --specs --strict --no-interactive     # living specs
 npx @fission-ai/openspec@2.4.1 archive <change>       # on completion (or /openspec-archive-change)
 npx @fission-ai/openspec@2.4.1 init --tools <tool> --scope project   # skills for your AI tool (untracked)
 ```
@@ -49,8 +49,8 @@ OpenSpec changes in the instructions and templates of its built-in schema never 
 project by itself: updating the CLI or regenerating the skills does not change them, because the
 skills fetch their instructions from the copy. Only the validation follows the CLI.
 
-The CLI is pinned: every command in this repository names the same version, 2.4.1, so a new
-OpenSpec release changes nothing until it is adopted on purpose. The "OpenSpec version" workflow
+The CLI is pinned: every command in this repository names the same version, so a new OpenSpec
+release changes nothing until it is adopted on purpose. The "OpenSpec version" workflow
 checks on each pull request that all commands name the same version, and fails once a week while
 OpenSpec has a newer release, with these steps in its job summary
 (`python3 tools/openspec-version.py --latest` runs the same check locally). To adopt a release, read
@@ -65,6 +65,7 @@ version:
    overwrite it.
 3. Check the community schema for changes to the `adr` step as well.
 4. Keep the local edit: ADRs live in `docs/adr/`, where the community schema writes `<repo>/adr/`.
+   Keep the `LICENSE` file of the copy as well: it holds the license notices of both sources.
 5. Change the version in every command: `python3 tools/openspec-version.py --set <new version>`.
    Regenerate your local skills with the new version as well.
 6. Check the result with the new version: `schema validate spec-driven-with-adr` passes;
@@ -72,5 +73,5 @@ version:
    parse" warning for `config.yaml` (a `config.yaml` the CLI cannot parse is ignored with nothing
    but that warning); `validate --changes --strict` and `validate --specs --strict` pass.
 
-The copy currently matches the built-in `spec-driven` schema of OpenSpec 2.4.1 (unchanged since
-2.3.0), plus the `adr` step and the ADR paragraphs of the proposal, design and tasks steps.
+The copy matches the built-in `spec-driven` schema of the pinned OpenSpec version, plus the `adr`
+step and the ADR paragraphs of the proposal, design and tasks steps.

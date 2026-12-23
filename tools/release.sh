@@ -16,9 +16,9 @@
 # --check-notes runs the checks of --check-tag and then checks that
 # CHANGELOG.md has a section with text for the version of the tag. It prints
 # nothing when the section is fine. With <file>, it writes the text of the
-# section to that file; a relative path starts at the repository root. The
-# release workflow takes the release notes from that file, and the Docker
-# workflow runs the check without a file.
+# section to that file, only after all checks pass; a relative path starts at
+# the folder of the caller. The release workflow takes the release notes from
+# that file, and the Docker workflow runs the check without a file.
 #
 # For a stable version, the sections of its pre-releases (1.2.0-*) are merged
 # with [Unreleased] into one section, ordered by heading, and then removed.
@@ -26,6 +26,7 @@
 # clean up the text. Save an empty section or exit the editor with an error
 # to stop. The script asks before it pushes.
 set -euo pipefail
+start_dir=$PWD
 cd "$(dirname "$0")/.."
 
 # In GitHub Actions, the error also shows on the summary page of the run.
@@ -91,12 +92,17 @@ write_notes() {
     grep -q '[^[:space:]]' "$1" || die "the section for $version in $changelog is empty"
 }
 if [ "$mode" = check-notes ]; then
-    notes="${2:-}"
-    if [ -z "$notes" ]; then
-        notes=$(mktemp)
-        trap 'rm -f "$notes"' EXIT
-    fi
+    notes=$(mktemp)
+    trap 'rm -f "$notes"' EXIT
     write_notes "$notes"
+    if [ $# -eq 2 ]; then
+        # A relative path starts at the folder of the caller.
+        case "$2" in
+        /*) notes_file=$2 ;;
+        *) notes_file=$start_dir/$2 ;;
+        esac
+        cat "$notes" >"$notes_file"
+    fi
     exit 0
 fi
 

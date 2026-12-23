@@ -365,9 +365,7 @@ async fn each_receiver_has_its_entities() {
         assert_eq!(*a.id, *actors.borrow()[0].key);
         assert_eq!(2, actors.borrow().len());
 
-        let player = EntityKind::MediaPlayer.entity_id(&a.id);
-        let data = json!({ "entity_ids": [player] });
-        request(&mut remote, "subscribe_events", Some(data)).await;
+        subscribe(&mut remote, &a.id).await;
         until("the connect of the subscribed receiver", || {
             actors.borrow_mut()[0].messages() == ["Connect"]
         })
@@ -569,7 +567,7 @@ async fn has_press_and_hold(remote: &mut TestRemote, key: &str) -> bool {
 /// `press_and_hold` feature when it loads the receiver, and keeps it when a new name defines the
 /// entities again.
 #[tokio::test]
-async fn the_manager_passes_press_and_hold_to_the_remote_entity() {
+async fn the_manager_passes_press_and_hold_to_the_entities() {
     local(async {
         let (_actors, start) = fake_actors();
         let a = receiver();
@@ -1143,6 +1141,53 @@ async fn a_store_change_with_lower_learned_values_keeps_them() {
     .await;
 }
 
+/// A store change with a lower learned value for a receiver without an actor (past the restart
+/// limit) starts the receiver with the value of the manager: the new actor and the store get the
+/// learned values, and no entity is removed.
+#[tokio::test]
+async fn a_store_change_with_lower_learned_values_starts_a_receiver_with_them() {
+    local(async {
+        let (actors, start) = fake_actors();
+        let a = learned_receiver();
+        let running = Running::start("lower-learned-no-actor", &[&a], start).await;
+        let a = running.stored(&a.id);
+        let mut remote = running.driver.remote().await;
+        past_the_limit(&actors, &running, 0).await;
+        // Another setting, so the configurations differ.
+        let restored = DeviceConfig {
+            reported_subwoofers: None,
+            signal_poll_secs: Some(5),
+            ..a.clone()
+        };
+        assert_ne!(
+            entities_of(&a),
+            entities_of(&restored),
+            "the test needs a change"
+        );
+        let expected = DeviceConfig {
+            signal_poll_secs: Some(5),
+            ..a.clone()
+        };
+        running
+            .devices
+            .replace(vec![restored])
+            .await
+            .expect("restored");
+        until("the stored values", || running.stored(&a.id) == expected).await;
+        assert_eq!(Some(expected.clone()), running.device(&a.id).await);
+        assert_eq!(RESTARTS + 2, actors.borrow().len(), "one start");
+        assert_eq!(expected, actors.borrow()[RESTARTS + 1].cfg);
+        // The store change of the learned values is not a new configuration.
+        assert_eq!(
+            Vec::<DeviceConfig>::new(),
+            actors.borrow_mut()[RESTARTS + 1].updates()
+        );
+        assert_eq!(entities_of(&a), available(&mut remote).await);
+        running.stop([remote]).await;
+    })
+    .await;
+}
+
 /// A new configuration that lacks no learned value changes the store once: a second reader of
 /// the store changes sees one `Updated`. The test does not show that the manager skips
 /// `store_learned`: a store update that changes nothing sends no change.
@@ -1479,8 +1524,7 @@ async fn player_state(remote: &mut TestRemote, key: &str) -> Value {
 /// Subscribe the Remote to the media player of `key`: the receiver is wanted.
 async fn subscribe(remote: &mut TestRemote, key: &str) {
     let player = EntityKind::MediaPlayer.entity_id(key);
-    let data = json!({ "entity_ids": [player] });
-    request(remote, "subscribe_events", Some(data)).await;
+    crate::test_support::subscribe(remote, &[&player]).await;
 }
 
 /// The fake actor `index` connects, and the media player is on.
@@ -1616,8 +1660,7 @@ async fn a_setup_starts_a_receiver_before_its_entities_change() {
         let removed = removed.entity_id(a.key());
         let running = Running::start("start-before-sync", &[&a], start).await;
         let mut remote = running.driver.remote().await;
-        let data = json!({ "entity_ids": [removed] });
-        request(&mut remote, "subscribe_events", Some(data)).await;
+        crate::test_support::subscribe(&mut remote, &[&removed]).await;
         on_and_unused(&running, &actors, &mut remote, &a).await;
         past_the_limit(&actors, &running, 0).await;
         // The receiver is unreachable: the library hides the entities.

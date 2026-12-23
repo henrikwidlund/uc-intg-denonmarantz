@@ -2327,7 +2327,7 @@ async fn wait_run_stopped(ctx: &mut Ctx, from: LogMark, command: &str) -> Result
         }
         ensure!(
             Instant::now() < deadline,
-            "no driver line '{command}{RUN_STOPPED_LINE}' in 3 s after the new run"
+            "no driver line '{command}{RUN_STOPPED_LINE}' in 3 s"
         );
         ctx.client.listen_ms(100).await?;
     }
@@ -2360,7 +2360,7 @@ fn two_toggles_clear(start: &str, first: &str, second: &str) -> bool {
 /// come before the second step.
 const REPEAT_DELAY_MS: u64 = 1000;
 
-/// Pause in ms between the steps of the run that [`remote_commands`] ends with a new run.
+/// Pause in ms between the steps of the long run of [`remote_commands`] and [`standby_run`].
 const STOPPED_DELAY_MS: u64 = 2000;
 
 /// Time in ms from the answer to the start of the long run of [`remote_commands`] until the new
@@ -2389,7 +2389,7 @@ async fn still_two_toggles(
     Ok(())
 }
 
-/// Stop the long run of `command` that [`remote_commands`] sent and did not see stopped: send a
+/// Stop a long run of `command` that was sent and not seen stopped: send a
 /// new run (see [`end_run`]), without a look at its result, and wait for the driver line of the
 /// stop after `from`, see [`wait_run_stopped`]. An error says that the stop was not seen: the run
 /// may still go on.
@@ -2559,6 +2559,103 @@ pub async fn remote_commands(ctx: &mut Ctx) -> Check {
     };
     let back = select_back(ctx, "dimmer", &old, 6, result.is_err()).await;
     first_error(result, join_errors(stopped, back))
+}
+
+/// Time in ms from the answer to the start of the long run of [`standby_run`] until
+/// `enter_standby` is sent: after the first step of the run and before its second step.
+const STANDBY_AFTER_MS: u64 = 1500;
+
+/// Longest time in ms from `enter_standby` to the stopped line of the run in [`standby_run`].
+/// The driver stops the run when it gets the disconnect of the standby.
+const STANDBY_RUN_STOP_MS: u128 = 1500;
+
+/// The Remote goes to standby while a long run of the remote entity is active. Runs only with
+/// `--only standby_run`.
+///
+/// A `send_cmd` with `DIMMER_TOGGLE`, repeat 20 and [`STOPPED_DELAY_MS`] between the steps is
+/// sent, and `enter_standby` [`STANDBY_AFTER_MS`] later. The driver must log the stop of the run
+/// (see [`wait_run_stopped`]) in less than [`STANDBY_RUN_STOP_MS`], and the dimmer on the second
+/// connection must not change in the time of one more step. Then the Remote wakes up and the
+/// dimmer is set back to its start option, also after a failure. A run whose stop was not seen
+/// gets a new run before the dimmer is set back, see [`stop_run`]. Skips if the start dimmer
+/// option is not known: the toggles could not be set back.
+pub async fn standby_run(ctx: &mut Ctx) -> Check {
+    const TOGGLE: &str = "DIMMER_TOGGLE";
+    ensure_on(ctx).await?;
+    // The receiver is slow to take a command while the driver reads the start values.
+    wait_start_ended(ctx).await?;
+    let remote = ctx.remote();
+    let sensor = ctx.sensor("dimmer");
+    let old = ctx.client.text(&ctx.select("dimmer"), "current_option");
+    if old.is_empty() || old == EMPTY {
+        return Err(Fail::skip("the start dimmer option is not known"));
+    }
+    let mark = ctx.driver.line_end().await;
+    // True while the stop of the run was not seen.
+    let mut open_run = true;
+    let mut asleep = false;
+    let result = async {
+        ctx.client
+            .command_ok(
+                "remote",
+                &remote,
+                "send_cmd",
+                json!({ "command": TOGGLE, "repeat": 20, "delay": STOPPED_DELAY_MS }),
+            )
+            .await?;
+        ctx.client.listen_ms(STANDBY_AFTER_MS).await?;
+        asleep = true;
+        let start = Instant::now();
+        ctx.client.send_event("enter_standby").await?;
+        let steps = wait_run_stopped(ctx, mark, TOGGLE)
+            .await
+            .map_err(|e| Fail::new(format!("enter_standby did not stop the run: {e}")))?;
+        let took = start.elapsed().as_millis();
+        open_run = false;
+        ensure!(
+            took < STANDBY_RUN_STOP_MS,
+            "the run stopped {took} ms after enter_standby, limit {STANDBY_RUN_STOP_MS} ms"
+        );
+        ensure!(steps < 20, "the driver log says {steps} steps");
+        let (_, before) = dimmers(ctx, &sensor);
+        // A run that goes on sends its next step in this time.
+        ctx.client.listen_ms(STOPPED_DELAY_MS + 500).await?;
+        let (_, after) = dimmers(ctx, &sensor);
+        ensure!(
+            before == after,
+            "the dimmer of the receiver went from {before} to {after} after the run was stopped"
+        );
+        let receiver = if ctx.oracle.is_some() {
+            "the dimmer of the receiver did not change after it"
+        } else {
+            "the dimmer of the receiver is not checked: no second connection"
+        };
+        Ok(format!(
+            "enter_standby stopped the run after {steps} steps in {took} ms, {receiver}"
+        ))
+    }
+    .await;
+    let undo = async {
+        // A failed wake-up does not end the undo: the dimmer is still set back.
+        let awake: Result<(), Fail> = async {
+            if asleep {
+                wake_again(ctx).await?;
+                wait_start_ended(ctx).await?;
+            }
+            Ok(())
+        }
+        .await;
+        // A run that goes on would toggle the dimmer after its set back.
+        let stopped = if open_run {
+            stop_run(ctx, &remote, mark, TOGGLE).await
+        } else {
+            Ok(())
+        };
+        let back = select_back(ctx, "dimmer", &old, 10, true).await;
+        join_errors(awake, join_errors(stopped, back))
+    }
+    .await;
+    first_error(result, undo)
 }
 
 /// Mute and unmute. Runs only if the receiver is not muted and its volume is at or below the
@@ -6020,7 +6117,7 @@ pub async fn driver_restart(ctx: &mut Ctx) -> Check {
 /// Time between two toggles of `start_commands`.
 const START_SEND_GAP: Duration = Duration::from_secs(2);
 
-/// Number of toggles of `start_commands`: 25 s with [`START_SEND_GAP`].
+/// Number of toggles of `start_commands`: 26 s with [`START_SEND_GAP`].
 const START_SENDS: u32 = 13;
 
 /// How long `start_commands` watches for late changes after the last toggle.

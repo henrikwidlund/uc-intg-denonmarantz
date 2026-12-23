@@ -56,8 +56,10 @@ A section without text stops the release.
 - The text of the first setup page says "receivers" and "the Remote" (before: "Receivers" and
   "the remote").
 - With `UC_PRESS_AND_HOLD`, the remote entity has the feature `press_and_hold` (before:
-  `stop_send`), the name in Integration API 0.22. A Remote with older firmware does not know
-  this feature and sends a held button as repeats.
+  `stop_send`), the name in Integration API 0.22. A Remote with firmware 2.15.0 or older does not
+  know this feature and sends a held button as repeats.
+- The warning for a value of `UC_PRESS_AND_HOLD` that the driver does not know names the values
+  for on and for off.
 - The log has no warning for simple command names over 20 characters: the Integration API
   allows 60.
 

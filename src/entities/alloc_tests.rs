@@ -11,6 +11,7 @@
 
 use super::{EntityKind, View, change, shows};
 use crate::config_store::DeviceConfig;
+use crate::device::send_capacity;
 use crate::device::state::Dirty;
 use crate::test_support::alloc_count::{Allocs, measure};
 use denon_marantz::proto::telnet::Message;
@@ -66,12 +67,10 @@ fn build(state: &State, cfg: &DeviceConfig, dirty: Dirty) -> usize {
     };
     // The start size of the actor, see `DenonActor::send_groups`. The actor builds nothing when
     // no group is dirty.
-    let capacity = if dirty == Dirty::ALL {
-        EntityKind::all(cfg).count()
-    } else if dirty.is_empty() {
+    let capacity = if dirty.is_empty() {
         0
     } else {
-        4
+        send_capacity(cfg, dirty)
     };
     let mut changes = Vec::with_capacity(capacity);
     changes.extend(
@@ -163,7 +162,7 @@ fn alloc_signal_update() {
     println!("per signal update: {entities} entities, {blocks} allocations, {bytes} bytes");
     assert_eq!(16, entities);
     assert!(
-        blocks <= 20 && bytes <= 1_920,
+        blocks <= 18 && bytes <= 1_120,
         "{blocks} allocations, {bytes} bytes"
     );
 }
@@ -176,7 +175,7 @@ fn alloc_sound_settings_update() {
     println!("per sound settings update: {entities} entities, {blocks} allocations, {bytes} bytes");
     assert_eq!(33, entities);
     assert!(
-        blocks <= 20 && bytes <= 8_360,
+        blocks <= 14 && bytes <= 2_250,
         "{blocks} allocations, {bytes} bytes"
     );
 }

@@ -604,7 +604,7 @@ async fn track_steps(
     // HEOS is read again just before next: next on a player that does not play can start it.
     let (playing, duration_ms, position) = plays_item(heos, pid, start);
     if !playing {
-        return Err(Fail::skip("HEOS does not play the start track any more"));
+        return Err(Fail::skip("HEOS does not play the start track anymore"));
     }
     if let Some(why) = near_end(duration_ms, position) {
         return Err(Fail::skip(why));
@@ -819,7 +819,7 @@ fn previous_stop(
         )))
     } else {
         Some(Fail::new(
-            "HEOS does not play the next item any more: previous not sent, the start item is not \
+            "HEOS does not play the next item anymore: previous not sent, the start item is not \
              set back",
         ))
     }

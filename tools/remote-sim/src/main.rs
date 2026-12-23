@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use ws::Client;
 
 /// All steps in the order of [`run`].
-const STEPS: [&str; 46] = [
+const STEPS: [&str; 47] = [
     "metadata",
     "setup",
     "entities",
@@ -52,6 +52,7 @@ const STEPS: [&str; 46] = [
     "unused_receiver",
     "selects",
     "remote_commands",
+    "standby_run",
     "mute",
     "source",
     "sound_mode",
@@ -89,7 +90,13 @@ const BASE_STEPS: [&str; 3] = ["setup", "entities", "states"];
 /// the driver log. They always run, also after a stop with a signal, see [`run`].
 const END_STEPS: [&str; 2] = ["restore_power", "log"];
 /// Steps that run only if `--only` names them.
-const OPT_IN_STEPS: [&str; 4] = ["hold", "receiver_restart", "setup_off", "start_commands"];
+const OPT_IN_STEPS: [&str; 5] = [
+    "hold",
+    "receiver_restart",
+    "setup_off",
+    "standby_run",
+    "start_commands",
+];
 
 /// A step in [`END_STEPS`] always runs. Else `--skip` wins. Without `--only`, all steps except
 /// [`OPT_IN_STEPS`] run. With `--only`, the named steps and [`BASE_STEPS`] run.
@@ -1381,6 +1388,8 @@ async fn middle_steps(ctx: &mut Ctx) {
     ctx.step("unused_receiver", checks::unused_receiver).await;
     ctx.step("selects", checks::selects).await;
     ctx.step("remote_commands", checks::remote_commands).await;
+    // Runs only with `--only standby_run`.
+    ctx.step("standby_run", checks::standby_run).await;
     ctx.step("mute", checks::mute).await;
     ctx.step("source", checks::source).await;
     ctx.step("sound_mode", checks::sound_mode).await;

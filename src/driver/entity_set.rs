@@ -370,7 +370,7 @@ mod tests {
     /// The remote entity and the media player have the press-and-hold feature only with
     /// `press_and_hold`, also after a new name redefined them.
     #[tokio::test]
-    async fn the_remote_entity_gets_press_and_hold_from_the_switch() {
+    async fn the_entities_get_press_and_hold_from_the_switch() {
         let old = cfg(true, true);
         let new = DeviceConfig {
             name: "Den".into(),

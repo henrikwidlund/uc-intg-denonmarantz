@@ -41,6 +41,8 @@ use denon_marantz::{Avr, Change, Info, Query, StartStopper, Started, State};
 use log::debug;
 use probe::{PROBE_LINK_WAIT, SetupAsk};
 pub(crate) use state::FIRST_EMIT_LIMIT;
+#[cfg(test)]
+pub(crate) use state::send_capacity;
 use state::{HTTP_POLL_INTERVAL, START_ANSWER_LIMIT};
 use std::rc::Rc;
 use std::sync::Arc;

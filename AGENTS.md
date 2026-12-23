@@ -14,11 +14,14 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 - Commit, push or open a pull request only when asked.
 - Keep one feature's work and its checks on one branch or worktree. Flag real risks; once the
   user decides, act on it.
+- Report results as they are, including failed or skipped checks.
 
 ### Always
 
 - Keep changes small, focused, and traceable to a single feature, bug, or explicit request.
 - Match the existing code style and follow Rust best practices.
+- Keep performance high and allocations low. A change on a hot path keeps its allocation test
+  passing (`src/entities/alloc_tests.rs`).
 - Run the checks in [README.md](README.md#development) before opening a pull request.
 - Add a line under `## [Unreleased]` in `CHANGELOG.md` for a change that users notice.
 - Treat `tools/remote-sim` ([ADR 0034](docs/adr/0034-device-tests-run-in-remote-sim-first.md)),
@@ -26,6 +29,8 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
   no edge-case hardening and no review rounds of their own. Code in them that enforces the safety
   rules of [ADR 0035](docs/adr/0035-device-tests-protect-the-receiver-and-the-room.md) is reviewed
   like driver code, and so are the tests and fake devices of the driver.
+- Write code, comments and docs in short, simple American English. Comments describe the code as
+  it is; they never refer to chats or to earlier versions of the code.
 
 ### Ask First
 
@@ -44,8 +49,8 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 - Introduce dependencies with licenses that `deny.toml` does not allow.
 - Raise the receiver volume noticeably or above -40 dB in a test
   ([volume rules](tools/remote-sim/README.md#safety-rules-for-the-volume)).
-- Change a speaker setting, or turn the subwoofers off, on a real receiver in a test while a Dirac
-  Live filter is active or its filter slots hold filters
+- Change a speaker setting on a real receiver in a test while a Dirac Live filter is active or not
+  known, or turn the subwoofers off while a filter slot holds a filter or the slots are not known
   ([Dirac Live rules](tools/remote-sim/README.md#safety-rules-for-dirac-live)).
 - Put device addresses or other home setup details into tracked files.
 - Enable the `sensitive-logs` feature in a release build.
@@ -97,5 +102,6 @@ artifact.
 
 - Touch only what the request needs. Do not change nearby code, comments, or formatting.
 - Do not refactor code that works.
+- Never remove a comment unless what it says is resolved.
 - Remove imports, variables, or functions that **your** changes made unused. Mention other unused
   code in the pull request; do not delete it unless asked.

@@ -109,7 +109,7 @@ impl DenonActor {
                         .as_ref()
                         .is_some_and(|p| p.reply.is_none())
                 {
-                    debug!("[{}] probe not due any more, stopped", self.cfg.name);
+                    debug!("[{}] probe not due anymore, stopped", self.cfg.name);
                     self.stop_probe(ctx);
                 }
             }

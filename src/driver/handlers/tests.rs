@@ -13,7 +13,7 @@ use crate::entities::select::SelectOp;
 use crate::entities::switch::SwitchOp;
 use crate::entities::tests::cfg;
 use crate::entities::{SensorKind, remote};
-use crate::test_support::{TestDriver, WAIT_LIMIT};
+use crate::test_support::{TestDriver, WAIT_LIMIT, subscribe};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -250,12 +250,7 @@ async fn a_command_that_wakes_the_remote_is_not_held_by_the_library() {
         .await
         .expect("add the entities");
     let mut remote = driver.remote().await;
-    let data = json!({ "entity_ids": [id(EntityKind::MediaPlayer)] });
-    let answer = remote
-        .request("subscribe_events", Some(data))
-        .await
-        .expect("an answer");
-    assert_eq!(200, answer["code"], "{answer}");
+    subscribe(&mut remote, &[&id(EntityKind::MediaPlayer)]).await;
     let set = |connection| device.set_connection(connection);
     set(DeviceConnection::Connected).await.expect("connected");
     remote

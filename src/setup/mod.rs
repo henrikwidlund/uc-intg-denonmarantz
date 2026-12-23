@@ -571,8 +571,8 @@ impl<N: Network> DeviceSetup for DenonSetup<N> {
         }
         if cfg.use_telnet {
             self.probe(ui, &mut cfg).await?;
-            // The device actor can have stored new names, quick selects or a newer probe while
-            // the probe and the turn-on page were shown.
+            // The device actor can have stored new names or learned values (see `keep_stored`)
+            // while the probe and the turn-on page were shown.
             let devices = self.store.all();
             if let Some(fresh) = configured_of(&devices, cfg.serial(), cfg.mac()) {
                 keep_stored(&mut cfg, fresh);

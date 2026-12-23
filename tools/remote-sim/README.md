@@ -565,7 +565,7 @@ Volume during the set back:
 
 The steps run in this order: `metadata`, `setup`, `entities`, `states`, `position_sends`, `values`, `signal`, `heos`,
 `media_keys`, `media_info`, `remote_ui`, `standby`, `remote_wake`, `quick_wake`, `unused_receiver`, `selects`,
-`remote_commands`, `mute`, `source`, `sound_mode`, `volume`, `power`, `abort_setup`,
+`remote_commands`, `standby_run`, `mute`, `source`, `sound_mode`, `volume`, `power`, `abort_setup`,
 `setup_off`, `http_mode`, `configure_options`, `volume_step`, `hold`, `probe_again`, `backup_restore`,
 `unreachable`, `config_file`, `address_lookup`, `driver_restart`, `start_commands`, `debug_log`, `python_config`, `broken_config`,
 `select_sweep`, `extra_entities`, `sound_number_steps`, `settings_restore`, `simple_commands`, `receiver_restart`,
@@ -856,6 +856,14 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
     the next 2.5 s.
   - After a failure, a run that can still be open (its stop was not seen) gets such a new run before the dimmer
     is set back.
+- `standby_run` runs only with `--only standby_run`. It sends the standby event while a long run of the remote
+  entity is active: a `send_cmd` with `DIMMER_TOGGLE`, repeat 20 and 2 s between the steps, and the standby event
+  1.5 s later. The driver log must have the line "stopped, steps sent" for the run in less than 1.5 s, and the
+  dimmer on the second connection must not change in the next 2.5 s. Without the second connection the dimmer
+  is not checked, and the note says so. Then it sends the wake-up event and sets the dimmer back to its start
+  option, also after a failure. Only the dimmer changes; a receiver in standby is switched on first, as in the other checks, and the end steps
+  set the power back. The check is skipped if the start dimmer option is not known.
+  - A run whose stop was not seen gets a new run of two `DIM ?` queries before the dimmer is set back.
 - `debug_log` checks the log level page of the advanced setup with a driver that is started without
   `RUST_LOG` and `UC_LOG_LEVEL`. It sets `log_level.json` back at the end, also after a failure.
   - The driver is started with no chosen level (no `log_level.json`).
@@ -1051,7 +1059,7 @@ Only one receiver address is allowed. An unknown option is refused.
 - A check that is in both lists does not run.
 - `restore_power` and `log` always run at the end, also with `--only` and `--skip`.
 - If `metadata`, `setup`, `entities` or `states` fails, only `restore_power` and `log` run after it.
-- `hold`, `receiver_restart`, `setup_off` and `start_commands` run only if `--only` names them.
+- `hold`, `receiver_restart`, `setup_off`, `standby_run` and `start_commands` run only if `--only` names them.
 
 `--kinds` and `--avoid-sources`:
 

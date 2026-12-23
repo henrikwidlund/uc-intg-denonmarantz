@@ -734,9 +734,9 @@ pub fn parse_held(
 /// A command of the Integration API without a receiver command is `Blocked`: nothing is sent, and
 /// the answer is OK. This is also the answer to a digit above 9, a repeat mode that this driver
 /// does not know, a command that this driver does not know and a simple command with a command
-/// name of the remote entity, and to a hold and a release, which belong to the press-and-hold
-/// feature, see [`parse_held`]. A simple command that is not valid text is not supported (501), as
-/// the library answers an unknown command id.
+/// name of the remote entity. A simple command that is not valid text is not supported (501), as
+/// the library answers an unknown command id. A hold and a release are not supported here (501):
+/// [`parse_held`] maps them for an entity with press-and-hold.
 pub fn parse(cmd: lib::MediaPlayerCommand) -> (Cow<'static, str>, Result<Action, ServiceError>) {
     use lib::MediaPlayerCommand as C;
     let cmd = match cmd {
@@ -746,6 +746,9 @@ pub fn parse(cmd: lib::MediaPlayerCommand) -> (Cow<'static, str>, Result<Action,
     // Not a simple command: the name is static, except for a hold of a simple command.
     let name = cmd.name();
     let action = match cmd {
+        // The library sends a hold and a release only to a media player with press-and-hold, and
+        // the handler of this driver maps them with `parse_held`.
+        C::Hold { .. } | C::Release { .. } => return crate::entities::not_supported(name),
         C::On => Some(Action::On),
         C::Off => Some(Action::Off),
         C::Toggle => Some(Action::Toggle),

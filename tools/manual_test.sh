@@ -482,7 +482,9 @@ The cursor part needs a TV that shows the menu of the receiver. Without it, do o
 "Wait until the entities are available again. Open the remote entity.
 Volume: hold the physical volume down button for about 2 seconds, then release it.
 Cursor: open the menu of the receiver with a button of the remote entity, hold cursor down for about
-2 seconds, then release it. Close the menu." \
+2 seconds, then release it. Close the menu.
+Media player: open the media player entity and hold the physical volume down button once more for about
+2 seconds, then release it." \
 "The volume only goes down, never up. While the button is held it goes down step by step: about 10
 steps per second with the 0.5 dB step, about 5 per second with the 1 dB step. After the release it
 moves at most one more step and then stays.
@@ -490,6 +492,7 @@ The menu selection moves down several lines while cursor down is held, about 5 p
 the release, at most one line later.
 At the press of a physical button the Remote firmware sends one tap before the hold (remote-ui#127):
 one step at the press, a short pause (about 0.6 s), then the repeats. This extra step is expected.
+With the media player open, the volume goes down in the same way as with the remote entity open.
 The log shows 'Press-and-hold is on' and one line 'hold ended, repeats sent'
 for each hold." \
 "$hold_command"

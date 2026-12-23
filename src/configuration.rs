@@ -24,11 +24,7 @@ pub const ENV_PRESS_AND_HOLD: &str = "UC_PRESS_AND_HOLD";
 pub fn read_press_and_hold() -> bool {
     let value = std::env::var(ENV_PRESS_AND_HOLD);
     env_switch(&value).unwrap_or_else(|| {
-        const OFF: &str = "press-and-hold stays off. Use 1 or true";
-        match &value {
-            Ok(text) => warn!("{ENV_PRESS_AND_HOLD}={text:?} is not known: {OFF}"),
-            Err(e) => warn!("{ENV_PRESS_AND_HOLD}: {e}: {OFF}"),
-        }
+        warn!("{}", unknown_switch(ENV_PRESS_AND_HOLD, &value));
         false
     })
 }
@@ -44,6 +40,15 @@ fn env_switch(value: &Result<String, VarError>) -> Option<bool> {
         },
         Err(VarError::NotPresent) => Some(false),
         Err(VarError::NotUnicode(_)) => None,
+    }
+}
+
+/// The warning for the value `value` of the variable `name` that [`env_switch`] does not know.
+fn unknown_switch(name: &str, value: &Result<String, VarError>) -> String {
+    const OFF: &str = "it stays off. Use 1 or true for on, 0 or false for off";
+    match value {
+        Ok(text) => format!("{name}={text:?} is not known: {OFF}"),
+        Err(e) => format!("{name}: {e}: {OFF}"),
     }
 }
 
@@ -92,6 +97,20 @@ mod tests {
         // Not valid Unicode: a warning, and off.
         let not_unicode = VarError::NotUnicode(std::ffi::OsString::new());
         assert_eq!(None, env_switch(&Err(not_unicode)));
+    }
+
+    /// The warning names the variable, the value in quotes and the values that are known.
+    #[test]
+    fn the_warning_for_an_unknown_switch_value_names_it() {
+        assert_eq!(
+            "UC_PRESS_AND_HOLD=\"yes\\n\" is not known: it stays off. Use 1 or true for on, 0 or \
+             false for off",
+            unknown_switch(ENV_PRESS_AND_HOLD, &Ok("yes\n".into()))
+        );
+        let not_unicode = VarError::NotUnicode(std::ffi::OsString::from("x"));
+        let text = unknown_switch(ENV_PRESS_AND_HOLD, &Err(not_unicode));
+        assert!(text.starts_with("UC_PRESS_AND_HOLD: "), "{text}");
+        assert!(text.ends_with("0 or false for off"), "{text}");
     }
 
     #[test]

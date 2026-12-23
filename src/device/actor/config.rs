@@ -232,8 +232,7 @@ impl DenonActor {
         if !changed {
             return;
         }
-        self.emit();
-        self.send_config();
+        self.config_changed();
     }
 
     /// Take what the configuration keeps of the receiver: the generation, the HTTP read method,

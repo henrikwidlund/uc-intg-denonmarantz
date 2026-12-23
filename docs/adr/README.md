@@ -81,7 +81,7 @@ what is currently in force. See [docs/workflow.md](../workflow.md) and
 | [0049](0049-releases-and-docker-images-need-a-changelog-section.md) | Releases and Docker images need a changelog section | Superseded by 0052 |
 | [0050](0050-receiver-timing-comes-from-the-library-with-a-stable-telnet-time.md) | Receiver timing comes from the library, with a stable telnet time | Accepted, supersedes 0022; the sentence "Timing is not a setup option" and, for the signal check time, its rejected alternative superseded by 0053 |
 | [0051](0051-the-reconnect-wait-comes-from-ucr-integration-at-most-5-s.md) | The reconnect wait comes from ucr-integration, at most 5 s | Accepted, supersedes 0043 |
-| [0052](0052-releases-and-docker-images-need-a-valid-tag-and-a-changelog-section.md) | Releases and Docker images need a valid tag and a changelog section | Accepted, supersedes 0049 |
+| [0052](0052-releases-and-docker-images-need-a-valid-tag-and-a-changelog-section.md) | Releases and Docker images need a valid tag and a changelog section | Accepted, supersedes 0049; in item 1, that a valid pushed version tag is enough, superseded by 0063 |
 | [0053](0053-the-signal-check-time-is-a-setup-option.md) | The signal check time is a setup option | Accepted, supersedes part of 0050 |
 | [0054](0054-the-spec-and-the-library-come-before-python-parity.md) | The spec and the library come before Python parity | Accepted |
 | [0055](0055-receiver-quirks-wait-for-device-evidence-except-a-small-safe-fix.md) | Receiver quirks wait for device evidence, except a small safe fix | Accepted |
@@ -92,3 +92,4 @@ what is currently in force. See [docs/workflow.md](../workflow.md) and
 | [0060](0060-a-value-that-a-receiver-may-never-answer-is-asked-after-the-start.md) | A value that a receiver may never answer is asked after the start | Accepted |
 | [0061](0061-speaker-settings-are-not-changed-while-a-dirac-live-filter-is-active.md) | Speaker settings are not changed while a Dirac Live filter is active | Accepted; the sentence "The filter also counts as not known after a speaker preset change and after a telnet reconnect ..." superseded by 0062 |
 | [0062](0062-when-the-selected-dirac-live-filter-counts-as-not-known.md) | When the selected Dirac Live filter counts as not known | Accepted, supersedes part of 0061 |
+| [0063](0063-a-release-and-the-docker-image-tags-need-a-passed-ci-run.md) | A release and the Docker image tags need a passed CI run of the tag commit | Accepted, supersedes part of 0052 |

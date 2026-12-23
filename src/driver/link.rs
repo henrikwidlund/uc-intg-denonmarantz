@@ -388,7 +388,7 @@ mod tests {
     use crate::entities::{EntityKind, SensorKind};
     use crate::panics::{PanicReport, Part};
     use crate::test_support::alloc_count::{Allocs, RUNS, measure};
-    use crate::test_support::{TestDriver, WAIT_LIMIT, local, until};
+    use crate::test_support::{TestDriver, WAIT_LIMIT, local, subscribe, until};
     use jiff::Timestamp;
     use serde_json::{Value, json};
     use std::cell::Cell;
@@ -603,14 +603,6 @@ mod tests {
         let driver = TestDriver::start().await;
         let link = Link::start(add_device(&driver, cfg).await);
         (driver, link)
-    }
-
-    async fn subscribe(remote: &mut TestRemote, ids: &[&str]) {
-        let answer = remote
-            .request("subscribe_events", Some(json!({ "entity_ids": ids })))
-            .await
-            .expect("an answer");
-        assert_eq!(200, answer["code"], "{answer}");
     }
 
     async fn event(remote: &mut TestRemote, msg: &str) {

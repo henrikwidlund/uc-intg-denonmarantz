@@ -114,8 +114,9 @@ force. When the field names only some parts of the old ADR, the rest of it stays
 **Reading needs nothing** — it is all Markdown. **Authoring** needs Node 22.20+ and the OpenSpec
 CLI (`npx @fission-ai/openspec@2.4.1`). OpenSpec works with many AI coding tools — Claude Code,
 Cursor, GitHub Copilot, Codex, Gemini CLI and others — and without any:
-`openspec init --tools <tool> --scope project` installs the skills for the tool you use
-(`openspec init --help` lists them): `/openspec-propose`, `/openspec-apply-change`,
+`npx @fission-ai/openspec@2.4.1 init --tools <tool> --scope project` installs the skills for the
+tool you use (`npx @fission-ai/openspec@2.4.1 init --help` lists them): `/openspec-propose`,
+`/openspec-apply-change`,
 `/openspec-archive-change` and the `/openspec` router, which picks the skill for a request in plain words.
 The generated files are not tracked. See [openspec/README.md](../openspec/README.md), which also
 describes the [validation](../openspec/README.md#validation) a change has to pass and how the

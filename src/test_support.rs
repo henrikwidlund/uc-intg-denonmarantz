@@ -9,6 +9,7 @@
 use crate::config_store::{DeviceConfig, IdKind, ReceiverValues};
 use crate::configuration;
 use denon_marantz::{Avr, HttpConfig, MissingSources, Pacing, ReceiverType, TelnetConfig};
+use serde_json::json;
 use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::net::SocketAddr;
@@ -115,6 +116,16 @@ pub async fn until_async<T: Debug>(
         // Poll step: the wait checks its condition again after this time.
         tokio::time::sleep(POLL).await;
     }
+}
+
+/// Subscribes `remote` to the events of the entities `ids`. Fails the test when the driver
+/// refuses it.
+pub async fn subscribe(remote: &mut TestRemote, ids: &[&str]) {
+    let answer = remote
+        .request("subscribe_events", Some(json!({ "entity_ids": ids })))
+        .await
+        .expect("an answer");
+    assert_eq!(200, answer["code"], "{answer}");
 }
 
 /// Runs `test` on a [`tokio::task::LocalSet`]: the device actors, the links and the device manager

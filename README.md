@@ -14,6 +14,7 @@ Contents:
   - [Which entities a receiver gets](#which-entities-a-receiver-gets)
   - [Commands that are not done](#commands-that-are-not-done)
   - [Speaker settings and Dirac Live](#speaker-settings-and-dirac-live)
+  - [Press-and-hold](#press-and-hold)
 - [Compared to the Python integration](#compared-to-the-python-integration)
 - [Requirements](#requirements)
 - [Install on the Remote](#install-on-the-remote)
@@ -236,8 +237,9 @@ commands. A receiver with Dirac Live that never reports its filter never gets th
 ### Press-and-hold
 
 With `UC_PRESS_AND_HOLD` set to `1` or `true`, the remote entity and the media player have the feature
-`press_and_hold`. The Remote needs firmware with Integration API 0.22: an older Remote sends a held button as
-repeats. A held button then repeats its command until you release it, on both entities by the same rules:
+`press_and_hold`. The Remote needs firmware newer than 2.15.0 (Integration API 0.22): an older Remote sends a
+held button as repeats. A held button then repeats its command until you release it, on both entities by the
+same rules:
 
 - These commands repeat: volume up and down, the cursor keys, and each simple command whose receiver command
   ends with ` UP` or ` DOWN` (108 commands). These are the level steps: the channel levels (for example
@@ -882,6 +884,12 @@ Linux host with `RUSTFLAGS="-C target-cpu=cortex-a55"`, the CPU of the Remote Tw
 - The release notes are the section of the tag in `CHANGELOG.md`. The build fails when the section is missing or has
   no text. Both workflows check it with `tools/release.sh --check-notes <tag>`.
 - The tag commit must be on `main`: push `main` before the tag.
+- The GitHub release is made, and the Docker image gets its tags, only when CI passed for the tag commit. The
+  release job and the job that tags the image wait for the CI run of the push to `main` with that commit as
+  its last commit, at most 20 minutes. They fail when there is no such run, when the run did not pass, or when the run is not done
+  in that time. Run the failed CI run again, then the failed jobs; a code fix needs a new tag. The
+  failed job needs the files of the first run, which are kept one day (Docker workflow) or three days (Build
+  & Release); after that, run the whole workflow again.
 - A tag that is not a version like `v1.2.0` or `v1.2.0-pre01`, or that is too long (see below), stops the
   build, the GitHub release and the Docker images. Both workflows check it with
   `tools/release.sh --check-tag <tag>`. Delete such a tag: while it exists, builds of later commits on `main` can
@@ -933,9 +941,12 @@ rustup toolchain install
 rustup component add rustfmt clippy llvm-tools-preview
 rustup toolchain install "$(tools/fmt-comments.sh --toolchain)" --profile minimal --component rustfmt
 cargo install cargo-llvm-cov cargo-audit cargo-deny
+cargo install --locked --features cli "cargo-about@$(tools/third-party-licenses.sh --version)"
 git config core.hooksPath .githooks # optional: turns the pre-commit hook on
+test "$(sed -nE 's/^FROM rust:([0-9.]+)-.*/\1/p' Dockerfile)" = "$(sed -nE 's/^channel = "(.*)"/\1/p' rust-toolchain.toml)"
 tools/spdx-check.sh
 tools/release.sh --check-notes "v$(awk -F'[][]' '/^## \[[0-9]/ { print $2; exit }' CHANGELOG.md)" # newest release
+tools/third-party-licenses.sh --check
 cargo fmt --all --check
 tools/fmt-comments.sh --check
 cargo clippy --locked --all-targets -- -D warnings
@@ -959,9 +970,8 @@ python3 tools/openspec-version.py
 
 These are the checks of CI. CI sets `RUSTFLAGS=-D warnings` for its jobs, in place of `-- -D warnings`. CI also
 runs the tests on the computer targets of the release, and `cargo check --locked --all-targets`
-with the minimum Rust version (`rust-version` in `Cargo.toml`). It also checks that the Rust version of the
-`Dockerfile` is the one in `rust-toolchain.toml`, and that `THIRD-PARTY-LICENSES.md` is up to date
-(`tools/third-party-licenses.sh --check`).
+with the minimum Rust version (`rust-version` in `Cargo.toml`). The `test` line checks that the Rust version of
+the `Dockerfile` is the one in `rust-toolchain.toml`.
 
 With the `sensitive-logs` feature, the trace logs show the full telnet and HEOS lines, not only the
 command, and the HEOS debug logs show the text of JSON errors. Set

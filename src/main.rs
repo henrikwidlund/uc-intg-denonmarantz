@@ -45,8 +45,9 @@ async fn run() -> io::Result<()> {
         "denon_marantz",
         "ucr_integration",
     ]);
-    // Catches Ctrl-C and SIGTERM from here on, also while the driver starts. After the logger, so
-    // that a failure to listen for a signal is logged.
+    // On Unix, catches Ctrl-C and SIGTERM from here on, also while the driver starts; elsewhere
+    // Ctrl-C is caught once the driver waits for it. After the logger, so that a failure to listen
+    // for a signal is logged.
     let signal = ShutdownSignal::new();
     info!("Starting {} {APP_VERSION}", built_info::PKG_NAME);
     let press_and_hold = configuration::read_press_and_hold();
