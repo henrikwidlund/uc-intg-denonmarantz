@@ -25,4 +25,4 @@
 
 - [x] 5.1 Clippy for the driver and the sim, and the touched tests by name. One break check: `selects_speaker_preset` replaced by a rule that ends at a `?` makes `the_actions_that_make_the_filter_of_the_state_old_are_found` fail. A second break check: text of the user that skips `changes_speaker_setting` makes `text_of_the_user_is_checked_for_speaker_settings_in_its_edge_cases` fail.
 - [x] 5.2 The full checks of the project context, with `cargo deny check` for both lock files and the OpenSpec validation.
-- [ ] 5.3 `tools/remote-sim` with a real receiver, in the next combined run. Ask first. No check needs a real Remote.
+- [x] 5.3 `tools/remote-sim` with a real receiver, in the next combined run. Ask first. No check needs a real Remote.
