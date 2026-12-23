@@ -1519,14 +1519,7 @@ async fn heos_rig_with_held_start(
     if net {
         http.set_main_source("NET");
     }
-    let answers = move |line: &str| {
-        if !power_on && line == "PW?" {
-            vec!["PWSTANDBY".into()]
-        } else {
-            answers_all(line)
-        }
-    };
-    let (rig, hold) = held_start_rig(http, answers, |actor| {
+    let (rig, hold) = held_start_rig(http, answers_all, |actor| {
         actor
             .with_retry_delay(QUICK)
             .with_first_emit_limit(limit)

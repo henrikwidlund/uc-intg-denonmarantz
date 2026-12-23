@@ -1043,13 +1043,9 @@ async fn a_lost_connection_sends_its_unavailable_states_without_the_mark() {
 #[tokio::test]
 async fn a_connection_after_a_disconnect_does_not_mark_its_states_while_the_main_zone_is_off() {
     local(async {
-        // The receiver reports the main zone as off over HTTP and over telnet.
-        let off = |line: &str| match line {
-            "PW?" => vec!["PWSTANDBY".into()],
-            "ZM?" => vec!["ZMOFF".into()],
-            _ => answers_all(line),
-        };
-        let (rig, hold) = held_start_rig(Fake::start(false).await, off, |actor| actor).await;
+        // The receiver reports the main zone as off over HTTP. The start asks no power over telnet.
+        let (rig, hold) =
+            held_start_rig(Fake::start(false).await, answers_all, |actor| actor).await;
         hold.release();
         until_probe_idle(&rig).await;
         until_quiet(&rig.events).await;
