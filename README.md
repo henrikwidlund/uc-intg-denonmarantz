@@ -223,8 +223,8 @@ receiver has answered a new filter query of the driver. The same holds after the
 toggle or a source select of the media player, also when the main zone is on already. The driver asks again after each command while
 there is no answer. In a sequence, a command of the list that comes after one of these commands needs a delay of
 about 2 seconds between the commands. After a power on from standby the time counts from the moment the receiver
-reports that it is on, so the delay must be longer. With a shorter delay the command is not sent, and the sequence
-ends there.
+reports that it is on, so the delay must be about half a second longer: an AVC-A10H reports it 0.4 seconds after
+the command. With a shorter delay the command is not sent, and the sequence ends there.
 
 The answer is OK, and the log has one line at info level with the name of the receiver and the reason:
 `Speaker settings are not changed while a Dirac Live filter is active`, or
