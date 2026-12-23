@@ -34,5 +34,5 @@
 
 ## 5. Verification (depends on 1 to 4)
 
-- [ ] 5.1 The checks of the project context, with `tools/fmt-comments.sh --check` and the OpenSpec validation in the form of `openspec/config.yaml`.
-- [ ] 5.2 `tools/remote-sim --only standby_run` with a real receiver. Ask first. No check needs a real Remote.
+- [x] 5.1 The checks of the project context, with `tools/fmt-comments.sh --check` and the OpenSpec validation in the form of `openspec/config.yaml`.
+- [x] 5.2 `tools/remote-sim --only standby_run` with a real receiver. Ask first. No check needs a real Remote.
