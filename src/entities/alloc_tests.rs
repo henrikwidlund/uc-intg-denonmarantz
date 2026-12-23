@@ -8,14 +8,19 @@
 //! Run `cargo test --locked alloc_ -- --nocapture` to see the measured values.
 //! The limits are a little above the measured counts, and about 5 % above the measured bytes. The
 //! margin covers changes in std or in the libraries, other targets and Rust versions.
+//! Two tests with the exact count 0 cover a refused command: the parse and the Dirac Live check.
 
+use super::command::EntityCommand;
+use super::speakers::{self, Rule};
 use super::{EntityKind, View, change, shows};
 use crate::config_store::DeviceConfig;
-use crate::device::send_capacity;
 use crate::device::state::Dirty;
-use crate::test_support::alloc_count::{Allocs, measure};
+use crate::device::{Command, send_capacity};
+use crate::errors::{BlockReason, ServiceError};
+use crate::test_support::alloc_count::{Allocs, RUNS, measure};
 use denon_marantz::proto::telnet::Message;
 use denon_marantz::{Setting, State, Zone};
+use serde_json::Map;
 
 fn cfg() -> DeviceConfig {
     // With the numbers of the answered late values.
@@ -186,4 +191,43 @@ fn alloc_hidden_setting_update() {
     let dirty = Dirty::of(Setting::ChannelVolumes, Some(Zone::Main));
     let (entities, Allocs { blocks, .. }) = measure_groups(dirty);
     assert_eq!((0, 0), (entities, blocks));
+}
+
+/// The parse of a media player command that the receiver has no command for, as the command
+/// handler runs it for a button press. The reason of the error has the static name, so nothing
+/// is allocated.
+#[test]
+fn alloc_parse_of_a_command_without_a_receiver_command() {
+    // One command for the warm-up and for each run: the parse takes the command.
+    let mut commands: Vec<EntityCommand> = (0..=RUNS)
+        .map(|_| {
+            EntityCommand::from_api(EntityKind::MediaPlayer, "fast_forward", Map::new())
+                .expect("a command")
+        })
+        .collect();
+    let (result, allocs) = measure(|| Command::from_entity(commands.pop().expect("a command")));
+    assert!(commands.is_empty());
+    assert!(
+        matches!(
+            &result,
+            Err((name, ServiceError::Blocked(BlockReason::NoCommand(reason))))
+                if name == "fast_forward" && reason == "fast_forward"
+        ),
+        "{result:?}"
+    );
+    assert_eq!(0, allocs.blocks);
+}
+
+/// The check of a command that changes a speaker setting while a Dirac Live filter is active:
+/// the reason of the error is built without a text, so nothing is allocated.
+#[test]
+fn alloc_dirac_check_under_an_active_filter() {
+    let mut state = state();
+    state.apply_message(&Message::parse("PSDIRAC 2").expect("message"));
+    let (result, allocs) = measure(|| speakers::check(Rule::Filter, &state));
+    assert_eq!(
+        Err(ServiceError::Blocked(BlockReason::FilterActive)),
+        result
+    );
+    assert_eq!(0, allocs.blocks);
 }

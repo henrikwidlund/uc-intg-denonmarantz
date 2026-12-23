@@ -12,7 +12,7 @@ use crate::entities::select::SelectOp;
 use crate::entities::{
     EntityKind, SelectKind, View, is_off, number, remote, select, simple_commands, speakers, switch,
 };
-use crate::errors::ServiceError;
+use crate::errors::{BlockReason, ServiceError};
 use denon_marantz::heos::PlayState;
 use denon_marantz::proto::telnet::{
     changes_speaker_setting, selects_dirac_slot, selects_speaker_preset,
@@ -545,8 +545,8 @@ async fn select_command(
 
 /// The error of a select command that finds no option to select: the list is empty, or a step
 /// without `cycle` is at the end of the list. The answer is OK, see `ServiceError::answers_ok`.
-fn no_option() -> ServiceError {
-    ServiceError::Blocked("No option to select".into())
+const fn no_option() -> ServiceError {
+    ServiceError::Blocked(BlockReason::State("No option to select"))
 }
 
 /// The option after or before the current one.
@@ -837,9 +837,9 @@ async fn action_run(
                 .await?;
         }
         Action::Repeat(_) | Action::Shuffle(_) => {
-            return Err(ServiceError::Blocked(
-                "Repeat and shuffle work only while HEOS plays".into(),
-            ));
+            return Err(ServiceError::Blocked(BlockReason::State(
+                "Repeat and shuffle work only while HEOS plays",
+            )));
         }
     }
     Ok(())
@@ -1073,7 +1073,9 @@ mod tests {
             let mark = speakers::FilterMark::default();
             let result = select_command(&avr, &view, &mark, SelectKind::EcoMode, &op).await;
             assert_eq!(
-                Err(ServiceError::Blocked("No option to select".into())),
+                Err(ServiceError::Blocked(BlockReason::State(
+                    "No option to select"
+                ))),
                 result,
                 "{line} {op:?}"
             );

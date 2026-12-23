@@ -22,7 +22,7 @@ use crate::config_store::{DeviceConfig, VolumeStep};
 use crate::device::discovery::{self, GatedAvr};
 use crate::device::{Command, DeviceMsg, DeviceStatus, commands};
 use crate::entities::{EntityKind, SelectKind, SwitchKind};
-use crate::errors::ServiceError;
+use crate::errors::{BlockReason, ServiceError};
 use crate::test_support::{Fake, WAIT_LIMIT, quick_http, until, until_async};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -851,7 +851,6 @@ fn subwoofer_commands(cmd_id: &str, simple: &str) -> [(String, Command); 2] {
 #[tokio::test]
 async fn speaker_settings_are_refused_while_a_dirac_filter_is_active() {
     use crate::entities::NumberKind;
-    use crate::entities::speakers::FILTER_ACTIVE;
     local(async {
         let rig = speaker_rig(with_a_dirac_filter, "ON", "Slot 2").await;
         let entity = |kind, cmd: &str| (format!("{kind:?} {cmd}"), Command::api(kind, cmd, None));
@@ -883,7 +882,7 @@ async fn speaker_settings_are_refused_while_a_dirac_filter_is_active() {
         for (name, command) in commands {
             let answer = rig.actor.send(command).await.expect("send");
             assert_eq!(
-                Err(ServiceError::Blocked(FILTER_ACTIVE.into())),
+                Err(ServiceError::Blocked(BlockReason::FilterActive)),
                 answer,
                 "{name}"
             );
@@ -950,7 +949,6 @@ async fn speaker_settings_are_refused_while_a_dirac_filter_is_active() {
 /// channel name or a digit, subwoofer on and the tactile channel are sent.
 #[tokio::test]
 async fn text_of_the_user_is_checked_for_speaker_settings_in_its_edge_cases() {
-    use crate::entities::speakers::FILTER_ACTIVE;
     local(async {
         let rig = speaker_rig(with_a_dirac_filter, "ON", "Slot 2").await;
         let refused = ["PSSWR OFF?", "cvsw off", "CVZRL ?", "CVFL 50?"];
@@ -959,7 +957,7 @@ async fn text_of_the_user_is_checked_for_speaker_settings_in_its_edge_cases() {
         for text in refused {
             let answer = rig.actor.send(send_cmd(text)).await.expect("send");
             assert_eq!(
-                Err(ServiceError::Blocked(FILTER_ACTIVE.into())),
+                Err(ServiceError::Blocked(BlockReason::FilterActive)),
                 answer,
                 "{text}"
             );
@@ -991,7 +989,6 @@ async fn text_of_the_user_is_checked_for_speaker_settings_in_its_edge_cases() {
 /// the unknown state, and nothing is sent.
 #[tokio::test]
 async fn a_toggle_of_an_unknown_speaker_setting_gets_the_filter_reason() {
-    use crate::entities::speakers::FILTER_ACTIVE;
     local(async {
         let rig = speaker_rig(with_a_dirac_filter, "ON", "Slot 2").await;
         for (kind, simple) in [
@@ -1012,7 +1009,7 @@ async fn a_toggle_of_an_unknown_speaker_setting_gets_the_filter_reason() {
             for command in [Command::api(kind, "toggle", None), send_cmd(simple)] {
                 let answer = rig.actor.send(command).await.expect("send");
                 assert_eq!(
-                    Err(ServiceError::Blocked(FILTER_ACTIVE.into())),
+                    Err(ServiceError::Blocked(BlockReason::FilterActive)),
                     answer,
                     "{kind:?} {simple}"
                 );
@@ -1109,14 +1106,13 @@ async fn speaker_settings_are_sent_when_the_dirac_filter_is_off() {
 /// that it turns off lets them through again.
 #[tokio::test]
 async fn the_last_reported_dirac_filter_decides() {
-    use crate::entities::speakers::FILTER_ACTIVE;
     local(async {
         let rig = speaker_rig(with_dirac_off, "ON", "Off").await;
         rig.telnet.send("PSDIRAC 1");
         dirac_filter_shown(&rig, "Slot 1").await;
         let answer = rig.actor.send(send_cmd("FRONT_LEFT_UP")).await;
         assert_eq!(
-            Err(ServiceError::Blocked(FILTER_ACTIVE.into())),
+            Err(ServiceError::Blocked(BlockReason::FilterActive)),
             answer.expect("send")
         );
         rig.telnet.send("PSDIRAC OFF");
@@ -1151,7 +1147,6 @@ async fn until_a_level_is_sent(rig: &Rig) {
 /// answered the filter query that the driver sends after the preset command.
 #[tokio::test]
 async fn a_speaker_preset_command_holds_speaker_settings_back_until_the_filter_is_read_again() {
-    use crate::entities::speakers::FILTER_NOT_KNOWN;
     local(async {
         for preset in ["SPEAKER_PRESET_2", "SPPR 2", "SPEAKER_PRESET_TOGGLE"] {
             let rig = speaker_rig(with_dirac_off, "ON", "Off").await;
@@ -1167,7 +1162,7 @@ async fn a_speaker_preset_command_holds_speaker_settings_back_until_the_filter_i
             sent.unwrap_or_else(|e| panic!("{preset}: {e}"));
             let answer = rig.actor.send(send_cmd("FRONT_LEFT_UP")).await;
             assert_eq!(
-                Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+                Err(ServiceError::Blocked(BlockReason::FilterNotKnown)),
                 answer.expect("send"),
                 "{preset}"
             );
@@ -1193,7 +1188,6 @@ async fn a_speaker_preset_command_holds_speaker_settings_back_until_the_filter_i
 /// The same for a preset change that the receiver reports, for example from its own remote.
 #[tokio::test]
 async fn a_reported_speaker_preset_holds_speaker_settings_back_until_the_filter_is_read_again() {
-    use crate::entities::speakers::FILTER_NOT_KNOWN;
     local(async {
         let rig = speaker_rig(with_dirac_off, "ON", "Off").await;
         let select = EntityKind::Select(SelectKind::SpeakerPreset);
@@ -1210,7 +1204,7 @@ async fn a_reported_speaker_preset_holds_speaker_settings_back_until_the_filter_
         preset_shown("2").await;
         let answer = rig.actor.send(send_cmd("FRONT_LEFT_UP")).await;
         assert_eq!(
-            Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+            Err(ServiceError::Blocked(BlockReason::FilterNotKnown)),
             answer.expect("send")
         );
         assert_eq!(levels, rig.telnet.count("CVFL UP"));
@@ -1240,7 +1234,6 @@ async fn a_power_on_after_the_start_holds_speaker_settings_back_until_the_filter
     use super::state::RELOAD_DELAY;
     use super::state_tests::stable_count;
     use super::tests::until_probe_idle;
-    use crate::entities::speakers::FILTER_NOT_KNOWN;
     use std::sync::atomic::{AtomicBool, Ordering};
     local(async {
         let answered = Arc::new(AtomicBool::new(true));
@@ -1267,7 +1260,7 @@ async fn a_power_on_after_the_start_holds_speaker_settings_back_until_the_filter
         let refused = async || {
             let answer = rig.actor.send(send_cmd("FRONT_LEFT_UP")).await;
             assert_eq!(
-                Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+                Err(ServiceError::Blocked(BlockReason::FilterNotKnown)),
                 answer.expect("send")
             );
         };
@@ -1313,7 +1306,6 @@ async fn a_power_on_command_after_the_start_holds_speaker_settings_back_at_once(
     use super::state::RELOAD_DELAY;
     use super::state_tests::stable_count;
     use super::tests::until_probe_idle;
-    use crate::entities::speakers::FILTER_NOT_KNOWN;
     local(async {
         let dirac = Fake::start_with_dirac().await;
         let rig = speaker_rig_on(dirac, with_dirac_off, "ON", "Off").await;
@@ -1366,7 +1358,7 @@ async fn a_power_on_command_after_the_start_holds_speaker_settings_back_at_once(
                 answer.unwrap_or_else(|e| panic!("{name}: {e}"));
                 let answer = rig.actor.send(send_cmd("FRONT_LEFT_UP")).await;
                 assert_eq!(
-                    Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+                    Err(ServiceError::Blocked(BlockReason::FilterNotKnown)),
                     answer.expect("send"),
                     "{name}"
                 );
@@ -1495,7 +1487,6 @@ fn filter_option(option: &str) -> Command {
 /// slot, and it answers the query with off.
 #[tokio::test]
 async fn a_filter_slot_select_holds_speaker_settings_back_until_the_filter_is_read_again() {
-    use crate::entities::speakers::FILTER_NOT_KNOWN;
     local(async {
         for (name, select) in [
             (
@@ -1513,7 +1504,7 @@ async fn a_filter_slot_select_holds_speaker_settings_back_until_the_filter_is_re
             sent.unwrap_or_else(|e| panic!("{name}: {e}"));
             let answer = rig.actor.send(send_cmd("FRONT_LEFT_UP")).await;
             assert_eq!(
-                Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+                Err(ServiceError::Blocked(BlockReason::FilterNotKnown)),
                 answer.expect("send"),
                 "{name}"
             );
@@ -1599,7 +1590,6 @@ async fn filter_off_and_a_filter_query_hold_no_speaker_setting_back() {
 #[tokio::test]
 async fn a_planned_filter_read_waits_for_the_last_speaker_preset_command() {
     use super::state::RELOAD_DELAY;
-    use crate::entities::speakers::FILTER_NOT_KNOWN;
     local(async {
         let rig = speaker_rig(with_dirac_off, "ON", "Off").await;
         until_a_level_is_sent(&rig).await;
@@ -1617,7 +1607,7 @@ async fn a_planned_filter_read_waits_for_the_last_speaker_preset_command() {
         let refused = || async {
             let answer = rig.actor.send(send_cmd("FRONT_LEFT_UP")).await;
             assert_eq!(
-                Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+                Err(ServiceError::Blocked(BlockReason::FilterNotKnown)),
                 answer.expect("send")
             );
         };
@@ -1646,7 +1636,6 @@ async fn a_planned_filter_read_waits_for_the_last_speaker_preset_command() {
 /// zone goes on, and while the filter of the state can be old.
 #[tokio::test]
 async fn the_filter_is_asked_also_when_the_receiver_does_not_offer_it() {
-    use crate::entities::speakers::FILTER_NOT_KNOWN;
     local(async {
         let http = Fake::start_with_info(
             b"<Device_Info><CommApiVers>0301</CommApiVers><ModelName>AVC-A10H</ModelName>\
@@ -1670,7 +1659,7 @@ async fn the_filter_is_asked_also_when_the_receiver_does_not_offer_it() {
         sent.expect("the speaker preset");
         let answer = rig.actor.send(send_cmd("FRONT_LEFT_UP")).await;
         assert_eq!(
-            Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+            Err(ServiceError::Blocked(BlockReason::FilterNotKnown)),
             answer.expect("send")
         );
         until("the filter query", || rig.telnet.count("PSDIRAC ?") > asked).await;
@@ -1695,7 +1684,6 @@ async fn the_filter_is_asked_also_when_the_receiver_does_not_offer_it() {
 /// report of another preset holds the commands back.
 #[tokio::test]
 async fn the_first_speaker_preset_report_of_a_connection_holds_no_command_back() {
-    use crate::entities::speakers::FILTER_NOT_KNOWN;
     local(async {
         let answers = |line: &str| {
             if line == "SPPR ?" {
@@ -1721,7 +1709,7 @@ async fn the_first_speaker_preset_report_of_a_connection_holds_no_command_back()
         preset_shown("2").await;
         let answer = rig.actor.send(send_cmd("FRONT_LEFT_UP")).await;
         assert_eq!(
-            Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+            Err(ServiceError::Blocked(BlockReason::FilterNotKnown)),
             answer.expect("send")
         );
         until("the filter query", || rig.telnet.count("PSDIRAC ?") > asked).await;
@@ -1736,7 +1724,6 @@ async fn the_first_speaker_preset_report_of_a_connection_holds_no_command_back()
 async fn lost_changes_hold_speaker_settings_back_until_the_filter_is_read_again() {
     use super::state::RELOAD_DELAY;
     use super::state_tests::stable_count;
-    use crate::entities::speakers::FILTER_NOT_KNOWN;
     use std::sync::atomic::{AtomicBool, Ordering};
     local(async {
         let answered = Arc::new(AtomicBool::new(true));
@@ -1763,7 +1750,7 @@ async fn lost_changes_hold_speaker_settings_back_until_the_filter_is_read_again(
         let refused = async || {
             let answer = rig.actor.send(send_cmd("FRONT_LEFT_UP")).await;
             assert_eq!(
-                Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+                Err(ServiceError::Blocked(BlockReason::FilterNotKnown)),
                 answer.expect("send")
             );
         };
@@ -1858,7 +1845,6 @@ async fn an_absent_filter_query_is_sent_only_when_it_is_named() {
 /// commands are held back until the receiver has answered a filter query from after it.
 #[tokio::test]
 async fn a_telnet_reconnect_holds_speaker_settings_back_until_the_filter_is_read_again() {
-    use crate::entities::speakers::FILTER_NOT_KNOWN;
     use std::sync::atomic::{AtomicBool, Ordering};
     local(async {
         let answered = Arc::new(AtomicBool::new(true));
@@ -1885,14 +1871,14 @@ async fn a_telnet_reconnect_holds_speaker_settings_back_until_the_filter_is_read
         let asked = rig.telnet.count("PSDIRAC ?");
         let answer = rig.actor.send(send_cmd("FRONT_LEFT_UP")).await;
         assert_eq!(
-            Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+            Err(ServiceError::Blocked(BlockReason::FilterNotKnown)),
             answer.expect("send")
         );
         // The refused command makes the driver ask again.
         until("the filter query", || rig.telnet.count("PSDIRAC ?") > asked).await;
         let answer = rig.actor.send(send_cmd("FRONT_LEFT_UP")).await;
         assert_eq!(
-            Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+            Err(ServiceError::Blocked(BlockReason::FilterNotKnown)),
             answer.expect("send")
         );
         assert_eq!(0, rig.telnet.count("CVFL UP"));

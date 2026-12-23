@@ -51,8 +51,7 @@ A section without text stops the release.
   answered OK and logged, for every entity (before: an error for some).
 - An error answer for a command that is not supported (501) has the text `Unknown command: ` and
   the name.
-- Error texts sent to the Remote start with a capital letter. The text of a command that is not
-  possible starts with "Not possible: ".
+- Error texts sent to the Remote start with a capital letter.
 - The text of the first setup page says "receivers" and "the Remote" (before: "Receivers" and
   "the remote").
 - With `UC_PRESS_AND_HOLD`, the remote entity has the feature `press_and_hold` (before:

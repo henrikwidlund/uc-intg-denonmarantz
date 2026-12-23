@@ -10,7 +10,7 @@ use crate::entities::speakers::FilterMark;
 use crate::entities::{
     Attributes, EntityKind, SelectKind, View, drop_same, entity_name, is_off, store, take_unknown,
 };
-use crate::errors::ServiceError;
+use crate::errors::{BlockReason, ServiceError};
 use crate::logging::RemoteText;
 use denon_marantz::proto::NetworkAudioCommand;
 use denon_marantz::proto::SourceInfo;
@@ -825,7 +825,10 @@ fn find<T: Copy>(all: &[T], label: fn(T) -> &'static str, option: &str) -> Optio
 
 /// The error for an option that is not in the list.
 fn unknown_option(option: &str) -> ServiceError {
-    ServiceError::Blocked(format!("Unknown option: {}", RemoteText(option)))
+    ServiceError::Blocked(BlockReason::Text(format!(
+        "Unknown option: {}",
+        RemoteText(option)
+    )))
 }
 
 /// Select an option. Setters return when the line is written. An option that is not in the list

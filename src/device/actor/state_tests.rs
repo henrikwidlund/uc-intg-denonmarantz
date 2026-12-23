@@ -19,9 +19,8 @@ use crate::config_store::DeviceConfig;
 use crate::device::discovery::{TEST_BUILDER, TestBuilder};
 use crate::device::{Command, DeviceAddr, DeviceMsg, DeviceStatus};
 use crate::entities::sensor::EMPTY;
-use crate::entities::speakers::FILTER_NOT_KNOWN;
 use crate::entities::{EntityKind, SelectKind, SensorKind, SwitchKind};
-use crate::errors::ServiceError;
+use crate::errors::{BlockReason, ServiceError};
 use crate::test_support::{
     Fake, FakeTelnet, FakeWeb, Hold, quick_http, test_builder, until, until_async,
 };
@@ -322,7 +321,7 @@ async fn a_main_zone_power_on_reads_a_dirac_filter_that_can_be_old() {
         preset_shown("2").await;
         let answer = rig.actor.send(front_left_up()).await;
         assert_eq!(
-            Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+            Err(ServiceError::Blocked(BlockReason::FilterNotKnown)),
             answer.expect("send")
         );
         for line in ["ZMOFF", "PWSTANDBY"] {

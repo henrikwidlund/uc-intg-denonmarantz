@@ -12,7 +12,7 @@ use crate::entities::{
     Attributes, EntityKind, NumberKind, SwitchKind, View, drop_same, entity_name, speakers, store,
     take_unknown,
 };
-use crate::errors::ServiceError;
+use crate::errors::{BlockReason, ServiceError};
 use denon_marantz::{Avr, ChannelLevel, Query, State, ToneLevel, Zone};
 use ucr_integration::entity as lib;
 
@@ -273,7 +273,7 @@ fn change(kind: NumberKind, op: NumberOp, current: Option<i16>) -> Result<Change
     if step == 1 {
         return Ok(if up { Change::Up } else { Change::Down });
     }
-    let current = current.ok_or_else(|| ServiceError::Blocked(STEP_NEEDS_VALUE.into()))?;
+    let current = current.ok_or(ServiceError::Blocked(BlockReason::State(STEP_NEEDS_VALUE)))?;
     Ok(Change::Set(if up {
         current.saturating_add(step).min(spec.max)
     } else {
@@ -322,7 +322,7 @@ fn level(steps: i16) -> Result<ChannelLevel, ServiceError> {
 /// range of the entity is the widest one, and the library sends nothing.
 fn refused(e: denon_marantz::Error) -> ServiceError {
     if matches!(e, denon_marantz::Error::NumberOutOfRange { .. }) {
-        ServiceError::Blocked(e.to_string())
+        ServiceError::Blocked(BlockReason::Text(e.to_string()))
     } else {
         e.into()
     }
@@ -508,7 +508,7 @@ mod tests {
             NumberOp::Decrement(Some(2.0)),
         ] {
             assert_eq!(
-                Some(ServiceError::Blocked(STEP_NEEDS_VALUE.into())),
+                Some(ServiceError::Blocked(BlockReason::State(STEP_NEEDS_VALUE))),
                 change(NumberKind::Bass, op, None).err(),
                 "{op:?}"
             );

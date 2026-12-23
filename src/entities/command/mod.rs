@@ -13,7 +13,7 @@ use crate::entities::{
 };
 use crate::errors::ServiceError;
 use crate::logging::{REMOTE_TEXT_CHARS, RemoteError, RemoteText, cut};
-use log::{debug, info, warn};
+use log::{info, log, warn};
 use std::borrow::Cow;
 use ucr_integration::entity as lib;
 
@@ -172,14 +172,18 @@ pub(crate) fn text_name(text: &str) -> Cow<'static, str> {
         )
 }
 
-/// Log a command that the parse refused, as the actor logs its errors: at debug when the receiver
-/// has no command for it, at info for another refusal, else as a warning. `name` comes from the
-/// Remote.
+/// Log a command that the parse refused, as the actor logs its errors: a `Blocked` command at
+/// the level of its reason (`BlockReason::level`), which is debug when the receiver has no
+/// command for it, another refusal at info, else as a warning. `name` comes from the Remote.
 pub fn log_refused(name: &str, entity_id: &str, e: &ServiceError) {
     let name = RemoteText(name);
     match e {
         ServiceError::Blocked(reason) => {
-            debug!("{name} for {entity_id} ignored: {}", RemoteError(reason));
+            log!(
+                reason.level(),
+                "{name} for {entity_id} ignored: {}",
+                RemoteError(reason)
+            );
         }
         e if e.is_refusal() => info!("{name} for {entity_id} not run: {e}"),
         e => warn!("{name} for {entity_id} failed: {e}"),

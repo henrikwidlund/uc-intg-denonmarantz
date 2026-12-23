@@ -11,7 +11,7 @@ use crate::entities::speakers::FilterMark;
 use crate::entities::{
     EntityKind, NumberKind, SelectKind, SwitchKind, media_player, remote, select,
 };
-use crate::errors::ServiceError;
+use crate::errors::{BlockReason, ServiceError};
 use crate::test_support::{Fake, test_cfg as cfg};
 use denon_marantz::State;
 use denon_marantz::proto::telnet::Message;
@@ -250,7 +250,6 @@ fn speaker_cases() -> Vec<OwnedCase> {
 /// and nothing is sent.
 #[tokio::test]
 async fn speaker_settings_are_refused_while_the_dirac_filter_is_not_known() {
-    use crate::entities::speakers::FILTER_NOT_KNOWN;
     let fake = Fake::start(true).await;
     let avr = crate::device::discovery::GatedAvr::from(fake.avr().await);
     let known = fake.commands().len();
@@ -258,7 +257,7 @@ async fn speaker_settings_are_refused_while_the_dirac_filter_is_not_known() {
         let msg = Command::api(kind, cmd, params.clone());
         let result = run(&avr, None, &cfg(), &Expected::default(), &Job::single(msg)).await;
         assert_eq!(
-            Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+            Err(ServiceError::Blocked(BlockReason::FilterNotKnown)),
             result,
             "{kind:?} {cmd} {params:?}"
         );
@@ -275,7 +274,7 @@ async fn speaker_settings_are_refused_while_the_dirac_filter_is_not_known() {
         let msg = Command::api(EntityKind::Switch(kind), "toggle", None);
         let result = run(&avr, None, &cfg(), &Expected::default(), &Job::single(msg)).await;
         assert_eq!(
-            Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+            Err(ServiceError::Blocked(BlockReason::FilterNotKnown)),
             result,
             "{kind:?}"
         );
@@ -283,9 +282,9 @@ async fn speaker_settings_are_refused_while_the_dirac_filter_is_not_known() {
     // A switch that is no speaker setting gets the reason of its unknown state.
     let msg = Command::api(EntityKind::Switch(SwitchKind::CinemaEq), "toggle", None);
     assert_eq!(
-        Err(ServiceError::Blocked(
-            "The state of the switch is not known".into()
-        )),
+        Err(ServiceError::Blocked(BlockReason::State(
+            "The state of the switch is not known"
+        ))),
         run(&avr, None, &cfg(), &Expected::default(), &Job::single(msg)).await
     );
     assert_eq!(known, fake.commands().len(), "{:?}", fake.commands());
@@ -295,7 +294,6 @@ async fn speaker_settings_are_refused_while_the_dirac_filter_is_not_known() {
 /// then decides.
 #[tokio::test]
 async fn a_receiver_that_lists_dirac_live_is_checked_without_the_flag_of_the_setup() {
-    use crate::entities::speakers::FILTER_NOT_KNOWN;
     let fake = Fake::start_with_info(
         b"<Device_Info><CommApiVers>0301</CommApiVers><ModelName>AVC-A10H</ModelName>\
         <DeviceZones>2</DeviceZones><MacAddress>0123456789AB</MacAddress>\
@@ -314,7 +312,7 @@ async fn a_receiver_that_lists_dirac_live_is_checked_without_the_flag_of_the_set
             let msg = Command::api(kind, cmd, params.clone());
             let result = run(&avr, None, &cfg, &Expected::default(), &Job::single(msg)).await;
             assert_eq!(
-                Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+                Err(ServiceError::Blocked(BlockReason::FilterNotKnown)),
                 result,
                 "{flag:?} {kind:?} {cmd} {params:?}"
             );
@@ -326,7 +324,6 @@ async fn a_receiver_that_lists_dirac_live_is_checked_without_the_flag_of_the_set
 /// A sequence ends at a refused command, also in a repeat.
 #[tokio::test]
 async fn a_sequence_ends_at_a_speaker_setting_while_the_dirac_filter_is_not_known() {
-    use crate::entities::speakers::FILTER_NOT_KNOWN;
     for name in [
         "SUBWOOFER_OFF",
         "SUBWOOFER_TOGGLE",
@@ -343,7 +340,7 @@ async fn a_sequence_ends_at_a_speaker_setting_while_the_dirac_filter_is_not_know
         let known = fake.commands().len();
         let result = run_steps(&avr, None, &cfg(), &Expected::default(), &run, &lock, stop).await;
         assert_eq!(
-            Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+            Err(ServiceError::Blocked(BlockReason::FilterNotKnown)),
             result,
             "{name}"
         );
@@ -838,9 +835,9 @@ async fn an_unknown_option_is_refused_and_nothing_is_sent() {
         let (result, commands) =
             send(true, EntityKind::Select(kind), "select_option", Some(&bad)).await;
         assert_eq!(
-            Err(ServiceError::Blocked(
+            Err(ServiceError::Blocked(BlockReason::Text(
                 r#"Unknown option: "Nonsense""#.into()
-            )),
+            ))),
             result,
             "{kind:?}"
         );
@@ -987,7 +984,9 @@ async fn a_step_command_of_a_select_without_options_sends_nothing() {
         let msg = Command::api(favorite, cmd, None);
         let result = run(&avr, None, &cfg, &Expected::default(), &Job::single(msg)).await;
         assert_eq!(
-            Err(ServiceError::Blocked("No option to select".into())),
+            Err(ServiceError::Blocked(BlockReason::State(
+                "No option to select"
+            ))),
             result,
             "{cmd}"
         );

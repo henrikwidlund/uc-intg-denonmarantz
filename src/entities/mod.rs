@@ -424,9 +424,8 @@ pub fn not_supported<N: AsRef<str>, T>(name: N) -> (N, Result<T, ServiceError>) 
 
 /// The log name `name` of a command of the library that this driver does not know, and its
 /// error: nothing is sent, and the answer is OK, see [`media_player::no_command`].
-pub fn no_command<N: AsRef<str>, T>(name: N) -> (N, Result<T, ServiceError>) {
-    let error = media_player::no_command(name.as_ref());
-    (name, Err(error))
+pub fn no_command<T>(name: &'static str) -> (&'static str, Result<T, ServiceError>) {
+    (name, Err(media_player::no_command(name)))
 }
 
 /// Name of an entity: the device name, then the name of the entity kind.

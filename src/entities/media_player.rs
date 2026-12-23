@@ -11,7 +11,7 @@ use crate::entities::{
     Attributes, EntityKind, SelectKind, View, drop_same, entity_name, is_off, select,
     simple_commands, store, take_unknown,
 };
-use crate::errors::ServiceError;
+use crate::errors::{BlockReason, ServiceError};
 use crate::logging::RemoteText;
 use denon_marantz::heos::{MediaType, NowPlaying, PlayState, PlayerState, RepeatMode};
 use denon_marantz::proto::PlayingKind;
@@ -599,9 +599,10 @@ pub fn receiver_volume(volume: u8, scale: Option<ValueRange>) -> Volume {
     scale.map_or(volume, |range| volume.clamped_to(range))
 }
 
-/// The error for a command name of the Remote that the receiver has no command for.
-pub fn no_command(name: &str) -> ServiceError {
-    ServiceError::Blocked(format!("The receiver has no command for {name}"))
+/// The error for a command name of the Remote that the receiver has no command for. A static
+/// name is not copied.
+pub fn no_command(name: impl Into<Cow<'static, str>>) -> ServiceError {
+    ServiceError::Blocked(BlockReason::NoCommand(name.into()))
 }
 
 /// The error for a bad parameter `name` of a command.
@@ -689,7 +690,7 @@ pub fn named(name: &str) -> Result<Action, ServiceError> {
         return match simple_text(name) {
             SimpleText::Entry(entry) => Ok(Action::Simple(entry)),
             SimpleText::Raw => Ok(Action::Raw(name.to_owned())),
-            SimpleText::RemoteCommand => Err(no_command(name)),
+            SimpleText::RemoteCommand(name) => Err(no_command(name)),
             SimpleText::Bad => Err(unknown_command(name)),
         };
     }
@@ -790,7 +791,7 @@ pub fn parse(cmd: lib::MediaPlayerCommand) -> (Cow<'static, str>, Result<Action,
     };
     // A command of the Remote that the receiver does not have: nothing is sent, and the answer is
     // OK, see `ServiceError::answers_ok`.
-    let action = action.ok_or_else(|| no_command(&name));
+    let action = action.ok_or_else(|| no_command(name.clone()));
     (name, action)
 }
 
@@ -802,18 +803,25 @@ enum SimpleText {
     Raw,
     /// A command name of the remote entity (`send_cmd`, `send_cmd_sequence`, `stop_send`): the
     /// receiver has no command for it. Nothing is sent, and the answer is OK, see
-    /// `ServiceError::answers_ok`.
-    RemoteCommand,
+    /// `ServiceError::answers_ok`. It has the name, in its static form if the Integration API
+    /// lists the name in this form.
+    RemoteCommand(Cow<'static, str>),
     /// Other text, also empty text: not supported (501).
     Bad,
 }
 
 fn simple_text(name: &str) -> SimpleText {
+    use strum::VariantNames;
     use uc_api::intg::IntgRemoteCommand as W;
     simple_commands::get(name).map_or_else(
         || {
             if let Ok(W::SendCmd | W::SendCmdSequence | W::StopSend) = W::from_str(name) {
-                SimpleText::RemoteCommand
+                // The static form of the name: the error needs no copy.
+                let name = W::VARIANTS
+                    .iter()
+                    .find(|v| **v == name)
+                    .map_or_else(|| Cow::Owned(name.to_owned()), |name| Cow::Borrowed(*name));
+                SimpleText::RemoteCommand(name)
             } else if name.is_empty()
                 || name.len() > MAX_RAW_LEN
                 || !name.bytes().all(|b| (0x20..=0x7e).contains(&b))
@@ -838,7 +846,7 @@ fn simple(name: String) -> (Cow<'static, str>, Result<Action, ServiceError>) {
     match simple_text(&name) {
         SimpleText::Entry(entry) => (Cow::Borrowed(entry.name), Ok(Action::Simple(entry))),
         SimpleText::Raw => (Cow::Borrowed("raw"), Ok(Action::Raw(name))),
-        SimpleText::RemoteCommand => (Cow::Borrowed("simple"), Err(no_command(&name))),
+        SimpleText::RemoteCommand(name) => (Cow::Borrowed("simple"), Err(no_command(name))),
         SimpleText::Bad => (Cow::Borrowed("simple"), Err(unknown_command(&name))),
     }
 }

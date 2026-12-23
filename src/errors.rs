@@ -7,8 +7,70 @@
 
 use crate::device::DEVICE_STOPPED;
 use crate::logging::{RemoteError, error_text};
+use log::Level;
+use std::borrow::Cow;
 use std::fmt;
 use ucr_integration::entity::CommandError;
+
+/// Why a command is not possible, see [`ServiceError::Blocked`]. The type of the reason gives
+/// the level of the log line ([`Self::level`]). A new reason is a new variant, or one of the two
+/// text variants ([`Self::State`], [`Self::Text`]): no code compares the text of a reason.
+///
+/// `Display` writes the text of the reason and allocates nothing. The text is raw: write it
+/// through [`RemoteError`], as [`ServiceError`] does. `Debug` writes the name of the variant and
+/// the text through [`RemoteError`].
+#[derive(Clone, PartialEq, Eq, strum::IntoStaticStr)]
+#[cfg_attr(test, derive(Default))]
+pub enum BlockReason {
+    /// The receiver has no command for this command name.
+    NoCommand(Cow<'static, str>),
+    /// A Dirac Live filter is active, so no speaker setting is changed.
+    #[cfg_attr(test, default)]
+    FilterActive,
+    /// The Dirac Live filter is not known yet, so no speaker setting is changed.
+    FilterNotKnown,
+    /// A fixed text of the driver.
+    State(&'static str),
+    /// A text with data: an error of a library, or an option name of the Remote.
+    Text(String),
+}
+
+impl BlockReason {
+    /// The level of the log line of a command that is not possible for this reason. A command
+    /// that is held back for a Dirac Live filter is logged at info: the user must be able to find
+    /// the reason.
+    pub const fn level(&self) -> Level {
+        // No `_` arm: a new variant must be added to one of the two arms.
+        match self {
+            Self::FilterActive | Self::FilterNotKnown => Level::Info,
+            Self::NoCommand(_) | Self::State(_) | Self::Text(_) => Level::Debug,
+        }
+    }
+}
+
+impl fmt::Display for BlockReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoCommand(name) => write!(f, "The receiver has no command for {name}"),
+            Self::FilterActive => {
+                f.write_str("Speaker settings are not changed while a Dirac Live filter is active")
+            }
+            Self::FilterNotKnown => f.write_str(
+                "Speaker settings are not changed while the Dirac Live filter is not known yet",
+            ),
+            Self::State(text) => f.write_str(text),
+            Self::Text(text) => f.write_str(text),
+        }
+    }
+}
+
+impl fmt::Debug for BlockReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The name of the variant.
+        let name: &'static str = self.into();
+        write!(f, "{name}({})", RemoteError(self))
+    }
+}
 
 /// Errors of a command. Before the answer, a command handler sends them as [`CommandError`].
 ///
@@ -48,10 +110,10 @@ pub enum ServiceError {
     /// The state of the receiver does not allow the command, for example a Dirac filter blocks the
     /// tone control. Also an option that is not in the list, a select with no option to step to,
     /// a command name without a receiver command, and a command of the library that the driver
-    /// does not know. The text says why. For the receiver, nothing was sent. HEOS can have got the
-    /// command and refused it.
+    /// does not know. The reason says why. For the receiver, nothing was sent. HEOS can have got
+    /// the command and refused it.
     #[error("Not possible: {}", RemoteError(.0))]
-    Blocked(String),
+    Blocked(BlockReason),
 }
 
 impl fmt::Debug for ServiceError {
@@ -64,8 +126,8 @@ impl fmt::Debug for ServiceError {
             | Self::BadRequest(e)
             | Self::NotFound(e)
             | Self::ServiceUnavailable(e)
-            | Self::NotSupported(e)
-            | Self::Blocked(e) => write!(f, "{name}({})", RemoteError(e)),
+            | Self::NotSupported(e) => write!(f, "{name}({})", RemoteError(e)),
+            Self::Blocked(reason) => write!(f, "{name}({})", RemoteError(reason)),
             Self::NotConnected | Self::Timeout | Self::TooManyWaiting => f.write_str(name),
         }
     }
@@ -117,9 +179,10 @@ pub fn device_stopped() -> CommandError {
 }
 
 /// The answer to the Remote from a command handler of `ucr-integration`. Each text goes through
-/// [`error_text`], so it is short and on one line. [`ServiceError::NotSupported`] is 501, as the
-/// library answers an unknown command. [`ServiceError::Blocked`] is 409: the handlers answer it
-/// OK (see [`ServiceError::answers_ok`]), so it does not reach the Remote.
+/// [`error_text`] or [`RemoteError`], so it is short and on one line.
+/// [`ServiceError::NotSupported`] is 501, as the library answers an unknown command.
+/// [`ServiceError::Blocked`] is 409: the handlers answer it OK (see [`ServiceError::answers_ok`]),
+/// so it does not reach the Remote.
 impl From<ServiceError> for CommandError {
     fn from(e: ServiceError) -> Self {
         // No `_` arm: a new variant must be added here.
@@ -133,7 +196,7 @@ impl From<ServiceError> for CommandError {
             ServiceError::ServiceUnavailable(text) => Self::ServiceUnavailable(error_text(text)),
             ServiceError::Timeout => Self::Timeout,
             ServiceError::NotSupported(text) => Self::NotImplemented(error_text(text)),
-            ServiceError::Blocked(text) => Self::Conflict(error_text(text)),
+            ServiceError::Blocked(reason) => Self::Conflict(RemoteError(&reason).to_string()),
         }
     }
 }
@@ -146,7 +209,7 @@ impl From<CommandError> for ServiceError {
             CommandError::BadRequest(text) => Self::BadRequest(text),
             CommandError::NotFound(text) => Self::NotFound(text),
             CommandError::Timeout => Self::Timeout,
-            CommandError::Conflict(text) => Self::Blocked(text),
+            CommandError::Conflict(text) => Self::Blocked(BlockReason::Text(text)),
             CommandError::NotImplemented(text) => Self::NotSupported(text),
             CommandError::ServiceUnavailable(text) => Self::ServiceUnavailable(text),
             CommandError::Failed(text) => Self::InternalServerError(text),
@@ -174,7 +237,7 @@ impl From<denon_marantz::Error> for ServiceError {
             // feature.
             Self::ServiceUnavailable("This needs a Telnet connection".into())
         } else if e.is_blocked() || e.is_state_unknown() || e.is_not_possible() {
-            Self::Blocked(e.to_string())
+            Self::Blocked(BlockReason::Text(e.to_string()))
         } else if e.is_unsupported() {
             Self::NotSupported(e.to_string())
         } else {
@@ -195,9 +258,11 @@ impl From<denon_marantz::heos::Error> for ServiceError {
             Error::InvalidConfig(_) => Self::InternalServerError(e.to_string()),
             // For example an item that cannot pause. The device gives the reason. A busy answer
             // is also `Failed`. `heos::Link` handles it and does not pass it on.
-            Error::Failed { .. } => Self::Blocked(e.to_string()),
+            Error::Failed { .. } => Self::Blocked(BlockReason::Text(e.to_string())),
             // Nothing was sent: the item does not allow it, or the state is not read yet.
-            _ if e.is_not_possible() || e.is_state_unknown() => Self::Blocked(e.to_string()),
+            _ if e.is_not_possible() || e.is_state_unknown() => {
+                Self::Blocked(BlockReason::Text(e.to_string()))
+            }
             // The rest, for example network errors. Also `Disconnected`: the connection ended
             // after the command was written, so the device may have done it. `NotConnected`
             // means that nothing was sent: it gets the same answer.
@@ -287,7 +352,10 @@ mod tests {
     fn a_refusal_of_the_state_is_blocked_with_the_reason() {
         let e = ServiceError::from(Error::DynamicEqOff);
         assert!(
-            matches!(&e, ServiceError::Blocked(text) if text.contains("Dynamic EQ")),
+            matches!(
+                &e,
+                ServiceError::Blocked(BlockReason::Text(text)) if text.contains("Dynamic EQ")
+            ),
             "{e:?}"
         );
     }
@@ -299,7 +367,7 @@ mod tests {
             ServiceError::NotSupported(text()),
             ServiceError::BadRequest(text()),
             ServiceError::NotFound(text()),
-            ServiceError::Blocked(text()),
+            ServiceError::Blocked(BlockReason::Text(text())),
         ] {
             assert!(e.is_refusal(), "{e:?}");
         }
@@ -405,7 +473,7 @@ mod tests {
             (CommandError::Timeout, ServiceError::Timeout),
             (
                 CommandError::Conflict(text()),
-                ServiceError::Blocked(text()),
+                ServiceError::Blocked(BlockReason::Text(text())),
             ),
             (
                 CommandError::NotImplemented(text()),
@@ -466,7 +534,7 @@ mod tests {
                     CommandError::NotImplemented(cut.clone()),
                 ),
                 ServiceError::Blocked(_) => (
-                    ServiceError::Blocked(long.clone()),
+                    ServiceError::Blocked(BlockReason::Text(long.clone())),
                     CommandError::Conflict(cut.clone()),
                 ),
             };
@@ -495,7 +563,7 @@ mod tests {
                     ServiceError::ServiceUnavailable(long.clone())
                 }
                 ServiceError::NotSupported(_) => ServiceError::NotSupported(long.clone()),
-                ServiceError::Blocked(_) => ServiceError::Blocked(long.clone()),
+                ServiceError::Blocked(_) => ServiceError::Blocked(BlockReason::Text(long.clone())),
                 e @ (ServiceError::NotConnected
                 | ServiceError::Timeout
                 | ServiceError::TooManyWaiting) => {
@@ -520,6 +588,9 @@ mod tests {
     fn the_display_text_is_short_and_on_one_line() {
         use strum::IntoEnumIterator;
         type Variant = fn(String) -> ServiceError;
+        fn blocked(text: String) -> ServiceError {
+            ServiceError::Blocked(BlockReason::Text(text))
+        }
         // For a variant with a text: the text before it, and the variant. No `_` arm: a new
         // variant must be added here.
         let with_text = |e: ServiceError| -> Option<(&str, Variant)> {
@@ -535,7 +606,7 @@ mod tests {
                 ServiceError::NotSupported(_) => {
                     Some(("Not supported: ", ServiceError::NotSupported))
                 }
-                ServiceError::Blocked(_) => Some(("Not possible: ", ServiceError::Blocked)),
+                ServiceError::Blocked(_) => Some(("Not possible: ", blocked)),
                 ServiceError::NotConnected
                 | ServiceError::Timeout
                 | ServiceError::TooManyWaiting => None,
@@ -553,6 +624,85 @@ mod tests {
             assert!(!text.contains(breaks_line), "{text}");
             // A short text without control characters is written as it is.
             assert_eq!(format!("{start}a b"), variant("a b".into()).to_string());
+        }
+    }
+
+    /// The texts of the reasons. `README.md` has the two texts of the Dirac Live filter.
+    #[test]
+    fn each_reason_writes_its_text() {
+        let readme = include_str!("../README.md");
+        for (text, reason) in [
+            (
+                "The receiver has no command for fast_forward",
+                BlockReason::NoCommand(Cow::Borrowed("fast_forward")),
+            ),
+            (
+                "Speaker settings are not changed while a Dirac Live filter is active",
+                BlockReason::FilterActive,
+            ),
+            (
+                "Speaker settings are not changed while the Dirac Live filter is not known yet",
+                BlockReason::FilterNotKnown,
+            ),
+            (
+                "No option to select",
+                BlockReason::State("No option to select"),
+            ),
+            (
+                "Unknown option: x",
+                BlockReason::Text("Unknown option: x".into()),
+            ),
+        ] {
+            assert_eq!(text, reason.to_string());
+            if matches!(
+                reason,
+                BlockReason::FilterActive | BlockReason::FilterNotKnown
+            ) {
+                assert!(readme.contains(&format!("`{text}`")), "{text}");
+            }
+            let name: &str = (&reason).into();
+            assert_eq!(format!("{name}({text})"), format!("{reason:?}"));
+            let e = ServiceError::Blocked(reason);
+            assert_eq!(format!("Not possible: {text}"), e.to_string());
+            assert_eq!(format!("Blocked({text})"), format!("{e:?}"));
+            assert_eq!(
+                CommandError::Conflict(text.to_owned()),
+                CommandError::from(e)
+            );
+        }
+        // An owned name gives the same text and the same reason.
+        let owned = BlockReason::NoCommand(Cow::Owned("fast_forward".to_owned()));
+        assert_eq!(BlockReason::NoCommand(Cow::Borrowed("fast_forward")), owned);
+    }
+
+    /// A reason with data is cut and stays on one line in the texts of the error.
+    #[test]
+    fn a_reason_with_data_is_short_and_on_one_line() {
+        let long = format!("a\nb{}", "x".repeat(400));
+        let reason = BlockReason::Text(long.clone());
+        // The reason itself writes the raw text.
+        assert_eq!(long, reason.to_string());
+        let debug = format!("{reason:?}");
+        assert!(debug.starts_with("Text(a\\nbx") && debug.ends_with("x...)"));
+        assert!(!debug.chars().any(breaks_line), "{debug}");
+    }
+
+    #[test]
+    fn only_a_dirac_live_reason_is_logged_at_info() {
+        for reason in [BlockReason::FilterActive, BlockReason::FilterNotKnown] {
+            assert_eq!(Level::Info, reason.level(), "{reason:?}");
+        }
+        for reason in [
+            BlockReason::NoCommand(Cow::Borrowed("fast_forward")),
+            BlockReason::State("The state of the switch is not known"),
+            BlockReason::Text("x".into()),
+            // The text does not decide the level.
+            BlockReason::State(
+                "Speaker settings are not changed while a Dirac Live filter is active",
+            ),
+            BlockReason::Text(BlockReason::FilterNotKnown.to_string()),
+        ] {
+            assert_eq!(Level::Debug, reason.level(), "{reason:?}");
         }
     }
 }

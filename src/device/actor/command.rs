@@ -12,11 +12,11 @@ use crate::device::discovery::GatedAvr;
 use crate::device::{Command, CommandReply, DeviceStatus, heos};
 use crate::entities::command::DeviceOp;
 use crate::entities::media_player::Action;
-use crate::entities::{remote, speakers};
+use crate::entities::remote;
 use crate::errors::ServiceError;
 use crate::logging::{RemoteError, RemoteText};
 use denon_marantz::Avr;
-use log::{Level, debug, info, log, warn};
+use log::{debug, info, log, warn};
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
@@ -543,20 +543,10 @@ impl From<ServiceError> for Failure {
     }
 }
 
-/// The level of the log line of a command that is `Blocked` for `reason`. A command of a speaker
-/// setting that is held back for a Dirac Live filter is logged at info: the user must be able to
-/// find the reason.
-fn blocked_level(reason: &str) -> Level {
-    if speakers::is_reason(reason) {
-        Level::Info
-    } else {
-        Level::Debug
-    }
-}
-
 /// The answer to a command, and the one log line of its error. `late`: the command was answered
 /// with a timeout before the send ended. A command that was not sent is logged at info with its
-/// reason. A `Blocked` command is logged at the level of [`blocked_level`].
+/// reason. A `Blocked` command is logged at the level of its reason, see
+/// [`BlockReason::level`](crate::errors::BlockReason::level).
 pub(super) fn sent(
     result: Result<(), impl Into<Failure>>,
     name: &str,
@@ -578,7 +568,7 @@ pub(super) fn sent(
         // see `ServiceError::answers_ok`.
         Err(ServiceError::Blocked(reason)) => {
             log!(
-                blocked_level(&reason),
+                reason.level(),
                 "[{name}] {cmd_name} ignored{after}: {}",
                 RemoteError(&reason)
             );
@@ -928,6 +918,8 @@ mod tests {
     use super::super::tests::local;
     use super::*;
     use crate::entities::EntityKind;
+    use crate::errors::BlockReason;
+    use log::Level;
     use serde_json::Map;
     use std::sync::atomic::Ordering;
     use tokio::sync::oneshot;
@@ -1143,14 +1135,14 @@ mod tests {
 
     #[test]
     fn a_command_held_back_for_a_dirac_filter_is_logged_at_info() {
-        for reason in [speakers::FILTER_ACTIVE, speakers::FILTER_NOT_KNOWN] {
-            assert_eq!(Level::Info, blocked_level(reason));
-            let e = ServiceError::Blocked(reason.into());
+        for reason in [BlockReason::FilterActive, BlockReason::FilterNotKnown] {
+            assert_eq!(Level::Info, reason.level());
+            let e = ServiceError::Blocked(reason);
             assert_eq!(Err(e.clone()), sent(Err(e), "A", RemoteText("c"), false));
         }
         assert_eq!(
             Level::Debug,
-            blocked_level("The state of the switch is not known")
+            BlockReason::State("The state of the switch is not known").level()
         );
     }
 
@@ -1163,7 +1155,7 @@ mod tests {
             );
             let errors: [fn() -> ServiceError; 5] = [
                 || ServiceError::TooManyWaiting,
-                || ServiceError::Blocked("x".into()),
+                || ServiceError::Blocked(BlockReason::State("x")),
                 || ServiceError::NotSupported("x".into()),
                 || ServiceError::Timeout,
                 || ServiceError::ServiceUnavailable("x".into()),

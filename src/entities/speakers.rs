@@ -19,25 +19,12 @@
 
 use crate::config_store::DeviceConfig;
 use crate::entities::{NumberKind, SwitchKind};
-use crate::errors::ServiceError;
+use crate::errors::{BlockReason, ServiceError};
 use denon_marantz::proto::{DiracFilter, SoundSettingValue, SoundStep};
 use denon_marantz::{Avr, Command, State};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
-
-/// The reason of a command that is not sent while a filter is active.
-pub const FILTER_ACTIVE: &str =
-    "Speaker settings are not changed while a Dirac Live filter is active";
-
-/// The reason of a command that is not sent while the receiver has not reported its filter.
-pub const FILTER_NOT_KNOWN: &str =
-    "Speaker settings are not changed while the Dirac Live filter is not known yet";
-
-/// `reason` is one of the reasons of [`check`]. The command log has it at info.
-pub fn is_reason(reason: &str) -> bool {
-    reason == FILTER_ACTIVE || reason == FILTER_NOT_KNOWN
-}
 
 /// Tells that the Dirac Live filter in the state can be old. Each speaker preset has its own
 /// filter, and the receiver does not report the filter after a speaker preset change. The state
@@ -189,12 +176,12 @@ pub fn rule(cfg: &DeviceConfig, avr: &Avr, mark: &FilterMark) -> Rule {
 /// Refuse a command that changes a speaker setting, for a receiver in `state` with the rule
 /// `rule`. A receiver with Dirac Live gets the command only after it reported that no filter is
 /// selected.
-pub fn check(rule: Rule, state: &State) -> Result<(), ServiceError> {
+pub const fn check(rule: Rule, state: &State) -> Result<(), ServiceError> {
     match (rule, state.device().dirac_filter) {
         (Rule::Free, _) | (Rule::Filter, Some(DiracFilter::Off)) => Ok(()),
-        (Rule::Filter, Some(_)) => Err(ServiceError::Blocked(FILTER_ACTIVE.into())),
+        (Rule::Filter, Some(_)) => Err(ServiceError::Blocked(BlockReason::FilterActive)),
         (Rule::Filter, None) | (Rule::NoReports, _) => {
-            Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into()))
+            Err(ServiceError::Blocked(BlockReason::FilterNotKnown))
         }
     }
 }
@@ -289,20 +276,23 @@ mod tests {
         state
     }
 
-    fn refused(reason: &str) -> Result<(), ServiceError> {
-        Err(ServiceError::Blocked(reason.into()))
+    fn refused(reason: BlockReason) -> Result<(), ServiceError> {
+        Err(ServiceError::Blocked(reason))
     }
 
     #[test]
     fn a_receiver_with_dirac_needs_a_filter_that_is_known_to_be_off() {
         let check = |lines: &[&str]| check(Rule::Filter, &state(lines));
-        assert_eq!(refused(FILTER_NOT_KNOWN), check(&[]));
+        assert_eq!(refused(BlockReason::FilterNotKnown), check(&[]));
         for line in ["PSDIRAC 1", "PSDIRAC 2", "PSDIRAC 3"] {
-            assert_eq!(refused(FILTER_ACTIVE), check(&[line]), "{line}");
+            assert_eq!(refused(BlockReason::FilterActive), check(&[line]), "{line}");
         }
         assert_eq!(Ok(()), check(&["PSDIRAC OFF"]));
         // The last report counts.
-        assert_eq!(refused(FILTER_ACTIVE), check(&["PSDIRAC OFF", "PSDIRAC 3"]));
+        assert_eq!(
+            refused(BlockReason::FilterActive),
+            check(&["PSDIRAC OFF", "PSDIRAC 3"])
+        );
         // The filter slots do not count.
         let slots = ["OPDLSSL1IMP ON", "OPDLSSL1TYP ART", "PSDIRAC OFF"];
         assert_eq!(Ok(()), check(&slots));
@@ -312,7 +302,7 @@ mod tests {
     fn a_receiver_with_dirac_that_does_not_report_its_filter_gets_no_command() {
         for lines in [&[][..], &["PSDIRAC OFF"], &["PSDIRAC 2"]] {
             assert_eq!(
-                refused(FILTER_NOT_KNOWN),
+                refused(BlockReason::FilterNotKnown),
                 check(Rule::NoReports, &state(lines)),
                 "{lines:?}"
             );
@@ -327,12 +317,11 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_answers_ok_and_is_a_reason_of_the_rule() {
-        for reason in [FILTER_ACTIVE, FILTER_NOT_KNOWN] {
+    fn a_refusal_answers_ok_and_is_logged_at_info() {
+        for reason in [BlockReason::FilterActive, BlockReason::FilterNotKnown] {
+            assert_eq!(log::Level::Info, reason.level());
             assert!(refused(reason).is_err_and(|e| e.answers_ok()));
-            assert!(is_reason(reason));
         }
-        assert!(!is_reason("The state of the switch is not known"));
     }
 
     #[test]

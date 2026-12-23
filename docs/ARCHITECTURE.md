@@ -295,9 +295,12 @@ sequenceDiagram
   text of the command table into its commands for it. The paths are the switches
   (`switch::command`), the numbers (`number::command`), the simple commands
   (`commands::simple_run`), their toggles (`commands::checked_toggle`) and text of the user
-  (`commands::action_run`). The log line of this refusal is at info level
-  (`command::blocked_level`). The filter is asked again when the main zone goes on, and after a
-  command while the filter of the state can be old (`DenonActor::read_old_filter`). A power on
+  (`commands::action_run`). The log line of this refusal is at info level: the reason of a command
+  that is not possible is a `BlockReason` (`src/errors.rs`), and its variant gives the level
+  (`BlockReason::level`,
+  [ADR 0065](adr/0065-a-command-that-is-not-possible-carries-a-typed-reason.md)). The filter is
+  asked again when the main zone goes on, and after a command while the filter of the state can be
+  old (`DenonActor::read_old_filter`). A power on
   during the start of a connection asks only while the state has no filter or the filter of the
   state can be old, and it does not mark the filter as old.
 - A remote command with more than one step runs in the background. Any new command that can be

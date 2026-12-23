@@ -13,7 +13,7 @@ use crate::entities::select::SelectOp;
 use crate::entities::switch::SwitchOp;
 use crate::entities::tests::{cfg, definition};
 use crate::entities::{EntityKind, NumberKind, SelectKind, SwitchKind};
-use crate::errors::ServiceError;
+use crate::errors::{BlockReason, ServiceError};
 use crate::logging::RemoteText;
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
@@ -152,9 +152,16 @@ fn a_simple_command_is_a_table_command_or_text_for_the_receiver() {
         assert_eq!(Err(media_player::no_command(text)), op, "{text}");
     }
     for text in ["send_cmd", "send_cmd_sequence", "stop_send"] {
-        assert_eq!(
-            Err(media_player::no_command(text)),
-            media_player::named(text),
+        let named = media_player::named(text);
+        assert_eq!(Err(media_player::no_command(text)), named, "{text}");
+        // The reason has the static name, not a copy.
+        assert!(
+            matches!(
+                named,
+                Err(ServiceError::Blocked(BlockReason::NoCommand(
+                    Cow::Borrowed(_)
+                )))
+            ),
             "{text}"
         );
     }
@@ -359,7 +366,7 @@ fn a_digit_above_9_is_blocked() {
     assert!(matches!(name, Cow::Borrowed("digit_9")), "{name:?}");
     let e = result.expect_err("no action");
     assert_eq!(
-        ServiceError::Blocked("The receiver has no command for digit_9".into()),
+        ServiceError::Blocked(BlockReason::NoCommand(Cow::Borrowed("digit_9"))),
         e
     );
     assert!(e.answers_ok());

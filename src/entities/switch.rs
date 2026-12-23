@@ -8,7 +8,7 @@ use crate::device::state::Dirty;
 use crate::entities::{
     Attributes, EntityKind, SwitchKind, View, drop_same, entity_name, speakers, store,
 };
-use crate::errors::ServiceError;
+use crate::errors::{BlockReason, ServiceError};
 use denon_marantz::proto::Trigger;
 use denon_marantz::{Avr, Query, State, Toggle};
 use ucr_integration::entity as lib;
@@ -213,7 +213,9 @@ pub async fn command(
         {
             speakers::check(rule, state)?;
         }
-        on.ok_or_else(|| ServiceError::Blocked("The state of the switch is not known".into()))
+        on.ok_or(ServiceError::Blocked(BlockReason::State(
+            "The state of the switch is not known",
+        )))
     })?;
     set(avr, kind, on).await
 }

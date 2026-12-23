@@ -94,3 +94,4 @@ what is currently in force. See [docs/workflow.md](../workflow.md) and
 | [0062](0062-when-the-selected-dirac-live-filter-counts-as-not-known.md) | When the selected Dirac Live filter counts as not known | Accepted, supersedes part of 0061; the place of the rule (`selects_filter_slot`) superseded by 0064 |
 | [0063](0063-a-release-and-the-docker-image-tags-need-a-passed-ci-run.md) | A release and the Docker image tags need a passed CI run of the tag commit | Accepted, supersedes part of 0052 |
 | [0064](0064-the-receiver-library-decides-which-command-changes-a-speaker-setting.md) | The receiver library decides which command changes a speaker setting | Accepted, supersedes part of 0061 and 0062 |
+| [0065](0065-a-command-that-is-not-possible-carries-a-typed-reason.md) | A command that is not possible carries a typed reason | Accepted |
