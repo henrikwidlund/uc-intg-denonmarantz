@@ -7,7 +7,8 @@
 
 use crate::guard::{self, Switched};
 use crate::oracle::{self, ANSWER_LIMIT, Oracle};
-use crate::{Fail, Options, checks};
+use crate::speaker_text::changes_speakers;
+use crate::{Fail, Options, checks, subwoofer};
 use denon_marantz::proto::telnet::{
     AnswerShape, EventZone, Message, answer_prefix, answer_shape, answered_query, has_on_off_line,
     is_list_end, query_for_command, query_for_text,
@@ -19,7 +20,7 @@ use denon_marantz::{
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 
@@ -622,6 +623,9 @@ impl<'a> Answered<'a> {
 /// The Auro lines are sent in an Auro sound mode (see [`send`] and [`AuroRoute::pick`]) and judged
 /// by the read in that mode (see [`AuroJudge::outcome`]). A retry sends the missed Auro lines (see
 /// [`AuroJudge::missed`]) again in the same way. See [`AuroEnd`] for what the Auro passes left.
+/// A line that turns the subwoofers off or changes a speaker setting is sent only when
+/// [`subwoofer::line_stop`] gives no reason right before it; the lines that were not sent are in
+/// [`KeptOn`]. A line that selects a Dirac Live filter is sent after them, see [`send_order`].
 pub async fn write(avr: &Avr, saved: &Saved<'_>, source: SourceSend) -> Result<Missed, Fail> {
     let queries = saved.queries;
     let lines = saved.lines.as_slice();
@@ -639,6 +643,8 @@ pub async fn write(avr: &Avr, saved: &Saved<'_>, source: SourceSend) -> Result<M
         .filter(|l| !l.starts_with(MARKED_SOURCE) && queries.sendable(l))
         .cloned()
         .collect();
+    // Each line passes `Link::stop` right before it is sent.
+    let link = Guarded::new(avr);
     let lines = lines.as_slice();
     let has_source = marked
         || lines
@@ -675,7 +681,7 @@ pub async fn write(avr: &Avr, saved: &Saved<'_>, source: SourceSend) -> Result<M
                     .ok_or_else(|| Fail::new(format!("{line} has no known source code")))?;
                 let switched = guard::select_telnet(avr, volume, &target, async || {
                     send(
-                        avr,
+                        &link,
                         &allow,
                         queries,
                         lines,
@@ -705,7 +711,7 @@ pub async fn write(avr: &Avr, saved: &Saved<'_>, source: SourceSend) -> Result<M
                 }
             } else {
                 send(
-                    avr,
+                    &link,
                     &allow,
                     queries,
                     lines,
@@ -741,6 +747,7 @@ pub async fn write(avr: &Avr, saved: &Saved<'_>, source: SourceSend) -> Result<M
             lines: changed,
             late: Vec::new(),
             auro: AuroEnd::default(),
+            kept_on: link.take_held(),
         });
     }
     // A source line is sent only alone, after the power check above: here the receiver lost the
@@ -749,7 +756,7 @@ pub async fn write(avr: &Avr, saved: &Saved<'_>, source: SourceSend) -> Result<M
         return Ok(Missed::NotSent(lines.to_vec(), SOURCE_LOST));
     }
     let mut auro = AuroJudge::default();
-    auro.add(send(avr, &allow, queries, lines, &changed, &now).await?);
+    auro.add(send(&link, &allow, queries, lines, &changed, &now).await?);
     // The lines can hold a line of [`changes_sound`], and the receiver is busy after many lines.
     tokio::time::sleep(SLOW_WAIT).await;
     let now = read(avr, &ask).await?;
@@ -762,6 +769,7 @@ pub async fn write(avr: &Avr, saved: &Saved<'_>, source: SourceSend) -> Result<M
             lines: missed,
             late: Vec::new(),
             auro: auro.end(queries, &allow, lines, &now.lines),
+            kept_on: link.take_held(),
         });
     }
     // A busy receiver can answer too late, or ignore a line while it applies the source, the sound
@@ -769,12 +777,13 @@ pub async fn write(avr: &Avr, saved: &Saved<'_>, source: SourceSend) -> Result<M
     // can change, see [`retry_queries`]. The lines that [`with_detour`] adds are checked again too,
     // because the retry changes them. A Dirac change can change the values of
     // [`Setting::quiet_changes`], and a line of [`changes_sound`] can change all settings. A source
-    // line is sent only alone, after the power check above.
+    // line is sent only alone, after the power check above. A line that `Link::stop` held back is
+    // missed too: the retry asks the receiver again right before the line.
     if missed.iter().any(|l| l.starts_with(SOURCE)) {
         return Ok(Missed::NotSent(lines.to_vec(), SOURCE_LOST));
     }
     let missed = with_detour(queries, lines, &allow, missed);
-    auro.add(send(avr, &allow, queries, lines, &missed, &now.lines).await?);
+    auro.add(send(&link, &allow, queries, lines, &missed, &now.lines).await?);
     // The receiver is slow to take the settings after a Dirac filter change.
     let slow = missed
         .iter()
@@ -793,9 +802,12 @@ pub async fn write(avr: &Avr, saved: &Saved<'_>, source: SourceSend) -> Result<M
     let asked = lines
         .iter()
         .filter(|line| queries.query_of(line).is_some_and(|q| again.contains(q)));
-    let missed = auro.missed(queries, asked, &now.lines);
+    // The lines that were held back also in the retry are not missed: the note names them.
+    let kept_on = link.take_held();
+    let mut missed = auro.missed(queries, asked, &now.lines);
+    missed.retain(|line| !kept_on.holds(line));
     let end = auro.end(queries, &allow, lines, &now.lines);
-    Ok(source_lost(lines, missed, now.late, end))
+    Ok(source_lost(lines, missed, now.late, end, kept_on))
 }
 
 /// Another source than the start source `start` of the marked lines is selected in the read `now`,
@@ -838,14 +850,15 @@ fn retry_queries<'q>(ask: &Part<'q>, missed: &[String], source: bool) -> Part<'q
 }
 
 /// The lines `missed` of the last read of [`write()`] as [`Missed::Lines`], with the queries
-/// `late` of that read and the end `auro` of the Auro detours. If they hold a source line, the
-/// receiver lost the source in the retry: all `lines` are [`Missed::NotSent`] with
-/// [`SOURCE_LOST`], as in the earlier steps of [`write()`].
+/// `late` of that read, the end `auro` of the Auro detours and the lines `kept_on` that were not
+/// sent. If they hold a source line, the receiver lost the source in the retry: all `lines` are
+/// [`Missed::NotSent`] with [`SOURCE_LOST`], as in the earlier steps of [`write()`].
 fn source_lost(
     lines: &[String],
     missed: Vec<String>,
     late: Vec<&'static str>,
     auro: AuroEnd,
+    kept_on: KeptOn,
 ) -> Missed {
     if missed.iter().any(|l| l.starts_with(SOURCE)) {
         Missed::NotSent(lines.to_vec(), SOURCE_LOST)
@@ -854,7 +867,57 @@ fn source_lost(
             lines: missed,
             late,
             auro,
+            kept_on,
         }
+    }
+}
+
+/// The saved lines that [`write()`] did not send, each with its reason of
+/// [`subwoofer::line_stop`]: they turn the subwoofers off or change a speaker setting. They are
+/// not compared and not kept in [`FILE`].
+#[derive(Debug, Default, PartialEq)]
+pub struct KeptOn {
+    lines: Vec<(String, &'static str)>,
+}
+
+impl KeptOn {
+    /// Keep the answer `why` of [`Link::stop`] for `line`: a line with a reason is held, with the
+    /// last reason, and a line without one is not held anymore. The first time a line is held is
+    /// printed. Returns `why`.
+    fn decide(&mut self, line: &str, why: Option<&'static str>) -> Option<&'static str> {
+        let at = self.lines.iter().position(|(held, _)| held == line);
+        match (why, at) {
+            (Some(why), Some(at)) => self.lines[at].1 = why,
+            (Some(why), None) => {
+                crate::say(format_args!("      {line} not sent: {why}"));
+                self.lines.push((line.to_owned(), why));
+            }
+            (None, Some(at)) => {
+                self.lines.remove(at);
+            }
+            (None, None) => {}
+        }
+        why
+    }
+
+    /// `line` was not sent.
+    fn holds(&self, line: &str) -> bool {
+        self.lines.iter().any(|(held, _)| held == line)
+    }
+
+    /// A note that names the lines with their reasons. `None` if no line is held.
+    fn note(&self) -> Option<String> {
+        (!self.lines.is_empty()).then(|| {
+            let lines: Vec<String> = self
+                .lines
+                .iter()
+                .map(|(line, why)| format!("{line} ({why})"))
+                .collect();
+            format!(
+                "Not sent because of the Dirac Live filters: {}",
+                lines.join(", ")
+            )
+        })
     }
 }
 
@@ -1159,11 +1222,41 @@ trait Link {
     async fn reports_allowed(&self, rule: &BlockRule, limit: Duration) -> bool;
     /// The answer lines to the queries of `part`, see [`read`].
     async fn read_lines(&self, part: &Part<'_>) -> Result<Vec<String>, Fail>;
+    /// Why the line `line` must not be sent now, or `None` if it may, see
+    /// [`subwoofer::line_stop`]. The link keeps the line and the reason of the last answer, see
+    /// [`KeptOn::decide`].
+    async fn stop(&self, line: &str) -> Option<&'static str>;
 }
 
-impl Link for Avr {
+/// The telnet connection of [`write()`]. Each line that it sends must pass [`Link::stop`] right
+/// before: a line that was sent before it, for example a speaker preset or a Dirac filter, can
+/// change the answer.
+struct Guarded<'a> {
+    avr: &'a Avr,
+    /// The lines that were not sent.
+    held: Mutex<KeptOn>,
+}
+
+impl<'a> Guarded<'a> {
+    fn new(avr: &'a Avr) -> Self {
+        Self {
+            avr,
+            held: Mutex::default(),
+        }
+    }
+
+    /// Take the lines that were not sent.
+    fn take_held(&self) -> KeptOn {
+        self.held
+            .lock()
+            .map(|mut held| std::mem::take(&mut *held))
+            .unwrap_or_default()
+    }
+}
+
+impl Link for Guarded<'_> {
     async fn send(&self, command: Command<'_>) -> Result<(), Fail> {
-        self.telnet_send(Zone::Main, command).await?;
+        self.avr.telnet_send(Zone::Main, command).await?;
         Ok(())
     }
 
@@ -1172,11 +1265,11 @@ impl Link for Avr {
     }
 
     async fn volume(&self) -> Result<f64, Fail> {
-        oracle::fresh_volume(self).await
+        oracle::fresh_volume(self.avr).await
     }
 
     async fn reports_allowed(&self, rule: &BlockRule, limit: Duration) -> bool {
-        let mut state = self.state();
+        let mut state = self.avr.state();
         tokio::time::timeout(
             limit,
             state.wait_for(|state| rule.blocks_now(state) == Some(false)),
@@ -1186,7 +1279,15 @@ impl Link for Avr {
     }
 
     async fn read_lines(&self, part: &Part<'_>) -> Result<Vec<String>, Fail> {
-        Ok(read(self, part).await?.lines)
+        Ok(read(self.avr, part).await?.lines)
+    }
+
+    async fn stop(&self, line: &str) -> Option<&'static str> {
+        let why = subwoofer::line_stop(self.avr, line).await;
+        match self.held.lock() {
+            Ok(mut held) => held.decide(line, why),
+            Err(_) => why,
+        }
     }
 }
 
@@ -1514,10 +1615,11 @@ fn command_of(line: &str) -> Option<Command<'_>> {
 }
 
 /// Send the lines of `order` in `range`, see [`command_of`]. A sound mode that the library cannot
-/// select is not sent. Waits [`SLOW_WAIT`] after a line of [`changes_sound`] when more lines of
-/// `order` follow, and 1 s after a Dirac line when a line follows that the Dirac filter blocks,
-/// directly or through nested rules (see [`blocks`]). The lines that follow can be outside
-/// `range`: a caller that sends a list in parts passes the whole list each time.
+/// select is not sent, and neither is a line that [`Link::stop`] gives a reason for. Waits
+/// [`SLOW_WAIT`] after a line of [`changes_sound`] when more lines of `order` follow, and 1 s after
+/// a Dirac line when a line follows that the Dirac filter blocks, directly or through nested rules
+/// (see [`blocks`]). The lines that follow can be outside `range`: a caller that sends a list in
+/// parts passes the whole list each time.
 async fn send_range(
     link: &impl Link,
     order: &[&str],
@@ -1531,6 +1633,9 @@ async fn send_range(
             ));
             continue;
         };
+        if link.stop(line).await.is_some() {
+            continue;
+        }
         link.send(command).await?;
         let rest = &order[i + 1..];
         if changes_sound(line) && !rest.is_empty() {
@@ -1566,6 +1671,12 @@ fn allows(rule: &BlockRule, line: &str) -> bool {
 /// [`allows`]), the line of `by` is replaced by the allow line, and is sent after the last line
 /// that the rule blocks. So an inner setting goes back to its value before an outer one, while the
 /// outer allow value is still in place.
+///
+/// Then a line that selects a Dirac Live filter (see [`selects_filter`]) goes after the last line
+/// that changes a speaker setting: a selected filter holds these lines back, see
+/// [`subwoofer::line_stop`]. The filter line only moves to a later place, so it stays after the
+/// lines that its rule blocks, and an allow line of its rule stays where it is. No rule blocks
+/// the filter itself.
 fn send_order<'a>(lines: &'a [String], allow: &'a AllowLines) -> Vec<&'a str> {
     let mut order: Vec<&str> = lines.iter().map(String::as_str).collect();
     for (rule, allow) in allow {
@@ -1578,8 +1689,23 @@ fn send_order<'a>(lines: &'a [String], allow: &'a AllowLines) -> Vec<&'a str> {
             order.insert(last + 1, saved);
         }
     }
+    if let Some(i) = order.iter().position(|line| selects_filter(line))
+        && let Some(last) = order.iter().rposition(|line| changes_speakers(line, ""))
+        && i < last
+    {
+        let filter = order.remove(i);
+        order.insert(last, filter);
+    }
     order
 }
+
+/// The line selects a Dirac Live filter: it sets the filter to another value than off.
+fn selects_filter(line: &str) -> bool {
+    sets(Query::DiracFilter, line) && line.trim_end() != DIRAC_OFF
+}
+
+/// The line that turns the Dirac Live filter off.
+const DIRAC_OFF: &str = "PSDIRAC OFF";
 
 /// Starts of the lines of [`changes_sound`]: the source, the input mode, the digital codec, the
 /// sound mode and the speaker preset.
@@ -1620,6 +1746,8 @@ pub enum Missed {
         late: Vec<&'static str>,
         /// What the Auro passes left.
         auro: AuroEnd,
+        /// The lines that were not sent for a Dirac Live rule.
+        kept_on: KeptOn,
     },
     /// [`write()`] stopped early because of the source or the speaker preset, for the reason in the
     /// text. Some of these lines may already be sent, but they were not checked.
@@ -1687,16 +1815,21 @@ impl Missed {
     /// lines of [`AuroEnd::not_sent`] taken out, and the note of [`Missed::late_note`], with
     /// [`AURO_NOT_REPORTED`] and those lines, the reasons of [`AuroEnd::refused`] and
     /// [`AURO_STAYED`] when they apply. The note is made first, so a late `MS?` is named also when
-    /// the only missed line is a sound mode line.
+    /// the only missed line is a sound mode line. The lines of [`KeptOn`] are named in the note
+    /// and counted as not sent.
     pub fn take_notes(&mut self) -> Notes {
         let mut note = self.late_note();
         let mut unsent = 0;
-        if let Self::Lines { auro, .. } = self {
+        if let Self::Lines { auro, kept_on, .. } = self {
+            if let Some(kept) = kept_on.note() {
+                unsent += kept_on.lines.len();
+                let _ = write!(note, ". {kept}");
+            }
             // The Auro lines that were not sent are only named in the note: they do not keep
             // [`FILE`].
             let not_sent = std::mem::take(&mut auro.not_sent);
             if !not_sent.is_empty() {
-                unsent = not_sent.len();
+                unsent += not_sent.len();
                 let _ = write!(note, "{AURO_NOT_REPORTED}{not_sent:?}");
             }
             for why in &auro.refused {
@@ -1752,7 +1885,8 @@ pub struct Notes {
     /// The sound mode lines that are only a note, see [`Missed::take_sound_mode`].
     pub sound: Vec<String>,
     /// The number of Auro lines that were not sent because the receiver did not report an Auro
-    /// sound mode (see [`AuroEnd::not_sent`]). The note names them. They are not set back.
+    /// sound mode (see [`AuroEnd::not_sent`]), and of lines that were not sent for a Dirac Live
+    /// rule (see [`KeptOn`]). The note names them. They are not set back.
     pub unsent: usize,
     /// The note to add after the missed lines.
     pub note: String,
@@ -2410,6 +2544,7 @@ mod tests {
             lines: lines(),
             late: Vec::new(),
             auro: AuroEnd::default(),
+            kept_on: KeptOn::default(),
         };
         assert_eq!(missed.guard_stop(), None);
         assert_eq!(missed.stopped(), None);
@@ -2422,6 +2557,7 @@ mod tests {
             lines: lines(),
             late: vec!["PSRSTR ?"],
             auro: AuroEnd::default(),
+            kept_on: KeptOn::default(),
         };
         assert_eq!(missed.take_sound_mode(), ["MSDOLBY AUDIO-DSUR"]);
         assert!(missed.take_sound_mode().is_empty());
@@ -2438,6 +2574,7 @@ mod tests {
             lines: Vec::new(),
             late: vec!["MS?"],
             auro: AuroEnd::default(),
+            kept_on: KeptOn::default(),
         };
         assert!(nothing_missed.late_note().is_empty());
     }
@@ -2448,6 +2585,7 @@ mod tests {
             lines: vec!["MSSTEREO".to_owned()],
             late: vec!["MS?"],
             auro: AuroEnd::default(),
+            kept_on: KeptOn::default(),
         };
         let Notes {
             sound, note: late, ..
@@ -2461,23 +2599,80 @@ mod tests {
     }
 
     #[test]
+    fn the_lines_that_were_not_sent_are_named_and_counted() {
+        let mut kept = KeptOn::default();
+        assert_eq!(kept.note(), None);
+        // A line without a reason is not held.
+        assert_eq!(kept.decide("PSRSTR OFF", None), None);
+        assert!(!kept.holds("PSRSTR OFF"));
+        assert_eq!(
+            kept.decide("PSSWR OFF", Some(subwoofer::HAS_FILTER)),
+            Some(subwoofer::HAS_FILTER)
+        );
+        kept.decide("CVFL 50", Some(subwoofer::FILTER_NOT_KNOWN));
+        kept.decide("PSSWL 50", Some(subwoofer::FILTER_ACTIVE));
+        // The last answer counts: a new reason, or the line is sent.
+        kept.decide("CVFL 50", Some(subwoofer::FILTER_ACTIVE));
+        kept.decide("PSSWL 50", None);
+        assert!(kept.holds("PSSWR OFF") && kept.holds("CVFL 50") && !kept.holds("PSSWL 50"));
+        let note = kept.note().expect("a note");
+        assert_eq!(
+            note,
+            format!(
+                "Not sent because of the Dirac Live filters: PSSWR OFF ({}), CVFL 50 ({})",
+                subwoofer::HAS_FILTER,
+                subwoofer::FILTER_ACTIVE
+            )
+        );
+        // The note is in the result, and the lines count as not sent, with the Auro lines.
+        let mut missed = Missed::Lines {
+            lines: Vec::new(),
+            late: Vec::new(),
+            auro: AuroEnd {
+                not_sent: vec!["PSAUROPR MED".to_owned()],
+                ..AuroEnd::default()
+            },
+            kept_on: kept,
+        };
+        let Notes { unsent, note, .. } = missed.take_notes();
+        assert_eq!(unsent, 3);
+        assert!(note.contains("PSSWR OFF") && note.contains(subwoofer::HAS_FILTER));
+        assert!(note.contains("PSAUROPR MED"));
+        assert!(missed.into_lines().is_empty());
+    }
+
+    #[test]
     fn a_source_line_in_the_last_read_stops_the_write() {
         let lines = vec!["SITV".to_owned(), "PSRSTR OFF".to_owned()];
         let missed = vec!["PSRSTR OFF".to_owned()];
         assert_eq!(
-            source_lost(&lines, missed.clone(), vec!["PSRSTR ?"], AuroEnd::default()),
+            source_lost(
+                &lines,
+                missed.clone(),
+                vec!["PSRSTR ?"],
+                AuroEnd::default(),
+                KeptOn::default()
+            ),
             Missed::Lines {
                 lines: missed,
                 late: vec!["PSRSTR ?"],
                 auro: AuroEnd::default(),
+                kept_on: KeptOn::default(),
             }
         );
         assert_eq!(
-            source_lost(&lines, Vec::new(), Vec::new(), AuroEnd::default()),
+            source_lost(
+                &lines,
+                Vec::new(),
+                Vec::new(),
+                AuroEnd::default(),
+                KeptOn::default()
+            ),
             Missed::Lines {
                 lines: Vec::new(),
                 late: Vec::new(),
                 auro: AuroEnd::default(),
+                kept_on: KeptOn::default(),
             }
         );
         assert_eq!(
@@ -2485,7 +2680,8 @@ mod tests {
                 &lines,
                 vec!["SITV".to_owned()],
                 vec!["SI?"],
-                AuroEnd::default()
+                AuroEnd::default(),
+                KeptOn::default()
             ),
             Missed::NotSent(lines.clone(), SOURCE_LOST)
         );
@@ -3242,9 +3438,10 @@ mod tests {
                     assert!(blocks(Query::DiracFilter, query), "{query:?}");
                 }
                 let blocked = line_of(query, "50");
-                let lines = [blocker.clone(), blocked.clone(), "CVFL 50".to_owned()];
+                // The last line is no speaker setting: a Dirac filter line would go after one.
+                let lines = [blocker.clone(), blocked.clone(), "DIM OFF".to_owned()];
                 assert_eq!(
-                    vec![allow.as_str(), &blocked, &blocker, "CVFL 50"],
+                    vec![allow.as_str(), &blocked, &blocker, "DIM OFF"],
                     send_order(&lines, &all),
                     "{query:?}"
                 );
@@ -3352,6 +3549,8 @@ mod tests {
         late: bool,
         /// The waits of [`send`], with the number of lines sent before each.
         pauses: RefCell<Vec<(usize, Duration)>>,
+        /// The lines that [`Link::stop`] held back.
+        held: RefCell<KeptOn>,
     }
 
     impl FakeLink {
@@ -3369,6 +3568,7 @@ mod tests {
                 ignores: false,
                 late: false,
                 pauses: RefCell::new(Vec::new()),
+                held: RefCell::default(),
             }
         }
 
@@ -3431,6 +3631,19 @@ mod tests {
             allows(rule, &format!("MS{}", self.mode.borrow()))
         }
 
+        /// A line that changes a speaker setting is held back while the values have a Dirac
+        /// filter that is not off.
+        async fn stop(&self, line: &str) -> Option<&'static str> {
+            let active = self
+                .values
+                .borrow()
+                .iter()
+                .any(|value| value.starts_with("PSDIRAC") && value != "PSDIRAC OFF");
+            let why = (active && crate::speaker_text::changes_speakers(line, ""))
+                .then_some(subwoofer::FILTER_ACTIVE);
+            self.held.borrow_mut().decide(line, why)
+        }
+
         async fn read_lines(&self, part: &Part<'_>) -> Result<Vec<String>, Fail> {
             let mut lines = self.lines();
             lines.retain(|line| {
@@ -3459,6 +3672,79 @@ mod tests {
         );
         let result = send(fake, &allow, &HEAD_QUERIES, saved, &list, &fake.lines()).await;
         (result, fake.sent.take())
+    }
+
+    /// The saved filter line goes after the last line that changes a speaker setting, also after
+    /// subwoofer off: the filter is still off when these lines are sent, so they are not held
+    /// back. A filter line that turns the filter off stays where it is.
+    #[tokio::test]
+    async fn a_line_that_selects_a_dirac_filter_is_sent_after_the_speaker_lines() {
+        let allow = denon_allow();
+        let lines = owned(&[
+            "PSSWL 50",
+            "PSDIRAC 2",
+            "CVFL 50",
+            "PSRSTR OFF",
+            "PSSWR OFF",
+            "DIM OFF",
+        ]);
+        let order = send_order(&lines, &allow);
+        let expected = [
+            "PSSWL 50",
+            "CVFL 50",
+            "PSRSTR OFF",
+            "PSSWR OFF",
+            "PSDIRAC 2",
+            "DIM OFF",
+        ];
+        assert_eq!(expected.to_vec(), order);
+        let fake = FakeLink::new(&["PSDIRAC OFF"]);
+        send_range(&fake, &order, 0..order.len())
+            .await
+            .map_err(|e| e.msg)
+            .expect("sent");
+        assert_eq!(fake.sent.take(), expected);
+        for line in &expected {
+            assert!(!fake.held.borrow().holds(line), "{line}");
+        }
+        let lines = owned(&["PSDIRAC OFF", "CVFL 50", "PSSWL 50"]);
+        assert_eq!(
+            vec!["PSDIRAC OFF", "CVFL 50", "PSSWL 50"],
+            send_order(&lines, &allow)
+        );
+    }
+
+    /// The receiver is asked right before each line. A filter that is active at the start holds
+    /// the speaker settings back, also the ones before the saved filter line, and a later send
+    /// gets them through once the filter is off.
+    #[tokio::test]
+    async fn a_speaker_line_is_held_back_while_a_dirac_filter_is_active() {
+        let allow = denon_allow();
+        let fake = FakeLink::new(&["PSDIRAC 1"]);
+        let lines = owned(&["PSSWL 50", "PSRSTR OFF", "PSDIRAC 2", "CVFL 50"]);
+        let order = send_order(&lines, &allow);
+        assert_eq!(
+            vec!["PSSWL 50", "PSRSTR OFF", "CVFL 50", "PSDIRAC 2"],
+            order
+        );
+        send_range(&fake, &order, 0..order.len())
+            .await
+            .map_err(|e| e.msg)
+            .expect("sent");
+        assert_eq!(fake.sent.take(), ["PSRSTR OFF", "PSDIRAC 2"]);
+        {
+            let held = fake.held.borrow();
+            assert!(held.holds("PSSWL 50") && held.holds("CVFL 50"));
+            assert!(!held.holds("PSRSTR OFF") && !held.holds("PSDIRAC 2"));
+        }
+        let retry = ["PSDIRAC OFF", "CVFL 50"];
+        send_range(&fake, &retry, 0..retry.len())
+            .await
+            .map_err(|e| e.msg)
+            .expect("sent");
+        assert_eq!(fake.sent.take(), ["PSDIRAC OFF", "CVFL 50"]);
+        let held = fake.held.borrow();
+        assert!(held.holds("PSSWL 50") && !held.holds("CVFL 50"));
     }
 
     #[tokio::test]
@@ -3820,6 +4106,7 @@ mod tests {
                 lines: judge.missed(&HEAD_QUERIES, saved, &now),
                 late: Vec::new(),
                 auro: judge.end(&HEAD_QUERIES, &allow, saved, &now),
+                kept_on: KeptOn::default(),
             },
         ))
     }
@@ -4156,8 +4443,8 @@ mod tests {
                 "PSTONE CTRL ON",
                 "PSBAS 50",
                 "PSTONE CTRL OFF",
-                "PSDIRAC 2",
-                "CVFL 50"
+                "CVFL 50",
+                "PSDIRAC 2"
             ],
             order
         );
@@ -4293,16 +4580,22 @@ mod tests {
             vec!["PSDIRAC OFF", "PSTONE CTRL ON", "PSBAS 50"],
             send_order(&lines, &allow)
         );
-        // Without a blocked line the order stays.
+        // Without a blocked line there is no detour. The filter line goes after the speaker line.
         let lines = ["PSDIRAC 2", "PSMULTEQ:OFF", "CVFL 50"].map(String::from);
         assert_eq!(
-            vec!["PSDIRAC 2", "PSMULTEQ:OFF", "CVFL 50"],
+            vec!["PSMULTEQ:OFF", "CVFL 50", "PSDIRAC 2"],
+            send_order(&lines, &allow)
+        );
+        // Without a speaker line after it, the filter line stays.
+        let lines = ["CVFL 50", "PSDIRAC 2", "PSMULTEQ:OFF"].map(String::from);
+        assert_eq!(
+            vec!["CVFL 50", "PSDIRAC 2", "PSMULTEQ:OFF"],
             send_order(&lines, &allow)
         );
         // Tone control alone is blocked by the Dirac filter.
         let lines = ["PSDIRAC 2", "PSTONE CTRL OFF", "CVFL 50"].map(String::from);
         assert_eq!(
-            vec!["PSDIRAC OFF", "PSTONE CTRL OFF", "PSDIRAC 2", "CVFL 50"],
+            vec!["PSDIRAC OFF", "PSTONE CTRL OFF", "CVFL 50", "PSDIRAC 2"],
             send_order(&lines, &allow)
         );
     }

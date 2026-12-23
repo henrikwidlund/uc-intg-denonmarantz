@@ -343,10 +343,12 @@ impl GatedAvr {
 
     /// See `Avr::telnet_ask_wait`. As [`Self::ask`], and waits for the answers, at most `limit`.
     /// The time of `limit` starts after the gate. A probe waits for the end of the wait.
+    /// A value `always` is asked also when it is absent, if `asks` has it as an [`Ask::Query`].
     #[expect(clippy::disallowed_methods, reason = "the read waits for the gate")]
     pub async fn ask_wait(
         &self,
         mut asks: Vec<Ask<'_>>,
+        always: Option<Query>,
         limit: Duration,
     ) -> Result<AskWait, Error> {
         debug_assert!(
@@ -355,7 +357,15 @@ impl GatedAvr {
         );
         let ask = async {
             // After the gate: a probe that ended before sets the absent values first.
+            let always = always
+                .map(Ask::Query)
+                .filter(|always| asks.contains(always));
             leave_out_absent(&mut asks, self.gate.absent());
+            if let Some(always) = always
+                && !asks.contains(&always)
+            {
+                asks.push(always);
+            }
             self.avr.telnet_ask_wait(&asks, limit).await
         };
         self.gate.read(ask).await

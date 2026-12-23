@@ -90,3 +90,4 @@ what is currently in force. See [docs/workflow.md](../workflow.md) and
 | [0058](0058-entities-are-built-from-dirty-groups.md) | Entities are built from dirty groups | Accepted |
 | [0059](0059-one-press-and-hold-switch-for-the-remote-entity-and-the-media-player.md) | One press-and-hold switch for the remote entity and the media player | Accepted |
 | [0060](0060-a-value-that-a-receiver-may-never-answer-is-asked-after-the-start.md) | A value that a receiver may never answer is asked after the start | Accepted |
+| [0061](0061-speaker-settings-are-not-changed-while-a-dirac-live-filter-is-active.md) | Speaker settings are not changed while a Dirac Live filter is active | Accepted |

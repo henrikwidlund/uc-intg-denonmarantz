@@ -13,6 +13,7 @@ Contents:
 - [Features](#features)
   - [Which entities a receiver gets](#which-entities-a-receiver-gets)
   - [Commands that are not done](#commands-that-are-not-done)
+  - [Speaker settings and Dirac Live](#speaker-settings-and-dirac-live)
 - [Compared to the Python integration](#compared-to-the-python-integration)
 - [Requirements](#requirements)
 - [Install on the Remote](#install-on-the-remote)
@@ -81,6 +82,8 @@ Audyssey. Please report problems as [issues](https://github.com/henrikwidlund/uc
     reports on telnet: `CVSW` on some stereo receivers, `PSMDAX MED` on some Marantz receivers. Until the
     receiver has reported its form, they send `PSSWR` and `PSMDAX MID`. `SUBWOOFER_TOGGLE` sends nothing
     until the receiver has reported if the subwoofer is on.
+  - A command or a text that changes a speaker setting is not sent while a Dirac Live filter is active, see
+    [Speaker settings and Dirac Live](#speaker-settings-and-dirac-live).
   - Text of up to 28 printable ASCII characters that is not a command name is sent to the receiver as it is.
   - A command name of the Remote that the receiver has no command for, for example `fast_forward`, is not
     sent: the driver answers OK and writes a line to the log. A sequence with such a name sends none of its
@@ -103,6 +106,10 @@ Audyssey. Please report problems as [issues](https://github.com/henrikwidlund/uc
   - Switches with telnet only: subwoofer (one switch for all subwoofers), subwoofer level adjust, Cinema EQ,
     loudness management, speaker virtualizer, Neural:X, center spread, Audyssey LFC, graphic EQ, headphone EQ,
     dialog level adjust, front height, auto flag detect, tactile transducer and IMAX subwoofer mode.
+  - The subwoofer switch (off), subwoofer level adjust, dialog level adjust and front height are not changed
+    while a Dirac Live filter is active, and neither are the subwoofer level, center level, dialog level and
+    bass sync numbers, see
+    [Speaker settings and Dirac Live](#speaker-settings-and-dirac-live).
   - Numbers: bass and treble.
   - Numbers with telnet only: the levels of subwoofer 1 to 4 and the center level (-12 to 12 dB in steps of
     0.5), dialog level (-12 to 12 dB), dialog control (0 to 6 dB), LFE level (-10 to 0 dB), bass sync (0 to 16)
@@ -160,7 +167,9 @@ answers OK and writes the reason to the log:
   - a switch toggle while the state of the switch is not known;
   - a number step above one step of the number while its value is not known (for example a bass step of 2,
     or a subwoofer level step of 1 dB);
-  - a number value outside the range that the receiver lists.
+  - a number value outside the range that the receiver lists;
+  - a command that changes a speaker setting while a Dirac Live filter is active, see
+    [Speaker settings and Dirac Live](#speaker-settings-and-dirac-live).
 - A HEOS command that HEOS refuses because it is busy is sent once more after 0.25 seconds. If HEOS is still
   busy, the command is not done, and the log has a warning.
 - A command is not done when the receiver is not connected or does not answer in time. The log has a
@@ -171,6 +180,51 @@ The driver answers a command at once, before it is sent to the receiver. An erro
 only written to the log. A command that the driver cannot read, for example an unknown command or a bad
 parameter, gets an error answer. Without press-and-hold, `stop_send` of the remote entity and of the media player
 is not supported: a repeat of a remote command ends by itself.
+
+
+### Speaker settings and Dirac Live
+
+A Dirac Live filter is measured for one speaker setup. While a filter is active, a receiver changes its speaker
+settings only after a warning in its own menu, but it takes some commands without one. After subwoofer off, a
+Denon AVC-A10H reports all Dirac Live filter slots as empty and ignores a filter selection, until the receiver
+is powered off and on again.
+
+So on a receiver with Dirac Live, the driver sends none of these while a filter is active (the receiver reports
+slot 1, 2 or 3 as selected), or while the receiver has not reported its filter yet:
+
+- subwoofer off: the subwoofer switch, `SUBWOOFER_OFF`, and a `SUBWOOFER_TOGGLE` that would turn the
+  subwoofers off;
+- the subwoofer levels and subwoofer level adjust: the numbers, the switch, `SUBWOOFER1_LEVEL_UP` and the
+  like, `SUBWOOFER_LEVEL_ADJUST_ON`, `_OFF` and `_TOGGLE`;
+- the channel levels: `FRONT_LEFT_UP`, `SUB1_UP` and the like, `CHANNEL_VOLUMES_RESET`, and the center level
+  number;
+- front height (the switch and `FRONT_HEIGHT_ON`, `_OFF` and `_TOGGLE`) and the surround back mode
+  (`SURROUND_BACK_MODE_*`);
+- bass sync: the number and `BASS_SYNC_UP` and `_DOWN`;
+- the dialog level and dialog level adjust: the number, the switch, `DIALOG_LEVEL_UP` and `_DOWN`,
+  `DIALOG_LEVEL_ADJUST_ON`, `_OFF` and `_TOGGLE`;
+- text that starts with `PSSWR OFF`, `CVSW OFF`, `PSSWL`, `CV` (but not `CVTTR`), `PSCLV`, `PSFH:`, `PSSB:`,
+  `PSBSC` or `PSDIL`, in upper or lower case and with any spaces.
+
+Turn the Dirac Live filter off first: the commands are sent once the receiver has reported that no filter is
+selected. A receiver without Dirac Live gets every command.
+
+These are always sent: subwoofer on, the speaker presets, the effect speaker selection
+(`EFFECT_SPEAKER_SELECTION_*`), the speaker virtualizer, the tactile channel (`TACTILE_CHANNEL_*`), the tactile
+transducer, the LFE level, the IMAX subwoofer mode, and a query. A query is the name of a setting, at most one
+digit and `?`, for example `PSSWL ?`, `PSSWL2 ?`, `CV?` or `CVFL ?`. Other text of these settings that ends
+with `?`, for example `PSSWR OFF?`, is not sent.
+
+Each speaker preset has its own filter. So the commands of the list are also refused for a short time after a
+speaker preset change, and after the telnet connection was down, until the receiver has answered a new filter
+query of the driver. The driver asks again after each command while there is no answer.
+
+The answer is OK, and the log has one line at info level with the name of the receiver and the reason:
+`Speaker settings are not changed while a Dirac Live filter is active`, or
+`Speaker settings are not changed while the Dirac Live filter is not known yet`.
+
+The receiver reports its filter only on telnet. In HTTP mode, a receiver with Dirac Live never gets these
+commands. A receiver with Dirac Live that never reports its filter never gets these commands.
 
 ### Press-and-hold
 

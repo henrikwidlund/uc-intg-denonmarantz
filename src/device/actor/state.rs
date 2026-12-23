@@ -12,7 +12,7 @@ use crate::device::DeviceEvent;
 use crate::device::discovery;
 use crate::device::state::Dirty;
 use crate::entities::media_player::Action;
-use crate::entities::{self, EntityKind, View, media_player, select};
+use crate::entities::{self, EntityKind, View, media_player, select, speakers};
 use denon_marantz::heos::PlayerState;
 use denon_marantz::proto::Power;
 use denon_marantz::proto::telnet::query_for_text;
@@ -261,14 +261,16 @@ impl DenonActor {
     /// main zone is not on, most values are empty by rule and must go out. A switch or a number
     /// that is not known then goes out too.
     fn start_pending(&self) -> bool {
+        self.start_wait && self.available() && self.main_on()
+    }
+
+    /// The main zone is on, in the state of the receiver or in the last state without one.
+    fn main_on(&self) -> bool {
         let main_on =
             |state: &State| state.zone(denon_marantz::Zone::Main).power == Some(Power::On);
-        self.start_wait
-            && self.available()
-            && self
-                .avr
-                .as_ref()
-                .map_or_else(|| main_on(&self.last), |avr| avr.with_state(main_on))
+        self.avr
+            .as_ref()
+            .map_or_else(|| main_on(&self.last), |avr| avr.with_state(main_on))
     }
 
     /// Add the attributes that depend on the groups `dirty` to `out`: of the media player if
@@ -367,47 +369,126 @@ impl DenonActor {
             return;
         }
         self.reload_due = true;
-        ctx.run_later(RELOAD_DELAY, |act, ctx| {
-            act.reload_due = false;
+        ctx.run_later(RELOAD_DELAY, |act, ctx| act.reload_now(ctx));
+    }
+
+    /// Read the values of [`Self::schedule_reload`] now. The Dirac Live filter waits until its
+    /// mark is [`RELOAD_DELAY`] old, see [`Self::read_filter_later`]: the read can have been
+    /// planned before the last speaker preset change. On a receiver with Dirac Live the filter is
+    /// asked also when the receiver does not offer it: the commands of the speaker settings
+    /// need it.
+    fn reload_now(&mut self, ctx: &mut Ctx<Self>) {
+        self.reload_due = false;
+        let Some(avr) = self.gated().filter(|_| self.telnet_up) else {
+            self.reload_queries.clear();
+            return;
+        };
+        let info = avr.avr().info();
+        let dirac = speakers::has_dirac(&self.cfg, avr.avr());
+        let asked = |query| info.offers(query) || (dirac && is_filter(query));
+        // Only for a receiver with Dirac Live: no other receiver needs the mark.
+        if dirac
+            && let Some(wait) = self.expected.filter.settles_in(RELOAD_DELAY)
+            && let Some(at) = self
+                .reload_queries
+                .iter()
+                .position(|&query| is_filter(query))
+        {
+            self.reload_queries.remove(at);
+            self.read_filter_later(ctx, wait);
+        }
+        let asks: Vec<Ask<'static>> = self
+            .reload_queries
+            .drain(..)
+            .filter(|&query| asked(query))
+            .map(Ask::from)
+            .collect();
+        self.read_values(ctx, avr, asks);
+    }
+
+    /// Read the Dirac Live filter after `wait`, the time until its mark is [`RELOAD_DELAY`] old.
+    /// A mark that is set again in that time makes the read wait again.
+    fn read_filter_later(&mut self, ctx: &mut Ctx<Self>, wait: Duration) {
+        if self.filter_read_due {
+            return;
+        }
+        self.filter_read_due = true;
+        ctx.run_later(wait, |act, ctx| {
+            act.filter_read_due = false;
             let Some(avr) = act.gated().filter(|_| act.telnet_up) else {
-                act.reload_queries.clear();
                 return;
             };
-            let info = avr.avr().info();
-            let asks: Vec<Ask<'static>> = act
-                .reload_queries
-                .drain(..)
-                .filter(|&query| info.offers(query))
-                .map(Ask::from)
-                .collect();
-            let generation = act.generation;
-            // Changes when telnet goes down or comes up after this point.
-            let link = avr.avr().telnet_status();
-            let mut closed = act.attempt.subscribe();
-            let read = async move {
-                tokio::select! {
-                    wait = avr.ask_wait(asks, RELOAD_ANSWER_LIMIT) => Some(wait),
-                    // The connection is closed. The end of the read drops its copy of the `Avr`.
-                    _ = closed.changed() => None,
-                }
-            };
-            ctx.spawn(read, move |wait, act: &mut Self, ctx| {
-                let unanswered = match wait {
-                    Some(Ok(wait)) => wait.unanswered,
-                    Some(Err(e)) => {
-                        debug!("[{}] values not read: {e}", act.cfg.name);
-                        return;
-                    }
-                    None => return,
-                };
-                if unanswered.is_empty() {
+            if let Some(wait) = act.expected.filter.settles_in(RELOAD_DELAY) {
+                act.read_filter_later(ctx, wait);
+            } else if speakers::has_dirac(&act.cfg, avr.avr()) {
+                act.read_values(ctx, avr, vec![Ask::Query(Query::DiracFilter)]);
+            }
+        });
+    }
+
+    /// Ask `asks` and wait for the answers, see [`Self::schedule_reload`].
+    fn read_values(&self, ctx: &mut Ctx<Self>, avr: discovery::GatedAvr, asks: Vec<Ask<'static>>) {
+        if asks.is_empty() {
+            return;
+        }
+        let generation = self.generation;
+        // The answer is good for the marks up to this point, see `FilterMark`.
+        let filter_asked = asks
+            .contains(&Ask::Query(Query::DiracFilter))
+            .then(|| self.expected.filter.asked());
+        // Changes when telnet goes down or comes up after this point.
+        let link = avr.avr().telnet_status();
+        let mut closed = self.attempt.subscribe();
+        // Only a receiver with Dirac Live gets the filter query when it is absent.
+        let always = speakers::has_dirac(&self.cfg, avr.avr()).then_some(Query::DiracFilter);
+        let read = async move {
+            tokio::select! {
+                wait = avr.ask_wait(asks, always, RELOAD_ANSWER_LIMIT) => Some(wait),
+                // The connection is closed. The end of the read drops its copy of the `Avr`.
+                _ = closed.changed() => None,
+            }
+        };
+        ctx.spawn(read, move |wait, act: &mut Self, ctx| {
+            let unanswered = match wait {
+                Some(Ok(wait)) => wait.unanswered,
+                Some(Err(e)) => {
+                    debug!("[{}] values not read: {e}", act.cfg.name);
                     return;
                 }
-                ctx.run_later(act.page_retry_delay, move |act, _| {
-                    act.reload_again(generation, &link, unanswered);
-                });
+                None => return,
+            };
+            if let Some(asked) = filter_asked
+                && act.generation == generation
+                && !unanswered
+                    .iter()
+                    .any(|text| query_for_text(text) == Some(Query::DiracFilter))
+            {
+                act.expected.filter.answered(asked);
+            }
+            if unanswered.is_empty() {
+                return;
+            }
+            ctx.run_later(act.page_retry_delay, move |act, _| {
+                act.reload_again(generation, &link, unanswered);
             });
         });
+    }
+
+    /// The receiver has Dirac Live, see [`speakers::has_dirac`].
+    fn has_dirac(&self) -> bool {
+        self.avr
+            .as_ref()
+            .is_some_and(|avr| speakers::has_dirac(&self.cfg, avr))
+    }
+
+    /// Read the Dirac Live filter if the one in the state can be old, see `FilterMark`. It is
+    /// called after each command, at the end of the start, when the telnet link is up again and
+    /// after lost changes: a command that selects a speaker preset sets the mark, and a read
+    /// without an answer is done again this way.
+    pub(super) fn read_old_filter(&mut self, ctx: &mut Ctx<Self>) {
+        if self.expected.filter.is_set() && self.has_dirac() {
+            self.schedule_reload(ctx, &[Query::DiracFilter]);
+        }
     }
 
     /// Ask the queries `unanswered` of a read of [`Self::schedule_reload`] once more, so that
@@ -690,6 +771,11 @@ pub(super) const fn pause_change(action: &Action) -> Option<PauseChange> {
     }
 }
 
+/// `query` is the one of the Dirac Live filter.
+fn is_filter(query: Query) -> bool {
+    query == Query::DiracFilter
+}
+
 /// A new main-zone source, a change of the source list or a main-zone power change ends a pause.
 /// So does a title that plays again. A new source name can change what the source plays.
 const fn ends_pause(setting: Setting, zone: Option<denon_marantz::Zone>, playing: bool) -> bool {
@@ -709,6 +795,14 @@ impl DenonActor {
             return;
         }
         if let Some(change) = change {
+            // Each speaker preset has its own Dirac Live filter. The read below asks for it. The
+            // first report of a connection is no change: the start reads the filter itself.
+            if change.setting == Setting::SpeakerPreset {
+                if self.preset_seen {
+                    self.expected.filter.set();
+                }
+                self.preset_seen = true;
+            }
             let quiet = change.setting.quiet_changes(change.zone);
             if !quiet.is_empty() {
                 self.schedule_reload(ctx, quiet);
@@ -750,6 +844,12 @@ impl DenonActor {
                         }
                     }
                     self.ask_names();
+                    // A receiver in standby can leave the query for the Dirac Live filter
+                    // without an answer, and `speakers::check` holds commands back while the
+                    // filter is not known.
+                    if change.setting == Setting::Power && self.has_dirac() && self.main_on() {
+                        self.schedule_reload(ctx, &[Query::DiracFilter]);
+                    }
                 }
                 // A new name can change what the main source plays.
                 Setting::Sources => self.ask_names(),
@@ -770,6 +870,13 @@ impl DenonActor {
             self.schedule_emit(ctx);
             // A lost change can be the main-zone power or source.
             self.check_heos_wait(ctx);
+            // It can also be the speaker preset, which has its own Dirac Live filter.
+            self.preset_seen = self
+                .avr
+                .as_ref()
+                .is_some_and(|avr| avr.with_state(|state| state.device().speaker_preset.is_some()));
+            self.expected.filter.set();
+            self.read_old_filter(ctx);
         }
     }
 }

@@ -156,16 +156,35 @@ their level adjust is on. While the receiver has not reported the level adjust, 
 send only the level change. A change that is not sent SHALL NOT turn the level adjust on.
 
 #### Scenario: Subwoofer level adjust is off
-- **WHEN** the receiver has reported subwoofer level adjust off and the Remote sets subwoofer 1 level to -1.5
+- **WHEN** a receiver without an active Dirac Live filter has reported subwoofer level adjust off and the Remote sets subwoofer 1 level to -1.5
 - **THEN** the driver sends `PSSWL ON` and then `PSSWL 485`
 
 #### Scenario: The receiver has not reported the level adjust
-- **WHEN** the receiver has not reported subwoofer level adjust and the Remote sets subwoofer 1 level to -1.5
+- **WHEN** a receiver without an active Dirac Live filter has not reported subwoofer level adjust and the Remote sets subwoofer 1 level to -1.5
 - **THEN** the driver sends only `PSSWL 485`
 
 #### Scenario: Dialog level adjust is on
-- **WHEN** the receiver has reported dialog level adjust on and the Remote sends `increment` for the dialog level
+- **WHEN** a receiver without an active Dirac Live filter has reported dialog level adjust on and the Remote sends `increment` for the dialog level
 - **THEN** the driver sends only `PSDIL UP`
+
+### Requirement: A number of a speaker setting is not changed while a Dirac Live filter is active
+The subwoofer level numbers, the center level number, the dialog level number and the bass sync
+number SHALL follow the command-execution
+requirement "Speaker settings are not changed while a Dirac Live filter is active": a `set_value`,
+`increment` or `decrement` command sends nothing, also no level adjust, the answer SHALL be OK and
+the log SHALL have the reason.
+
+#### Scenario: A subwoofer level with an active filter
+- **WHEN** the receiver has reported `PSDIRAC 2` and subwoofer level adjust off, and the Remote sets subwoofer 1 level to -1.5
+- **THEN** nothing is sent and the answer is OK
+
+#### Scenario: The dialog level and bass sync with an active filter
+- **WHEN** the receiver has reported `PSDIRAC 2` and dialog level adjust off, and the Remote sends `increment` for the dialog level or for bass sync
+- **THEN** nothing is sent, also not `PSDIL ON`, and the answer is OK
+
+#### Scenario: The center level with the filter off
+- **WHEN** a receiver with Dirac Live has reported `PSDIRAC OFF` and the Remote sends `increment` for the center level
+- **THEN** the driver sends `PSCLV UP`
 
 ### Requirement: A value outside the range that the receiver lists is not sent
 A receiver can list a narrower range for a value in `Deviceinfo.xml` than the range of the number.

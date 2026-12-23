@@ -9,13 +9,14 @@ use super::ctx::Ctx;
 use super::ctx::tests::ready_rx;
 use super::tests::Event;
 use super::tests::test_hooks::{
-    CommandLockFree, CurrentAvr, HoldCommandLock, LoseConnection, WaitingCommands, Wants,
+    CommandLockFree, CurrentAvr, HoldCommandLock, LoseChanges, LoseConnection, WaitingCommands,
+    Wants,
 };
 use super::tests::{
     QUICK, Rig, RunCtx, after_the_extra_values, answers_all, avr_on, cfg, changes_count,
     closed_port, collector, entity_state, local, lock_free, media_state, open, own_addr, rig,
-    rig_on, rig_on_timeout, setup_change_during_the_disconnect_wait, status_count, stored_info,
-    until_quiet,
+    rig_on, rig_on_timeout, rig_with, setup_change_during_the_disconnect_wait, status_count,
+    stored_info, until_quiet,
 };
 use crate::config_store::{DeviceConfig, VolumeStep};
 use crate::device::discovery::{self, GatedAvr};
@@ -728,9 +729,11 @@ async fn a_command_that_the_state_of_the_receiver_does_not_allow_is_blocked() {
 async fn a_level_change_turns_its_level_adjust_on_only_when_it_is_reported_off() {
     use crate::entities::NumberKind;
     local(async {
-        let rig = rig(answers_all, QUICK).await;
+        // The subwoofer levels are sent only while no Dirac Live filter is selected.
+        let rig = rig(with_dirac_off, QUICK).await;
         until("the first read", || rig.telnet.count("SLP?") >= 1).await;
         rig.telnet.send("PWON");
+        dirac_filter_shown(&rig, "Off").await;
         for (adjust, number, name, up) in [
             (
                 SwitchKind::DialogLevelAdjust,
@@ -776,11 +779,674 @@ async fn a_level_change_turns_its_level_adjust_on_only_when_it_is_reported_off()
     .await;
 }
 
+/// A receiver with Dirac Live and no filter selected.
+fn with_dirac_off(line: &str) -> Vec<String> {
+    if line == "PSDIRAC ?" {
+        vec!["PSDIRAC OFF".into()]
+    } else {
+        answers_all(line)
+    }
+}
+
+/// Wait until the Dirac filter select shows `filter`: the driver knows the selected filter then.
+async fn dirac_filter_shown(rig: &Rig, filter: &str) {
+    let select = EntityKind::Select(SelectKind::DiracFilter);
+    until("the filter", || {
+        entity_state(&rig.events, select, "current_option") == Some(Value::from(filter))
+    })
+    .await;
+}
+
+/// A rig of a receiver that is on, after the subwoofer switch shows `state` and the Dirac filter
+/// select shows `filter`.
+async fn speaker_rig(
+    answers: impl Fn(&str) -> Vec<String> + Send + Sync + 'static,
+    state: &str,
+    filter: &str,
+) -> Rig {
+    let rig = rig(answers, QUICK).await;
+    until("the first read", || rig.telnet.count("SLP?") >= 1).await;
+    rig.telnet.send("PWON");
+    rig.telnet.send(&format!("PSSWR {state}"));
+    let subwoofer = EntityKind::Switch(SwitchKind::Subwoofer);
+    until("the subwoofer", || {
+        entity_state(&rig.events, subwoofer, "state") == Some(Value::from(state))
+    })
+    .await;
+    dirac_filter_shown(&rig, filter).await;
+    rig
+}
+
+/// A `send_cmd` of the remote entity with a simple command or a text for the receiver.
+fn send_cmd(command: &str) -> Command {
+    let params = serde_json::json!({ "command": command });
+    Command::api(EntityKind::Remote, "send_cmd", params.as_object().cloned())
+}
+
+/// The subwoofer commands of the switch and of the remote entity, as `(name, command)`.
+fn subwoofer_commands(cmd_id: &str, simple: &str) -> [(String, Command); 2] {
+    [
+        (
+            format!("switch {cmd_id}"),
+            Command::api(EntityKind::Switch(SwitchKind::Subwoofer), cmd_id, None),
+        ),
+        (simple.to_owned(), send_cmd(simple)),
+    ]
+}
+
+/// A receiver changes its speaker settings only after a warning in its own menu while a Dirac
+/// Live filter is active. So a receiver with an active filter gets no command that changes a
+/// speaker setting: the answer is `Blocked`, which the command handler answers OK. Subwoofer on,
+/// a speaker preset and a query are sent.
+#[tokio::test]
+async fn speaker_settings_are_refused_while_a_dirac_filter_is_active() {
+    use crate::entities::NumberKind;
+    use crate::entities::speakers::FILTER_ACTIVE;
+    local(async {
+        let rig = speaker_rig(with_a_dirac_filter, "ON", "Slot 2").await;
+        let entity = |kind, cmd: &str| (format!("{kind:?} {cmd}"), Command::api(kind, cmd, None));
+        let text = |command: &str| (command.to_owned(), send_cmd(command));
+        let commands = subwoofer_commands("off", "SUBWOOFER_OFF")
+            .into_iter()
+            .chain(subwoofer_commands("toggle", "SUBWOOFER_TOGGLE"))
+            .chain([
+                entity(EntityKind::Switch(SwitchKind::SubwooferLevelAdjust), "on"),
+                entity(EntityKind::Switch(SwitchKind::SubwooferLevelAdjust), "off"),
+                entity(EntityKind::Number(NumberKind::Subwoofer2Level), "increment"),
+                entity(EntityKind::Switch(SwitchKind::DialogLevelAdjust), "on"),
+                entity(EntityKind::Number(NumberKind::DialogLevel), "increment"),
+                entity(EntityKind::Number(NumberKind::BassSync), "increment"),
+                text("SUBWOOFER1_LEVEL_UP"),
+                text("SUBWOOFER_LEVEL_ADJUST_ON"),
+                text("FRONT_LEFT_UP"),
+                text("SUB1_DOWN"),
+                text("CVFL 50"),
+                text("PSCLV 50"),
+                text("PSFH:ON"),
+                text("PSSB:OFF"),
+                text("PSBSC 08"),
+                text("PSDIL ON"),
+                text("psswr off"),
+                // A text with a value before the `?` is not a query.
+                text("PSSWR OFF?"),
+            ]);
+        for (name, command) in commands {
+            let answer = rig.actor.send(command).await.expect("send");
+            assert_eq!(
+                Err(ServiceError::Blocked(FILTER_ACTIVE.into())),
+                answer,
+                "{name}"
+            );
+            assert!(answer.is_err_and(|e| e.answers_ok()), "{name}");
+        }
+        let known = rig.telnet.received().len();
+        for (name, command) in subwoofer_commands("on", "SUBWOOFER_ON").into_iter().chain([
+            text("SPPR 2"),
+            text("SPEAKER_PRESET_1"),
+            text("PSSWR ?"),
+            text("CV?"),
+            // The effect speaker selection and the tactile channel are no speaker settings of
+            // the rule.
+            text("PSSP:FH"),
+            text("CVTTR ON"),
+        ]) {
+            rig.actor
+                .send(command)
+                .await
+                .expect("send")
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        until("subwoofer on", || rig.telnet.count("PSSWR ON") >= 2).await;
+        until("the speaker presets", || {
+            rig.telnet.count("SPPR 2") >= 1 && rig.telnet.count("SPPR 1") >= 1
+        })
+        .await;
+        until("the queries and the other settings", || {
+            let received = rig.telnet.received();
+            ["PSSWR ?", "CV?", "PSSP:FH", "CVTTR ON"]
+                .iter()
+                .all(|query| received[known..].iter().any(|line| line == query))
+        })
+        .await;
+        // Time for a line that must not come.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for line in [
+            "PSSWR OFF",
+            "PSSWL ON",
+            "PSSWL OFF",
+            "PSSWL UP",
+            "PSSWL2 UP",
+            "CVFL UP",
+            "CVSW DOWN",
+            "CVFL 50",
+            "PSCLV 50",
+            "PSFH:ON",
+            "PSSB:OFF",
+            "PSBSC 08",
+            "PSBSC UP",
+            "PSDIL ON",
+            "PSDIL UP",
+            "PSSWR OFF?",
+        ] {
+            assert_eq!(0, rig.telnet.count(line), "{line}");
+        }
+    })
+    .await;
+}
+
+/// A toggle of a subwoofer that is off turns it on: it is sent, also with an active filter. The
+/// second toggle of a sequence would turn it off again: the sequence ends there.
+#[tokio::test]
+async fn a_subwoofer_toggle_from_off_is_sent_while_a_dirac_filter_is_active() {
+    local(async {
+        let rig = speaker_rig(with_a_dirac_filter, "OFF", "Slot 2").await;
+        for (count, (name, command)) in (1..).zip(subwoofer_commands("toggle", "SUBWOOFER_TOGGLE"))
+        {
+            rig.actor
+                .send(command)
+                .await
+                .expect("send")
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            until("subwoofer on", || rig.telnet.count("PSSWR ON") >= count).await;
+        }
+        let sequence = serde_json::json!({ "sequence": ["SUBWOOFER_TOGGLE", "SUBWOOFER_TOGGLE"] });
+        let command = Command::api(
+            EntityKind::Remote,
+            "send_cmd_sequence",
+            sequence.as_object().cloned(),
+        );
+        // The answer of a sequence can come before its end.
+        let _ = rig.actor.send(command).await.expect("send");
+        until("subwoofer on", || rig.telnet.count("PSSWR ON") >= 3).await;
+        // Time for a line that must not come.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(3, rig.telnet.count("PSSWR ON"));
+        assert_eq!(0, rig.telnet.count("PSSWR OFF"));
+    })
+    .await;
+}
+
+/// A receiver with Dirac Live that reported that no filter is selected gets the commands that
+/// change a speaker setting.
+#[tokio::test]
+async fn speaker_settings_are_sent_when_the_dirac_filter_is_off() {
+    use crate::entities::NumberKind;
+    local(async {
+        let rig = speaker_rig(with_dirac_off, "ON", "Off").await;
+        let commands = subwoofer_commands("off", "SUBWOOFER_OFF")
+            .into_iter()
+            .chain(subwoofer_commands("toggle", "SUBWOOFER_TOGGLE"));
+        for (count, (name, command)) in (1..).zip(commands) {
+            rig.actor
+                .send(command)
+                .await
+                .expect("send")
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            until("subwoofer off", || rig.telnet.count("PSSWR OFF") >= count).await;
+        }
+        let level = EntityKind::Number(NumberKind::Subwoofer2Level);
+        for (command, line) in [
+            (Command::api(level, "increment", None), "PSSWL2 UP"),
+            (send_cmd("FRONT_LEFT_UP"), "CVFL UP"),
+            (send_cmd("SUBWOOFER_LEVEL_ADJUST_ON"), "PSSWL ON"),
+            (send_cmd("PSFH:ON"), "PSFH:ON"),
+            (send_cmd("PSSB:OFF"), "PSSB:OFF"),
+            (send_cmd("PSSP:FH"), "PSSP:FH"),
+            (send_cmd("PSBSC 08"), "PSBSC 08"),
+            (send_cmd("PSDIL ON"), "PSDIL ON"),
+        ] {
+            rig.actor
+                .send(command)
+                .await
+                .expect("send")
+                .unwrap_or_else(|e| panic!("{line}: {e}"));
+            until(line, || rig.telnet.count(line) >= 1).await;
+        }
+    })
+    .await;
+}
+
+/// A filter that the receiver selects later holds the commands back from then on, and a filter
+/// that it turns off lets them through again.
+#[tokio::test]
+async fn the_last_reported_dirac_filter_decides() {
+    use crate::entities::speakers::FILTER_ACTIVE;
+    local(async {
+        let rig = speaker_rig(with_dirac_off, "ON", "Off").await;
+        rig.telnet.send("PSDIRAC 1");
+        dirac_filter_shown(&rig, "Slot 1").await;
+        let answer = rig.actor.send(send_cmd("FRONT_LEFT_UP")).await;
+        assert_eq!(
+            Err(ServiceError::Blocked(FILTER_ACTIVE.into())),
+            answer.expect("send")
+        );
+        rig.telnet.send("PSDIRAC OFF");
+        dirac_filter_shown(&rig, "Off").await;
+        let answer = rig.actor.send(send_cmd("FRONT_LEFT_UP")).await;
+        answer.expect("send").expect("sent");
+        until("the level", || rig.telnet.count("CVFL UP") >= 1).await;
+        assert_eq!(1, rig.telnet.count("CVFL UP"));
+    })
+    .await;
+}
+
+/// Send `FRONT_LEFT_UP` until it is sent: the driver has read the filter again then.
+async fn until_a_level_is_sent(rig: &Rig) {
+    let _ = until_async(
+        "a level that is sent",
+        || async {
+            rig.actor
+                .send(send_cmd("FRONT_LEFT_UP"))
+                .await
+                .expect("send")
+        },
+        Result::is_ok,
+    )
+    .await;
+    until("the level", || rig.telnet.count("CVFL UP") >= 1).await;
+}
+
+/// Each speaker preset has its own filter, and the receiver does not report the filter after a
+/// preset change. A command that changes a speaker setting right after a speaker preset command
+/// is refused, also when the last reported filter is off. It is sent after the receiver has
+/// answered the filter query that the driver sends after the preset command.
+#[tokio::test]
+async fn a_speaker_preset_command_holds_speaker_settings_back_until_the_filter_is_read_again() {
+    use crate::entities::speakers::FILTER_NOT_KNOWN;
+    local(async {
+        for preset in ["SPEAKER_PRESET_2", "SPPR 2", "SPEAKER_PRESET_TOGGLE"] {
+            let rig = speaker_rig(with_dirac_off, "ON", "Off").await;
+            rig.telnet.send("SPPR 1");
+            let select = EntityKind::Select(SelectKind::SpeakerPreset);
+            until("the speaker preset", || {
+                entity_state(&rig.events, select, "current_option") == Some(Value::from("1"))
+            })
+            .await;
+            until_a_level_is_sent(&rig).await;
+            let (asked, levels) = (rig.telnet.count("PSDIRAC ?"), rig.telnet.count("CVFL UP"));
+            let sent = rig.actor.send(send_cmd(preset)).await.expect("send");
+            sent.unwrap_or_else(|e| panic!("{preset}: {e}"));
+            let answer = rig.actor.send(send_cmd("FRONT_LEFT_UP")).await;
+            assert_eq!(
+                Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+                answer.expect("send"),
+                "{preset}"
+            );
+            assert_eq!(levels, rig.telnet.count("CVFL UP"), "{preset}");
+            until("the filter query", || rig.telnet.count("PSDIRAC ?") > asked).await;
+            let _ = until_async(
+                "a level that is sent",
+                || async {
+                    rig.actor
+                        .send(send_cmd("FRONT_LEFT_UP"))
+                        .await
+                        .expect("send")
+                },
+                Result::is_ok,
+            )
+            .await;
+            until("the level", || rig.telnet.count("CVFL UP") > levels).await;
+        }
+    })
+    .await;
+}
+
+/// The same for a preset change that the receiver reports, for example from its own remote.
+#[tokio::test]
+async fn a_reported_speaker_preset_holds_speaker_settings_back_until_the_filter_is_read_again() {
+    use crate::entities::speakers::FILTER_NOT_KNOWN;
+    local(async {
+        let rig = speaker_rig(with_dirac_off, "ON", "Off").await;
+        let select = EntityKind::Select(SelectKind::SpeakerPreset);
+        let preset_shown = async |preset: &str| {
+            rig.telnet.send(&format!("SPPR {preset}"));
+            until("the speaker preset", || {
+                entity_state(&rig.events, select, "current_option") == Some(Value::from(preset))
+            })
+            .await;
+        };
+        preset_shown("1").await;
+        until_a_level_is_sent(&rig).await;
+        let (asked, levels) = (rig.telnet.count("PSDIRAC ?"), rig.telnet.count("CVFL UP"));
+        preset_shown("2").await;
+        let answer = rig.actor.send(send_cmd("FRONT_LEFT_UP")).await;
+        assert_eq!(
+            Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+            answer.expect("send")
+        );
+        assert_eq!(levels, rig.telnet.count("CVFL UP"));
+        until("the filter query", || rig.telnet.count("PSDIRAC ?") > asked).await;
+        let _ = until_async(
+            "a level that is sent",
+            || async {
+                rig.actor
+                    .send(send_cmd("FRONT_LEFT_UP"))
+                    .await
+                    .expect("send")
+            },
+            Result::is_ok,
+        )
+        .await;
+        until("the level", || rig.telnet.count("CVFL UP") > levels).await;
+    })
+    .await;
+}
+
+/// A read of the filter that was planned for the first speaker preset command must not count for
+/// a second one shortly before it: the receiver could still answer the filter of the preset
+/// before. The filter is asked a full wait after the last preset command, and a command that
+/// changes a speaker setting is refused until then.
+#[tokio::test]
+async fn a_planned_filter_read_waits_for_the_last_speaker_preset_command() {
+    use super::state::RELOAD_DELAY;
+    use crate::entities::speakers::FILTER_NOT_KNOWN;
+    local(async {
+        let rig = speaker_rig(with_dirac_off, "ON", "Off").await;
+        until_a_level_is_sent(&rig).await;
+        let (asked, levels) = (rig.telnet.count("PSDIRAC ?"), rig.telnet.count("CVFL UP"));
+        let preset = async |text: &'static str| {
+            let sent = rig.actor.send(send_cmd(text)).await.expect("send");
+            sent.unwrap_or_else(|e| panic!("{text}: {e}"));
+        };
+        preset("SPPR 2").await;
+        // Part of the time check: the second command comes shortly before the planned read.
+        tokio::time::sleep(RELOAD_DELAY * 3 / 4).await;
+        assert_eq!(asked, rig.telnet.count("PSDIRAC ?"));
+        let second = Instant::now();
+        preset("SPPR 1").await;
+        let refused = || async {
+            let answer = rig.actor.send(send_cmd("FRONT_LEFT_UP")).await;
+            assert_eq!(
+                Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+                answer.expect("send")
+            );
+        };
+        refused().await;
+        until("the filter query", || rig.telnet.count("PSDIRAC ?") > asked).await;
+        let waited = second.elapsed();
+        assert!(waited >= RELOAD_DELAY, "asked after {waited:?}");
+        let _ = until_async(
+            "a level that is sent",
+            || async {
+                rig.actor
+                    .send(send_cmd("FRONT_LEFT_UP"))
+                    .await
+                    .expect("send")
+            },
+            Result::is_ok,
+        )
+        .await;
+        until("the level", || rig.telnet.count("CVFL UP") > levels).await;
+    })
+    .await;
+}
+
+/// The setup can say that a receiver has Dirac Live while its device information does not list
+/// it. The library then does not offer the filter query, but the driver asks it: after the main
+/// zone goes on, and while the filter of the state can be old.
+#[tokio::test]
+async fn the_filter_is_asked_also_when_the_receiver_does_not_offer_it() {
+    use crate::entities::speakers::FILTER_NOT_KNOWN;
+    local(async {
+        let http = Fake::start_with_info(
+            b"<Device_Info><CommApiVers>0301</CommApiVers><ModelName>AVC-A10H</ModelName>\
+            <DeviceZones>2</DeviceZones><MacAddress>0123456789AB</MacAddress>\
+            <DeviceCapabilities><Setup><SurroundParameter><LFE/></SurroundParameter></Setup>\
+            </DeviceCapabilities></Device_Info>",
+        )
+        .await;
+        let rig = rig_on(http, |_| cfg(), with_dirac_off, QUICK).await;
+        until("the first read", || rig.telnet.count("SLP?") >= 1).await;
+        let avr = rig.actor.send(CurrentAvr).await.expect("send");
+        let avr = avr.and_then(|avr| avr.upgrade()).expect("avr");
+        assert!(!avr.info().offers(denon_marantz::Query::DiracFilter));
+        drop(avr);
+        rig.telnet.send("PWON");
+        // The read after the power on.
+        until_a_level_is_sent(&rig).await;
+        let (asked, levels) = (rig.telnet.count("PSDIRAC ?"), rig.telnet.count("CVFL UP"));
+        assert!(asked >= 1);
+        let sent = rig.actor.send(send_cmd("SPPR 2")).await.expect("send");
+        sent.expect("the speaker preset");
+        let answer = rig.actor.send(send_cmd("FRONT_LEFT_UP")).await;
+        assert_eq!(
+            Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+            answer.expect("send")
+        );
+        until("the filter query", || rig.telnet.count("PSDIRAC ?") > asked).await;
+        let _ = until_async(
+            "a level that is sent",
+            || async {
+                rig.actor
+                    .send(send_cmd("FRONT_LEFT_UP"))
+                    .await
+                    .expect("send")
+            },
+            Result::is_ok,
+        )
+        .await;
+        until("the level", || rig.telnet.count("CVFL UP") > levels).await;
+    })
+    .await;
+}
+
+/// The first speaker preset report of a connection is no change: the start reads the filter
+/// itself, so a command that changes a speaker setting is sent right after the start. A later
+/// report of another preset holds the commands back.
+#[tokio::test]
+async fn the_first_speaker_preset_report_of_a_connection_holds_no_command_back() {
+    use crate::entities::speakers::FILTER_NOT_KNOWN;
+    local(async {
+        let answers = |line: &str| {
+            if line == "SPPR ?" {
+                vec!["SPPR 1".to_owned()]
+            } else {
+                with_dirac_off(line)
+            }
+        };
+        let rig = speaker_rig(answers, "ON", "Off").await;
+        let select = EntityKind::Select(SelectKind::SpeakerPreset);
+        let preset_shown = async |preset: &str| {
+            until("the speaker preset", || {
+                entity_state(&rig.events, select, "current_option") == Some(Value::from(preset))
+            })
+            .await;
+        };
+        preset_shown("1").await;
+        let answer = rig.actor.send(send_cmd("FRONT_LEFT_UP")).await;
+        answer.expect("send").expect("sent right after the start");
+        until("the level", || rig.telnet.count("CVFL UP") >= 1).await;
+        let asked = rig.telnet.count("PSDIRAC ?");
+        rig.telnet.send("SPPR 2");
+        preset_shown("2").await;
+        let answer = rig.actor.send(send_cmd("FRONT_LEFT_UP")).await;
+        assert_eq!(
+            Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+            answer.expect("send")
+        );
+        until("the filter query", || rig.telnet.count("PSDIRAC ?") > asked).await;
+    })
+    .await;
+}
+
+/// A lost change can be one of the speaker preset: the driver reads the filter again by itself,
+/// and the commands are held back until the answer. The preset of the state counts as reported,
+/// so the next report of another preset holds the commands back too.
+#[tokio::test]
+async fn lost_changes_hold_speaker_settings_back_until_the_filter_is_read_again() {
+    use super::state::RELOAD_DELAY;
+    use super::state_tests::stable_count;
+    use crate::entities::speakers::FILTER_NOT_KNOWN;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    local(async {
+        let answered = Arc::new(AtomicBool::new(true));
+        let answers = {
+            let answered = Arc::clone(&answered);
+            move |line: &str| {
+                if line == "PSDIRAC ?" && !answered.load(Ordering::Relaxed) {
+                    Vec::new()
+                } else if line == "SPPR ?" {
+                    vec!["SPPR 1".to_owned()]
+                } else {
+                    with_dirac_off(line)
+                }
+            }
+        };
+        let rig = speaker_rig(answers, "ON", "Off").await;
+        let select = EntityKind::Select(SelectKind::SpeakerPreset);
+        let preset_shown = async |preset: &str| {
+            until("the speaker preset", || {
+                entity_state(&rig.events, select, "current_option") == Some(Value::from(preset))
+            })
+            .await;
+        };
+        let refused = async || {
+            let answer = rig.actor.send(send_cmd("FRONT_LEFT_UP")).await;
+            assert_eq!(
+                Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+                answer.expect("send")
+            );
+        };
+        let until_sent = async |levels: usize| {
+            let _ = until_async(
+                "a level that is sent",
+                || async {
+                    rig.actor
+                        .send(send_cmd("FRONT_LEFT_UP"))
+                        .await
+                        .expect("send")
+                },
+                Result::is_ok,
+            )
+            .await;
+            until("the level", || rig.telnet.count("CVFL UP") > levels).await;
+        };
+        // The start has reported the preset.
+        preset_shown("1").await;
+        until_sent(0).await;
+        // The reads of the start and of the power on are over.
+        let quiet = RELOAD_DELAY + Duration::from_millis(300);
+        let asked = stable_count(&rig, "PSDIRAC ?", quiet).await;
+        let levels = rig.telnet.count("CVFL UP");
+        answered.store(false, Ordering::Relaxed);
+        rig.actor.send(LoseChanges).await.expect("send");
+        // The driver asks without a command.
+        until("the filter query", || rig.telnet.count("PSDIRAC ?") > asked).await;
+        refused().await;
+        assert_eq!(levels, rig.telnet.count("CVFL UP"));
+        answered.store(true, Ordering::Relaxed);
+        until_sent(levels).await;
+        // The preset of before the lost changes counts as reported: this one is a change.
+        answered.store(false, Ordering::Relaxed);
+        rig.telnet.send("SPPR 2");
+        preset_shown("2").await;
+        refused().await;
+    })
+    .await;
+}
+
+/// A read of the driver leaves out a value that is absent. The filter query of a receiver with
+/// Dirac Live is the exception: `GatedAvr::ask_wait` sends it when it is named as `always`.
+#[tokio::test]
+async fn an_absent_filter_query_is_sent_only_when_it_is_named() {
+    use denon_marantz::{Ask, Query, QuerySet};
+    local(async {
+        // A receiver without Dirac Live: the actor asks for the filter only in the start, so
+        // the counts below are exact.
+        let without_dirac = |_: u16| DeviceConfig {
+            is_dirac_supported: Some(false),
+            ..cfg()
+        };
+        let rig = rig_with(without_dirac, with_dirac_off, QUICK).await;
+        until("the first read", || rig.telnet.count("SLP?") >= 1).await;
+        until("the filter of the start", || {
+            rig.telnet.count("PSDIRAC ?") >= 1
+        })
+        .await;
+        after_the_extra_values(&rig).await;
+        let avr = rig.actor.send(CurrentAvr).await.expect("send");
+        let avr = avr.and_then(|avr| avr.upgrade()).expect("avr");
+        let avr = GatedAvr::new(avr, discovery::ReadGate::new());
+        avr.set_absent(QuerySet::EMPTY.with(Query::DiracFilter));
+        let asked = rig.telnet.count("PSDIRAC ?");
+        let limit = Duration::from_secs(2);
+        let asks = || vec![Ask::Query(Query::DiracFilter)];
+        // As for a receiver without Dirac Live: nothing is asked.
+        let wait = avr.ask_wait(asks(), None, limit).await.expect("asked");
+        assert!(wait.unanswered.is_empty(), "{:?}", wait.unanswered);
+        // Another value as `always` does not bring the filter query back.
+        let other = Some(Query::SpeakerPreset);
+        let wait = avr.ask_wait(asks(), other, limit).await.expect("asked");
+        assert!(wait.unanswered.is_empty(), "{:?}", wait.unanswered);
+        assert_eq!(asked, rig.telnet.count("PSDIRAC ?"));
+        // The filter query is not added to a read that does not have it.
+        let preset = vec![Ask::Query(Query::SpeakerPreset)];
+        let always = Some(Query::DiracFilter);
+        let wait = avr.ask_wait(preset, always, limit).await.expect("asked");
+        assert!(wait.unanswered.is_empty(), "{:?}", wait.unanswered);
+        assert_eq!(asked, rig.telnet.count("PSDIRAC ?"));
+        // As for a receiver with Dirac Live.
+        let always = Some(Query::DiracFilter);
+        let wait = avr.ask_wait(asks(), always, limit).await.expect("asked");
+        assert!(wait.unanswered.is_empty(), "{:?}", wait.unanswered);
+        assert_eq!(asked + 1, rig.telnet.count("PSDIRAC ?"));
+    })
+    .await;
+}
+
+/// The state can miss a filter change while telnet is down. After a telnet reconnect, the
+/// commands are held back until the receiver has answered a filter query from after it.
+#[tokio::test]
+async fn a_telnet_reconnect_holds_speaker_settings_back_until_the_filter_is_read_again() {
+    use crate::entities::speakers::FILTER_NOT_KNOWN;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    local(async {
+        let answered = Arc::new(AtomicBool::new(true));
+        let answers = {
+            let answered = Arc::clone(&answered);
+            move |line: &str| {
+                if line == "PSDIRAC ?" && !answered.load(Ordering::Relaxed) {
+                    Vec::new()
+                } else {
+                    with_dirac_off(line)
+                }
+            }
+        };
+        let rig = speaker_rig(answers, "ON", "Off").await;
+        let queries = rig.telnet.count("SLP?");
+        answered.store(false, Ordering::Relaxed);
+        rig.telnet.close();
+        until("a new connection", || rig.telnet.connections() >= 2).await;
+        until("the read after the reconnect", || {
+            rig.telnet.count("SLP?") > queries
+        })
+        .await;
+        // Telnet is up and the last reported filter is off, but no filter query is answered.
+        let asked = rig.telnet.count("PSDIRAC ?");
+        let answer = rig.actor.send(send_cmd("FRONT_LEFT_UP")).await;
+        assert_eq!(
+            Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+            answer.expect("send")
+        );
+        // The refused command makes the driver ask again.
+        until("the filter query", || rig.telnet.count("PSDIRAC ?") > asked).await;
+        let answer = rig.actor.send(send_cmd("FRONT_LEFT_UP")).await;
+        assert_eq!(
+            Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+            answer.expect("send")
+        );
+        assert_eq!(0, rig.telnet.count("CVFL UP"));
+        answered.store(true, Ordering::Relaxed);
+        until_a_level_is_sent(&rig).await;
+    })
+    .await;
+}
+
 /// Some stereo receivers report the subwoofer with `CVSW`. The switch then sends that form.
 #[tokio::test]
 async fn the_subwoofer_switch_sends_the_form_that_the_receiver_reported() {
     local(async {
-        let rig = rig(answers_all, QUICK).await;
+        let rig = rig(with_dirac_off, QUICK).await;
         until("the first read", || rig.telnet.count("SLP?") >= 1).await;
         rig.telnet.send("PWON");
         rig.telnet.send("CVSW ON");
@@ -789,6 +1455,7 @@ async fn the_subwoofer_switch_sends_the_form_that_the_receiver_reported() {
             entity_state(&rig.events, subwoofer, "state") == Some(Value::from("ON"))
         })
         .await;
+        dirac_filter_shown(&rig, "Off").await;
         let command = Command::api(subwoofer, "off", None);
         rig.actor.send(command).await.expect("send").expect("off");
         until("the command", || rig.telnet.count("CVSW OFF") >= 1).await;

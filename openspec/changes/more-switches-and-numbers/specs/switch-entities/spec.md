@@ -23,9 +23,32 @@ switch when the receiver may have the setting as `PSSWR` or, as some stereo rece
 SHALL be sent in that form, as `PSSWR` while the receiver has reported no form.
 
 #### Scenario: A receiver that reports CVSW
-- **WHEN** the receiver has reported `CVSW ON` and the Remote turns the subwoofer switch off
+- **WHEN** a receiver without an active Dirac Live filter has reported `CVSW ON` and the Remote turns the subwoofer switch off
 - **THEN** the driver sends `CVSW OFF`
 
 #### Scenario: A receiver without PSSWR
 - **WHEN** the receiver does not answer `PSSWR ?` and may have the channel levels
 - **THEN** it has the subwoofer switch
+
+### Requirement: A switch of a speaker setting is not changed while a Dirac Live filter is active
+The subwoofer switch (`off`, and `toggle` while it is on), the subwoofer level adjust switch, the
+dialog level adjust switch and the front height switch SHALL follow the command-execution requirement "Speaker settings are not
+changed while a Dirac Live filter is active": the command sends nothing, the answer SHALL be OK
+and the log SHALL have the reason. An `on` command of the subwoofer switch, and a `toggle` while
+it is off, SHALL be sent.
+
+#### Scenario: Subwoofer off with an active filter
+- **WHEN** the receiver has reported `PSDIRAC 2` and the Remote turns the subwoofer switch off
+- **THEN** nothing is sent, the answer is OK and the switch stays `ON`
+
+#### Scenario: Subwoofer off with the filter off
+- **WHEN** a receiver with Dirac Live has reported `PSDIRAC OFF` and the Remote turns the subwoofer switch off
+- **THEN** the driver sends `PSSWR OFF`
+
+#### Scenario: A toggle of a subwoofer switch that is off
+- **WHEN** the receiver has reported `PSDIRAC 2`, the subwoofer switch is `OFF` and the Remote sends `toggle`
+- **THEN** the driver sends `PSSWR ON`
+
+#### Scenario: Subwoofer level adjust, dialog level adjust and front height
+- **WHEN** the receiver has reported `PSDIRAC 2` and the Remote turns subwoofer level adjust on, dialog level adjust on or front height off
+- **THEN** nothing is sent and the answer is OK

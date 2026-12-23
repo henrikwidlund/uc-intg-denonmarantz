@@ -151,6 +151,33 @@ async fn a_filter_change_reads_the_values_that_it_blocks_but_not_the_slots() {
     .await;
 }
 
+/// A receiver in standby can leave the query for the Dirac Live filter without an answer. The
+/// commands of the speaker settings need the filter, so it is read again when the main zone goes
+/// on.
+#[tokio::test]
+async fn a_main_zone_power_on_reads_the_dirac_filter_again() {
+    local(async {
+        let dirac = Fake::start_with_info(
+            b"<Device_Info><CommApiVers>0301</CommApiVers><ModelName>AVC-A10H</ModelName>\
+            <DeviceZones>2</DeviceZones><MacAddress>0123456789AB</MacAddress>\
+            <DeviceCapabilities><Setup><DiracLive/></Setup></DeviceCapabilities></Device_Info>",
+        )
+        .await;
+        let rig = rig_on(dirac, |_| cfg(), answers_all, QUICK).await;
+        after_the_extra_values(&rig).await;
+        for line in ["ZMOFF", "PWSTANDBY"] {
+            rig.telnet.send(line);
+        }
+        let quiet = RELOAD_DELAY + Duration::from_millis(300);
+        let asked = stable_count(&rig, "PSDIRAC ?", quiet).await;
+        for line in ["PWON", "ZMON"] {
+            rig.telnet.send(line);
+        }
+        until("the filter", || rig.telnet.count("PSDIRAC ?") > asked).await;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_dynamic_eq_change_reads_only_the_reference_level() {
     local(async {
@@ -168,7 +195,7 @@ async fn a_dynamic_eq_change_reads_only_the_reference_level() {
 }
 
 /// The number of times that `line` was received, once it has not changed for `quiet`.
-async fn stable_count(rig: &Rig, line: &str, quiet: Duration) -> usize {
+pub(super) async fn stable_count(rig: &Rig, line: &str, quiet: Duration) -> usize {
     let mut last = rig.telnet.count(line);
     let mut since = Instant::now();
     until(&format!("the {line} count to settle"), || {

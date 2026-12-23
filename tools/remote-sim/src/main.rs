@@ -21,6 +21,10 @@ mod driver;
 mod guard;
 mod oracle;
 mod restore;
+/// The list of the driver: the texts that change a speaker setting.
+#[path = "../../../src/speaker_text.rs"]
+mod speaker_text;
+mod subwoofer;
 mod ws;
 
 use driver::Driver;

@@ -20,6 +20,9 @@ use tokio::sync::watch;
 
 type Case<'a> = (EntityKind, &'a str, Option<&'a Map<String, Value>>);
 
+/// A case with its own parameters.
+type OwnedCase = (EntityKind, &'static str, Option<Map<String, Value>>);
+
 fn params(value: &Value) -> Map<String, Value> {
     value.as_object().cloned().expect("object")
 }
@@ -40,15 +43,46 @@ async fn send(
     cmd_id: &str,
     params: Option<&Map<String, Value>>,
 ) -> (Result<(), ServiceError>, Vec<String>) {
+    send_with(&cfg(), power_on, kind, cmd_id, params).await
+}
+
+/// As [`send`], for a receiver with the configuration `cfg`.
+async fn send_with(
+    cfg: &DeviceConfig,
+    power_on: bool,
+    kind: EntityKind,
+    cmd_id: &str,
+    params: Option<&Map<String, Value>>,
+) -> (Result<(), ServiceError>, Vec<String>) {
     let fake = Fake::start(power_on).await;
     let avr = crate::device::discovery::GatedAvr::from(fake.avr().await);
     let msg = Command::api(kind, cmd_id, params.cloned());
-    let result = run(&avr, None, &cfg(), &Expected::default(), &Job::single(msg)).await;
+    let result = run(&avr, None, cfg, &Expected::default(), &Job::single(msg)).await;
     (result, fake.commands())
+}
+
+/// The test configuration for a receiver without Dirac Live.
+fn without_dirac() -> DeviceConfig {
+    DeviceConfig {
+        is_dirac_supported: Some(false),
+        ..cfg()
+    }
 }
 
 async fn sent(kind: EntityKind, cmd_id: &str, params: Option<&Map<String, Value>>) -> Vec<String> {
     let (result, commands) = send(true, kind, cmd_id, params).await;
+    result.expect("the command works");
+    commands
+}
+
+/// As [`sent`], for a receiver without Dirac Live: it gets the commands that change a speaker
+/// setting.
+async fn sent_without_dirac(
+    kind: EntityKind,
+    cmd_id: &str,
+    params: Option<&Map<String, Value>>,
+) -> Vec<String> {
+    let (result, commands) = send_with(&without_dirac(), true, kind, cmd_id, params).await;
     result.expect("the command works");
     commands
 }
@@ -127,9 +161,322 @@ async fn the_switches_send_their_commands() {
     ] {
         assert_eq!(
             vec![expected.to_owned()],
-            sent(switch(kind), cmd, None).await,
+            sent_without_dirac(switch(kind), cmd, None).await,
             "{kind:?} {cmd}"
         );
+    }
+}
+
+/// The commands of each kind that change a speaker setting.
+fn speaker_cases() -> Vec<OwnedCase> {
+    let switch = |kind| EntityKind::Switch(kind);
+    let number = |kind| EntityKind::Number(kind);
+    let set = || Some(params(&json!({ "value": -1.5 })));
+    let mut cases = vec![
+        (switch(SwitchKind::Subwoofer), "off", None),
+        (switch(SwitchKind::SubwooferLevelAdjust), "on", None),
+        (switch(SwitchKind::SubwooferLevelAdjust), "off", None),
+        (switch(SwitchKind::FrontHeight), "on", None),
+        (switch(SwitchKind::FrontHeight), "off", None),
+        (switch(SwitchKind::DialogLevelAdjust), "on", None),
+        (switch(SwitchKind::DialogLevelAdjust), "off", None),
+        (number(NumberKind::Subwoofer1Level), "set_value", set()),
+        (number(NumberKind::Subwoofer2Level), "increment", None),
+        (number(NumberKind::Subwoofer3Level), "decrement", None),
+        (number(NumberKind::Subwoofer4Level), "set_value", set()),
+        (number(NumberKind::CenterLevel), "set_value", set()),
+        (number(NumberKind::CenterLevel), "increment", None),
+        (number(NumberKind::DialogLevel), "set_value", set()),
+        (number(NumberKind::DialogLevel), "decrement", None),
+        (number(NumberKind::BassSync), "increment", None),
+        (EntityKind::MediaPlayer, "SUBWOOFER_OFF", None),
+        (EntityKind::MediaPlayer, "FRONT_LEFT_UP", None),
+        (EntityKind::MediaPlayer, "PSSWR OFF", None),
+    ];
+    for command in [
+        // Simple commands.
+        "SUBWOOFER_OFF",
+        "SUBWOOFER_TOGGLE",
+        "SUBWOOFER_LEVEL_ADJUST_ON",
+        "SUBWOOFER_LEVEL_ADJUST_OFF",
+        "SUBWOOFER_LEVEL_ADJUST_TOGGLE",
+        "SUBWOOFER1_LEVEL_UP",
+        "SUBWOOFER4_LEVEL_DOWN",
+        "SUB1_UP",
+        "SUB2_DOWN",
+        "FRONT_LEFT_UP",
+        "CENTER_DOWN",
+        "SURROUND_BACK_RIGHT_UP",
+        "TOP_SURROUND_DOWN",
+        "CHANNEL_VOLUMES_RESET",
+        "FRONT_HEIGHT_ON",
+        "FRONT_HEIGHT_OFF",
+        "FRONT_HEIGHT_TOGGLE",
+        "SURROUND_BACK_MODE_OFF",
+        "SURROUND_BACK_MODE_MATRIX_ON",
+        "BASS_SYNC_UP",
+        "BASS_SYNC_DOWN",
+        "DIALOG_LEVEL_UP",
+        "DIALOG_LEVEL_ADJUST_ON",
+        "DIALOG_LEVEL_ADJUST_OFF",
+        "DIALOG_LEVEL_ADJUST_TOGGLE",
+        // Text for the receiver.
+        "PSSWR OFF",
+        "cvsw  off",
+        "PSSWR OFFX",
+        "CVFL 50",
+        "CVSW2 UP",
+        "PSSWL 50",
+        "PSSWL ON",
+        "PSCLV 505",
+        "PSFH:ON",
+        "PSSB:OFF",
+        "PSBSC 08",
+        "PSDIL ON",
+        "psdil up",
+        // A text with a value before the `?` is not a query.
+        "PSSWR OFF?",
+        "CVFL 50?",
+    ] {
+        let params = params(&json!({ "command": command }));
+        cases.push((EntityKind::Remote, "send_cmd", Some(params)));
+    }
+    cases
+}
+
+/// The fake receiver has no telnet, so it never reports its Dirac Live filter. A receiver with
+/// Dirac Live in the setup then gets no command that changes a speaker setting: the answer is OK
+/// and nothing is sent.
+#[tokio::test]
+async fn speaker_settings_are_refused_while_the_dirac_filter_is_not_known() {
+    use crate::entities::speakers::FILTER_NOT_KNOWN;
+    let fake = Fake::start(true).await;
+    let avr = crate::device::discovery::GatedAvr::from(fake.avr().await);
+    let known = fake.commands().len();
+    for (kind, cmd, params) in speaker_cases() {
+        let msg = Command::api(kind, cmd, params.clone());
+        let result = run(&avr, None, &cfg(), &Expected::default(), &Job::single(msg)).await;
+        assert_eq!(
+            Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+            result,
+            "{kind:?} {cmd} {params:?}"
+        );
+        assert!(result.is_err_and(|e| e.answers_ok()));
+    }
+    // A switch toggle is refused first for its unknown state.
+    for kind in [
+        SwitchKind::Subwoofer,
+        SwitchKind::FrontHeight,
+        SwitchKind::DialogLevelAdjust,
+    ] {
+        let msg = Command::api(EntityKind::Switch(kind), "toggle", None);
+        let result = run(&avr, None, &cfg(), &Expected::default(), &Job::single(msg)).await;
+        assert!(
+            matches!(result, Err(ServiceError::Blocked(_))),
+            "{kind:?}: {result:?}"
+        );
+    }
+    assert_eq!(known, fake.commands().len(), "{:?}", fake.commands());
+}
+
+/// The setup of a receiver can lack the Dirac Live flag. The device information of the receiver
+/// then decides.
+#[tokio::test]
+async fn a_receiver_that_lists_dirac_live_is_checked_without_the_flag_of_the_setup() {
+    use crate::entities::speakers::FILTER_NOT_KNOWN;
+    let fake = Fake::start_with_info(
+        b"<Device_Info><CommApiVers>0301</CommApiVers><ModelName>AVC-A10H</ModelName>\
+        <DeviceZones>2</DeviceZones><MacAddress>0123456789AB</MacAddress>\
+        <DeviceCapabilities><Setup><DiracLive/></Setup></DeviceCapabilities></Device_Info>",
+    )
+    .await;
+    let avr = crate::device::discovery::GatedAvr::from(fake.avr().await);
+    assert!(avr.avr().info().dirac_live);
+    let known = fake.commands().len();
+    for flag in [Some(false), None] {
+        let cfg = DeviceConfig {
+            is_dirac_supported: flag,
+            ..cfg()
+        };
+        for (kind, cmd, params) in speaker_cases() {
+            let msg = Command::api(kind, cmd, params.clone());
+            let result = run(&avr, None, &cfg, &Expected::default(), &Job::single(msg)).await;
+            assert_eq!(
+                Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+                result,
+                "{flag:?} {kind:?} {cmd} {params:?}"
+            );
+        }
+    }
+    assert_eq!(known, fake.commands().len(), "{:?}", fake.commands());
+}
+
+/// A sequence ends at a refused command, also in a repeat.
+#[tokio::test]
+async fn a_sequence_ends_at_a_speaker_setting_while_the_dirac_filter_is_not_known() {
+    use crate::entities::speakers::FILTER_NOT_KNOWN;
+    for name in [
+        "SUBWOOFER_OFF",
+        "SUBWOOFER_TOGGLE",
+        "FRONT_HEIGHT_TOGGLE",
+        "FRONT_LEFT_UP",
+        "PSSWR OFF",
+        "PSSWL 50",
+    ] {
+        let fake = Fake::start(true).await;
+        let avr = crate::device::discovery::GatedAvr::from(fake.avr().await);
+        let run = remote_run(&json!({ "sequence": ["cursor_up", name], "repeat": 2 }));
+        let lock = tokio::sync::Mutex::new(());
+        let (_stop_tx, stop) = watch::channel(());
+        let known = fake.commands().len();
+        let result = run_steps(&avr, None, &cfg(), &Expected::default(), &run, &lock, stop).await;
+        assert_eq!(
+            Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+            result,
+            "{name}"
+        );
+        assert_eq!(vec!["MNCUP".to_owned()], fake.commands()[known..], "{name}");
+    }
+}
+
+/// Subwoofer on, the speaker presets, the effect speaker selection and the tactile channel
+/// change no speaker setting of the rule: they are sent while the Dirac Live filter is not known.
+/// A query needs telnet, see
+/// `speaker_settings_are_refused_while_a_dirac_filter_is_active` of the actor.
+#[tokio::test]
+async fn subwoofer_on_and_speaker_presets_are_sent_while_the_dirac_filter_is_not_known() {
+    let simple = |command: &str| Some(params(&json!({ "command": command })));
+    for (kind, cmd, params, expected) in [
+        (
+            EntityKind::Switch(SwitchKind::Subwoofer),
+            "on",
+            None,
+            "PSSWR%20ON",
+        ),
+        (
+            EntityKind::Remote,
+            "send_cmd",
+            simple("SUBWOOFER_ON"),
+            "PSSWR%20ON",
+        ),
+        (
+            EntityKind::Remote,
+            "send_cmd",
+            simple("PSSWR ON"),
+            "PSSWR%20ON",
+        ),
+        (
+            EntityKind::Remote,
+            "send_cmd",
+            simple("CVSW ON"),
+            "CVSW%20ON",
+        ),
+        (
+            EntityKind::Remote,
+            "send_cmd",
+            simple("SPEAKER_PRESET_2"),
+            "SPPR%202",
+        ),
+        (EntityKind::Remote, "send_cmd", simple("SPPR 1"), "SPPR%201"),
+        (
+            EntityKind::Remote,
+            "send_cmd",
+            simple("EFFECT_SPEAKER_SELECTION_FRONT_HEIGHT"),
+            "PSSP:FH",
+        ),
+        (
+            EntityKind::Remote,
+            "send_cmd",
+            simple("PSSP:OFF"),
+            "PSSP:OFF",
+        ),
+        (
+            EntityKind::Remote,
+            "send_cmd",
+            simple("CVTTR ON"),
+            "CVTTR%20ON",
+        ),
+    ] {
+        assert_eq!(
+            vec![expected.to_owned()],
+            sent(kind, cmd, params.as_ref()).await,
+            "{kind:?} {cmd} {params:?}"
+        );
+    }
+}
+
+/// A receiver without Dirac Live gets the commands that change a speaker setting.
+#[tokio::test]
+async fn speaker_settings_are_sent_to_a_receiver_without_dirac() {
+    let simple = |command: &str| Some(params(&json!({ "command": command })));
+    let set = Some(params(&json!({ "value": -1.5 })));
+    for (kind, cmd, params, expected) in [
+        (
+            EntityKind::Switch(SwitchKind::Subwoofer),
+            "off",
+            None,
+            "PSSWR%20OFF",
+        ),
+        (
+            EntityKind::Remote,
+            "send_cmd",
+            simple("SUBWOOFER_OFF"),
+            "PSSWR%20OFF",
+        ),
+        (
+            EntityKind::Remote,
+            "send_cmd",
+            simple("PSSWR OFF"),
+            "PSSWR%20OFF",
+        ),
+        (
+            EntityKind::Remote,
+            "send_cmd",
+            simple("FRONT_LEFT_UP"),
+            "CVFL%20UP",
+        ),
+        (
+            EntityKind::Remote,
+            "send_cmd",
+            simple("SUBWOOFER_LEVEL_ADJUST_ON"),
+            "PSSWL%20ON",
+        ),
+        (
+            EntityKind::Remote,
+            "send_cmd",
+            simple("FRONT_HEIGHT_ON"),
+            "PSFH:ON",
+        ),
+        (
+            EntityKind::Remote,
+            "send_cmd",
+            simple("SURROUND_BACK_MODE_OFF"),
+            "PSSB:OFF",
+        ),
+        (
+            EntityKind::Remote,
+            "send_cmd",
+            simple("EFFECT_SPEAKER_SELECTION_FRONT_HEIGHT"),
+            "PSSP:FH",
+        ),
+        (
+            EntityKind::Number(NumberKind::Subwoofer1Level),
+            "set_value",
+            set,
+            "PSSWL%20485",
+        ),
+        (
+            EntityKind::Number(NumberKind::CenterLevel),
+            "increment",
+            None,
+            "PSCLV%20UP",
+        ),
+        (EntityKind::MediaPlayer, "CVFL 50", None, "CVFL%2050"),
+    ] {
+        let (result, commands) =
+            send_with(&without_dirac(), true, kind, cmd, params.as_ref()).await;
+        result.expect("the command works");
+        assert_eq!(vec![expected.to_owned()], commands, "{kind:?} {cmd}");
     }
 }
 
@@ -200,7 +547,7 @@ async fn the_sound_numbers_send_their_values() {
         (N::AudioDelay, json!(900), "PSDELAY%20500"),
     ] {
         let set = params(&json!({ "value": value }));
-        let commands = sent(EntityKind::Number(kind), "set_value", Some(&set)).await;
+        let commands = sent_without_dirac(EntityKind::Number(kind), "set_value", Some(&set)).await;
         assert_eq!(vec![expected.to_owned()], commands, "{kind:?} {value}");
     }
     // One step is counted by the receiver.
@@ -216,7 +563,7 @@ async fn the_sound_numbers_send_their_values() {
         (N::AudioDelay, "increment", "PSDELAY%20UP"),
         (N::AudioDelay, "decrement", "PSDELAY%20DOWN"),
     ] {
-        let commands = sent(EntityKind::Number(kind), cmd, None).await;
+        let commands = sent_without_dirac(EntityKind::Number(kind), cmd, None).await;
         assert_eq!(vec![expected.to_owned()], commands, "{kind:?} {cmd}");
     }
 }
@@ -233,20 +580,22 @@ async fn a_level_with_an_unknown_level_adjust_sends_only_the_change() {
         (N::Subwoofer3Level, "PSSWL3%20485"),
         (N::Subwoofer4Level, "PSSWL4%20485"),
     ] {
-        let commands = sent(EntityKind::Number(kind), "set_value", Some(&set)).await;
+        let commands = sent_without_dirac(EntityKind::Number(kind), "set_value", Some(&set)).await;
         assert_eq!(vec![expected], commands, "{kind:?}");
     }
-    let commands = sent(EntityKind::Number(N::Subwoofer2Level), "increment", None).await;
+    let commands =
+        sent_without_dirac(EntityKind::Number(N::Subwoofer2Level), "increment", None).await;
     assert_eq!(vec!["PSSWL2%20UP"], commands);
-    let commands = sent(EntityKind::Number(N::Subwoofer1Level), "decrement", None).await;
+    let commands =
+        sent_without_dirac(EntityKind::Number(N::Subwoofer1Level), "decrement", None).await;
     assert_eq!(vec!["PSSWL%20DOWN"], commands);
     let three = params(&json!({ "value": 3 }));
     let dialog = EntityKind::Number(N::DialogLevel);
-    let commands = sent(dialog, "set_value", Some(&three)).await;
+    let commands = sent_without_dirac(dialog, "set_value", Some(&three)).await;
     assert_eq!(vec!["PSDIL%2053"], commands);
-    let commands = sent(dialog, "increment", None).await;
+    let commands = sent_without_dirac(dialog, "increment", None).await;
     assert_eq!(vec!["PSDIL%20UP"], commands);
-    let commands = sent(dialog, "decrement", None).await;
+    let commands = sent_without_dirac(dialog, "decrement", None).await;
     assert_eq!(vec!["PSDIL%20DOWN"], commands);
 }
 
@@ -266,7 +615,14 @@ async fn a_larger_step_of_a_sound_number_with_an_unknown_value_sends_nothing() {
         N::AudioDelay,
     ] {
         for cmd in ["increment", "decrement"] {
-            let (result, commands) = send(true, EntityKind::Number(kind), cmd, Some(&two)).await;
+            let (result, commands) = send_with(
+                &without_dirac(),
+                true,
+                EntityKind::Number(kind),
+                cmd,
+                Some(&two),
+            )
+            .await;
             assert!(
                 matches!(result, Err(ServiceError::Blocked(_))),
                 "{kind:?} {cmd}: {result:?}"

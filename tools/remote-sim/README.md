@@ -80,7 +80,10 @@ After a signal, the exit code is the code of the signal, also if a check failed.
   - Quick Select, Smart Select, zone favorites and memory commands;
   - the network restart, the triggers, the remote lock and the LFE level of the 7.1 input;
   - All Zone Stereo on (it can switch on the other zones, and the zone power is not saved);
-  - subwoofer level adjust on, off and toggle (the subwoofer can get louder).
+  - subwoofer level adjust on, off and toggle (the subwoofer can get louder);
+  - subwoofer off and subwoofer toggle while a Dirac Live slot of the receiver holds a filter or the slots
+    are not known, and each command that changes a speaker setting while a Dirac Live filter is active or not
+    known, see [Safety rules for Dirac Live](#safety-rules-for-dirac-live).
 - The speaker and Auro-Matic 3D presets are sent and set back.
 - Before the commands, it reads the settings with a fixed list of queries and the library query of each command
   that the receiver may have (from its protocol version and its device information). The settings are set back
@@ -346,6 +349,47 @@ the volume to the start volume (not above -40 dB) if it is higher.
 - A receiver that was off gets no `off` command only if the driver shows `OFF` and the second connection does
   not say that the main zone is on. After an `off` command, the second connection must see the main zone go
   off within 10 s, else `restore_power` fails.
+
+## Safety rules for Dirac Live
+
+A receiver changes its speaker settings only after a warning in its own menu while a Dirac Live filter is
+active, but it takes some commands without one. After subwoofer off, a Denon AVC-A10H reports all Dirac Live
+filter slots as empty and ignores a filter selection, until the receiver is powered off and on again. So the
+tool has two rules. For both, the second connection asks the receiver right before the command. The tool does
+not use the values of the driver, so the rules also hold when the driver is wrong. An answer that is missing or
+late counts as not known.
+
+1. No command that turns the subwoofers off is sent while a Dirac Live slot of the receiver holds a filter, or
+   while the slots are not known (`OPDLS ?`). This is stricter than the rule of the driver, which looks only
+   at the active filter: `simple_commands` turns the filter off and then sends every command, and that is the
+   order after which the receiver reported its slots as empty.
+   - A receiver with Dirac Live gets the command only when it answers now that all three slots are empty. A
+     receiver without Dirac Live gets it unless a slot reports a filter.
+   - `simple_commands` does not send `SUBWOOFER_OFF` and `SUBWOOFER_TOGGLE` then. It sends `SUBWOOFER_ON` only
+     when the saved settings have the subwoofers on: else the set back would have to turn them off. A command
+     of another command file whose text sets `PSSWR` or `CVSW` to on or off follows the same rule.
+2. No command that changes a speaker setting is sent while the receiver reports an active Dirac Live filter, or
+   while the filter is not known (`PSDIRAC ?`). The list is the one of the driver (`src/speaker_text.rs`, see
+   "Speaker settings and Dirac Live" in the README of the driver): subwoofer off, the subwoofer levels and
+   level adjust, the channel levels without the tactile channel, the center level, front height, the surround
+   back mode, bass sync, the dialog level and dialog level adjust. A receiver without Dirac Live gets these
+   commands. The effect speaker selection and the tactile channel are not in the list and are sent.
+
+- `simple_commands` names each command that was not sent, with the reason, and does not count it as sent.
+- The set back asks right before each saved line that it sends, also in its retry and for
+  `remote-sim-restore.txt` at the start of a run: a source, a speaker preset or a Dirac filter line before it
+  can change the answer. A line that is not sent is named in the note with the reason and counted as not sent.
+  It is not kept in the file. The receiver then stays different from its start value, and the note is the only
+  place that has the value: set it by hand.
+- The set back sends a saved line that selects a Dirac Live filter after the last saved line of the list of
+  rule 2, also after a saved subwoofer off line. The filter is still off then, so rule 2 lets these lines
+  through. Rule 1 still holds a subwoofer off line back. The filter line stays after the saved lines that an
+  active filter blocks (see the block rules of the set back), and a line that turns the filter off keeps its
+  place. A filter that is active at the start of the set back still holds the lines of the list back.
+- No other check sends a command of these lists: the subwoofer switch and the level numbers are only compared
+  with the receiver.
+- Do not turn the subwoofers off by hand, or change the speaker setup, on a receiver with Dirac Live filters
+  during a test.
 
 ## Volume watch
 

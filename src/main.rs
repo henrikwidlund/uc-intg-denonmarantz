@@ -16,6 +16,7 @@ mod errors;
 mod logging;
 mod panics;
 mod setup;
+mod speaker_text;
 mod startup;
 #[cfg(test)]
 mod test_support;

@@ -343,6 +343,168 @@ an up and a down step (`steps!`, `:230`; `subwoofer_level_up`, `subwoofer_level_
     - Alternative: keep the four in the extra values. Rejected: the start ends later on a
       receiver that does not answer one of them.
 
+15. **Speaker settings are not changed while a Dirac Live filter is active.** Facts from the
+    maintainer (2026-12-23): a receiver stops showing its Dirac Live filters only when a
+    speaker setting changes while a filter is active. Its own menu warns and asks first, and the
+    receiver blocks most speaker changes while a filter is active, but some commands get
+    through. Receivers with Dirac Live are at most two years old and allow several telnet
+    connections. Device fact (2026-12-23, a full remote-sim run turned the filter off and then
+    sent `SUBWOOFER_OFF`): after subwoofer off, a Denon AVC-A10H reports all Dirac Live filter
+    slots as empty and ignores a filter selection, until the receiver is powered off and on
+    again. `OPDLS ?` then gave an empty name, `IMP OFF` and the type `NSA` for all three slots,
+    and `PSDIRAC 3` was ignored. ADR 0061 has the rule.
+    - The rule (`speakers::check`, `src/entities/speakers.rs`): a command that changes a speaker
+      setting is `Blocked` for a receiver with Dirac Live while the state has a selected filter
+      (`DeviceState::dirac_filter` is slot 1, 2 or 3), has no filter yet (`None`), telnet is
+      not open or the filter of the state can be old (`Rule::NoReports`). It is sent when telnet
+      is open, the filter of the state is not marked as old and the state has
+      `DiracFilter::Off`. The library state tells "not reported" and "off" apart: the value is
+      `None` until the receiver reports `PSDIRAC`.
+    - A receiver has Dirac Live when the setup stored it (`DeviceConfig::has_dirac`) or the
+      receiver lists it (`Info::dirac_live`), see `speakers::has_dirac`. A receiver without Dirac
+      Live gets every command.
+    - The speaker settings, by the text that the receiver gets (`changes_speakers`,
+      `src/speaker_text.rs`). A text counts when it starts with one of these forms, without
+      spaces and in any case:
+      - `PSSWR OFF` and `CVSW OFF`: subwoofer off;
+      - `PSSWL`: the subwoofer levels and Subwoofer Level Adjust;
+      - `CV`: the channel levels, with the subwoofer steps `CVSW UP` and the reset `CVZRL`,
+        but not the tactile channel `CVTTR`;
+      - `PSCLV`: the center level;
+      - `PSFH:`: front height;
+      - `PSSB:`: the surround back mode;
+      - `PSBSC`: bass sync;
+      - `PSDIL`: the dialog level and Dialog Level Adjust.
+      `PSSWR ON`, `CVSW ON`, the speaker presets (`SPPR`), the tactile channel (`CVTTR`), the
+      effect speaker selection (`PSSP:`) and a query do not count. No other command of the
+      table starts with `PSBSC` or `PSDIL`: the dialog enhancer is `PSDEH`, the dialog control
+      `PSDIC`.
+    - A query is the name of a setting, at most one digit and `?` (`PSSWL ?`, `PSSWL2 ?`,
+      `CV?`), and for a channel also a name of up to three letters (`CVFL ?`). These cover the
+      forms that the library sends: `CV?`, `PSSWR ?`, `PSSWL ?`, `PSCLV ?`, `PSFH: ?`,
+      `PSSB: ?`, `PSBSC ?` and `PSDIL ?`. A text with a value before the `?` (`PSSWR OFF?`,
+      `CVFL 50?`) is refused: the receiver could read it as the command.
+    - Why this list (maintainer, 2026-12-23): the effect speaker selection, the speaker
+      virtualizer, the tactile channel and LFE level steps were sent to an AVC-A10H with an
+      active filter in two full simulator runs, and the filters stayed. Bass sync, the dialog
+      level and the other settings of the list were never sent with an active filter, so they
+      stay on the safe side.
+    - One function decides for every path, and nothing is sent when the check refuses:
+      - a simple command: `Entry::changes_speakers` asks the function with the text of the
+        command table when the table is read (`commands::simple_run`);
+      - a simple command that toggles (`commands::checked_toggle`): the command that the toggle
+        would send is written as a line and asked. So `SUBWOOFER_TOGGLE` is sent when it turns
+        the subwoofers on. The check and the command read the state once;
+      - a switch (`switch::command`) and a number (`number::command`): the function is asked
+        with the query text of the setting and the new value
+        (`speakers::switch_changes_speakers`, `speakers::number_changes_speakers`). A switch
+        reads the state once for the new value and the check. The number path turns the level
+        adjust on through `switch::command`;
+      - text of `send_cmd` and of the media player (`commands::action_run`).
+      The remote entity, the media player, sequences, repeats and the repeat of a held button all
+      run through these functions. A refused step ends a sequence, as every `Blocked` step.
+    - The entities of the rule: the switches Subwoofer (off), Subwoofer Level Adjust, Dialog
+      Level Adjust and Front Height, and the numbers Subwoofer 1 to 4 Level, Dialog Level,
+      Center Level and Bass Sync. The "level adjust on" that a level number sends first goes
+      through the switch path, so it is checked too.
+    - The answer is OK (ADR 0017). The log line of this refusal is at info level, with the name
+      of the receiver and the reason (`command::blocked_level`): the other `Blocked` commands
+      stay at debug.
+    - Tests read the tables: `every_command_that_changes_a_speaker_setting_is_checked` counts
+      the commands of each setting in the command table, and
+      `the_switches_and_numbers_of_the_speaker_settings_are_found` lists the entities.
+    - When the driver knows the filter: the library asks `PSDIRAC ?` at the start of each telnet
+      connection, the receiver sends `PSDIRAC` when the filter changes, and the driver asks it
+      again after a speaker preset change (`Setting::quiet_changes`) and when the main zone goes
+      on (`DenonActor::changed`). The last one is for a receiver that does not answer the query
+      in standby: not verified on a device. A new connection starts with a new state, so a value
+      of an old connection is never used. While the telnet link of a connection is down, the
+      filter in the state can be old, so the commands are refused.
+    - The filter of the state is marked as old (`speakers::FilterMark`, in
+      `commands::Expected`) at four points: when the driver sends a command that selects a
+      speaker preset (a simple command, the select, text that starts with `SPPR`), when the
+      receiver reports a new speaker preset, when changes of the state were lost, and when the
+      telnet link goes down. The first speaker preset report of a connection does not set it
+      (`DenonActor::preset_seen` is false; each later report is a change, because the library
+      reports a value only when it changed): the start reads the preset and the filter
+      itself, so the commands are not held back after the start. Each speaker
+      preset has its own filter and the receiver does not send `PSDIRAC` after a preset change,
+      and the state can miss a change while telnet is down. While the mark is set, the rule is
+      `Rule::NoReports`. The mark goes away when the receiver answers a `PSDIRAC ?` of the
+      driver (`DenonActor::schedule_reload`) that was written after the last point: the read
+      keeps the count of the marks from before its query, and a mark from after it stays. A
+      command that selects a preset sets the mark before and after its send
+      (`FilterMark::around`), so a query that was written before the command cannot take it
+      away.
+    - Known gap, accepted: the first speaker preset report of a connection never sets the mark,
+      also when the start got no answer to `SPPR ?`. Then the first preset change from outside
+      the driver sets no mark, and a command of the list in the about 1.5 s until the read after
+      that report is checked against the filter of the preset before. All three must come
+      together: no start answer, a preset change outside the driver, and a command of the list
+      in that time. The preset commands of the driver set the mark themselves and are not
+      affected.
+    - Who asks: the read after a reported preset (`Setting::quiet_changes`), and, while the
+      mark is set, a read when the telnet link is up again, after lost changes, at the end of
+      the start and after each command (`DenonActor::read_old_filter`). The last one covers a preset command that the receiver
+      does not report, and a read that got no answer. If the receiver never answers, the
+      commands stay refused until it answers a later read or until a new connection: accepted.
+      A refused command asks again, so a second press works once the receiver answers.
+    - The mark keeps the time of its last set. A planned read asks the filter only when the
+      mark is `RELOAD_DELAY` old (`FilterMark::settles_in`): else the filter waits for the rest
+      of that time in its own read (`DenonActor::read_filter_later`). So a read that was planned
+      for an earlier change cannot take the mark away with the filter of the preset before.
+    - On a receiver with Dirac Live these reads, and the read when the main zone goes on, ask
+      `PSDIRAC ?` also when the library does not offer the query: the device information does
+      not list Dirac Live while the setup has the flag, or a probe found the query absent
+      (`GatedAvr::ask_wait`). Without it the filter would never be known and the commands
+      would stay refused. This is an exception to ADR 0044, for this one query in these reads
+      only. The reads of the start do not ask it.
+    - Cost: two atomic loads for a command of the list and after each command; two atomic adds,
+      two atomic stores and two clock reads for a preset command. No lock and no allocation.
+      The start sends no new query and does not wait, and the commands of the list are sent
+      as soon as the start has the filter: the first power report of a connection
+      plans one `PSDIRAC ?` about 1.5 s later on a receiver with Dirac Live that is on, and the
+      start does not wait for it.
+    - HTTP mode: AppCommand does not report the selected filter, and telnet is never open. A
+      receiver with Dirac Live in HTTP mode gets none of these commands. Nothing more is built
+      for it.
+    - remote-sim has two rules as a second layer that does not use the driver
+      (`tools/remote-sim/src/subwoofer.rs`):
+      - Subwoofer off is never sent while a Dirac Live slot holds a filter, or while the slots
+        are not known. The second connection asks `OPDLS ?` right before the command. This is
+        stricter than the driver rule: `simple_commands` turns the filter off and then sends
+        every command, which is the order of the device fact above. While the rule holds,
+        `SUBWOOFER_ON` is sent only when the saved settings have the subwoofers on: else the
+        set back would have to turn them off.
+      - A command of the driver list is not sent while the receiver reports an active filter,
+        or gives no full answer. The second connection asks `PSDIRAC ?` right before the
+        command. The list is the file `src/speaker_text.rs` of the driver, which the tool also
+        builds.
+      An answer that is missing or late counts as not known. `simple_commands` names each
+      command that was not sent with the reason and does not count it as sent. `restore::write`
+      asks right before each line that it sends (`Link::stop` in `send_range`), also in the
+      retry: a source, a speaker preset or a Dirac filter line before it can change the answer.
+      `send_order` puts the saved line that selects a filter after the last saved line of the
+      list, so the filter is still off when these lines are sent. It does this after the block
+      rules of the library: an allow line (`PSDIRAC OFF`) stays in its place, the filter line
+      only moves to a later place and so stays after the lines that it blocks, and no rule
+      blocks the filter itself. A filter that is active at the start of the set back still
+      holds the lines back.
+      A line that is not sent is named in the note, counted as not sent and not kept in the
+      restore file. No other check of the sim sends a command of the list.
+    - `tools/manual_test.sh` sends no receiver command of its own for the speaker settings.
+    - Not in the list: the effect speaker selection, the speaker virtualizer, the tactile
+      channel, the tactile transducer switch, the LFE level, the IMAX subwoofer mode and the
+      speaker presets. The maintainer listed the settings of the rule; these are not in it.
+    - Alternative: refuse only subwoofer off, while a filter slot holds a filter (the first
+      version of this decision). Rejected: the receiver protects all speaker settings while a
+      filter is active, and the slots say nothing about the filter in use. A user with filters
+      could never turn the subwoofers off.
+    - Alternative: refuse only while a filter is known to be active. Rejected: before the filter
+      is read, the command would be sent.
+    - Alternative: ask `PSDIRAC ?` in the driver before the command. Rejected: the state has the
+      filter after the start, and a wait in a command is not needed for the safe side.
+
 ## Risks / Trade-offs
 
 Failure Mode Analysis (receiver commands that change the state; entities the Remote gets):
@@ -377,7 +539,30 @@ Failure Mode Analysis (receiver commands that change the state; entities the Rem
   without it, and the receiver stores the level without using it. The driver asks the value
   after each connect, so this is only the time before the answer.
 - [The Remote turns the subwoofer off by mistake] → the switch shows the state, and one more
-  command turns it on again. No test turns it off on a real receiver.
+  command turns it on again. While a Dirac Live filter is active the command is not sent
+  (decision 15).
+- [A speaker setting changes under an active Dirac Live filter and the receiver reports its
+  filter slots as empty] → the driver and remote-sim do not send these commands while a filter is active or
+  not known (decision 15).
+- [The driver sends subwoofer off while the Dirac Live filter is off, which is the order after
+  which a Denon AVC-A10H reported its slots as empty] → accepted by the maintainer for the
+  driver. remote-sim never sends subwoofer off while a slot holds a filter.
+- [A receiver with Dirac Live never reports its selected filter, for example in HTTP mode] →
+  the commands of the speaker settings are never sent to it. The log has the reason at info
+  level, and the README names it.
+- [The filter in the state is old] → the receiver sends `PSDIRAC` on a change, and the driver
+  asks again after a speaker preset change, after a telnet reconnect, when the main zone goes on
+  and on each connection. After a speaker preset change and a telnet reconnect the commands are
+  refused until the answer is in (decision 15). Between another change on the receiver and its
+  `PSDIRAC` line a command can still be sent.
+- [The receiver does not answer the filter query after a speaker preset change or a telnet
+  reconnect] → the commands of the speaker settings stay refused, also with the filter off. The
+  driver asks again after each command, and a new connection reads the filter at its start.
+  Accepted by the maintainer.
+- [Bass sync or the dialog level is refused although the receiver would take it] → accepted:
+  they were never sent with an active filter, so they are on the safe side (decision 15).
+- [A user sends text that changes the speaker setup in another way, for example with the setup
+  menu] → not covered.
 - [A setting does not apply in the current sound mode and the receiver ignores it] → the receiver
   sends no answer, the switch keeps the old state. Same as the simple commands today.
 - [A value is not answered in the current sound mode] → the switch shows `UNKNOWN` and a toggle
@@ -460,5 +645,10 @@ not needed.
   Level is not offered on it, and the driver asks `PSCLV ?` once per connection after the start.
   Not tested: whether `PSDIC ?`, `PSLFE ?` and `PSBSC ?` are silent without a signal or with
   2 channel PCM.
+- Decision 15: does a receiver in standby answer `PSDIRAC ?`? Not tested: the driver asks again
+  when the main zone goes on. Which speaker commands does a receiver take while a filter is
+  active, and what do they do to the filters? Known only for the effect speaker selection, the
+  speaker virtualizer, the tactile channel and LFE level steps: an AVC-A10H kept its filters.
+  The commands of the list are not to be tested on a receiver with filters.
 - The Purpose text of the `number-entities` spec names only bass and treble. A delta cannot change
   it; fix it at archive time.

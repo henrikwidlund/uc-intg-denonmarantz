@@ -8,6 +8,8 @@ use crate::driver::log::{LogLine, LogText};
 use crate::guard::{self, NotDone, Switched};
 use crate::oracle::{self, Oracle, driver_name, label_suffix};
 use crate::restore;
+use crate::speaker_text::table_text_changes_speakers;
+use crate::subwoofer;
 use crate::ws::{Client, field_ids, field_value};
 use crate::{Check, Ctx, Fail};
 use denon_marantz::proto::{DiracFilter, Power, SourceInfo};
@@ -7796,7 +7798,8 @@ pub async fn simple_commands(ctx: &mut Ctx) -> Check {
     }
     restore::save(saved.lines()).await?;
     let answered = restore::Answered::new(&saved);
-    let (result, volume) = send_simple_commands(ctx, &plan, &answered, &commands).await;
+    let saved_on = subwoofer::saved_on(saved.lines());
+    let (result, volume) = send_simple_commands(ctx, &plan, &answered, &commands, saved_on).await;
     // The plan checked the start source. As in `source_set_back`, the source now must pass the
     // rule too.
     let now_ok = oracle
@@ -8123,15 +8126,17 @@ struct CommandVolume {
 }
 
 /// Send the simple commands of `commands` and the plan `plan` with [`send_commands`]. `answered`
-/// holds the kinds of answer of the saved settings. Returns the result and the volume state.
+/// holds the kinds of answer of the saved settings, and `saved_on` tells if they have the
+/// subwoofers on. Returns the result and the volume state.
 async fn send_simple_commands(
     ctx: &mut Ctx,
     plan: &SourcePlan,
     answered: &restore::Answered<'_>,
     commands: &CommandTable,
+    saved_on: bool,
 ) -> (Check, CommandVolume) {
     let mut volume = CommandVolume::default();
-    let result = send_commands(ctx, plan, answered, commands, &mut volume).await;
+    let result = send_commands(ctx, plan, answered, commands, saved_on, &mut volume).await;
     (result, volume)
 }
 
@@ -8139,12 +8144,17 @@ async fn send_simple_commands(
 /// value the set back cannot set back is left out, see [`set_back_rule`]. `volume` gets the start
 /// volume and the stop flag. The compares after the source commands and the last compare run with
 /// [`watched_compare`]. A source command that gives [`Switched::Back`] or [`Switched::NotSent`]
-/// ends the commands with a note; [`Switched::VolumeStop`] ends them with an error.
+/// ends the commands with a note; [`Switched::VolumeStop`] ends them with an error. A command
+/// that changes the on and off setting of the subwoofers is not sent when [`subwoofer_stop`]
+/// gives a reason; `saved_on` tells if the saved settings have the subwoofers on. A command that
+/// changes a speaker setting is not sent when [`speaker_stop`] gives a reason. The note names the
+/// command and the reason, and the command does not count as sent.
 async fn send_commands(
     ctx: &mut Ctx,
     plan: &SourcePlan,
     answered: &restore::Answered<'_>,
     commands: &CommandTable,
+    saved_on: bool,
     volume: &mut CommandVolume,
 ) -> Check {
     let remote = ctx.remote();
@@ -8196,6 +8206,22 @@ async fn send_commands(
     left_out.check_count(names.len())?;
     let mut problems = Vec::new();
     let mut refused: Vec<String> = Vec::new();
+    // The commands that change the on and off setting of the subwoofers. `kept_on`: the commands
+    // that were not sent for a Dirac Live rule, with the reason.
+    let subwoofer_changes: Vec<(&str, subwoofer::Change)> = commands
+        .candidates()
+        .filter_map(|(name, text)| Some((name, subwoofer::change(name, text)?)))
+        .collect();
+    // The commands that change a speaker setting. The table built into the driver counts too, in
+    // case `--commands` is another file.
+    let speaker_changes: Vec<&str> = COMMANDS
+        .lines()
+        .chain(commands.table.lines())
+        .filter_map(command_fields)
+        .filter(|(_, _, text)| table_text_changes_speakers(text))
+        .map(|(name, _, _)| name)
+        .collect();
+    let mut kept_on: Vec<String> = Vec::new();
     // No command may leave the volume above the volume of the receiver at the start, or above
     // the limit. A start volume above the limit is lowered once.
     // A failed read stops the sound: the volume is not known.
@@ -8278,6 +8304,14 @@ async fn send_commands(
                     )));
                 }
             }
+        } else if let Some(why) = subwoofer_stop(ctx, &subwoofer_changes, name, saved_on).await {
+            kept_on.push(format!("{name}: {why}"));
+            // Not sent. The steps after a command that was answered OK still run.
+            (json!({ "code": 200 }), Duration::ZERO)
+        } else if let Some(why) = speaker_stop(ctx, &speaker_changes, name).await {
+            kept_on.push(format!("{name}: {why}"));
+            // Not sent. The steps after a command that was answered OK still run.
+            (json!({ "code": 200 }), Duration::ZERO)
         } else {
             ctx.client
                 .command("remote", &remote, "send_cmd", json!({ "command": name }))
@@ -8388,11 +8422,17 @@ async fn send_commands(
         },
     )
     .await?;
+    let sent = sent - kept_on.len();
+    let kept_note = if kept_on.is_empty() {
+        String::new()
+    } else {
+        format!(", not sent because of the Dirac Live filters: {kept_on:?}")
+    };
     if problems.is_empty() {
         // The effect of one command is not checked: only that the entities showed the values of
         // the receiver after each group of 10 commands.
         Ok(format!(
-            "{sent} of {} commands sent, {} answered OK ({} refused with a reason: {refused:?}){source_note}, the effect of each is not verified, entities matched the receiver after every 10 commands{start_note}",
+            "{sent} of {} commands sent, {} answered OK ({} refused with a reason: {refused:?}){source_note}{kept_note}, the effect of each is not verified, entities matched the receiver after every 10 commands{start_note}",
             names.len(),
             sent - refused.len(),
             refused.len()
@@ -8400,10 +8440,45 @@ async fn send_commands(
     } else {
         problems.truncate(12);
         Err(Fail::new(format!(
-            "{sent} of {} commands sent{source_note}. Problems: {}{start_note}",
+            "{sent} of {} commands sent{source_note}{kept_note}. Problems: {}{start_note}",
             names.len(),
             problems.join(" | ")
         )))
+    }
+}
+
+/// Why [`send_commands`] does not send the command `name`, or `None` if it sends it. Only a
+/// command of `changes`, the commands that change the on and off setting of the subwoofers, can
+/// get a reason, see [`subwoofer::left_out`]. The second connection asks the receiver for its
+/// Dirac Live slots right before the command (see [`subwoofer::keep_on`]): a command before it,
+/// for example a speaker preset, can change them. Without the second connection the slots are
+/// not known.
+async fn subwoofer_stop(
+    ctx: &Ctx,
+    changes: &[(&str, subwoofer::Change)],
+    name: &str,
+    saved_on: bool,
+) -> Option<String> {
+    let (_, change) = changes.iter().find(|(changed, _)| *changed == name)?;
+    let keep_on = match &ctx.oracle {
+        Some(oracle) => subwoofer::keep_on(oracle.avr()).await,
+        None => Some(subwoofer::NOT_KNOWN),
+    };
+    subwoofer::left_out(*change, keep_on, saved_on)
+}
+
+/// Why [`send_commands`] does not send the command `name`, or `None` if it sends it. Only a
+/// command of `changes`, the commands that change a speaker setting, can get a reason. The second
+/// connection asks the receiver for its Dirac Live filter right before the command (see
+/// [`subwoofer::keep_speakers`]): a command before it can select a filter. Without the second
+/// connection the filter is not known.
+async fn speaker_stop(ctx: &Ctx, changes: &[&str], name: &str) -> Option<&'static str> {
+    if !changes.contains(&name) {
+        return None;
+    }
+    match &ctx.oracle {
+        Some(oracle) => subwoofer::keep_speakers(oracle.avr()).await,
+        None => Some(subwoofer::FILTER_NOT_KNOWN),
     }
 }
 

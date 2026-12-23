@@ -278,6 +278,18 @@ sequenceDiagram
   is sent once more (`send_again`).
 - An error that the user can send again (`ServiceError::answers_ok`) answers OK: blocked, not
   connected, service unavailable, timeout or too many commands waiting. The log has the reason.
+- A command that changes a speaker setting is blocked for a receiver with Dirac Live while the
+  state has a selected Dirac Live filter, has no filter yet, telnet is not open, or the filter
+  of the state can be old (`speakers::FilterMark`: after a speaker preset change and a telnet
+  reconnect, until the receiver answers a new filter query) (`speakers::check`,
+  [ADR 0061](adr/0061-speaker-settings-are-not-changed-while-a-dirac-live-filter-is-active.md)).
+  One function decides which text changes a speaker setting (`changes_speakers` in
+  `src/speaker_text.rs`, which `tools/remote-sim` also builds). The paths are the switches
+  (`switch::command`), the numbers (`number::command`), the simple commands
+  (`commands::simple_run`), their toggles (`commands::checked_toggle`) and text of the user
+  (`commands::action_run`). The log line of this refusal is at info level
+  (`command::blocked_level`). The filter is asked again when the main zone goes on, and after a
+  command while the filter of the state can be old (`DenonActor::read_old_filter`).
 - A remote command with more than one step runs in the background. Any new command that can be
   sent, a `Disconnect` (standby of the Remote) or a closed connection ends it. A command past its
   deadline does not. Without press-and-hold, `stop_send` is not supported.

@@ -9,7 +9,7 @@ use crate::device::discovery::LATE_QUERIES;
 use crate::device::state::Dirty;
 use crate::entities::switch::{self, SwitchOp};
 use crate::entities::{
-    Attributes, EntityKind, NumberKind, SwitchKind, View, drop_same, entity_name, store,
+    Attributes, EntityKind, NumberKind, SwitchKind, View, drop_same, entity_name, speakers, store,
     take_unknown,
 };
 use crate::errors::ServiceError;
@@ -339,13 +339,23 @@ async fn subwoofer_level(avr: &Avr, number: u8, change: Change) -> Result<(), Se
     .map_err(refused)
 }
 
-/// Run a number command: `set_value`, `increment` or `decrement`.
-pub async fn command(avr: &Avr, kind: NumberKind, op: NumberOp) -> Result<(), ServiceError> {
+/// Run a number command: `set_value`, `increment` or `decrement`. A number of a speaker setting
+/// must pass [`speakers::allowed`].
+pub async fn command(
+    avr: &Avr,
+    cfg: &DeviceConfig,
+    mark: &speakers::FilterMark,
+    kind: NumberKind,
+    op: NumberOp,
+) -> Result<(), ServiceError> {
     use NumberKind as N;
+    if speakers::number_changes_speakers(kind) {
+        speakers::allowed(avr, cfg, mark)?;
+    }
     let current = avr.with_state(|state| value(state, kind));
     let wanted = change(kind, op, current)?;
     if let Some(switch) = avr.with_state(|state| adjust_first(state, kind)) {
-        switch::command(avr, switch, SwitchOp::On).await?;
+        switch::command(avr, cfg, mark, switch, SwitchOp::On).await?;
     }
     let tone = avr.tone();
     let sound = avr.sound();

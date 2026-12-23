@@ -35,6 +35,21 @@ holds for the levels that go with them: only bass and treble are numbers.
   stores the answered queries.
 - On a new connection these four numbers keep the value that the Remote has until the receiver
   reports the value, while the entities are available, also in standby (ADR 0060).
+- While a receiver with Dirac Live has an active filter, or has not reported its selected filter
+  yet, the driver sends no command that changes a speaker setting: subwoofer off, the subwoofer
+  levels and Subwoofer Level Adjust, the channel levels and the center level, front height, the
+  surround back mode, bass sync, the dialog level and Dialog Level Adjust. The effect speaker
+  selection and the tactile channel are always sent. The filter also counts as not reported
+  for a short time after a speaker preset change and after a telnet reconnect, until the
+  receiver has answered a new filter query. This holds for the switches, the numbers,
+  the simple commands and text that the user sends. The answer is OK and the log has the reason
+  at info level. A receiver changes its speaker settings only after a warning in its own menu
+  while a filter is active; after subwoofer off, a Denon AVC-A10H reports all Dirac Live filter
+  slots as empty and ignores a filter selection, until the receiver is powered off and on again
+  (ADR 0061). In HTTP mode the filter is never known, so a receiver with Dirac Live never gets
+  these commands there. `tools/remote-sim` has the same rule from its own read of the receiver,
+  and never sends subwoofer off while a filter slot holds a filter. Before, the simple commands
+  and the text were always sent. A receiver without Dirac Live is not affected.
 - Not part of this change: InstaPrevue, Panorama, Effect, the tactile channel (`CVTTR`) and the
   balance (the library has no query for it). The receiver has one on/off setting for all
   subwoofers, so there is one Subwoofer switch.
@@ -99,7 +114,20 @@ None.
   delay and sets them back" and "The sound number check changes a number only from the value of
   the receiver".
 - `command-execution`: "Commands that cannot be done now are not sent" names the number step
-  above one step of the number and the number value outside the listed range.
+  above one step of the number and the number value outside the listed range. New requirement
+  "Speaker settings are not changed while a Dirac Live filter is active".
+- `switch-entities`: also the new requirement "A switch of a speaker setting is not changed while
+  a Dirac Live filter is active".
+- `number-entities`: also the new requirement "A number of a speaker setting is not changed while
+  a Dirac Live filter is active".
+- `remote-entity`: "Commands with a receiver form send the reported form" and "Raw text reaches
+  the receiver, and saved names are read again" name the speaker setting rule.
+- `media-player`: "Simple commands and text reach the receiver" names the speaker setting rule.
+- `receiver-reads`: also the new requirement "The Dirac Live filter is read again when the main
+  zone goes on".
+- `remote-simulator`: also the new requirements "The tool does not turn the subwoofers off while a
+  Dirac Live slot holds a filter" and "The tool does not change a speaker setting while a Dirac
+  Live filter is active".
 
 ## Impact
 
@@ -125,6 +153,18 @@ None.
   new check `sound_number_steps` steps the LFE level and the audio delay and sets them back
   (`src/checks.rs`, `src/restore.rs`, `src/main.rs`, `README.md`).
 - `tools/manual_test.sh`: the prompt with the entity counts.
+- The speaker setting rule: `src/speaker_text.rs` (new, the list), `src/entities/speakers.rs`
+  (new, the check), `src/entities/switch.rs`, `src/entities/number.rs`,
+  `src/entities/simple_commands.rs`, `src/device/commands.rs` (toggle, simple command and text),
+  `src/device/actor/command.rs` (the log level, and the filter read after a command), `src/device/actor/state.rs` (the filter is read
+  again when the main zone goes on and while its mark is set, the mark at a reported speaker
+  preset change and at lost changes, not at the first report of a connection),
+  `src/device/actor/connect.rs` (the mark when the telnet link drops, the filter read at the end
+  of the start),
+  `src/device/actor/mod.rs`, `src/device/discovery.rs` (`ask_wait`), `src/main.rs` (the
+  module `speaker_text`); tests in `src/device/command_tests.rs`,
+  `src/device/actor/command_tests.rs` and `src/device/actor/state_tests.rs`;
+  `tools/remote-sim/src/subwoofer.rs` (new), `src/checks.rs` and `src/restore.rs` of the tool.
 - `README.md`, `CHANGELOG.md`, `docs/ARCHITECTURE.md`.
 - A receiver in telnet mode gets up to 25 more entities on the Remote. HTTP mode gets none: its
   reads do not give these values.

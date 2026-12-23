@@ -139,6 +139,7 @@ impl DenonActor {
     ) {
         self.generation += 1;
         let generation = self.generation;
+        self.preset_seen = false;
         let Connected {
             avr,
             changes,
@@ -250,6 +251,8 @@ impl DenonActor {
         self.watch_heos(ctx);
         self.start_first_emit(ctx);
         self.on_probe(ProbeEvent::Connected, ctx);
+        // A command that selected a speaker preset during the start has set the mark.
+        self.read_old_filter(ctx);
     }
 
     /// Drop the connection and mark the entities unavailable. Without `want`, a `Disconnect`
@@ -876,6 +879,13 @@ impl DenonActor {
             if up { "connected" } else { "disconnected" }
         );
         self.telnet_up = up;
+        // The state can miss a change of the Dirac Live filter while telnet is down. The filter
+        // is read again when telnet is back.
+        if up {
+            self.read_old_filter(ctx);
+        } else {
+            self.expected.filter.set();
+        }
         self.on_probe(ProbeEvent::Link(up), ctx);
         if up {
             // The failed reads over HTTP count only while telnet is down.

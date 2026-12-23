@@ -36,6 +36,16 @@ A section without text stops the release.
   `locales` and files that git does not track count too.
 - A command sequence of the remote is refused when its commands times the repeat count are more
   than 200.
+- Only for receivers with Dirac Live: a command that changes a speaker setting sends nothing and
+  is answered OK while a Dirac Live filter is active, or while the receiver has not reported its
+  filter. This holds for subwoofer off, the subwoofer levels and level adjust, the channel levels
+  (not the tactile channel), the center level, front height, the surround back mode, bass sync,
+  the dialog level and dialog level adjust, as switches, numbers, simple commands and text for
+  the receiver. The same holds for a short time after a speaker preset change and after a telnet
+  reconnect, until the receiver has reported its filter again. The log has the reason at info
+  level. In HTTP
+  mode the filter is never reported, so these commands are never sent there. See "Speaker
+  settings and Dirac Live" in the README.
 - A command that the receiver has no command for, or that the driver does not know, is always
   answered OK and logged, for every entity (before: an error for some).
 - An error answer for a command that is not supported (501) has the text `Unknown command: ` and

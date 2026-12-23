@@ -15,6 +15,7 @@ mod typed;
 pub use typed::{CallFuture, Run};
 
 use crate::config_store::{DeviceConfig, Feature};
+use crate::speaker_text::table_text_changes_speakers;
 use denon_marantz::Toggle;
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -43,6 +44,8 @@ pub struct Entry {
     /// The toggle of the setting, if the library knows another form of the command, see
     /// [`setting_of`].
     setting: Option<Toggle>,
+    /// One of the values of the text changes a speaker setting, see [`Entry::changes_speakers`].
+    speakers: bool,
 }
 
 /// Two entries with the same name are equal: the table has each name once.
@@ -76,6 +79,7 @@ static ENTRIES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
                 feature: parts.next().and_then(Feature::parse),
                 toggle: toggle_of(name),
                 setting: setting_of(name),
+                speakers: table_text_changes_speakers(text),
             })
         })
         .collect()
@@ -135,6 +139,12 @@ impl Entry {
     /// sends the other value than the one in the state.
     pub const fn toggle(&self) -> Option<Toggle> {
         self.toggle
+    }
+
+    /// The command changes a speaker setting, or it is a toggle and one of its values does. It
+    /// must pass `speakers::check`: a toggle with the value that it sends.
+    pub const fn changes_speakers(&self) -> bool {
+        self.speakers
     }
 
     /// The command steps a level of the receiver up or down: its text ends with ` UP` or ` DOWN`,
@@ -221,6 +231,83 @@ mod tests {
             is_dirac_supported: None,
             signal_poll_secs: Some(0),
             ..crate::entities::tests::base_cfg()
+        }
+    }
+
+    /// The commands of the table that change a speaker setting, found here by the first word of
+    /// their text, are the ones that the driver checks before it sends them, see
+    /// [`Entry::changes_speakers`]. A new row of one of these settings changes a count.
+    #[test]
+    fn every_command_that_changes_a_speaker_setting_is_checked() {
+        // The setting of a text: its first word, without the number of a channel.
+        let setting = |text: &'static str| {
+            let word = text.split([' ', ':']).next().unwrap_or(text);
+            if word.starts_with("CV") {
+                "CV"
+            } else {
+                word.trim_end_matches(|c: char| c.is_ascii_digit())
+            }
+        };
+        let settings = [
+            "CV", "PSSWL", "PSCLV", "PSFH", "PSSB", "PSBSC", "PSDIL", "PSSWR",
+        ];
+        let mut counts = [0_usize; 8];
+        let (mut toggles, mut free) = (Vec::new(), Vec::new());
+        for entry in ENTRIES.iter() {
+            let found = entry
+                .text
+                .split(" / ")
+                .find_map(|text| settings.iter().position(|s| *s == setting(text)));
+            let Some(found) = found else {
+                assert!(!entry.changes_speakers(), "{}", entry.name);
+                continue;
+            };
+            if !entry.changes_speakers() {
+                free.push(entry.name);
+                continue;
+            }
+            counts[found] += 1;
+            if entry.toggle.is_some() {
+                toggles.push(entry.name);
+            } else {
+                // The typed call is checked before it runs, see `simple_run`.
+                assert!(entry.typed().is_some(), "{}", entry.name);
+            }
+        }
+        // The tactile channel and subwoofer on are the only commands of these settings that are
+        // not checked.
+        free.sort_unstable();
+        assert_eq!(
+            vec![
+                "SUBWOOFER_ON",
+                "TACTILE_CHANNEL_LEVEL_DOWN",
+                "TACTILE_CHANNEL_LEVEL_UP",
+                "TACTILE_CHANNEL_OFF",
+                "TACTILE_CHANNEL_ON",
+                "TACTILE_CHANNEL_TOGGLE",
+            ],
+            free
+        );
+        assert_eq!([67, 11, 0, 3, 6, 2, 5, 2], counts);
+        assert_eq!(
+            vec![
+                "SUBWOOFER_TOGGLE",
+                "SUBWOOFER_LEVEL_ADJUST_TOGGLE",
+                "FRONT_HEIGHT_TOGGLE",
+                "DIALOG_LEVEL_ADJUST_TOGGLE",
+            ],
+            toggles
+        );
+        for name in [
+            "SPEAKER_PRESET_1",
+            "SPEAKER_PRESET_2",
+            "SPEAKER_PRESET_TOGGLE",
+            "EFFECT_SPEAKER_SELECTION_FRONT_HEIGHT",
+            "EFFECT_SPEAKER_SELECTION_OFF",
+            "DIALOG_ENHANCER_OFF",
+            "LFE_UP",
+        ] {
+            assert!(!get(name).expect("in the table").changes_speakers());
         }
     }
 

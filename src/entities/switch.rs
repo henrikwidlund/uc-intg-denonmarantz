@@ -5,7 +5,9 @@
 
 use crate::config_store::{BeforeRead, DeviceConfig};
 use crate::device::state::Dirty;
-use crate::entities::{Attributes, EntityKind, SwitchKind, View, drop_same, entity_name, store};
+use crate::entities::{
+    Attributes, EntityKind, SwitchKind, View, drop_same, entity_name, speakers, store,
+};
 use crate::errors::ServiceError;
 use denon_marantz::proto::Trigger;
 use denon_marantz::{Avr, Query, State, Toggle};
@@ -193,10 +195,32 @@ fn target(op: SwitchOp, current: Option<bool>) -> Result<bool, ServiceError> {
     }
 }
 
-/// Run a switch command: `on`, `off` or `toggle`.
-pub async fn command(avr: &Avr, kind: SwitchKind, op: SwitchOp) -> Result<(), ServiceError> {
-    let current = avr.with_state(|state| value(state, kind));
-    let on = target(op, current)?;
+/// Run a switch command: `on`, `off` or `toggle`. A command that changes a speaker setting must
+/// pass [`speakers::check`]. The new state and the check read the state once: a value that changes
+/// between them cannot get past the check.
+pub async fn command(
+    avr: &Avr,
+    cfg: &DeviceConfig,
+    mark: &speakers::FilterMark,
+    kind: SwitchKind,
+    op: SwitchOp,
+) -> Result<(), ServiceError> {
+    // Only a switch of a speaker setting needs the rule.
+    let rule = speakers::switch_of_speakers(kind).then(|| speakers::rule(cfg, avr, mark));
+    let on = avr.with_state(|state| {
+        let on = target(op, value(state, kind))?;
+        if let Some(rule) = rule
+            && speakers::switch_changes_speakers(kind, on)
+        {
+            speakers::check(rule, state)?;
+        }
+        Ok::<_, ServiceError>(on)
+    })?;
+    set(avr, kind, on).await
+}
+
+/// Turn a switch on or off, without the check of [`command`].
+async fn set(avr: &Avr, kind: SwitchKind, on: bool) -> Result<(), ServiceError> {
     let sound = avr.sound();
     match kind {
         SwitchKind::ToneControl => avr.tone().set_enabled(on).await?,

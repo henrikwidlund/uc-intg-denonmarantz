@@ -10,12 +10,13 @@ use crate::entities::command::DeviceOp;
 use crate::entities::media_player::{self, Action};
 use crate::entities::select::SelectOp;
 use crate::entities::{
-    EntityKind, SelectKind, View, is_off, number, remote, select, simple_commands, switch,
+    EntityKind, SelectKind, View, is_off, number, remote, select, simple_commands, speakers, switch,
 };
 use crate::errors::ServiceError;
+use crate::speaker_text::changes_speakers;
 use denon_marantz::heos::PlayState;
 use denon_marantz::proto::{PlayingKind, Power};
-use denon_marantz::{Avr, Command, RemoteKey, State, Toggle, Zone};
+use denon_marantz::{Avr, Brand, Command, RemoteKey, State, Toggle, Zone};
 use log::warn;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -25,11 +26,16 @@ use tokio::time::{Instant, sleep, sleep_until};
 /// A mute value from a command is used for the next toggle for this long.
 const EXPECTED_MAX_AGE: Duration = Duration::from_secs(3);
 
-/// Values set by the last commands. Only mute uses it. The library toggles read the state of the
-/// receiver, and a run of steps keeps its own values (see [`run_steps`]).
+/// What the last commands left: the mute value that they set, and the mark of the Dirac Live
+/// filter. The library toggles read the state of the receiver, and a run of steps keeps its own
+/// values (see [`run_steps`]).
 #[derive(Debug, Default)]
 pub struct Expected {
     mute: Mutex<Option<(Instant, bool)>>,
+    /// Set around a command that selects a speaker preset (see
+    /// [`speakers::FilterMark::around`]), and by the actor: for a reported speaker preset
+    /// change, lost changes and a telnet link that goes down.
+    pub filter: speakers::FilterMark,
 }
 
 impl Expected {
@@ -53,6 +59,7 @@ impl Expected {
         if let Ok(mut guard) = self.mute.lock() {
             *guard = None;
         }
+        self.filter.clear();
     }
 }
 
@@ -90,7 +97,9 @@ pub async fn run_steps(
             };
             if let Some(toggle) = action_toggle(action) {
                 let state = values.state(avr);
-                let command = send_toggle(avr, state.as_ref(), toggle).await?;
+                let _mark = action_selects_preset(action).then(|| expected.filter.around());
+                let command =
+                    send_toggle(avr, cfg, expected, state.as_ref(), action, toggle).await?;
                 values.note(toggle, command);
             } else if let Some(command) = power_command(action) {
                 avr.send(Zone::Main, command).await?;
@@ -221,18 +230,54 @@ const fn power_command(action: &Action) -> Option<Command<'static>> {
     }
 }
 
-/// Send the other value of `toggle`: of `state` if given, else of the state of the receiver. An
-/// unknown value is an error, and nothing is sent. The library opens the setup menu while its
-/// state is not known.
+/// Send the other value of the toggle of `action`: of `state` if given, else of the state of the
+/// receiver. An unknown value is an error, and nothing is sent. The library opens the setup menu
+/// while its state is not known. A toggle of a speaker setting goes through [`checked_toggle`].
 async fn send_toggle(
     avr: &Avr,
+    cfg: &DeviceConfig,
+    expected: &Expected,
     state: Option<&State>,
+    action: &Action,
     toggle: Toggle,
 ) -> Result<Command<'static>, ServiceError> {
+    if matches!(action, Action::Simple(entry) if entry.changes_speakers()) {
+        let rule = speakers::rule(cfg, avr, &expected.filter);
+        let brand = avr.info().brand;
+        let check = |state: &State| checked_toggle(brand, rule, state, toggle);
+        let command = state.map_or_else(|| avr.with_state(check), check)?;
+        avr.send(toggle.zone(), command).await?;
+        return Ok(command);
+    }
     Ok(match state {
         Some(state) => avr.toggle_from(state, toggle).await,
         None => avr.toggle(toggle).await,
     }?)
+}
+
+/// The command that sends the other value of a toggle of a speaker setting than the one in
+/// `state`. A command that changes a speaker setting, and a toggle of an unknown value, must pass
+/// [`speakers::check`] with the same `state`: a value that changes between the check and the
+/// command cannot get past the check. Subwoofer on passes without it. `rule`: see
+/// [`speakers::rule`].
+fn checked_toggle(
+    brand: Brand,
+    rule: speakers::Rule,
+    state: &State,
+    toggle: Toggle,
+) -> Result<Command<'static>, ServiceError> {
+    let Some(command) = toggle.command(state) else {
+        speakers::check(rule, state)?;
+        return Err(denon_marantz::Error::ToggleStateUnknown(toggle).into());
+    };
+    let mut line = String::with_capacity(16);
+    command
+        .write_line(brand, toggle.zone(), &mut line)
+        .map_err(denon_marantz::Error::InvalidCommand)?;
+    if changes_speakers(&line, "") {
+        speakers::check(rule, state)?;
+    }
+    Ok(command)
 }
 
 /// An entity command for [`run`].
@@ -309,6 +354,8 @@ impl Job {
 
     /// The command does not read the state, so it can run before the start has read it. Next,
     /// previous and stop read it on a receiver that can have HEOS: they go to HEOS while it plays.
+    /// The text of `send_cmd` reads only the Dirac Live filter, and only for a speaker setting: it
+    /// is not sent while the filter is not known.
     pub fn without_state(&self, cfg: &DeviceConfig) -> bool {
         self.action()
             .is_some_and(|action| action_without_state(cfg, action))
@@ -373,6 +420,8 @@ pub async fn run(
             if is_off(&view) && select_kind != SelectKind::InputSource {
                 return Ok(());
             }
+            let preset = select_kind == SelectKind::SpeakerPreset;
+            let _mark = preset.then(|| expected.filter.around());
             select_command(avr, &view, select_kind, op).await
         }
         (EntityKind::Switch(switch_kind), DeviceOp::Switch(op)) => {
@@ -380,13 +429,13 @@ pub async fn run(
             if receiver_off(avr) {
                 return Ok(());
             }
-            switch::command(avr, switch_kind, *op).await
+            switch::command(avr, cfg, &expected.filter, switch_kind, *op).await
         }
         (EntityKind::Number(number_kind), DeviceOp::Number(op)) => {
             if receiver_off(avr) {
                 return Ok(());
             }
-            number::command(avr, number_kind, *op).await
+            number::command(avr, cfg, &expected.filter, number_kind, *op).await
         }
         // `Job::sort` gives no job for an operation of another entity.
         _ => Err(mismatch(msg.kind)),
@@ -547,12 +596,21 @@ fn on_hd_radio(avr: &Avr) -> bool {
 
 /// Run a simple command that does not toggle. The typed call of the library checks the state and
 /// the range. A command without one is not supported: the text of the table is not sent.
-async fn simple_run(avr: &Avr, entry: &simple_commands::Entry) -> Result<(), ServiceError> {
+/// A command that changes a speaker setting must pass [`speakers::allowed`].
+async fn simple_run(
+    avr: &Avr,
+    cfg: &DeviceConfig,
+    mark: &speakers::FilterMark,
+    entry: &simple_commands::Entry,
+) -> Result<(), ServiceError> {
     // The text of a toggle has both values: it must go through `send_toggle`.
     debug_assert!(entry.toggle().is_none(), "{}", entry.name);
     let Some(run) = entry.typed() else {
         return Err(ServiceError::NotSupported(entry.name.into()));
     };
+    if entry.changes_speakers() {
+        speakers::allowed(avr, cfg, mark)?;
+    }
     run(avr).await?;
     Ok(())
 }
@@ -579,6 +637,17 @@ where
     Ok(())
 }
 
+/// The command of `action` selects a speaker preset.
+fn action_selects_preset(action: &Action) -> bool {
+    match action {
+        Action::Simple(entry) => speakers::selects_preset(entry.text(true)),
+        Action::Raw(text) => speakers::selects_preset(text),
+        _ => false,
+    }
+}
+
+/// Run one action. The filter mark of `expected` is set around an action that selects a speaker
+/// preset, see [`speakers::FilterMark::around`]. The actor reads the filter after the command.
 async fn action_run(
     target: &GatedAvr,
     heos: Option<&heos::Link>,
@@ -587,13 +656,14 @@ async fn action_run(
     action: &Action,
     deadline: Option<Instant>,
 ) -> Result<(), ServiceError> {
+    let _mark = action_selects_preset(action).then(|| expected.filter.around());
     let avr: &Avr = target.avr();
     let zone = avr.zone(Zone::Main)?;
     if let Some(result) = heos_transport(heos, avr, action, deadline).await {
         return result;
     }
     if let Some(toggle) = action_toggle(action) {
-        send_toggle(avr, None, toggle).await?;
+        send_toggle(avr, cfg, expected, None, action, toggle).await?;
         return Ok(());
     }
     match action {
@@ -660,8 +730,11 @@ async fn action_run(
             zone.power_on().await?;
             zone.select_source(source).await?;
         }
-        Action::Simple(entry) => simple_run(avr, entry).await?,
+        Action::Simple(entry) => simple_run(avr, cfg, &expected.filter, entry).await?,
         Action::Raw(text) => {
+            if changes_speakers(text, "") {
+                speakers::allowed(avr, cfg, &expected.filter)?;
+            }
             send(avr, Command::Raw(text)).await?;
             // The receiver does not send a new name by itself. The selects with names need telnet.
             // The read waits while a probe runs: the command does not wait for it.

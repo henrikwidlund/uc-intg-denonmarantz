@@ -1529,6 +1529,12 @@ pub(in crate::device) mod test_hooks {
 
     hook!(LoseConnection => (), |_, act, ctx| act.lost_connection(ctx));
 
+    /// Handle the changes of the receiver as lost, as after a change stream that lagged. For
+    /// tests.
+    pub struct LoseChanges;
+
+    hook!(LoseChanges => (), |_, act, ctx| act.changed(act.generation, None, ctx));
+
     impl DenonActor {
         /// Set the time before a page or a telnet query that failed is tried again. For tests.
         pub const fn with_retry_delay(mut self, delay: Duration) -> Self {

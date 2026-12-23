@@ -16,6 +16,7 @@ pub mod remote;
 pub mod select;
 pub mod sensor;
 pub mod simple_commands;
+pub mod speakers;
 pub mod switch;
 
 #[cfg(test)]

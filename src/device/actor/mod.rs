@@ -338,6 +338,10 @@ pub struct DenonActor {
     dirty: Dirty,
     /// A read of the values in `reload_queries` is planned.
     reload_due: bool,
+    /// A read of the Dirac Live filter is planned, see `Self::read_filter_later`.
+    filter_read_due: bool,
+    /// The receiver has reported its speaker preset on this connection.
+    preset_seen: bool,
     /// The values to read again, without duplicates.
     reload_queries: Vec<Query>,
     /// Network audio was paused with the pause command. See `View::paused`.
@@ -430,6 +434,8 @@ impl DenonActor {
             emit_due: false,
             dirty: Dirty::ALL,
             reload_due: false,
+            filter_read_due: false,
+            preset_seen: false,
             reload_queries: Vec::new(),
             paused: false,
             page_retry_delay: discovery::PAGE_RETRY_DELAY,
