@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use ws::Client;
 
 /// All steps in the order of [`run`].
-const STEPS: [&str; 47] = [
+const STEPS: [&str; 48] = [
     "metadata",
     "setup",
     "entities",
@@ -53,6 +53,7 @@ const STEPS: [&str; 47] = [
     "selects",
     "remote_commands",
     "standby_run",
+    "dirac_power_probe",
     "mute",
     "source",
     "sound_mode",
@@ -90,7 +91,8 @@ const BASE_STEPS: [&str; 3] = ["setup", "entities", "states"];
 /// the driver log. They always run, also after a stop with a signal, see [`run`].
 const END_STEPS: [&str; 2] = ["restore_power", "log"];
 /// Steps that run only if `--only` names them.
-const OPT_IN_STEPS: [&str; 5] = [
+const OPT_IN_STEPS: [&str; 6] = [
+    "dirac_power_probe",
     "hold",
     "receiver_restart",
     "setup_off",
@@ -1390,6 +1392,9 @@ async fn middle_steps(ctx: &mut Ctx) {
     ctx.step("remote_commands", checks::remote_commands).await;
     // Runs only with `--only standby_run`.
     ctx.step("standby_run", checks::standby_run).await;
+    // Runs only with `--only dirac_power_probe`.
+    ctx.step("dirac_power_probe", checks::dirac_power_probe)
+        .await;
     ctx.step("mute", checks::mute).await;
     ctx.step("source", checks::source).await;
     ctx.step("sound_mode", checks::sound_mode).await;

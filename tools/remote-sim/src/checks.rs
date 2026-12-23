@@ -21,6 +21,7 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
 
+mod dirac_probe;
 mod keys;
 mod lookup;
 mod media;
@@ -31,6 +32,7 @@ mod signal;
 
 use parts::EMPTY;
 
+pub use dirac_probe::dirac_power_probe;
 pub use keys::media_keys;
 pub use lookup::address_lookup;
 pub use media::media_info;
@@ -2580,10 +2582,10 @@ const STANDBY_REPORT_MS: u64 = 5000;
 /// sent, and `enter_standby` [`STANDBY_AFTER_MS`] later. The driver must log the stop of the run
 /// (see [`wait_run_stopped`]) in less than [`STANDBY_RUN_STOP_MS`]. The check waits until the
 /// second connection shows the step that was sent (at most [`STANDBY_REPORT_MS`]); then the
-/// dimmer on the second connection must not change in the time of one more step. Then the Remote wakes up and the
-/// dimmer is set back to its start option, also after a failure. A run whose stop was not seen
-/// gets a new run before the dimmer is set back, see [`stop_run`]. Skips if the start dimmer
-/// option is not known: the toggles could not be set back.
+/// dimmer on the second connection must not change in the time of one more step. Then the Remote
+/// wakes up and the dimmer is set back to its start option, also after a failure. A run whose stop
+/// was not seen gets a new run before the dimmer is set back, see [`stop_run`]. Skips if the start
+/// dimmer option is not known: the toggles could not be set back.
 pub async fn standby_run(ctx: &mut Ctx) -> Check {
     const TOGGLE: &str = "DIMMER_TOGGLE";
     ensure_on(ctx).await?;

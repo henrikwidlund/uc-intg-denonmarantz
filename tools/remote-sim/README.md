@@ -565,7 +565,7 @@ Volume during the set back:
 
 The steps run in this order: `metadata`, `setup`, `entities`, `states`, `position_sends`, `values`, `signal`, `heos`,
 `media_keys`, `media_info`, `remote_ui`, `standby`, `remote_wake`, `quick_wake`, `unused_receiver`, `selects`,
-`remote_commands`, `standby_run`, `mute`, `source`, `sound_mode`, `volume`, `power`, `abort_setup`,
+`remote_commands`, `standby_run`, `dirac_power_probe`, `mute`, `source`, `sound_mode`, `volume`, `power`, `abort_setup`,
 `setup_off`, `http_mode`, `configure_options`, `volume_step`, `hold`, `probe_again`, `backup_restore`,
 `unreachable`, `config_file`, `address_lookup`, `driver_restart`, `start_commands`, `debug_log`, `python_config`, `broken_config`,
 `select_sweep`, `extra_entities`, `sound_number_steps`, `settings_restore`, `simple_commands`, `receiver_restart`,
@@ -856,6 +856,11 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
     the next 2.5 s.
   - After a failure, a run that can still be open (its stop was not seen) gets such a new run before the dimmer
     is set back.
+- `dirac_power_probe` runs only with `--only dirac_power_probe`. It is a measurement and checks nothing. It
+  switches the receiver off and on through the media player of the driver, with the mute, the skips and the volume
+  rules of `power`. On the second connection it sends only the query `PSDIRAC ?`: with the receiver on, 3 s and
+  20 s after the standby, and 1.5 s after the `ZMON` report of the power on. The note has the answers, the time
+  from the off command to `ZMOFF` and from the on command to `ZMON`, and each power and filter line with its time.
 - `standby_run` runs only with `--only standby_run`. It sends the standby event while a long run of the remote
   entity is active: a `send_cmd` with `DIMMER_TOGGLE`, repeat 20 and 2 s between the steps, and the standby event
   1.5 s later. The driver log must have the line "stopped, steps sent" for the run in less than 1.5 s, and the
@@ -1059,7 +1064,8 @@ Only one receiver address is allowed. An unknown option is refused.
 - A check that is in both lists does not run.
 - `restore_power` and `log` always run at the end, also with `--only` and `--skip`.
 - If `metadata`, `setup`, `entities` or `states` fails, only `restore_power` and `log` run after it.
-- `hold`, `receiver_restart`, `setup_off`, `standby_run` and `start_commands` run only if `--only` names them.
+- `dirac_power_probe`, `hold`, `receiver_restart`, `setup_off`, `standby_run` and `start_commands` run only if
+  `--only` names them.
 
 `--kinds` and `--avoid-sources`:
 
