@@ -13,10 +13,12 @@ use crate::entities::{
     EntityKind, SelectKind, View, is_off, number, remote, select, simple_commands, speakers, switch,
 };
 use crate::errors::ServiceError;
-use crate::speaker_text::changes_speakers;
 use denon_marantz::heos::PlayState;
+use denon_marantz::proto::telnet::{
+    changes_speaker_setting, selects_dirac_slot, selects_speaker_preset,
+};
 use denon_marantz::proto::{PlayingKind, Power};
-use denon_marantz::{Avr, Brand, Command, RemoteKey, State, Toggle, Zone};
+use denon_marantz::{Avr, Command, RemoteKey, State, Toggle, Zone};
 use log::warn;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -315,8 +317,7 @@ async fn send_toggle(
 ) -> Result<Command<'static>, ServiceError> {
     if matches!(action, Action::Simple(entry) if entry.changes_speakers()) {
         let rule = speakers::rule(cfg, avr, &expected.filter);
-        let brand = avr.info().brand;
-        let check = |state: &State| checked_toggle(brand, rule, state, toggle);
+        let check = |state: &State| checked_toggle(rule, state, toggle);
         let command = state.map_or_else(|| avr.with_state(check), check)?;
         avr.send(toggle.zone(), command).await?;
         return Ok(command);
@@ -333,7 +334,6 @@ async fn send_toggle(
 /// command cannot get past the check. Subwoofer on passes without it. `rule`: see
 /// [`speakers::rule`].
 fn checked_toggle(
-    brand: Brand,
     rule: speakers::Rule,
     state: &State,
     toggle: Toggle,
@@ -342,11 +342,7 @@ fn checked_toggle(
         speakers::check(rule, state)?;
         return Err(denon_marantz::Error::ToggleStateUnknown(toggle).into());
     };
-    let mut line = String::with_capacity(16);
-    command
-        .write_line(brand, toggle.zone(), &mut line)
-        .map_err(denon_marantz::Error::InvalidCommand)?;
-    if changes_speakers(&line, "") {
+    if command.changes_speaker_setting() {
         speakers::check(rule, state)?;
     }
     Ok(command)
@@ -713,12 +709,13 @@ where
 }
 
 /// The filter of the state can be old after the command of `action`. The command selects a
-/// speaker preset or a Dirac Live filter slot. Or the start of the connection has ended
+/// speaker preset or a Dirac Live filter slot: the library tells which text does
+/// (`selects_speaker_preset`, `selects_dirac_slot`). Or the start of the connection has ended
 /// (`started`) and the command can turn the main zone on: power on, the power toggle, a source
 /// select, which sends power on first, and text of [`speakers::turns_main_on`]. These count also
 /// when the zone is on. A command for zone 2 or zone 3 does not count.
 fn action_marks_filter(action: &Action, started: bool) -> bool {
-    let selects = |text| speakers::selects_preset(text) || speakers::selects_filter_slot(text);
+    let selects = |text| selects_speaker_preset(text) || selects_dirac_slot(text);
     match action {
         Action::On | Action::Toggle | Action::SelectSource(_) => started,
         Action::Simple(entry) => {
@@ -819,7 +816,7 @@ async fn action_run(
         }
         Action::Simple(entry) => simple_run(avr, cfg, &expected.filter, entry).await?,
         Action::Raw(text) => {
-            if changes_speakers(text, "") {
+            if changes_speaker_setting(text) {
                 speakers::allowed(avr, cfg, &expected.filter)?;
             }
             send(avr, Command::Raw(text)).await?;
@@ -1096,6 +1093,12 @@ mod tests {
             simple("DIRAC_LIVE_FILTER_SLOT1"),
             raw("SPPR 2"),
             raw("psdirac 3"),
+            // Only the bare query of the speaker preset is a query.
+            raw("SPPR 2?"),
+            raw("SP PR 1"),
+            raw("SPPR ??"),
+            raw("SPPR"),
+            raw("PSDIRAC 1?"),
         ] {
             for started in [false, true] {
                 assert!(action_marks_filter(&action, started), "{action:?}");
@@ -1132,7 +1135,9 @@ mod tests {
             raw("Z2OFF"),
             raw("Z2?"),
             raw("SPPR ?"),
+            raw(" sppr? "),
             raw("PSDIRAC OFF"),
+            raw("PSDIRAC ?"),
             raw("SITV"),
         ] {
             for started in [false, true] {

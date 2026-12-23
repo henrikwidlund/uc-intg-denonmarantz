@@ -944,6 +944,48 @@ async fn speaker_settings_are_refused_while_a_dirac_filter_is_active() {
     .await;
 }
 
+/// Text of the user is checked by the rule of the library. With an active filter, the text forms
+/// that are easy to get wrong are refused or sent as the rule says: a value in front of the `?`
+/// and the reset of the channel levels are no queries, and lower case counts. A query with a
+/// channel name or a digit, subwoofer on and the tactile channel are sent.
+#[tokio::test]
+async fn text_of_the_user_is_checked_for_speaker_settings_in_its_edge_cases() {
+    use crate::entities::speakers::FILTER_ACTIVE;
+    local(async {
+        let rig = speaker_rig(with_a_dirac_filter, "ON", "Slot 2").await;
+        let refused = ["PSSWR OFF?", "cvsw off", "CVZRL ?", "CVFL 50?"];
+        let sent = ["CVFL ?", "PSSWL2 ?", "CVSW ON", "CVTTR UP"];
+        let known = rig.telnet.received().len();
+        for text in refused {
+            let answer = rig.actor.send(send_cmd(text)).await.expect("send");
+            assert_eq!(
+                Err(ServiceError::Blocked(FILTER_ACTIVE.into())),
+                answer,
+                "{text}"
+            );
+        }
+        for text in sent {
+            rig.actor
+                .send(send_cmd(text))
+                .await
+                .expect("send")
+                .unwrap_or_else(|e| panic!("{text}: {e}"));
+        }
+        // The lines come in the order of the commands, so a refused text would be here by now.
+        until("the texts that are sent", || {
+            let received = rig.telnet.received();
+            sent.iter()
+                .all(|text| received[known..].iter().any(|line| line == text))
+        })
+        .await;
+        let received = rig.telnet.received();
+        for text in refused {
+            assert!(!received[known..].iter().any(|line| line == text), "{text}");
+        }
+    })
+    .await;
+}
+
 /// A toggle of a speaker setting with an unknown state could change the setting. With an active
 /// filter, the switch and the simple command both answer with the reason of the filter, not with
 /// the unknown state, and nothing is sent.

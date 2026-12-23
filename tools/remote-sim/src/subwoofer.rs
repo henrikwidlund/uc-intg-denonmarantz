@@ -10,14 +10,15 @@
 //!   receiver holds a filter, or while the slots are not known. This rule is stricter than the rule
 //!   of the driver: the tool turns the filter off and then sends every command, which is the order
 //!   after which the receiver reported its slots as empty.
-//! - The tool sends no command that changes a speaker setting (see `speaker_text`, the list of the
-//!   driver) while a filter is active, or while the selected filter is not known.
+//! - The tool sends no command that changes a speaker setting (`changes_speaker_setting` of the
+//!   library, the list of the driver) while a filter is active, or while the selected filter is not
+//!   known.
 //!
 //! The second connection reads the slots and the filter from the receiver right before the
 //! command: the rules do not use what the driver shows.
 
 use crate::oracle;
-use crate::speaker_text::changes_speakers;
+use denon_marantz::proto::telnet::changes_speaker_setting;
 use denon_marantz::proto::{DiracFilter, DiracSlot};
 use denon_marantz::{Ask, Avr, Query};
 
@@ -114,7 +115,7 @@ pub async fn line_stop(avr: &Avr, line: &str) -> Option<&'static str> {
     {
         return Some(why);
     }
-    if changes_speakers(line, "") {
+    if changes_speaker_setting(line) {
         return keep_speakers(avr).await;
     }
     None
@@ -259,9 +260,9 @@ mod tests {
     }
 
     /// The commands of the sweep that need [`keep_speakers`] are the ones that the driver checks:
-    /// both use `speaker_text`. The sweep has commands of every setting of the rule. The speaker
-    /// presets, subwoofer on, the effect speaker selection and the tactile channel are not among
-    /// them.
+    /// both use `speaker_text` and the rule of the library. The sweep has commands of every setting
+    /// of the rule. The speaker presets, subwoofer on, the effect speaker selection and the tactile
+    /// channel are not among them.
     #[test]
     fn the_sweep_checks_the_commands_that_change_a_speaker_setting() {
         use crate::speaker_text::table_text_changes_speakers;

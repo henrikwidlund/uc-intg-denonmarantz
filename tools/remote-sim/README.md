@@ -369,8 +369,9 @@ late counts as not known.
      when the saved settings have the subwoofers on: else the set back would have to turn them off. A command
      of another command file whose text sets `PSSWR` or `CVSW` to on or off follows the same rule.
 2. No command that changes a speaker setting is sent while the receiver reports an active Dirac Live filter, or
-   while the filter is not known (`PSDIRAC ?`). The list is the one of the driver (`src/speaker_text.rs`, see
-   "Speaker settings and Dirac Live" in the README of the driver): subwoofer off, the subwoofer levels and
+   while the filter is not known (`PSDIRAC ?`). The list is the one that the driver uses
+   (`changes_speaker_setting` of the library, see "Speaker settings and Dirac Live" in the README of the
+   driver): subwoofer off, the subwoofer levels and
    level adjust, the channel levels without the tactile channel, the center level, front height, the surround
    back mode, bass sync, the dialog level and dialog level adjust. A receiver without Dirac Live gets these
    commands. The effect speaker selection and the tactile channel are not in the list and are sent.

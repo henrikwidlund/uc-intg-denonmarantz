@@ -288,8 +288,11 @@ sequenceDiagram
   list)
   (`speakers::check`,
   [ADR 0061](adr/0061-speaker-settings-are-not-changed-while-a-dirac-live-filter-is-active.md)).
-  One function decides which text changes a speaker setting (`changes_speakers` in
-  `src/speaker_text.rs`, which `tools/remote-sim` also builds). The paths are the switches
+  The library decides which command changes a speaker setting (`changes_speaker_setting` of
+  `denon_marantz::proto::telnet` for a text and of `Command` for a typed command), and which
+  text selects a speaker preset or a filter slot (`selects_speaker_preset`,
+  `selects_dirac_slot`). `src/speaker_text.rs`, which `tools/remote-sim` also builds, splits a
+  text of the command table into its commands for it. The paths are the switches
   (`switch::command`), the numbers (`number::command`), the simple commands
   (`commands::simple_run`), their toggles (`commands::checked_toggle`) and text of the user
   (`commands::action_run`). The log line of this refusal is at info level

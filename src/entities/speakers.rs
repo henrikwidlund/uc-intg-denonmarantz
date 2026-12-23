@@ -13,15 +13,15 @@
 //! all Dirac Live filter slots as empty and ignores a filter selection, until the receiver is
 //! powered off and on again.
 //!
-//! [`changes_speakers`] of `speaker_text` decides which texts change a speaker setting. The simple
-//! commands, the switches, the numbers and the text of `send_cmd` all ask it.
+//! The library decides which commands change a speaker setting (`changes_speaker_setting` of
+//! `denon_marantz::proto::telnet` for a text, and the method of `Command` with the same name).
+//! The simple commands, the switches, the numbers and the text of `send_cmd` all ask it.
 
 use crate::config_store::DeviceConfig;
-use crate::entities::{NumberKind, SwitchKind, number, switch};
+use crate::entities::{NumberKind, SwitchKind};
 use crate::errors::ServiceError;
-use crate::speaker_text::changes_speakers;
-use denon_marantz::proto::DiracFilter;
-use denon_marantz::{Avr, Brand, Query, State};
+use denon_marantz::proto::{DiracFilter, SoundSettingValue, SoundStep};
+use denon_marantz::{Avr, Command, State};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -143,28 +143,6 @@ impl Drop for Around<'_> {
     }
 }
 
-/// The text of a command selects a speaker preset, for example `SPPR 2` or the `SPPR 1/2` of
-/// the command table.
-pub fn selects_preset(text: &str) -> bool {
-    let text = text.trim_ascii();
-    text.get(..4)
-        .is_some_and(|name| name.eq_ignore_ascii_case("SPPR"))
-        && !text.ends_with('?')
-}
-
-/// The text of a command selects a Dirac Live filter slot, for example `PSDIRAC 2`. Spaces and
-/// the case do not count. `PSDIRAC OFF` and the query `PSDIRAC ?` select no slot. Every other
-/// text of the setting counts, so a value that is not known is on the safe side.
-pub fn selects_filter_slot(text: &str) -> bool {
-    let mut text = text
-        .bytes()
-        .filter(|byte| !byte.is_ascii_whitespace())
-        .map(|byte| byte.to_ascii_uppercase());
-    "PSDIRAC".bytes().all(|byte| text.next() == Some(byte))
-        && !text.clone().eq("OFF".bytes())
-        && !text.eq("?".bytes())
-}
-
 /// The text of a command can turn the main zone on: it starts with `PWON` or `ZMON`. Spaces and
 /// the case do not count. Power off, a query and the power commands of zone 2 and zone 3 do not
 /// turn it on.
@@ -227,12 +205,51 @@ pub fn allowed(avr: &Avr, cfg: &DeviceConfig, mark: &FilterMark) -> Result<(), S
     avr.with_state(|state| check(rule, state))
 }
 
-/// The setting of `query` gets `value`, as a text for [`changes_speakers`]. Both brands have the
-/// same query texts for the speaker settings.
-fn setting_changes_speakers(query: Query, value: &str) -> bool {
-    query
-        .text(Brand::Denon)
-        .is_some_and(|text| changes_speakers(text.trim_end_matches('?'), value))
+/// The sound setting that a switch sets to `on`. `None`: the switch sets no sound setting, so it
+/// changes no speaker setting.
+const fn switch_setting(kind: SwitchKind, on: bool) -> Option<SoundSettingValue> {
+    use SoundSettingValue as V;
+    Some(match kind {
+        SwitchKind::ToneControl
+        | SwitchKind::DynamicEq
+        | SwitchKind::Trigger1
+        | SwitchKind::Trigger2
+        | SwitchKind::Trigger3
+        | SwitchKind::BluetoothTransmitter
+        | SwitchKind::AudysseyLfc => return None,
+        SwitchKind::Subwoofer => V::Subwoofer(on),
+        SwitchKind::SubwooferLevelAdjust => V::SubwooferLevelAdjust(on),
+        SwitchKind::CinemaEq => V::CinemaEq(on),
+        SwitchKind::LoudnessManagement => V::LoudnessManagement(on),
+        SwitchKind::SpeakerVirtualizer => V::SpeakerVirtualizer(on),
+        SwitchKind::NeuralX => V::NeuralX(on),
+        SwitchKind::CenterSpread => V::CenterSpread(on),
+        SwitchKind::GraphicEq => V::GraphicEq(on),
+        SwitchKind::HeadphoneEq => V::HeadphoneEq(on),
+        SwitchKind::DialogLevelAdjust => V::DialogLevelAdjust(on),
+        SwitchKind::FrontHeight => V::FrontHeight(on),
+        SwitchKind::AutoFlagDetect => V::AutoFlagDetect(on),
+        SwitchKind::TactileTransducer => V::TactileTransducer(on),
+        SwitchKind::ImaxSubwooferMode => V::ImaxSubwooferMode(on),
+    })
+}
+
+/// The sound setting that a number steps. `None`: the number sets no sound setting, so it
+/// changes no speaker setting.
+const fn number_step(kind: NumberKind) -> Option<SoundStep> {
+    Some(match kind {
+        NumberKind::Bass | NumberKind::Treble => return None,
+        NumberKind::Subwoofer1Level => SoundStep::SubwooferLevel(1),
+        NumberKind::Subwoofer2Level => SoundStep::SubwooferLevel(2),
+        NumberKind::Subwoofer3Level => SoundStep::SubwooferLevel(3),
+        NumberKind::Subwoofer4Level => SoundStep::SubwooferLevel(4),
+        NumberKind::DialogLevel => SoundStep::DialogLevel,
+        NumberKind::CenterLevel => SoundStep::CenterLevel,
+        NumberKind::DialogControl => SoundStep::DialogControl,
+        NumberKind::LfeLevel => SoundStep::LfeLevel,
+        NumberKind::BassSync => SoundStep::BassSync,
+        NumberKind::AudioDelay => SoundStep::AudioDelay,
+    })
 }
 
 /// The switch is one of a speaker setting: on or off changes it.
@@ -242,17 +259,23 @@ pub fn switch_of_speakers(kind: SwitchKind) -> bool {
 
 /// A switch that goes on or off changes a speaker setting.
 pub fn switch_changes_speakers(kind: SwitchKind, on: bool) -> bool {
-    setting_changes_speakers(switch::query(kind), if on { "ON" } else { "OFF" })
+    switch_setting(kind, on)
+        .is_some_and(|value| Command::SetSoundSetting(value).changes_speaker_setting())
 }
 
-/// A change of a number changes a speaker setting.
+/// A change of a number changes a speaker setting. A step and a new value give the same answer.
 pub fn number_changes_speakers(kind: NumberKind) -> bool {
-    setting_changes_speakers(number::query(kind), "UP")
+    number_step(kind).is_some_and(|step| {
+        Command::SetSoundSetting(SoundSettingValue::StepUp(step)).changes_speaker_setting()
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::entities::{number, switch};
+    use denon_marantz::proto::telnet::changes_speaker_setting;
+    use denon_marantz::{Brand, Query};
     use strum::VariantArray;
 
     /// A state from telnet lines.
@@ -347,49 +370,6 @@ mod tests {
     }
 
     #[test]
-    fn the_texts_that_select_a_speaker_preset_are_found() {
-        for text in ["SPPR 1", "SPPR 2", " sppr 2 ", "SPPR 1/2"] {
-            assert!(selects_preset(text), "{text}");
-        }
-        for text in ["SPPR ?", "SPPR?", "SPP", "PSDIRAC 1", "", "PSSWR OFF"] {
-            assert!(!selects_preset(text), "{text}");
-        }
-    }
-
-    #[test]
-    fn the_texts_that_select_a_filter_slot_are_found() {
-        for text in [
-            "PSDIRAC 1",
-            "PSDIRAC 2",
-            "PSDIRAC 3",
-            " psdirac 2 ",
-            "PSDIRAC3",
-            // A value that is not known counts.
-            "PSDIRAC 4",
-            "PSDIRAC",
-            "PSDIRAC OFF?",
-            "PSDIRAC 1?",
-        ] {
-            assert!(selects_filter_slot(text), "{text}");
-        }
-        for text in [
-            "PSDIRAC OFF",
-            "psdirac off",
-            "PSDIRACOFF",
-            "PSDIRAC ?",
-            "PSDIRAC?",
-            " psdirac ? ",
-            "PSDIRA",
-            "PSDIL 1",
-            "SPPR 2",
-            "OPDLS ?",
-            "",
-        ] {
-            assert!(!selects_filter_slot(text), "{text}");
-        }
-    }
-
-    #[test]
     fn the_texts_that_can_turn_the_main_zone_on_are_found() {
         for text in [
             "PWON", "ZMON", " zmon ", "pw on", "ZM ON", "Zm\tOn", "ZMON1",
@@ -454,5 +434,30 @@ mod tests {
             ],
             numbers
         );
+        // The text rule of the library gives the same answer for the query name of the setting
+        // with a value after it.
+        let text = |query: Query, value: &str| {
+            query.text(Brand::Denon).is_some_and(|name| {
+                changes_speaker_setting(&[name.trim_end_matches('?'), value].concat())
+            })
+        };
+        for &kind in SwitchKind::VARIANTS {
+            for (on, value) in [(true, "ON"), (false, "OFF")] {
+                assert_eq!(
+                    text(switch::query(kind), value),
+                    switch_changes_speakers(kind, on),
+                    "{kind:?} {value}"
+                );
+            }
+        }
+        for &kind in NumberKind::VARIANTS {
+            for value in ["UP", "DOWN", "50"] {
+                assert_eq!(
+                    text(number::query(kind), value),
+                    number_changes_speakers(kind),
+                    "{kind:?} {value}"
+                );
+            }
+        }
     }
 }

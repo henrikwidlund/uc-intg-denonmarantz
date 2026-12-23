@@ -4,7 +4,7 @@ The Denon and Marantz integration driver contains third-party software under the
 This file is generated from the dependencies of the release builds (`cargo about`, see
 `about.toml`); do not edit it. Run `tools/third-party-licenses.sh` to write it again.
 
-- MIT License (155)
+- MIT License (156)
 - Unicode License v3 (45)
 - ISC License (18)
 - Apache License 2.0 (6)
@@ -3351,6 +3351,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 - [if-addrs 0.15.0](https://github.com/messense/if-addrs)
+- [if-addrs 0.16.0](https://github.com/messense/if-addrs)
 
 ```
 Copyright 2018 MaidSafe.net limited.

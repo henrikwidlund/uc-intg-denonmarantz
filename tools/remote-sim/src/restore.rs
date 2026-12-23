@@ -7,11 +7,10 @@
 
 use crate::guard::{self, Switched};
 use crate::oracle::{self, ANSWER_LIMIT, Oracle};
-use crate::speaker_text::changes_speakers;
 use crate::{Fail, Options, checks, subwoofer};
 use denon_marantz::proto::telnet::{
-    AnswerShape, EventZone, Message, answer_prefix, answer_shape, answered_query, has_on_off_line,
-    is_list_end, query_for_command, query_for_text,
+    AnswerShape, EventZone, Message, answer_prefix, answer_shape, answered_query,
+    changes_speaker_setting, has_on_off_line, is_list_end, query_for_command, query_for_text,
 };
 use denon_marantz::proto::{BLOCK_RULES, BlockRule, Power, SoundModeGroup, Volume};
 use denon_marantz::{
@@ -1690,7 +1689,7 @@ fn send_order<'a>(lines: &'a [String], allow: &'a AllowLines) -> Vec<&'a str> {
         }
     }
     if let Some(i) = order.iter().position(|line| selects_filter(line))
-        && let Some(last) = order.iter().rposition(|line| changes_speakers(line, ""))
+        && let Some(last) = order.iter().rposition(|line| changes_speaker_setting(line))
         && i < last
     {
         let filter = order.remove(i);
@@ -3639,8 +3638,7 @@ mod tests {
                 .borrow()
                 .iter()
                 .any(|value| value.starts_with("PSDIRAC") && value != "PSDIRAC OFF");
-            let why = (active && crate::speaker_text::changes_speakers(line, ""))
-                .then_some(subwoofer::FILTER_ACTIVE);
+            let why = (active && changes_speaker_setting(line)).then_some(subwoofer::FILTER_ACTIVE);
             self.held.borrow_mut().decide(line, why)
         }
 
