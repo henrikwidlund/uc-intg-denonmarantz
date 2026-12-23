@@ -323,7 +323,8 @@ fn tuner_mismatch(title: &str, artist: &str, expected: (&str, &str)) -> Option<S
 /// the end, on every answer, the check reads the events while it watches the volume (see
 /// [`listen_watched`]): a receiver volume above the start volume is set back. Then the start source
 /// `old` of the driver list `list` is set back: through the owner if a rise was not lowered or a
-/// volume read failed. Then the owner stops the music (see [`ask_stop`]), watched too. A skipped
+/// volume read failed. Then the owner stops the music (see [`ask_stop`]), watched too, unless the
+/// owner skipped the play prompt. A skipped
 /// set back of the source makes the part skip if nothing failed.
 async fn bluetooth_part(ctx: &mut Ctx, old: &str, list: &[String]) -> Check {
     if !terminal() {
@@ -360,6 +361,7 @@ async fn bluetooth_part(ctx: &mut Ctx, old: &str, list: &[String]) -> Check {
     // paths do not wait in `bluetooth_shown`, so the source and the volume get 2 s to change
     // before they are compared.
     let mut stop = false;
+    let skipped = matches!(answer, Ok(Watched::Done(Answer::Skip)));
     let (body, settle_ms) = match answer {
         Ok(Watched::Done(Answer::Done)) => (
             bluetooth_shown(ctx, old, start_bt, start, &mut stop).await,
@@ -378,11 +380,14 @@ async fn bluetooth_part(ctx: &mut Ctx, old: &str, list: &[String]) -> Check {
     let volume = join_errors(rise_result(rise), settle);
     // `source_back` sends nothing if the receiver has the start source.
     let back = source_back(ctx, old, list, start, stop.then_some(VOLUME_NOT_SAFE)).await;
+    let result = add_failure(add_set_back(body, back), volume);
+    if skipped {
+        return result;
+    }
     let (stop, ended) = ask_stop(ctx, start).await;
-    let result = ended.into_iter().fold(
-        add_failure(add_set_back(body, back), volume),
-        |result, e| add_failure(result, Err(e)),
-    );
+    let result = ended
+        .into_iter()
+        .fold(result, |result, e| add_failure(result, Err(e)));
     with_stop(result, stop)
 }
 

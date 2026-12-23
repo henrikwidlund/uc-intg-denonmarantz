@@ -39,6 +39,7 @@ const STEPS: [&str; 46] = [
     "values",
     "signal",
     "heos",
+    "media_keys",
     "media_info",
     "remote_ui",
     "standby",
@@ -47,7 +48,6 @@ const STEPS: [&str; 46] = [
     "unused_receiver",
     "selects",
     "remote_commands",
-    "media_keys",
     "mute",
     "source",
     "sound_mode",
@@ -1367,6 +1367,8 @@ async fn middle_steps(ctx: &mut Ctx) {
     ctx.step("values", checks::values).await;
     ctx.step("signal", checks::signal).await;
     ctx.step("heos", checks::heos).await;
+    // Next to `heos`: both can ask the owner to start HEOS.
+    ctx.step("media_keys", checks::media_keys).await;
     ctx.step("media_info", checks::media_info).await;
     ctx.step("remote_ui", checks::remote_ui).await;
     ctx.step("standby", checks::standby).await;
@@ -1375,7 +1377,6 @@ async fn middle_steps(ctx: &mut Ctx) {
     ctx.step("unused_receiver", checks::unused_receiver).await;
     ctx.step("selects", checks::selects).await;
     ctx.step("remote_commands", checks::remote_commands).await;
-    ctx.step("media_keys", checks::media_keys).await;
     ctx.step("mute", checks::mute).await;
     ctx.step("source", checks::source).await;
     ctx.step("sound_mode", checks::sound_mode).await;

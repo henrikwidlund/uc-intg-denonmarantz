@@ -520,8 +520,8 @@ Volume during the set back:
 ## Checks
 
 The steps run in this order: `metadata`, `setup`, `entities`, `states`, `position_sends`, `values`, `signal`, `heos`,
-`media_info`, `remote_ui`, `standby`, `remote_wake`, `quick_wake`, `unused_receiver`, `selects`,
-`remote_commands`, `media_keys`, `mute`, `source`, `sound_mode`, `volume`, `power`, `abort_setup`,
+`media_keys`, `media_info`, `remote_ui`, `standby`, `remote_wake`, `quick_wake`, `unused_receiver`, `selects`,
+`remote_commands`, `mute`, `source`, `sound_mode`, `volume`, `power`, `abort_setup`,
 `setup_off`, `http_mode`, `configure_options`, `volume_step`, `hold`, `probe_again`, `backup_restore`,
 `unreachable`, `config_file`, `address_lookup`, `driver_restart`, `start_commands`, `debug_log`, `python_config`, `broken_config`,
 `select_sweep`, `extra_entities`, `sound_number_steps`, `settings_restore`, `simple_commands`, `receiver_restart`,
@@ -632,7 +632,7 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
     4. It sets the start source back (see
        [Source set back after a question](#source-set-back-after-a-question)). If a volume read or a lowering
        failed, the check asks you to set the source back.
-- `media_info` (after `heos`) is skipped without `--avoid-sources` or the second connection. It is also skipped
+- `media_info` (after `media_keys`) is skipped without `--avoid-sources` or the second connection. It is also skipped
   if the driver shows no tuner entities or `--http` is given, and there is no terminal. It fails if a part fails
   and is skipped only if both parts are skipped. The start source is read once, before the parts. The parts:
   - Tuner (skipped with `--http`: the tuner text needs telnet): it selects the `TUNER` source (not HD Radio) and
@@ -672,8 +672,9 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
     - Before the question, at the end and after the stop prompt, a receiver volume above the receiver volume at
       the start is set back, and the part fails. At the end this comes first. Then the start source is set back
       (see [Source set back after a question](#source-set-back-after-a-question); if a volume read or a lowering
-      failed, the check asks you to do it), and it asks you to stop the music on the phone.
-- `media_keys` (after `remote_commands`) sends the navigation and playback keys of the media player. It sends no
+      failed, the check asks you to do it), and it asks you to stop the music on the phone. It does not ask
+      that if you skipped the play prompt.
+- `media_keys` (after `heos`, so that the checks that can ask you to start HEOS run together) sends the navigation and playback keys of the media player. It sends no
   volume or source command, except the lowering after a power on, the lowering of a volume above the volume at
   the start while HEOS plays (see next and previous), and when it asks you to start HEOS: then a volume above
   -40 dB or above the volume at the start is lowered and the start source is set back. The parts:
