@@ -6,6 +6,7 @@
 use crate::config_store::{BeforeRead, DeviceConfig, Feature};
 use crate::device::state::Dirty;
 use crate::entities::sensor::EMPTY;
+use crate::entities::speakers::FilterMark;
 use crate::entities::{
     Attributes, EntityKind, SelectKind, View, drop_same, entity_name, is_off, store, take_unknown,
 };
@@ -828,10 +829,12 @@ fn unknown_option(option: &str) -> ServiceError {
 }
 
 /// Select an option. Setters return when the line is written. An option that is not in the list
-/// is `Blocked`, and nothing is sent.
+/// is `Blocked`, and nothing is sent. `mark` is set around the send of a Dirac Live filter slot,
+/// see [`FilterMark::around`].
 pub async fn select_option(
     avr: &Avr,
     v: &View<'_>,
+    mark: &FilterMark,
     kind: SelectKind,
     option: &str,
 ) -> Result<(), ServiceError> {
@@ -853,6 +856,7 @@ pub async fn select_option(
         }
         SelectKind::DiracFilter => {
             let filter = dirac_filter(&dirac_labels(v), option).ok_or_else(invalid)?;
+            let _mark = (filter != DiracFilter::Off).then(|| mark.around());
             avr.dirac()?.set_filter(filter).await?;
         }
         SelectKind::SpeakerPreset => {

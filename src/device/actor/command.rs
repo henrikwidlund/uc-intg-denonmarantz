@@ -189,6 +189,8 @@ impl DenonActor {
                 }
                 let _ = sent(result.map(drop), name, command_name(&msg), false);
             };
+            // Also after a run that was stopped or that failed. A step that set the filter mark
+            // has planned the read itself, see `InternalMsg::FilterMarked`.
             ctx.spawn(steps, |(), act, ctx| act.read_old_filter(ctx));
         });
     }

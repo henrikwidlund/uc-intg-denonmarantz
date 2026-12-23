@@ -501,6 +501,16 @@ impl Fake {
         Self::start_with(true, DESCRIPTION.to_vec(), Some(device_info)).await
     }
 
+    /// Start a receiver whose device information lists Dirac Live. The main zone is on.
+    pub async fn start_with_dirac() -> Self {
+        Self::start_with_info(
+            b"<Device_Info><CommApiVers>0301</CommApiVers><ModelName>AVC-A10H</ModelName>\
+            <DeviceZones>2</DeviceZones><MacAddress>0123456789AB</MacAddress>\
+            <DeviceCapabilities><Setup><DiracLive/></Setup></DeviceCapabilities></Device_Info>",
+        )
+        .await
+    }
+
     /// Start a busy receiver: it answers the device information with HTTP 500. The main zone is
     /// on.
     pub async fn start_busy() -> Self {

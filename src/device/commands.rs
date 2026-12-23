@@ -18,7 +18,8 @@ use denon_marantz::heos::PlayState;
 use denon_marantz::proto::{PlayingKind, Power};
 use denon_marantz::{Avr, Brand, Command, RemoteKey, State, Toggle, Zone};
 use log::warn;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, sleep_until};
@@ -32,10 +33,29 @@ const EXPECTED_MAX_AGE: Duration = Duration::from_secs(3);
 #[derive(Debug, Default)]
 pub struct Expected {
     mute: Mutex<Option<(Instant, bool)>>,
-    /// Set around a command that selects a speaker preset (see
-    /// [`speakers::FilterMark::around`]), and by the actor: for a reported speaker preset
-    /// change, lost changes and a telnet link that goes down.
+    /// Set around a command that selects a speaker preset or a Dirac Live filter slot, and
+    /// after the start around a command that can turn the main zone on (see
+    /// [`Self::mark_around`]), and by the actor: for a reported speaker preset change, lost
+    /// changes, a telnet link that goes down and a main zone power on after the start.
     pub filter: speakers::FilterMark,
+    /// The start of the connection has ended, see [`Self::start_ended`].
+    started: AtomicBool,
+    /// Called after a command has set the filter mark, see [`Self::tell_marks`].
+    told: Told,
+}
+
+/// The function of [`Expected::tell_marks`].
+#[derive(Default)]
+struct Told(OnceLock<Box<dyn Fn() + Send + Sync>>);
+
+impl std::fmt::Debug for Told {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.get().is_some() {
+            "Told(set)"
+        } else {
+            "Told(not set)"
+        })
+    }
 }
 
 impl Expected {
@@ -54,12 +74,58 @@ impl Expected {
         }
     }
 
-    /// Forget the values, for example after a new connect.
+    /// Forget the values, for example after a new connect. The start of the connection has not
+    /// ended.
     pub fn clear(&self) {
         if let Ok(mut guard) = self.mute.lock() {
             *guard = None;
         }
         self.filter.clear();
+        self.started.store(false, Ordering::Relaxed);
+    }
+
+    /// The start of the connection has ended: the filter of the state can be from before a
+    /// standby. A command that can turn the main zone on sets the filter mark from here on.
+    /// During the start it sets none: the start reads the filter itself.
+    pub fn start_ended(&self) {
+        self.started.store(true, Ordering::Relaxed);
+    }
+
+    /// Call `tell` each time a command has set the filter mark with [`Self::mark_around`], after
+    /// its send has ended. The actor plans its filter read there, so the read does not wait for
+    /// the end of a run of steps. A command of the select entity sets the mark with
+    /// [`speakers::FilterMark::around`] and calls nothing: the actor reads the filter after each
+    /// single command. Only the first call of this function counts.
+    pub fn tell_marks(&self, tell: impl Fn() + Send + Sync + 'static) {
+        let _ = self.told.0.set(Box::new(tell));
+    }
+
+    /// Set the filter mark around the send of `action` if the filter of the state can be old
+    /// after it, see [`action_marks_filter`] and [`speakers::FilterMark::around`]. Every send of
+    /// an action takes this value first and keeps it until the send has ended. When the value
+    /// is dropped, the mark is set again and the function of [`Self::tell_marks`] is called.
+    #[must_use = "the mark is set again when the value is dropped: keep it until the send ends"]
+    fn mark_around(&self, action: &Action) -> Option<Marked<'_>> {
+        action_marks_filter(action, self.started.load(Ordering::Relaxed)).then(|| Marked {
+            around: Some(self.filter.around()),
+            told: &self.told,
+        })
+    }
+}
+
+/// The value of [`Expected::mark_around`].
+struct Marked<'a> {
+    around: Option<speakers::Around<'a>>,
+    told: &'a Told,
+}
+
+impl Drop for Marked<'_> {
+    fn drop(&mut self) {
+        // The mark is set first: the filter query that follows the call is written after it.
+        self.around = None;
+        if let Some(tell) = self.told.0.get() {
+            tell();
+        }
     }
 }
 
@@ -69,6 +135,11 @@ impl Expected {
 /// next step when `stop` gets a new value or its sender is dropped, also while it waits for the
 /// delay or the lock. `Ok(Some(n))`: the run stopped after `n` steps. `Ok(None)`: all steps were
 /// sent.
+///
+/// A step that sets the filter mark tells the actor when its send has ended, see
+/// [`Expected::mark_around`]. A later step that changes a speaker setting is sent only after the
+/// receiver has answered the filter query that follows, so it needs a delay that is long enough.
+/// Without that, it is refused, and the run ends there.
 pub async fn run_steps(
     target: &GatedAvr,
     heos: Option<&heos::Link>,
@@ -97,11 +168,12 @@ pub async fn run_steps(
             };
             if let Some(toggle) = action_toggle(action) {
                 let state = values.state(avr);
-                let _mark = action_selects_preset(action).then(|| expected.filter.around());
+                let _mark = expected.mark_around(action);
                 let command =
                     send_toggle(avr, cfg, expected, state.as_ref(), action, toggle).await?;
                 values.note(toggle, command);
             } else if let Some(command) = power_command(action) {
+                let _mark = expected.mark_around(action);
                 avr.send(Zone::Main, command).await?;
                 values.note(MAIN_POWER, command);
             } else {
@@ -422,7 +494,7 @@ pub async fn run(
             }
             let preset = select_kind == SelectKind::SpeakerPreset;
             let _mark = preset.then(|| expected.filter.around());
-            select_command(avr, &view, select_kind, op).await
+            select_command(avr, &view, &expected.filter, select_kind, op).await
         }
         (EntityKind::Switch(switch_kind), DeviceOp::Switch(op)) => {
             // The receiver ignores most settings while it is off.
@@ -458,18 +530,21 @@ fn receiver_off(avr: &Avr) -> bool {
 async fn select_command(
     avr: &Avr,
     view: &View<'_>,
+    mark: &speakers::FilterMark,
     kind: SelectKind,
     op: &SelectOp,
 ) -> Result<(), ServiceError> {
     let choices = || select::choices(view, kind);
     let option = match op {
-        SelectOp::Option(option) => return select::select_option(avr, view, kind, option).await,
+        SelectOp::Option(option) => {
+            return select::select_option(avr, view, mark, kind, option).await;
+        }
         SelectOp::First => choices().options.first().cloned().ok_or_else(no_option)?,
         SelectOp::Last => choices().options.last().cloned().ok_or_else(no_option)?,
         SelectOp::Next { cycle } => step(&choices(), true, *cycle).ok_or_else(no_option)?,
         SelectOp::Previous { cycle } => step(&choices(), false, *cycle).ok_or_else(no_option)?,
     };
-    select::select_option(avr, view, kind, &option).await
+    select::select_option(avr, view, mark, kind, &option).await
 }
 
 /// The error of a select command that finds no option to select: the list is empty, or a step
@@ -637,17 +712,29 @@ where
     Ok(())
 }
 
-/// The command of `action` selects a speaker preset.
-fn action_selects_preset(action: &Action) -> bool {
+/// The filter of the state can be old after the command of `action`. The command selects a
+/// speaker preset or a Dirac Live filter slot. Or the start of the connection has ended
+/// (`started`) and the command can turn the main zone on: power on, the power toggle, a source
+/// select, which sends power on first, and text of [`speakers::turns_main_on`]. These count also
+/// when the zone is on. A command for zone 2 or zone 3 does not count.
+fn action_marks_filter(action: &Action, started: bool) -> bool {
+    let selects = |text| speakers::selects_preset(text) || speakers::selects_filter_slot(text);
     match action {
-        Action::Simple(entry) => speakers::selects_preset(entry.text(true)),
-        Action::Raw(text) => speakers::selects_preset(text),
+        Action::On | Action::Toggle | Action::SelectSource(_) => started,
+        Action::Simple(entry) => {
+            let text = entry.text(true);
+            selects(text)
+                || (started
+                    && (entry.toggle() == Some(MAIN_POWER) || speakers::turns_main_on(text)))
+        }
+        Action::Raw(text) => selects(text) || (started && speakers::turns_main_on(text)),
         _ => false,
     }
 }
 
-/// Run one action. The filter mark of `expected` is set around an action that selects a speaker
-/// preset, see [`speakers::FilterMark::around`]. The actor reads the filter after the command.
+/// Run one action. The filter mark of `expected` is set around an action of
+/// [`action_marks_filter`], see [`Expected::mark_around`]. The actor is told and reads the filter
+/// after the command.
 async fn action_run(
     target: &GatedAvr,
     heos: Option<&heos::Link>,
@@ -656,7 +743,7 @@ async fn action_run(
     action: &Action,
     deadline: Option<Instant>,
 ) -> Result<(), ServiceError> {
-    let _mark = action_selects_preset(action).then(|| expected.filter.around());
+    let _mark = expected.mark_around(action);
     let avr: &Avr = target.avr();
     let zone = avr.zone(Zone::Main)?;
     if let Some(result) = heos_transport(heos, avr, action, deadline).await {
@@ -749,7 +836,8 @@ async fn action_run(
         Action::SelectSoundMode(name) => {
             let state = avr.snapshot();
             let view = command_view(&state, cfg);
-            select::select_option(avr, &view, SelectKind::SoundMode, name).await?;
+            select::select_option(avr, &view, &expected.filter, SelectKind::SoundMode, name)
+                .await?;
         }
         Action::Repeat(_) | Action::Shuffle(_) => {
             return Err(ServiceError::Blocked(
@@ -985,7 +1073,8 @@ mod tests {
                 state.apply_message(&Message::parse(line).expect("message"));
             }
             let view = command_view(&state, &cfg);
-            let result = select_command(&avr, &view, SelectKind::EcoMode, &op).await;
+            let mark = speakers::FilterMark::default();
+            let result = select_command(&avr, &view, &mark, SelectKind::EcoMode, &op).await;
             assert_eq!(
                 Err(ServiceError::Blocked("No option to select".into())),
                 result,
@@ -993,6 +1082,94 @@ mod tests {
             );
         }
         assert_eq!(known, fake.commands().len());
+    }
+
+    /// The actions that set the filter mark: a speaker preset and a filter slot select always,
+    /// and a command that can turn the main zone on only after the start.
+    #[test]
+    fn the_actions_that_make_the_filter_of_the_state_old_are_found() {
+        let simple = |name: &str| Action::Simple(simple_commands::get(name).expect("entry"));
+        let raw = |text: &str| Action::Raw(text.into());
+        for action in [
+            simple("SPEAKER_PRESET_2"),
+            simple("SPEAKER_PRESET_TOGGLE"),
+            simple("DIRAC_LIVE_FILTER_SLOT1"),
+            raw("SPPR 2"),
+            raw("psdirac 3"),
+        ] {
+            for started in [false, true] {
+                assert!(action_marks_filter(&action, started), "{action:?}");
+            }
+        }
+        for action in [
+            Action::On,
+            Action::Toggle,
+            Action::SelectSource("TV".into()),
+            raw("ZMON"),
+            raw("PWON"),
+            raw(" zm on "),
+        ] {
+            assert!(action_marks_filter(&action, true), "{action:?}");
+            assert!(!action_marks_filter(&action, false), "{action:?}");
+        }
+        for action in [
+            Action::Off,
+            Action::VolumeUp,
+            Action::Mute(false),
+            Action::Menu,
+            Action::PlayPause,
+            Action::SelectSoundMode("STEREO".into()),
+            simple("DIRAC_LIVE_FILTER_OFF"),
+            simple("SUBWOOFER_OFF"),
+            simple("INPUT_TV"),
+            simple("QUICK_SELECT_1"),
+            raw("ZMOFF"),
+            raw("PWSTANDBY"),
+            raw("PW?"),
+            raw("ZM?"),
+            raw("Z2ON"),
+            raw("Z3ON"),
+            raw("Z2OFF"),
+            raw("Z2?"),
+            raw("SPPR ?"),
+            raw("PSDIRAC OFF"),
+            raw("SITV"),
+        ] {
+            for started in [false, true] {
+                assert!(!action_marks_filter(&action, started), "{action:?}");
+            }
+        }
+        // The value of `Expected`: no mark for a power on until the start has ended, and none
+        // after `clear`.
+        let expected = Expected::default();
+        // The actor is told once for each command that sets the mark, after its send.
+        let told = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = std::sync::Arc::clone(&told);
+        expected.tell_marks(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        let told = || told.load(Ordering::Relaxed);
+        drop(expected.mark_around(&Action::On));
+        assert!(!expected.filter.is_set());
+        assert_eq!(0, told());
+        expected.start_ended();
+        let around = expected.mark_around(&Action::On);
+        assert!(expected.filter.is_set());
+        assert_eq!(0, told());
+        // A filter query from during the send does not take the mark away.
+        let asked = expected.filter.asked();
+        drop(around);
+        assert_eq!(1, told());
+        expected.filter.answered(asked);
+        assert!(expected.filter.is_set());
+        expected.clear();
+        assert!(!expected.filter.is_set());
+        drop(expected.mark_around(&Action::On));
+        assert!(!expected.filter.is_set());
+        assert_eq!(1, told());
+        drop(expected.mark_around(&raw("SPPR 2")));
+        assert!(expected.filter.is_set());
+        assert_eq!(2, told());
     }
 
     #[test]

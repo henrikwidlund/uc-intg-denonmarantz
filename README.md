@@ -216,12 +216,19 @@ digit and `?`, for example `PSSWL ?`, `PSSWL2 ?`, `CV?` or `CVFL ?`. Other text 
 with `?`, for example `PSSWR OFF?`, is not sent.
 
 Each speaker preset has its own filter. So the commands of the list are also refused for a short time after a
-speaker preset change, and after the telnet connection was down, until the receiver has answered a new filter
-query of the driver. The driver asks again after each command while there is no answer.
+speaker preset change, after the telnet connection was down, and after the main zone goes on, until the
+receiver has answered a new filter query of the driver. The same holds after the driver selects a filter slot (the Dirac filter select,
+`DIRAC_LIVE_FILTER_SLOT1` to `3` and text like `PSDIRAC 1`), and after the driver sends power on, the power
+toggle or a source select of the media player, also when the main zone is on already. The driver asks again after each command while
+there is no answer. In a sequence, a command of the list that comes after one of these commands needs a delay of
+about 2 seconds between the commands. After a power on from standby the time counts from the moment the receiver
+reports that it is on, so the delay must be longer. With a shorter delay the command is not sent, and the sequence
+ends there.
 
 The answer is OK, and the log has one line at info level with the name of the receiver and the reason:
 `Speaker settings are not changed while a Dirac Live filter is active`, or
-`Speaker settings are not changed while the Dirac Live filter is not known yet`.
+`Speaker settings are not changed while the Dirac Live filter is not known yet`. While a filter is active or not
+known, a toggle of one of these settings gets this answer also when the state of the setting is not known.
 
 The receiver reports its filter only on telnet. In HTTP mode, a receiver with Dirac Live never gets these
 commands. A receiver with Dirac Live that never reports its filter never gets these commands.

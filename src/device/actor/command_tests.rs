@@ -804,7 +804,17 @@ async fn speaker_rig(
     state: &str,
     filter: &str,
 ) -> Rig {
-    let rig = rig(answers, QUICK).await;
+    speaker_rig_on(Fake::start(true).await, answers, state, filter).await
+}
+
+/// As [`speaker_rig`], with this fake receiver.
+async fn speaker_rig_on(
+    http: Fake,
+    answers: impl Fn(&str) -> Vec<String> + Send + Sync + 'static,
+    state: &str,
+    filter: &str,
+) -> Rig {
+    let rig = rig_on(http, |_| cfg(), answers, QUICK).await;
     until("the first read", || rig.telnet.count("SLP?") >= 1).await;
     rig.telnet.send("PWON");
     rig.telnet.send(&format!("PSSWR {state}"));
@@ -929,6 +939,53 @@ async fn speaker_settings_are_refused_while_a_dirac_filter_is_active() {
             "PSSWR OFF?",
         ] {
             assert_eq!(0, rig.telnet.count(line), "{line}");
+        }
+    })
+    .await;
+}
+
+/// A toggle of a speaker setting with an unknown state could change the setting. With an active
+/// filter, the switch and the simple command both answer with the reason of the filter, not with
+/// the unknown state, and nothing is sent.
+#[tokio::test]
+async fn a_toggle_of_an_unknown_speaker_setting_gets_the_filter_reason() {
+    use crate::entities::speakers::FILTER_ACTIVE;
+    local(async {
+        let rig = speaker_rig(with_a_dirac_filter, "ON", "Slot 2").await;
+        for (kind, simple) in [
+            (SwitchKind::FrontHeight, "FRONT_HEIGHT_TOGGLE"),
+            (SwitchKind::DialogLevelAdjust, "DIALOG_LEVEL_ADJUST_TOGGLE"),
+            (
+                SwitchKind::SubwooferLevelAdjust,
+                "SUBWOOFER_LEVEL_ADJUST_TOGGLE",
+            ),
+        ] {
+            let kind = EntityKind::Switch(kind);
+            // The receiver has not reported the setting.
+            let state = entity_state(&rig.events, kind, "state");
+            assert!(
+                state != Some(Value::from("ON")) && state != Some(Value::from("OFF")),
+                "{kind:?}: {state:?}"
+            );
+            for command in [Command::api(kind, "toggle", None), send_cmd(simple)] {
+                let answer = rig.actor.send(command).await.expect("send");
+                assert_eq!(
+                    Err(ServiceError::Blocked(FILTER_ACTIVE.into())),
+                    answer,
+                    "{kind:?} {simple}"
+                );
+            }
+        }
+        // Time for a line that must not come.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for line in ["PSFH:", "PSDIL O", "PSSWL O"] {
+            let sent = rig.telnet.received();
+            assert!(
+                !sent
+                    .iter()
+                    .any(|l| l.starts_with(line) && !l.ends_with('?')),
+                "{line}: {sent:?}"
+            );
         }
     })
     .await;
@@ -1128,6 +1185,367 @@ async fn a_reported_speaker_preset_holds_speaker_settings_back_until_the_filter_
         )
         .await;
         until("the level", || rig.telnet.count("CVFL UP") > levels).await;
+    })
+    .await;
+}
+
+/// After the start, the filter of the state is from before the standby when the main zone goes
+/// on. A command that changes a speaker setting after the power on is refused, also when the
+/// last reported filter is off, and also after a filter query without an answer. It is sent
+/// after the receiver has answered a filter query that the driver sends after the power on.
+#[tokio::test]
+async fn a_power_on_after_the_start_holds_speaker_settings_back_until_the_filter_is_read_again() {
+    use super::state::RELOAD_DELAY;
+    use super::state_tests::stable_count;
+    use super::tests::until_probe_idle;
+    use crate::entities::speakers::FILTER_NOT_KNOWN;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    local(async {
+        let answered = Arc::new(AtomicBool::new(true));
+        let answers = {
+            let answered = Arc::clone(&answered);
+            move |line: &str| {
+                if line == "PSDIRAC ?" && !answered.load(Ordering::Relaxed) {
+                    Vec::new()
+                } else {
+                    with_dirac_off(line)
+                }
+            }
+        };
+        let dirac = Fake::start_with_dirac().await;
+        let rig = speaker_rig_on(dirac, answers, "ON", "Off").await;
+        after_the_extra_values(&rig).await;
+        until_probe_idle(&rig).await;
+        let power_shown = async |lines: [&str; 2], state: &str| {
+            for line in lines {
+                rig.telnet.send(line);
+            }
+            until(state, || media_state(&rig.events) == Some(state.into())).await;
+        };
+        let refused = async || {
+            let answer = rig.actor.send(send_cmd("FRONT_LEFT_UP")).await;
+            assert_eq!(
+                Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+                answer.expect("send")
+            );
+        };
+        // The filter is known and off: the command is sent.
+        until_a_level_is_sent(&rig).await;
+        power_shown(["ZMOFF", "PWSTANDBY"], "OFF").await;
+        // The reads of before the standby are over.
+        let quiet = RELOAD_DELAY + Duration::from_millis(300);
+        let asked = stable_count(&rig, "PSDIRAC ?", quiet).await;
+        let levels = rig.telnet.count("CVFL UP");
+        answered.store(false, Ordering::Relaxed);
+        power_shown(["PWON", "ZMON"], "ON").await;
+        refused().await;
+        // The driver asks without a command. A query without an answer changes nothing.
+        until("the filter query", || rig.telnet.count("PSDIRAC ?") > asked).await;
+        refused().await;
+        assert_eq!(levels, rig.telnet.count("CVFL UP"));
+        answered.store(true, Ordering::Relaxed);
+        let _ = until_async(
+            "a level that is sent",
+            || async {
+                rig.actor
+                    .send(send_cmd("FRONT_LEFT_UP"))
+                    .await
+                    .expect("send")
+            },
+            Result::is_ok,
+        )
+        .await;
+        until("the level", || rig.telnet.count("CVFL UP") > levels).await;
+    })
+    .await;
+}
+
+/// After the start, a command of the driver that can turn the main zone on holds the speaker
+/// settings back at once: the receiver reports the zone only later, and the filter of the state
+/// is from before the standby. The fake receiver sends no power report for the command. A
+/// command that changes a speaker setting right after it is refused, and the step of a sequence
+/// after its power on or power toggle is not sent. The driver asks the filter after the command,
+/// before the receiver reports the zone.
+#[tokio::test]
+async fn a_power_on_command_after_the_start_holds_speaker_settings_back_at_once() {
+    use super::state::RELOAD_DELAY;
+    use super::state_tests::stable_count;
+    use super::tests::until_probe_idle;
+    use crate::entities::speakers::FILTER_NOT_KNOWN;
+    local(async {
+        let dirac = Fake::start_with_dirac().await;
+        let rig = speaker_rig_on(dirac, with_dirac_off, "ON", "Off").await;
+        after_the_extra_values(&rig).await;
+        until_probe_idle(&rig).await;
+        let power_shown = async |lines: [&str; 2], state: &str| {
+            for line in lines {
+                rig.telnet.send(line);
+            }
+            until(state, || media_state(&rig.events) == Some(state.into())).await;
+        };
+        let sources = entity_state(&rig.events, EntityKind::MediaPlayer, "source_list");
+        let source = sources.as_ref().and_then(|list| list.get(0)).cloned();
+        let source = serde_json::json!({ "source": source.expect("a source") });
+        // A command has its deadline from the time when it is made.
+        let select_source = || {
+            Command::api(
+                EntityKind::MediaPlayer,
+                "select_source",
+                source.as_object().cloned(),
+            )
+        };
+        let sequence = || steps(["on", "FRONT_LEFT_UP"], 0);
+        let toggle_sequence = || steps(["toggle", "FRONT_LEFT_UP"], 0);
+        let commands: [(&str, &dyn Fn() -> Command, bool); 7] = [
+            ("media player on", &|| media_command("on"), true),
+            ("media player toggle", &|| media_command("toggle"), true),
+            ("media player source", &select_source, true),
+            (
+                "remote on",
+                &|| Command::api(EntityKind::Remote, "on", None),
+                true,
+            ),
+            ("text", &|| send_cmd("ZMON"), true),
+            ("sequence", &sequence, false),
+            ("toggle sequence", &toggle_sequence, false),
+        ];
+        for (name, power_on, single) in commands {
+            // The filter is known and off: the command is sent.
+            until_a_level_is_sent(&rig).await;
+            power_shown(["ZMOFF", "PWSTANDBY"], "OFF").await;
+            // The reads of before the standby are over.
+            let quiet = RELOAD_DELAY + Duration::from_millis(300);
+            let asked = stable_count(&rig, "PSDIRAC ?", quiet).await;
+            let levels = rig.telnet.count("CVFL UP");
+            let sent = rig.telnet.count("ZMON");
+            // The answer of a sequence can come before its end.
+            let answer = rig.actor.send(power_on()).await.expect("send");
+            if single {
+                answer.unwrap_or_else(|e| panic!("{name}: {e}"));
+                let answer = rig.actor.send(send_cmd("FRONT_LEFT_UP")).await;
+                assert_eq!(
+                    Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+                    answer.expect("send"),
+                    "{name}"
+                );
+            }
+            until(name, || rig.telnet.count("ZMON") > sent).await;
+            // The filter is read after the command, without a power report.
+            until("the filter query", || rig.telnet.count("PSDIRAC ?") > asked).await;
+            assert_eq!(levels, rig.telnet.count("CVFL UP"), "{name}");
+            power_shown(["PWON", "ZMON"], "ON").await;
+        }
+        until_a_level_is_sent(&rig).await;
+    })
+    .await;
+}
+
+/// A remote sequence of two steps with `delay_ms` between them.
+fn steps(sequence: [&str; 2], delay_ms: u64) -> Command {
+    let params = serde_json::json!({ "sequence": sequence, "delay": delay_ms });
+    Command::api(
+        EntityKind::Remote,
+        "send_cmd_sequence",
+        params.as_object().cloned(),
+    )
+}
+
+/// Inside a sequence, the driver asks the filter after a step that sets the filter mark, and
+/// does not wait for the end of the sequence. With a delay that is longer than the wait for the
+/// answer, the step after it that changes a speaker setting is sent in the same sequence.
+/// Without a delay it is refused. The main zone is on, so the receiver sends no power report,
+/// and the fake receiver does not report the slot.
+#[tokio::test]
+async fn a_speaker_step_is_sent_after_the_filter_read_of_a_step_before_it() {
+    use super::state::RELOAD_DELAY;
+    use super::state_tests::stable_count;
+    use super::tests::until_probe_idle;
+    local(async {
+        let dirac = Fake::start_with_dirac().await;
+        let rig = speaker_rig_on(dirac, with_dirac_off, "ON", "Off").await;
+        after_the_extra_values(&rig).await;
+        until_probe_idle(&rig).await;
+        let quiet = RELOAD_DELAY + Duration::from_millis(300);
+        for (first, line) in [("on", "ZMON"), ("DIRAC_LIVE_FILTER_SLOT1", "PSDIRAC 1")] {
+            // The filter is known and off: the command is sent.
+            until_a_level_is_sent(&rig).await;
+            // No delay: the speaker step is refused, and the filter is asked after it.
+            let asked = stable_count(&rig, "PSDIRAC ?", quiet).await;
+            let (levels, sent) = (rig.telnet.count("CVFL UP"), rig.telnet.count(line));
+            // The answer of a sequence can come before its end.
+            let _ = rig.actor.send(steps([first, "FRONT_LEFT_UP"], 0)).await;
+            until(first, || rig.telnet.count(line) > sent).await;
+            until("the filter query", || rig.telnet.count("PSDIRAC ?") > asked).await;
+            assert_eq!(levels, rig.telnet.count("CVFL UP"), "{first}");
+            until_a_level_is_sent(&rig).await;
+            // With a delay: the filter is asked during the sequence, then the step is sent.
+            let asked = stable_count(&rig, "PSDIRAC ?", quiet).await;
+            let (levels, sent) = (rig.telnet.count("CVFL UP"), rig.telnet.count(line));
+            let wait = RELOAD_DELAY + Duration::from_millis(1500);
+            let delay_ms = u64::try_from(wait.as_millis()).expect("ms");
+            let _ = rig
+                .actor
+                .send(steps([first, "FRONT_LEFT_UP"], delay_ms))
+                .await;
+            until(first, || rig.telnet.count(line) > sent).await;
+            until("the level", || rig.telnet.count("CVFL UP") > levels).await;
+            assert_eq!(asked + 1, rig.telnet.count("PSDIRAC ?"), "{first}");
+        }
+    })
+    .await;
+}
+
+/// After the start, a zone 2 power on and a main zone power off that the receiver reports leave
+/// the filter of the state as it is: a command that changes a speaker setting is sent, and the
+/// filter is not asked again.
+#[tokio::test]
+async fn a_zone_2_power_on_and_a_main_zone_power_off_hold_no_speaker_setting_back() {
+    use super::state::RELOAD_DELAY;
+    use super::state_tests::stable_count;
+    use super::tests::until_probe_idle;
+    local(async {
+        let dirac = Fake::start_with_dirac().await;
+        let rig = speaker_rig_on(dirac, with_dirac_off, "ON", "Off").await;
+        after_the_extra_values(&rig).await;
+        until_probe_idle(&rig).await;
+        until_a_level_is_sent(&rig).await;
+        let quiet = RELOAD_DELAY + Duration::from_millis(300);
+        let asked = stable_count(&rig, "PSDIRAC ?", quiet).await;
+        let level_sent = async |name: &str| {
+            let levels = rig.telnet.count("CVFL UP");
+            let answer = rig.actor.send(send_cmd("CVFL UP")).await.expect("send");
+            answer.unwrap_or_else(|e| panic!("{name}: {e}"));
+            until(name, || rig.telnet.count("CVFL UP") > levels).await;
+        };
+        // The subwoofer report comes after the zone 2 report: the driver has both then.
+        rig.telnet.send("Z2ON");
+        rig.telnet.send("PSSWR OFF");
+        let subwoofer = EntityKind::Switch(SwitchKind::Subwoofer);
+        until("the subwoofer", || {
+            entity_state(&rig.events, subwoofer, "state") == Some(Value::from("OFF"))
+        })
+        .await;
+        level_sent("zone 2 on").await;
+        for line in ["ZMOFF", "PWSTANDBY"] {
+            rig.telnet.send(line);
+        }
+        until("OFF", || media_state(&rig.events) == Some("OFF".into())).await;
+        level_sent("main zone off").await;
+        assert_eq!(asked, stable_count(&rig, "PSDIRAC ?", quiet).await);
+    })
+    .await;
+}
+
+/// An option of the Dirac filter select.
+fn filter_option(option: &str) -> Command {
+    let params = serde_json::json!({ "option": option });
+    Command::api(
+        EntityKind::Select(SelectKind::DiracFilter),
+        "select_option",
+        params.as_object().cloned(),
+    )
+}
+
+/// After the driver selects a filter slot, the state has the filter of before until the receiver
+/// reports the slot. A command that changes a speaker setting right after the select is refused,
+/// also when the last reported filter is off. It is sent after the receiver has answered the
+/// filter query that the driver sends after the select. The fake receiver does not report the
+/// slot, and it answers the query with off.
+#[tokio::test]
+async fn a_filter_slot_select_holds_speaker_settings_back_until_the_filter_is_read_again() {
+    use crate::entities::speakers::FILTER_NOT_KNOWN;
+    local(async {
+        for (name, select) in [
+            (
+                "DIRAC_LIVE_FILTER_SLOT1",
+                send_cmd("DIRAC_LIVE_FILTER_SLOT1"),
+            ),
+            ("PSDIRAC 1", send_cmd("PSDIRAC 1")),
+            ("select", filter_option("Slot 1")),
+        ] {
+            let dirac = Fake::start_with_dirac().await;
+            let rig = speaker_rig_on(dirac, with_dirac_off, "ON", "Off").await;
+            until_a_level_is_sent(&rig).await;
+            let (asked, levels) = (rig.telnet.count("PSDIRAC ?"), rig.telnet.count("CVFL UP"));
+            let sent = rig.actor.send(select).await.expect("send");
+            sent.unwrap_or_else(|e| panic!("{name}: {e}"));
+            let answer = rig.actor.send(send_cmd("FRONT_LEFT_UP")).await;
+            assert_eq!(
+                Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+                answer.expect("send"),
+                "{name}"
+            );
+            until(name, || rig.telnet.count("PSDIRAC 1") >= 1).await;
+            assert_eq!(levels, rig.telnet.count("CVFL UP"), "{name}");
+            until("the filter query", || rig.telnet.count("PSDIRAC ?") > asked).await;
+            let _ = until_async(
+                "a level that is sent",
+                || async {
+                    rig.actor
+                        .send(send_cmd("FRONT_LEFT_UP"))
+                        .await
+                        .expect("send")
+                },
+                Result::is_ok,
+            )
+            .await;
+            until("the level", || rig.telnet.count("CVFL UP") > levels).await;
+        }
+    })
+    .await;
+}
+
+/// A sequence that selects a filter slot ends at a command that changes a speaker setting.
+#[tokio::test]
+async fn a_sequence_ends_at_a_speaker_setting_after_its_filter_slot_select() {
+    local(async {
+        let dirac = Fake::start_with_dirac().await;
+        let rig = speaker_rig_on(dirac, with_dirac_off, "ON", "Off").await;
+        until_a_level_is_sent(&rig).await;
+        let asked = rig.telnet.count("PSDIRAC ?");
+        let sequence =
+            serde_json::json!({ "sequence": ["DIRAC_LIVE_FILTER_SLOT1", "SUBWOOFER_OFF"] });
+        let command = Command::api(
+            EntityKind::Remote,
+            "send_cmd_sequence",
+            sequence.as_object().cloned(),
+        );
+        // The answer of a sequence can come before its end.
+        let _ = rig.actor.send(command).await.expect("send");
+        until("the slot", || rig.telnet.count("PSDIRAC 1") >= 1).await;
+        // The filter is asked after the slot select.
+        until("the filter query", || rig.telnet.count("PSDIRAC ?") > asked).await;
+        assert_eq!(0, rig.telnet.count("PSSWR OFF"));
+    })
+    .await;
+}
+
+/// Filter off and the filter query select no slot: a command that changes a speaker setting
+/// right after them is sent.
+#[tokio::test]
+async fn filter_off_and_a_filter_query_hold_no_speaker_setting_back() {
+    local(async {
+        let dirac = Fake::start_with_dirac().await;
+        let rig = speaker_rig_on(dirac, with_dirac_off, "ON", "Off").await;
+        until_a_level_is_sent(&rig).await;
+        for (name, command, line) in [
+            (
+                "DIRAC_LIVE_FILTER_OFF",
+                send_cmd("DIRAC_LIVE_FILTER_OFF"),
+                "PSDIRAC OFF",
+            ),
+            ("PSDIRAC OFF", send_cmd("PSDIRAC OFF"), "PSDIRAC OFF"),
+            ("PSDIRAC ?", send_cmd("PSDIRAC ?"), "PSDIRAC ?"),
+            ("select", filter_option("Off"), "PSDIRAC OFF"),
+        ] {
+            let (lines, levels) = (rig.telnet.count(line), rig.telnet.count("CVFL UP"));
+            let sent = rig.actor.send(command).await.expect("send");
+            sent.unwrap_or_else(|e| panic!("{name}: {e}"));
+            let answer = rig.actor.send(send_cmd("FRONT_LEFT_UP")).await;
+            assert_eq!(Ok(()), answer.expect("send"), "{name}");
+            until(name, || rig.telnet.count(line) > lines).await;
+            until("the level", || rig.telnet.count("CVFL UP") > levels).await;
+        }
     })
     .await;
 }

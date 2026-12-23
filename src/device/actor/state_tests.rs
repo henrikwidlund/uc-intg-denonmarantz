@@ -11,21 +11,24 @@ use super::tests::{
     ANSWER_QUIET, QUICK, Rig, VIDEO_PAGE, after_the_extra_values, answers_all, cfg, collector,
     dynamic_eq_queries_after_the_start, entity_state, fake_info, http_actor_with_poll,
     http_actor_with_signal, http_actor_with_timeout, http_actor_with_web,
-    leaves_out_the_dynamic_eq, local, media_state, older_receiver, rig, rig_of, rig_on,
-    status_count, until_probe_idle, until_quiet, wants,
+    leaves_out_the_dynamic_eq, local, media_state, older_receiver, probe_status, rig, rig_of,
+    rig_on, status_count, until_probe_idle, until_quiet, wants,
 };
-use super::tests::{changes_count, kinds_of};
+use super::tests::{TELNET_SETUP, changes_count, kinds_of};
 use crate::config_store::DeviceConfig;
 use crate::device::discovery::{TEST_BUILDER, TestBuilder};
 use crate::device::{Command, DeviceAddr, DeviceMsg, DeviceStatus};
 use crate::entities::sensor::EMPTY;
+use crate::entities::speakers::FILTER_NOT_KNOWN;
 use crate::entities::{EntityKind, SelectKind, SensorKind, SwitchKind};
+use crate::errors::ServiceError;
 use crate::test_support::{
     Fake, FakeTelnet, FakeWeb, Hold, quick_http, test_builder, until, until_async,
 };
 use denon_marantz::ReceiverType;
 use serde_json::Value;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -153,18 +156,15 @@ async fn a_filter_change_reads_the_values_that_it_blocks_but_not_the_slots() {
 
 /// A receiver in standby can leave the query for the Dirac Live filter without an answer. The
 /// commands of the speaker settings need the filter, so it is read again when the main zone goes
-/// on.
+/// on. The fake receiver answers the query with a line without a filter: the state has none. The
+/// power on comes after the start.
 #[tokio::test]
 async fn a_main_zone_power_on_reads_the_dirac_filter_again() {
     local(async {
-        let dirac = Fake::start_with_info(
-            b"<Device_Info><CommApiVers>0301</CommApiVers><ModelName>AVC-A10H</ModelName>\
-            <DeviceZones>2</DeviceZones><MacAddress>0123456789AB</MacAddress>\
-            <DeviceCapabilities><Setup><DiracLive/></Setup></DeviceCapabilities></Device_Info>",
-        )
-        .await;
+        let dirac = Fake::start_with_dirac().await;
         let rig = rig_on(dirac, |_| cfg(), answers_all, QUICK).await;
         after_the_extra_values(&rig).await;
+        until_probe_idle(&rig).await;
         for line in ["ZMOFF", "PWSTANDBY"] {
             rig.telnet.send(line);
         }
@@ -174,6 +174,279 @@ async fn a_main_zone_power_on_reads_the_dirac_filter_again() {
             rig.telnet.send(line);
         }
         until("the filter", || rig.telnet.count("PSDIRAC ?") > asked).await;
+    })
+    .await;
+}
+
+/// Wait until the Dirac filter select shows that no filter is selected: the state has the filter.
+async fn filter_off_shown(rig: &Rig) {
+    let select = EntityKind::Select(SelectKind::DiracFilter);
+    until("the filter", || {
+        entity_state(&rig.events, select, "current_option") == Some(Value::from("Off"))
+    })
+    .await;
+}
+
+/// A receiver with Dirac Live that answers the filter query with `PSDIRAC OFF`.
+fn answers_filter_off(line: &str) -> Vec<String> {
+    if line == "PSDIRAC ?" {
+        vec!["PSDIRAC OFF".to_owned()]
+    } else {
+        answers_all(line)
+    }
+}
+
+/// As `answers`, without an answer to the sleep timer query. The start waits for this answer.
+fn without_sleep_timer(
+    answers: impl Fn(&str) -> Vec<String> + Send + Sync + 'static,
+) -> impl Fn(&str) -> Vec<String> + Send + Sync + 'static {
+    move |line| {
+        if line == "SLP?" {
+            Vec::new()
+        } else {
+            answers(line)
+        }
+    }
+}
+
+/// A rig of a receiver with Dirac Live whose start does not end in the test: the receiver does
+/// not answer the sleep timer query, and the start waits 8 s for the answer.
+async fn rig_with_a_start_that_waits(
+    answers: impl Fn(&str) -> Vec<String> + Send + Sync + 'static,
+) -> Rig {
+    // Own limit: the answer wait of the library, below its signal check time.
+    TELNET_SETUP.set(Some(|config| {
+        config.answer_quiet = Duration::from_secs(8);
+        config.signal_check = Some(Duration::from_secs(9));
+    }));
+    let http = Fake::start_with_dirac().await;
+    let timeout = quick_http().request_timeout;
+    let answers = without_sleep_timer(answers);
+    rig_of(http, |_| cfg(), answers, timeout, |actor| actor).await
+}
+
+/// During the start, the read after a main zone power on does not ask the filter that the state
+/// has: the start of a connection waits for this read. The start waits for an answer that does
+/// not come, so it has not ended when the read is sent. The power on comes after the reads that
+/// the start has planned. The dynamic EQ line makes the read after it ask the reference level,
+/// which tells that the read was sent.
+#[tokio::test]
+async fn a_main_zone_power_on_does_not_read_a_dirac_filter_that_is_known() {
+    local(async {
+        let rig = rig_with_a_start_that_waits(answers_filter_off).await;
+        filter_off_shown(&rig).await;
+        // The queries of the start and its planned reads are over: the next query for the
+        // level is from the read after the lines below.
+        let quiet = RELOAD_DELAY + Duration::from_millis(300);
+        let level = stable_count(&rig, "PSREFLEV ?", quiet).await;
+        let asked = rig.telnet.count("PSDIRAC ?");
+        for line in ["ZMOFF", "PWSTANDBY", "PWON", "ZMON", "PSDYNEQ ON"] {
+            rig.telnet.send(line);
+        }
+        until("the level", || rig.telnet.count("PSREFLEV ?") > level).await;
+        // Time for a line that must not come.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(asked, rig.telnet.count("PSDIRAC ?"));
+        assert!(!probe_status(&rig).await.synced, "the start has ended");
+    })
+    .await;
+}
+
+/// After the start, the read after a main zone power on asks the filter also when the state has
+/// one and its mark is not set: the filter of the state is from before the standby.
+#[tokio::test]
+async fn a_main_zone_power_on_after_the_start_reads_a_dirac_filter_that_is_known() {
+    local(async {
+        let http = Fake::start_with_dirac().await;
+        let rig = rig_on(http, |_| cfg(), answers_filter_off, QUICK).await;
+        after_the_extra_values(&rig).await;
+        until_probe_idle(&rig).await;
+        filter_off_shown(&rig).await;
+        for line in ["ZMOFF", "PWSTANDBY"] {
+            rig.telnet.send(line);
+        }
+        let quiet = RELOAD_DELAY + Duration::from_millis(300);
+        let asked = stable_count(&rig, "PSDIRAC ?", quiet).await;
+        for line in ["PWON", "ZMON"] {
+            rig.telnet.send(line);
+        }
+        until("the filter", || rig.telnet.count("PSDIRAC ?") > asked).await;
+    })
+    .await;
+}
+
+/// A receiver with Dirac Live and speaker preset 1. It answers the filter query with
+/// `PSDIRAC OFF` while `answered` is set, and not at all after that.
+fn answers_filter_while(
+    answered: &Arc<AtomicBool>,
+) -> impl Fn(&str) -> Vec<String> + Send + Sync + 'static {
+    let answered = Arc::clone(answered);
+    move |line| match line {
+        "PSDIRAC ?" if answered.load(Ordering::Relaxed) => vec!["PSDIRAC OFF".to_owned()],
+        "PSDIRAC ?" => Vec::new(),
+        "SPPR ?" => vec!["SPPR 1".to_owned()],
+        _ => answers_all(line),
+    }
+}
+
+/// The simple command `FRONT_LEFT_UP` of the remote entity: it changes a speaker setting.
+fn front_left_up() -> Command {
+    let params = serde_json::json!({ "command": "FRONT_LEFT_UP" });
+    Command::api(EntityKind::Remote, "send_cmd", params.as_object().cloned())
+}
+
+/// After the start, the read after a main zone power on asks the filter also when the state has
+/// one and its mark is set: the power report plans the query itself, the mark does not decide.
+/// The receiver reports a new speaker preset, which sets the mark, and does not answer the filter
+/// query after it. A command that changes a speaker setting is refused before the power on: the
+/// mark is set.
+#[tokio::test]
+async fn a_main_zone_power_on_reads_a_dirac_filter_that_can_be_old() {
+    local(async {
+        let answered = Arc::new(AtomicBool::new(true));
+        let answers = answers_filter_while(&answered);
+        let rig = rig_on(Fake::start_with_dirac().await, |_| cfg(), answers, QUICK).await;
+        after_the_extra_values(&rig).await;
+        until_probe_idle(&rig).await;
+        filter_off_shown(&rig).await;
+        let select = EntityKind::Select(SelectKind::SpeakerPreset);
+        let preset_shown = async |preset: &str| {
+            until("the speaker preset", || {
+                entity_state(&rig.events, select, "current_option") == Some(Value::from(preset))
+            })
+            .await;
+        };
+        preset_shown("1").await;
+        answered.store(false, Ordering::Relaxed);
+        rig.telnet.send("SPPR 2");
+        preset_shown("2").await;
+        let answer = rig.actor.send(front_left_up()).await;
+        assert_eq!(
+            Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+            answer.expect("send")
+        );
+        for line in ["ZMOFF", "PWSTANDBY"] {
+            rig.telnet.send(line);
+        }
+        // The reads after the preset and after the command are over, without an answer.
+        let quiet = RELOAD_DELAY + Duration::from_millis(300);
+        let asked = stable_count(&rig, "PSDIRAC ?", quiet).await;
+        for line in ["PWON", "ZMON"] {
+            rig.telnet.send(line);
+        }
+        until("the filter", || rig.telnet.count("PSDIRAC ?") > asked).await;
+    })
+    .await;
+}
+
+/// During the start, the read after a main zone power on asks the filter that the state does not
+/// have. The receiver does not answer the filter query. The start waits 4 s for this answer, so
+/// it has not ended when the filter is asked again.
+#[tokio::test]
+async fn a_main_zone_power_on_during_the_start_reads_a_dirac_filter_that_is_not_known() {
+    local(async {
+        let answers = |line: &str| match line {
+            "PSDIRAC ?" => Vec::new(),
+            _ => answers_all(line),
+        };
+        // Own limit: the answer wait of the library, below its signal check time.
+        ANSWER_QUIET.set(Some(Duration::from_secs(4)));
+        let http = Fake::start_with_dirac().await;
+        let timeout = quick_http().request_timeout;
+        let rig = rig_of(http, |_| cfg(), answers, timeout, |actor| actor).await;
+        until("the filter query of the start", || {
+            rig.telnet.count("PSDIRAC ?") >= 1
+        })
+        .await;
+        let asked = rig.telnet.count("PSDIRAC ?");
+        for line in ["ZMOFF", "PWSTANDBY", "PWON", "ZMON", "PSDYNEQ ON"] {
+            rig.telnet.send(line);
+        }
+        until("the filter", || rig.telnet.count("PSDIRAC ?") > asked).await;
+        assert!(!probe_status(&rig).await.synced, "the start has ended");
+    })
+    .await;
+}
+
+/// During the start, the read after a main zone power on asks the filter that the state has when
+/// its mark is set. The receiver reports a second speaker preset, which sets the mark, and does
+/// not answer the filter query after it. The start waits for an answer that does not come, so it
+/// has not ended when the filter is asked again.
+#[tokio::test]
+async fn a_main_zone_power_on_during_the_start_reads_a_dirac_filter_that_can_be_old() {
+    local(async {
+        let answered = Arc::new(AtomicBool::new(true));
+        let rig = rig_with_a_start_that_waits(answers_filter_while(&answered)).await;
+        filter_off_shown(&rig).await;
+        let select = EntityKind::Select(SelectKind::SpeakerPreset);
+        let preset_shown = async |preset: &str| {
+            until("the speaker preset", || {
+                entity_state(&rig.events, select, "current_option") == Some(Value::from(preset))
+            })
+            .await;
+        };
+        preset_shown("1").await;
+        answered.store(false, Ordering::Relaxed);
+        let asked = rig.telnet.count("PSDIRAC ?");
+        rig.telnet.send("SPPR 2");
+        preset_shown("2").await;
+        // The read after the preset asks the filter and gets no answer: the mark stays.
+        until("the filter of the preset", || {
+            rig.telnet.count("PSDIRAC ?") > asked
+        })
+        .await;
+        let asked = rig.telnet.count("PSDIRAC ?");
+        for line in ["ZMOFF", "PWSTANDBY", "PWON", "ZMON", "PSDYNEQ ON"] {
+            rig.telnet.send(line);
+        }
+        until("the filter", || rig.telnet.count("PSDIRAC ?") > asked).await;
+        assert!(!probe_status(&rig).await.synced, "the start has ended");
+    })
+    .await;
+}
+
+/// During the start, a main zone power on does not mark the filter of the state as old: a
+/// command that changes a speaker setting is sent right after it. The start waits for an answer
+/// that does not come, so it has not ended when the command is sent.
+#[tokio::test]
+async fn a_main_zone_power_on_during_the_start_does_not_hold_speaker_settings_back() {
+    local(async {
+        let rig = rig_with_a_start_that_waits(answers_filter_off).await;
+        filter_off_shown(&rig).await;
+        for (lines, state) in [(["ZMOFF", "PWSTANDBY"], "OFF"), (["PWON", "ZMON"], "ON")] {
+            for line in lines {
+                rig.telnet.send(line);
+            }
+            until(state, || media_state(&rig.events) == Some(state.into())).await;
+        }
+        let answer = rig.actor.send(front_left_up()).await;
+        assert_eq!(Ok(()), answer.expect("send"));
+        until("the level", || rig.telnet.count("CVFL UP") >= 1).await;
+        assert!(!probe_status(&rig).await.synced, "the start has ended");
+    })
+    .await;
+}
+
+/// During the start, a power on command of the driver does not mark the filter of the state as
+/// old either: a command that changes a speaker setting is sent right after it. The start waits
+/// for an answer that does not come, so it has not ended when the commands are sent.
+#[tokio::test]
+async fn a_power_on_command_during_the_start_does_not_hold_speaker_settings_back() {
+    local(async {
+        let rig = rig_with_a_start_that_waits(answers_filter_off).await;
+        filter_off_shown(&rig).await;
+        for line in ["PWON", "ZMON"] {
+            rig.telnet.send(line);
+        }
+        until("ON", || media_state(&rig.events) == Some("ON".into())).await;
+        let sent = rig.telnet.count("ZMON");
+        let on = Command::api(EntityKind::MediaPlayer, "on", None);
+        assert_eq!(Ok(()), rig.actor.send(on).await.expect("send"));
+        until("the power on", || rig.telnet.count("ZMON") > sent).await;
+        let answer = rig.actor.send(front_left_up()).await;
+        assert_eq!(Ok(()), answer.expect("send"));
+        until("the level", || rig.telnet.count("CVFL UP") >= 1).await;
+        assert!(!probe_status(&rig).await.synced, "the start has ended");
     })
     .await;
 }

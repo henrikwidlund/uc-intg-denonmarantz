@@ -140,6 +140,7 @@ impl DenonActor {
         self.generation += 1;
         let generation = self.generation;
         self.preset_seen = false;
+        self.power_filter_read = false;
         let Connected {
             avr,
             changes,
@@ -251,7 +252,8 @@ impl DenonActor {
         self.watch_heos(ctx);
         self.start_first_emit(ctx);
         self.on_probe(ProbeEvent::Connected, ctx);
-        // A command that selected a speaker preset during the start has set the mark.
+        // A command that selected a speaker preset or a filter slot during the start has set the
+        // mark.
         self.read_old_filter(ctx);
     }
 

@@ -32,19 +32,32 @@ on that connection. They SHALL NOT be asked again when telnet opens again.
 - **THEN** the driver sends none of the four queries
 
 ### Requirement: The Dirac Live filter is read again when the main zone goes on
-In telnet mode, when the main zone of a receiver with Dirac Live goes on, the driver SHALL ask for the selected Dirac Live filter again. A receiver in standby can leave the query of
-the start without an answer, and the commands of the speaker settings need the filter. This read,
-and the reads while the filter is not known, SHALL ask also when the receiver is not known to have
-the query.
+In telnet mode, when the main zone of a receiver with Dirac Live goes on, the driver SHALL ask for
+the selected Dirac Live filter again. Only while the start of the connection runs, it SHALL NOT
+ask when the receiver has reported its filter and the filter does not count as not known. This
+read, and the reads while the filter is not known, SHALL ask also when the receiver is not known
+to have the query.
 
 #### Scenario: Power on
-- **WHEN** the main zone of a receiver with Dirac Live goes from standby to on
+- **WHEN** the main zone of a receiver with Dirac Live that has not reported its filter goes from standby to on
+- **THEN** the driver sends `PSDIRAC ?`
+
+#### Scenario: Power on with a known filter during the start
+- **WHEN** the receiver has reported `PSDIRAC OFF`, the filter does not count as not known, and the main zone goes from standby to on before the answers of the start of the connection are in
+- **THEN** the driver does not send `PSDIRAC ?`
+
+#### Scenario: Power on with a known filter after the start
+- **WHEN** the receiver has reported `PSDIRAC OFF`, the filter does not count as not known, the answers of the start of the connection are in, and the main zone goes from standby to on
+- **THEN** the driver sends `PSDIRAC ?`, and the filter counts as not known until the receiver answers it
+
+#### Scenario: Power on while the filter counts as not known
+- **WHEN** the receiver has reported `PSDIRAC OFF` and then a new speaker preset, has not answered a `PSDIRAC ?` since, and its main zone goes from standby to on
 - **THEN** the driver sends `PSDIRAC ?`
 
 #### Scenario: Dirac Live only in the setup
-- **WHEN** the setup has the Dirac Live flag, the device information of the receiver does not list Dirac Live, and its main zone goes on
+- **WHEN** the setup has the Dirac Live flag, the device information of the receiver does not list Dirac Live, the receiver has not reported its filter, and its main zone goes on
 - **THEN** the driver sends `PSDIRAC ?`
 
 #### Scenario: Dirac Live only in the device information
-- **WHEN** the setup has no Dirac Live flag, the receiver lists Dirac Live, and its main zone goes on
+- **WHEN** the setup has no Dirac Live flag, the receiver lists Dirac Live and has not reported its filter, and its main zone goes on
 - **THEN** the driver sends `PSDIRAC ?`

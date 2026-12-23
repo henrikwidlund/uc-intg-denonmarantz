@@ -47,3 +47,7 @@
 The range model of the numbers, the two "level adjust first" rules, the stored reported
 subwoofer and the form of the stored answered queries are narrower than an ADR and live in
 design.md.
+
+ADR 0062 (`docs/adr/0062-when-the-selected-dirac-live-filter-counts-as-not-known.md`) holds the
+list of the cases in which the Dirac Live filter counts as not known. It supersedes the one
+sentence of ADR 0061 that lists them.

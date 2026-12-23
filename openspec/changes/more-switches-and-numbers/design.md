@@ -394,12 +394,14 @@ an up and a down step (`steps!`, `:230`; `subwoofer_level_up`, `subwoofer_level_
         command table when the table is read (`commands::simple_run`);
       - a simple command that toggles (`commands::checked_toggle`): the command that the toggle
         would send is written as a line and asked. So `SUBWOOFER_TOGGLE` is sent when it turns
-        the subwoofers on. The check and the command read the state once;
+        the subwoofers on. A toggle of an unknown state is asked too, before the unknown
+        state is reported. The check and the command read the state once;
       - a switch (`switch::command`) and a number (`number::command`): the function is asked
         with the query text of the setting and the new value
         (`speakers::switch_changes_speakers`, `speakers::number_changes_speakers`). A switch
-        reads the state once for the new value and the check. The number path turns the level
-        adjust on through `switch::command`;
+        reads the state once for the new value and the check, and a toggle of a switch with an
+        unknown state is checked before the unknown state is reported. The number path turns
+        the level adjust on through `switch::command`;
       - text of `send_cmd` and of the media player (`commands::action_run`).
       The remote entity, the media player, sequences, repeats and the repeat of a held button all
       run through these functions. A refused step ends a sequence, as every `Blocked` step.
@@ -417,14 +419,43 @@ an up and a down step (`steps!`, `:230`; `subwoofer_level_up`, `subwoofer_level_
       connection, the receiver sends `PSDIRAC` when the filter changes, and the driver asks it
       again after a speaker preset change (`Setting::quiet_changes`) and when the main zone goes
       on (`DenonActor::changed`). The last one is for a receiver that does not answer the query
-      in standby: not verified on a device. A new connection starts with a new state, so a value
+      in standby: not verified on a device. After the start of a connection, each power on sets
+      the mark below and asks it: the filter of the state is from before the standby, so the
+      commands are refused until the answer is in. During the start
+      (`DenonActor::start_wait`), a power on sets no mark, and the filter is asked only when the
+      state has no filter or the mark
+      below is set at the time of the read (`DenonActor::reload_now`). A new connection starts with a new state, so a value
       of an old connection is never used. While the telnet link of a connection is down, the
       filter in the state can be old, so the commands are refused.
     - The filter of the state is marked as old (`speakers::FilterMark`, in
-      `commands::Expected`) at four points: when the driver sends a command that selects a
+      `commands::Expected`) at seven points: when the driver sends a command that selects a
       speaker preset (a simple command, the select, text that starts with `SPPR`), when the
-      receiver reports a new speaker preset, when changes of the state were lost, and when the
-      telnet link goes down. The first speaker preset report of a connection does not set it
+      driver sends a command that selects a filter slot (the simple commands
+      `DIRAC_LIVE_FILTER_SLOT1` to `3`, a slot option of the select, text that starts with
+      `PSDIRAC` and is not `PSDIRAC OFF` or the query, see `speakers::selects_filter_slot`), when
+      the receiver reports a new speaker preset, when changes of the state were lost, when
+      the telnet link goes down, when the receiver reports after the start of a connection
+      that the main zone went on, and when the driver sends, after the start of a connection, a
+      command that can turn the main zone on. The last one is power on, the power toggle, a
+      source select of the media player (it sends power on first) and text that starts with
+      `PWON` or `ZMON` (`speakers::turns_main_on`), also when the zone is on already; a command
+      for zone 2 or zone 3 does not count. The receiver reports the zone only a moment after
+      the command, so without this mark the next step of a sequence ("power on, subwoofer
+      off") would be checked against the filter from before the standby. The actor tells
+      `commands::Expected` when the start has ended (`Expected::start_ended`); before that, the
+      command sets no mark, as a power report during the start. `commands::action_marks_filter`
+      decides for all three kinds of commands, and `Expected::mark_around` is the one place
+      that sets the mark for `action_run` and `run_steps`. When the send has ended, the value
+      of `mark_around` also tells the actor (`Expected::tell_marks`,
+      `InternalMsg::FilterMarked`), and the actor plans the filter read
+      (`DenonActor::read_old_filter`). So the read after such a step of a sequence does not
+      wait for the end of the sequence: a later step of the same sequence that changes a
+      speaker setting is sent when the delay between the steps is about 2 s or more (1.5 s
+      and the time of the answer). After a power on from standby the power report of the
+      receiver sets the mark again, so the time counts from that report. With a shorter delay
+      it is refused, and the sequence ends there. After a slot select, the state has the filter of before until
+      the receiver reports the slot. The driver has no toggle and no step command for the
+      filter; a step of the select sends an option and is marked as that option. The first speaker preset report of a connection does not set it
       (`DenonActor::preset_seen` is false; each later report is a change, because the library
       reports a value only when it changed): the start reads the preset and the filter
       itself, so the commands are not held back after the start. Each speaker
@@ -433,9 +464,14 @@ an up and a down step (`steps!`, `:230`; `subwoofer_level_up`, `subwoofer_level_
       `Rule::NoReports`. The mark goes away when the receiver answers a `PSDIRAC ?` of the
       driver (`DenonActor::schedule_reload`) that was written after the last point: the read
       keeps the count of the marks from before its query, and a mark from after it stays. A
-      command that selects a preset sets the mark before and after its send
-      (`FilterMark::around`), so a query that was written before the command cannot take it
-      away.
+      command that selects a preset or a filter slot, or that can turn the main zone on, sets
+      the mark before and after its send (`FilterMark::around`), so a query that was written
+      before the command cannot take it away.
+    - Known gap, accepted: a command that wakes the receiver without a power on of the driver
+      sets no mark at its send, for example a quick select, an input command or HEOS playback,
+      if the receiver wakes for it. The mark is then set when the receiver reports the main
+      zone on, and a command of the list in the short time before that report is checked
+      against the filter from before the standby.
     - Known gap, accepted: the first speaker preset report of a connection never sets the mark,
       also when the start got no answer to `SPPR ?`. Then the first preset change from outside
       the driver sets no mark, and a command of the list in the about 1.5 s until the read after
@@ -446,7 +482,7 @@ an up and a down step (`steps!`, `:230`; `subwoofer_level_up`, `subwoofer_level_
     - Who asks: the read after a reported preset (`Setting::quiet_changes`), and, while the
       mark is set, a read when the telnet link is up again, after lost changes, at the end of
       the start and after each command (`DenonActor::read_old_filter`). The last one covers a preset command that the receiver
-      does not report, and a read that got no answer. If the receiver never answers, the
+      does not report, a filter slot select, and a read that got no answer. If the receiver never answers, the
       commands stay refused until it answers a later read or until a new connection: accepted.
       A refused command asks again, so a second press works once the receiver answers.
     - The mark keeps the time of its last set. A planned read asks the filter only when the
@@ -460,11 +496,16 @@ an up and a down step (`steps!`, `:230`; `subwoofer_level_up`, `subwoofer_level_
       would stay refused. This is an exception to ADR 0044, for this one query in these reads
       only. The reads of the start do not ask it.
     - Cost: two atomic loads for a command of the list and after each command; two atomic adds,
-      two atomic stores and two clock reads for a preset command. No lock and no allocation.
-      The start sends no new query and does not wait, and the commands of the list are sent
-      as soon as the start has the filter: the first power report of a connection
-      plans one `PSDIRAC ?` about 1.5 s later on a receiver with Dirac Live that is on, and the
-      start does not wait for it.
+      two atomic stores and two clock reads for a preset command, a filter slot select or a
+      command that can turn the main zone on, and one message to the actor after it; one more
+      atomic load for each action. No lock, and no allocation for a command that sets no mark.
+      The mark adds no query and no wait to the start, and the commands of the list are sent
+      as soon as the start has the filter: the read that a power report during the start of a
+      connection plans about 1.5 s later on a receiver with Dirac Live that is on asks
+      `PSDIRAC ?` only when the state has no filter or the mark is set then. While the
+      start still waits for its telnet answers, it also waits for a query that is written
+      then, so a receiver that has answered the filter query of the start
+      gets no second one. A power report after the start plans the query itself.
     - HTTP mode: AppCommand does not report the selected filter, and telnet is never open. A
       receiver with Dirac Live in HTTP mode gets none of these commands. Nothing more is built
       for it.

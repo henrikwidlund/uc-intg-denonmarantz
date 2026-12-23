@@ -280,8 +280,13 @@ sequenceDiagram
   connected, service unavailable, timeout or too many commands waiting. The log has the reason.
 - A command that changes a speaker setting is blocked for a receiver with Dirac Live while the
   state has a selected Dirac Live filter, has no filter yet, telnet is not open, or the filter
-  of the state can be old (`speakers::FilterMark`: after a speaker preset change and a telnet
-  reconnect, until the receiver answers a new filter query) (`speakers::check`,
+  of the state can be old (`speakers::FilterMark`: after a speaker preset change, a filter slot
+  that the driver selects, a telnet reconnect, a main zone power on after the start of a
+  connection and a command of the driver after the start that can turn the main zone on
+  (`commands::action_marks_filter`), until the receiver answers a new filter query;
+  [ADR 0062](adr/0062-when-the-selected-dirac-live-filter-counts-as-not-known.md) has the full
+  list)
+  (`speakers::check`,
   [ADR 0061](adr/0061-speaker-settings-are-not-changed-while-a-dirac-live-filter-is-active.md)).
   One function decides which text changes a speaker setting (`changes_speakers` in
   `src/speaker_text.rs`, which `tools/remote-sim` also builds). The paths are the switches
@@ -289,7 +294,9 @@ sequenceDiagram
   (`commands::simple_run`), their toggles (`commands::checked_toggle`) and text of the user
   (`commands::action_run`). The log line of this refusal is at info level
   (`command::blocked_level`). The filter is asked again when the main zone goes on, and after a
-  command while the filter of the state can be old (`DenonActor::read_old_filter`).
+  command while the filter of the state can be old (`DenonActor::read_old_filter`). A power on
+  during the start of a connection asks only while the state has no filter or the filter of the
+  state can be old, and it does not mark the filter as old.
 - A remote command with more than one step runs in the background. Any new command that can be
   sent, a `Disconnect` (standby of the Remote) or a closed connection ends it. A command past its
   deadline does not. Without press-and-hold, `stop_send` is not supported.

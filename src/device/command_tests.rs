@@ -7,6 +7,7 @@ use super::Command;
 use super::commands::{Expected, Job, command_view, run, run_steps};
 use crate::config_store::DeviceConfig;
 use crate::entities::command::DeviceOp;
+use crate::entities::speakers::FilterMark;
 use crate::entities::{
     EntityKind, NumberKind, SelectKind, SwitchKind, media_player, remote, select,
 };
@@ -263,19 +264,30 @@ async fn speaker_settings_are_refused_while_the_dirac_filter_is_not_known() {
         );
         assert!(result.is_err_and(|e| e.answers_ok()));
     }
-    // A switch toggle is refused first for its unknown state.
+    // The state of each switch is not known: a toggle gets the reason of the filter, not the one
+    // of the switch state.
     for kind in [
         SwitchKind::Subwoofer,
+        SwitchKind::SubwooferLevelAdjust,
         SwitchKind::FrontHeight,
         SwitchKind::DialogLevelAdjust,
     ] {
         let msg = Command::api(EntityKind::Switch(kind), "toggle", None);
         let result = run(&avr, None, &cfg(), &Expected::default(), &Job::single(msg)).await;
-        assert!(
-            matches!(result, Err(ServiceError::Blocked(_))),
-            "{kind:?}: {result:?}"
+        assert_eq!(
+            Err(ServiceError::Blocked(FILTER_NOT_KNOWN.into())),
+            result,
+            "{kind:?}"
         );
     }
+    // A switch that is no speaker setting gets the reason of its unknown state.
+    let msg = Command::api(EntityKind::Switch(SwitchKind::CinemaEq), "toggle", None);
+    assert_eq!(
+        Err(ServiceError::Blocked(
+            "The state of the switch is not known".into()
+        )),
+        run(&avr, None, &cfg(), &Expected::default(), &Job::single(msg)).await
+    );
     assert_eq!(known, fake.commands().len(), "{:?}", fake.commands());
 }
 
@@ -402,6 +414,104 @@ async fn subwoofer_on_and_speaker_presets_are_sent_while_the_dirac_filter_is_not
             sent(kind, cmd, params.as_ref()).await,
             "{kind:?} {cmd} {params:?}"
         );
+    }
+}
+
+/// A command of the driver that selects a Dirac Live filter slot sets the filter mark: the state
+/// has the filter of before until the receiver reports the slot. Filter off and the filter query
+/// set no mark.
+#[tokio::test]
+async fn only_a_filter_slot_select_sets_the_filter_mark() {
+    let simple = |command: &str| Some(params(&json!({ "command": command })));
+    let option = |text: &str| Some(params(&json!({ "option": text })));
+    let (remote, select) = (
+        EntityKind::Remote,
+        EntityKind::Select(SelectKind::DiracFilter),
+    );
+    for (kind, cmd, params, line, marked) in [
+        (
+            remote,
+            "send_cmd",
+            simple("DIRAC_LIVE_FILTER_SLOT1"),
+            "PSDIRAC%201",
+            true,
+        ),
+        (
+            remote,
+            "send_cmd",
+            simple("DIRAC_LIVE_FILTER_SLOT2"),
+            "PSDIRAC%202",
+            true,
+        ),
+        (
+            remote,
+            "send_cmd",
+            simple("DIRAC_LIVE_FILTER_SLOT3"),
+            "PSDIRAC%203",
+            true,
+        ),
+        (remote, "send_cmd", simple("PSDIRAC 2"), "PSDIRAC%202", true),
+        // Text is sent as it is, without the spaces at its end. Spaces and the case do not
+        // count for the mark.
+        (
+            remote,
+            "send_cmd",
+            simple(" psdirac 2 "),
+            "%20psdirac%202",
+            true,
+        ),
+        (
+            select,
+            "select_option",
+            option("Slot 3"),
+            "PSDIRAC%203",
+            true,
+        ),
+        // Without a current option, the first option is slot 1 and the last one is off. A step
+        // forward gives the first option and a step back the last one.
+        (select, "select_first", None, "PSDIRAC%201", true),
+        (select, "select_next", None, "PSDIRAC%201", true),
+        (
+            remote,
+            "send_cmd",
+            simple("DIRAC_LIVE_FILTER_OFF"),
+            "PSDIRAC%20OFF",
+            false,
+        ),
+        (
+            remote,
+            "send_cmd",
+            simple("PSDIRAC OFF"),
+            "PSDIRAC%20OFF",
+            false,
+        ),
+        // A query needs telnet: nothing is sent.
+        (remote, "send_cmd", simple("PSDIRAC ?"), "", false),
+        (
+            select,
+            "select_option",
+            option("Off"),
+            "PSDIRAC%20OFF",
+            false,
+        ),
+        (select, "select_last", None, "PSDIRAC%20OFF", false),
+        (select, "select_previous", None, "PSDIRAC%20OFF", false),
+    ] {
+        let fake = Fake::start_with_dirac().await;
+        let avr = crate::device::discovery::GatedAvr::from(fake.avr().await);
+        let expected = Expected::default();
+        let known = fake.commands().len();
+        let msg = Command::api(kind, cmd, params.clone());
+        let result = run(&avr, None, &cfg(), &expected, &Job::single(msg)).await;
+        let commands = fake.commands().split_off(known);
+        let name = format!("{kind:?} {cmd} {params:?}: {result:?} {commands:?}");
+        if line.is_empty() {
+            assert!(commands.is_empty(), "{name}");
+        } else {
+            assert!(result.is_ok(), "{name}");
+            assert_eq!(vec![line.to_owned()], commands, "{name}");
+        }
+        assert_eq!(marked, expected.filter.is_set(), "{name}");
     }
 }
 
@@ -697,9 +807,11 @@ async fn a_source_with_a_shared_name_is_selected_by_its_label() {
     let view = command_view(&state, &cfg);
     let fake = Fake::start(true).await;
     let avr = fake.avr().await;
+    let mark = FilterMark::default();
     for (label, expected) in [("TV (KITCHEN)", "SIKITCHEN"), ("TV (GAME)", "SIGAME")] {
         let known = fake.commands().len();
-        let result = select::select_option(&avr, &view, SelectKind::InputSource, label).await;
+        let result =
+            select::select_option(&avr, &view, &mark, SelectKind::InputSource, label).await;
         assert!(result.is_ok(), "{label}: {result:?}");
         assert_eq!(
             vec![expected.to_owned()],
@@ -707,7 +819,7 @@ async fn a_source_with_a_shared_name_is_selected_by_its_label() {
             "{label}"
         );
     }
-    let result = select::select_option(&avr, &view, SelectKind::InputSource, "TV").await;
+    let result = select::select_option(&avr, &view, &mark, SelectKind::InputSource, "TV").await;
     assert!(
         matches!(result, Err(ServiceError::Blocked(_))),
         "{result:?}"
@@ -1128,7 +1240,9 @@ async fn a_tuner_preset_uses_the_saved_form() {
     let fake = Fake::start(true).await;
     let avr = fake.avr().await;
     let known = fake.commands().len();
-    let result = select::select_option(&avr, &view, SelectKind::TunerPreset, "Preset 1").await;
+    let mark = FilterMark::default();
+    let result =
+        select::select_option(&avr, &view, &mark, SelectKind::TunerPreset, "Preset 1").await;
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(vec!["TPANA1"], fake.commands()[known..]);
 }

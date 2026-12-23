@@ -40,7 +40,9 @@ holds for the levels that go with them: only bass and treble are numbers.
   levels and Subwoofer Level Adjust, the channel levels and the center level, front height, the
   surround back mode, bass sync, the dialog level and Dialog Level Adjust. The effect speaker
   selection and the tactile channel are always sent. The filter also counts as not reported
-  for a short time after a speaker preset change and after a telnet reconnect, until the
+  for a short time after a speaker preset change, after a filter slot select of the driver,
+  after a main zone power on after the start, after a command of the driver after the start
+  that can turn the main zone on, and after a telnet reconnect, until the
   receiver has answered a new filter query. This holds for the switches, the numbers,
   the simple commands and text that the user sends. The answer is OK and the log has the reason
   at info level. A receiver changes its speaker settings only after a warning in its own menu
@@ -155,10 +157,13 @@ None.
 - `tools/manual_test.sh`: the prompt with the entity counts.
 - The speaker setting rule: `src/speaker_text.rs` (new, the list), `src/entities/speakers.rs`
   (new, the check), `src/entities/switch.rs`, `src/entities/number.rs`,
-  `src/entities/simple_commands.rs`, `src/device/commands.rs` (toggle, simple command and text),
+  `src/entities/simple_commands.rs`, `src/device/commands.rs` (toggle, simple command and text,
+  and the mark around a command that selects a preset or a filter slot or that can turn the main
+  zone on after the start),
   `src/device/actor/command.rs` (the log level, and the filter read after a command), `src/device/actor/state.rs` (the filter is read
   again when the main zone goes on and while its mark is set, the mark at a reported speaker
-  preset change and at lost changes, not at the first report of a connection),
+  preset change, at lost changes and at a main zone power on after the start, not at the first
+  report of a connection),
   `src/device/actor/connect.rs` (the mark when the telnet link drops, the filter read at the end
   of the start),
   `src/device/actor/mod.rs`, `src/device/discovery.rs` (`ask_wait`), `src/main.rs` (the

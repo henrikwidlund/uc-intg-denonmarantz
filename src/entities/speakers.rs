@@ -3,8 +3,10 @@
 
 //! The rule for speaker settings on a receiver with Dirac Live: no command that changes a speaker
 //! setting is sent while a Dirac Live filter is active, or while the selected filter is not known.
-//! The filter is known only on telnet, and not from a speaker preset change, a telnet reconnect
-//! or lost changes of the state until the receiver has reported it again, see [`FilterMark`].
+//! The filter is known only on telnet, and not from a speaker preset change, a filter slot that
+//! the driver selects, a telnet reconnect, lost changes of the state, a main zone power on after
+//! the start or a command of the driver after the start that can turn the main zone on, until
+//! the receiver has reported it again, see [`FilterMark`].
 //!
 //! A receiver changes its speaker settings only after a warning in its own menu while a filter is
 //! active, but it takes some commands without one. After subwoofer off, a Denon AVC-A10H reports
@@ -39,9 +41,13 @@ pub fn is_reason(reason: &str) -> bool {
 
 /// Tells that the Dirac Live filter in the state can be old. Each speaker preset has its own
 /// filter, and the receiver does not report the filter after a speaker preset change. The state
-/// can also have missed a change while telnet was down or when changes of the state were lost.
-/// The mark is set at these points, and it is taken away by an answer to a filter query that was
-/// asked after the last of them.
+/// can also have missed a change while telnet was down, when changes of the state were lost or
+/// while the receiver was in standby.
+/// After a command of the driver that selects a filter slot, the state has the filter of before
+/// until the receiver reports the slot. After a command of the driver that can turn the main
+/// zone on, the state has the filter from before the standby, and the receiver reports the zone
+/// only a moment later. The mark is set at these points, and it is taken away by an answer to a
+/// filter query that was asked after the last of them.
 #[derive(Debug)]
 pub struct FilterMark {
     /// The number of times that the mark was set.
@@ -78,8 +84,8 @@ impl FilterMark {
     }
 
     /// The time until the mark is `wait` old, or `None` if it is that old or not set. The
-    /// receiver needs time after a speaker preset change: a filter query that is written sooner
-    /// can get the filter of the preset before.
+    /// receiver needs time after a speaker preset change or a filter slot select: a filter query
+    /// that is written sooner can get the filter from before.
     pub fn settles_in(&self, wait: Duration) -> Option<Duration> {
         if !self.is_set() {
             return None;
@@ -98,10 +104,11 @@ impl FilterMark {
         self.set.load(Ordering::Relaxed) != self.answered.load(Ordering::Relaxed)
     }
 
-    /// Set the mark around a command that selects a speaker preset: now, and once more when the
-    /// returned value is dropped after the send. The first one is for a command that comes
-    /// before the receiver reports the preset. The second one is for a filter query that was
-    /// written before the command: its answer does not take the mark away.
+    /// Set the mark around a command that selects a speaker preset or a filter slot, or that can
+    /// turn the main zone on: now, and once more when the returned value is dropped after the
+    /// send. The first one is for a command that comes before the receiver reports the preset,
+    /// the slot or the zone. The second one is for a filter query that was written before the
+    /// command: its answer does not take the mark away.
     #[must_use = "the mark is set again when the value is dropped: keep it until the send ends"]
     pub fn around(&self) -> Around<'_> {
         self.set();
@@ -143,6 +150,33 @@ pub fn selects_preset(text: &str) -> bool {
     text.get(..4)
         .is_some_and(|name| name.eq_ignore_ascii_case("SPPR"))
         && !text.ends_with('?')
+}
+
+/// The text of a command selects a Dirac Live filter slot, for example `PSDIRAC 2`. Spaces and
+/// the case do not count. `PSDIRAC OFF` and the query `PSDIRAC ?` select no slot. Every other
+/// text of the setting counts, so a value that is not known is on the safe side.
+pub fn selects_filter_slot(text: &str) -> bool {
+    let mut text = text
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .map(|byte| byte.to_ascii_uppercase());
+    "PSDIRAC".bytes().all(|byte| text.next() == Some(byte))
+        && !text.clone().eq("OFF".bytes())
+        && !text.eq("?".bytes())
+}
+
+/// The text of a command can turn the main zone on: it starts with `PWON` or `ZMON`. Spaces and
+/// the case do not count. Power off, a query and the power commands of zone 2 and zone 3 do not
+/// turn it on.
+pub fn turns_main_on(text: &str) -> bool {
+    let text = text
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .map(|byte| byte.to_ascii_uppercase());
+    ["PWON", "ZMON"].into_iter().any(|name| {
+        let mut text = text.clone();
+        name.bytes().all(|byte| text.next() == Some(byte))
+    })
 }
 
 /// What [`check`] does for a receiver, see [`rule`].
@@ -319,6 +353,68 @@ mod tests {
         }
         for text in ["SPPR ?", "SPPR?", "SPP", "PSDIRAC 1", "", "PSSWR OFF"] {
             assert!(!selects_preset(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_texts_that_select_a_filter_slot_are_found() {
+        for text in [
+            "PSDIRAC 1",
+            "PSDIRAC 2",
+            "PSDIRAC 3",
+            " psdirac 2 ",
+            "PSDIRAC3",
+            // A value that is not known counts.
+            "PSDIRAC 4",
+            "PSDIRAC",
+            "PSDIRAC OFF?",
+            "PSDIRAC 1?",
+        ] {
+            assert!(selects_filter_slot(text), "{text}");
+        }
+        for text in [
+            "PSDIRAC OFF",
+            "psdirac off",
+            "PSDIRACOFF",
+            "PSDIRAC ?",
+            "PSDIRAC?",
+            " psdirac ? ",
+            "PSDIRA",
+            "PSDIL 1",
+            "SPPR 2",
+            "OPDLS ?",
+            "",
+        ] {
+            assert!(!selects_filter_slot(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_texts_that_can_turn_the_main_zone_on_are_found() {
+        for text in [
+            "PWON", "ZMON", " zmon ", "pw on", "ZM ON", "Zm\tOn", "ZMON1",
+        ] {
+            assert!(turns_main_on(text), "{text}");
+        }
+        for text in [
+            "PWSTANDBY",
+            "ZMOFF",
+            "PW?",
+            "ZM?",
+            "PW ?",
+            "Z2ON",
+            "Z3ON",
+            "z2 on",
+            "Z2OFF",
+            "PWO",
+            "ZM",
+            "ZMFAVORITE1",
+            "ZMO FF",
+            "XZMON",
+            "SIZMON",
+            "",
+        ] {
+            assert!(!turns_main_on(text), "{text}");
         }
     }
 

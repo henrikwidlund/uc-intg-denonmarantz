@@ -117,6 +117,9 @@ enum InternalMsg {
     Early(u64, Arc<Avr>),
     /// Asks for what a command needs to be sent again, see `command::send_again`.
     SendAgain(command::SendAgain, oneshot::Sender<Option<command::Again>>),
+    /// A command has set the mark of the Dirac Live filter with `Expected::mark_around` and its
+    /// send has ended, see `Expected::tell_marks`.
+    FilterMarked,
 }
 
 /// The address of an actor for its own futures. It does not keep the actor running: a message
@@ -340,6 +343,10 @@ pub struct DenonActor {
     reload_due: bool,
     /// A read of the Dirac Live filter is planned, see `Self::read_filter_later`.
     filter_read_due: bool,
+    /// The main zone went on during the start: the planned read of `reload_queries` also asks
+    /// the Dirac Live filter if it is not known or its mark is set then, see `Self::reload_now`.
+    /// A power on after the start sets the mark of the filter and plans the filter query itself.
+    power_filter_read: bool,
     /// The receiver has reported its speaker preset on this connection.
     preset_seen: bool,
     /// The values to read again, without duplicates.
@@ -435,6 +442,7 @@ impl DenonActor {
             dirty: Dirty::ALL,
             reload_due: false,
             filter_read_due: false,
+            power_filter_read: false,
             preset_seen: false,
             reload_queries: Vec::new(),
             paused: false,
@@ -502,6 +510,11 @@ impl DenonActor {
         rx: mpsc::UnboundedReceiver<DeviceMsg>,
     ) -> impl Future<Output = ()> + 'static {
         self.me = OwnAddr(me);
+        // A step of a remote run that sets the filter mark gets its filter read planned at
+        // once, not only at the end of the run.
+        let me = self.me.clone();
+        self.expected
+            .tell_marks(move || me.send(InternalMsg::FilterMarked));
         self.run(rx)
     }
 
@@ -606,6 +619,7 @@ impl DenonActor {
             InternalMsg::SendAgain(ask, reply) => {
                 let _ = reply.send(self.send_again_target(&ask));
             }
+            InternalMsg::FilterMarked => self.read_old_filter(ctx),
         }
     }
 

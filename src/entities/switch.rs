@@ -184,20 +184,19 @@ pub const fn attributes(v: &View<'_>, kind: SwitchKind) -> SwitchAttrs {
     SwitchAttrs { state: Some(state) }
 }
 
-/// The new state for an operation. A toggle of an unknown state is `Blocked`: nothing is sent.
-fn target(op: SwitchOp, current: Option<bool>) -> Result<bool, ServiceError> {
+/// The new state for an operation. A toggle of an unknown state has none.
+fn target(op: SwitchOp, current: Option<bool>) -> Option<bool> {
     match op {
-        SwitchOp::On => Ok(true),
-        SwitchOp::Off => Ok(false),
-        SwitchOp::Toggle => current
-            .map(|on| !on)
-            .ok_or_else(|| ServiceError::Blocked("The state of the switch is not known".into())),
+        SwitchOp::On => Some(true),
+        SwitchOp::Off => Some(false),
+        SwitchOp::Toggle => current.map(|on| !on),
     }
 }
 
-/// Run a switch command: `on`, `off` or `toggle`. A command that changes a speaker setting must
-/// pass [`speakers::check`]. The new state and the check read the state once: a value that changes
-/// between them cannot get past the check.
+/// Run a switch command: `on`, `off` or `toggle`. A command that changes a speaker setting, and a
+/// toggle of a speaker setting with an unknown state, must pass [`speakers::check`]. The new state
+/// and the check read the state once: a value that changes between them cannot get past the
+/// check. A toggle of an unknown state that passes the check is `Blocked`: nothing is sent.
 pub async fn command(
     avr: &Avr,
     cfg: &DeviceConfig,
@@ -208,13 +207,13 @@ pub async fn command(
     // Only a switch of a speaker setting needs the rule.
     let rule = speakers::switch_of_speakers(kind).then(|| speakers::rule(cfg, avr, mark));
     let on = avr.with_state(|state| {
-        let on = target(op, value(state, kind))?;
+        let on = target(op, value(state, kind));
         if let Some(rule) = rule
-            && speakers::switch_changes_speakers(kind, on)
+            && on.is_none_or(|on| speakers::switch_changes_speakers(kind, on))
         {
             speakers::check(rule, state)?;
         }
-        Ok::<_, ServiceError>(on)
+        on.ok_or_else(|| ServiceError::Blocked("The state of the switch is not known".into()))
     })?;
     set(avr, kind, on).await
 }
@@ -316,12 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn toggle_of_an_unknown_state_is_blocked() {
-        assert_eq!(
-            Err(ServiceError::Blocked(
-                "The state of the switch is not known".into()
-            )),
-            target(SwitchOp::Toggle, None)
-        );
+    fn toggle_of_an_unknown_state_has_no_new_state() {
+        assert_eq!(None, target(SwitchOp::Toggle, None));
     }
 }

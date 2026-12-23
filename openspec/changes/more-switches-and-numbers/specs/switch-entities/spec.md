@@ -52,3 +52,13 @@ it is off, SHALL be sent.
 #### Scenario: Subwoofer level adjust, dialog level adjust and front height
 - **WHEN** the receiver has reported `PSDIRAC 2` and the Remote turns subwoofer level adjust on, dialog level adjust on or front height off
 - **THEN** nothing is sent and the answer is OK
+
+### Requirement: A toggle of a speaker setting switch with an unknown state gets the filter reason
+While a Dirac Live filter is active or not known, a `toggle` of the subwoofer switch, the
+subwoofer level adjust switch, the dialog level adjust switch or the front height switch whose
+state is not known SHALL get the reason of the filter, not the reason of the unknown state. The
+simple commands that toggle these settings SHALL get the same reason. Nothing SHALL be sent.
+
+#### Scenario: A toggle of a switch with an unknown state
+- **WHEN** the receiver has reported `PSDIRAC 2` and no front height state, and the Remote sends `toggle` to the front height switch
+- **THEN** nothing is sent, the answer is OK and the log has "Speaker settings are not changed while a Dirac Live filter is active"

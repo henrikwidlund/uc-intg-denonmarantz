@@ -139,6 +139,8 @@ impl DenonActor {
             return false;
         }
         self.start_wait = false;
+        // A command that can turn the main zone on sets the filter mark from here on.
+        self.expected.start_ended();
         // The sends below have the state.
         self.hold_play_state = false;
         if let Some(limit) = self.timers.start_limit.take() {
@@ -374,11 +376,17 @@ impl DenonActor {
 
     /// Read the values of [`Self::schedule_reload`] now. The Dirac Live filter waits until its
     /// mark is [`RELOAD_DELAY`] old, see [`Self::read_filter_later`]: the read can have been
-    /// planned before the last speaker preset change. On a receiver with Dirac Live the filter is
-    /// asked also when the receiver does not offer it: the commands of the speaker settings
-    /// need it.
+    /// planned before the last speaker preset change or filter slot select. On a receiver with
+    /// Dirac Live the filter is asked also when the receiver does not offer it: the commands of
+    /// the speaker settings need it.
+    ///
+    /// The read after a main zone power on during the start (`power_filter_read`) asks the filter
+    /// only when the state has none or its mark is set: the start of a connection can wait for
+    /// this read, and it has read the filter itself. A power on after the start has set the mark
+    /// and planned the query itself, see [`Self::changed`].
     fn reload_now(&mut self, ctx: &mut Ctx<Self>) {
         self.reload_due = false;
+        let power_read = std::mem::take(&mut self.power_filter_read);
         let Some(avr) = self.gated().filter(|_| self.telnet_up) else {
             self.reload_queries.clear();
             return;
@@ -386,6 +394,18 @@ impl DenonActor {
         let info = avr.avr().info();
         let dirac = speakers::has_dirac(&self.cfg, avr.avr());
         let asked = |query| info.offers(query) || (dirac && is_filter(query));
+        // Checked here and not when the read is planned: the state and the mark can change in
+        // between.
+        if power_read
+            && dirac
+            && !self.reload_queries.contains(&Query::DiracFilter)
+            && (self.expected.filter.is_set()
+                || avr
+                    .avr()
+                    .with_state(|state| state.device().dirac_filter.is_none()))
+        {
+            self.reload_queries.push(Query::DiracFilter);
+        }
         // Only for a receiver with Dirac Live: no other receiver needs the mark.
         if dirac
             && let Some(wait) = self.expected.filter.settles_in(RELOAD_DELAY)
@@ -483,8 +503,11 @@ impl DenonActor {
 
     /// Read the Dirac Live filter if the one in the state can be old, see `FilterMark`. It is
     /// called after each command, at the end of the start, when the telnet link is up again and
-    /// after lost changes: a command that selects a speaker preset sets the mark, and a read
-    /// without an answer is done again this way.
+    /// after lost changes: a command that selects a speaker preset or a filter slot, or that
+    /// can turn the main zone on after the start, sets the mark, and a read without an answer is
+    /// done again this way. It is also called when such a command tells that its send has ended
+    /// (`InternalMsg::FilterMarked`): a step of a remote run does not wait for the end of the
+    /// run. A read that is planned already is not planned twice.
     pub(super) fn read_old_filter(&mut self, ctx: &mut Ctx<Self>) {
         if self.expected.filter.is_set() && self.has_dirac() {
             self.schedule_reload(ctx, &[Query::DiracFilter]);
@@ -846,9 +869,20 @@ impl DenonActor {
                     self.ask_names();
                     // A receiver in standby can leave the query for the Dirac Live filter
                     // without an answer, and `speakers::check` holds commands back while the
-                    // filter is not known.
+                    // filter is not known. During the start, the read asks the filter only if
+                    // it is not known or its mark is set at that time, see `Self::reload_now`.
+                    // After the start, the filter of the state is from before the standby: its
+                    // mark is set, and the read always asks it. The answer to this read takes
+                    // the mark away. A command of the driver that can turn the main zone on has
+                    // set the mark before this report, see `Expected::mark_around`.
                     if change.setting == Setting::Power && self.has_dirac() && self.main_on() {
-                        self.schedule_reload(ctx, &[Query::DiracFilter]);
+                        if self.start_wait {
+                            self.power_filter_read = true;
+                            self.schedule_reload(ctx, &[]);
+                        } else {
+                            self.expected.filter.set();
+                            self.schedule_reload(ctx, &[Query::DiracFilter]);
+                        }
                     }
                 }
                 // A new name can change what the main source plays.

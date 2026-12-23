@@ -82,10 +82,11 @@ Live SHALL get all commands.
 - **THEN** nothing is sent to the receiver: the filter is reported only on telnet
 
 ### Requirement: The Dirac Live filter is not known after a speaker preset change or a telnet reconnect
-After the driver sends a command that selects a speaker preset, after the receiver reports a new
-speaker preset and after the telnet connection was down, the driver SHALL treat the Dirac Live
-filter as not reported until the receiver answers a filter query that the driver sent after that
-point. The driver SHALL send that query, and again after each command while no answer is in.
+After the driver selects a speaker preset or a Dirac Live filter slot, after the receiver reports
+a new speaker preset, after telnet was down, and, once the start of the connection is over, after
+the main zone goes on or the driver sends a command that can turn it on, the driver SHALL treat
+the filter as not reported until the receiver answers a filter query that the driver sent after
+that point. The driver SHALL send that query, and again after each command while no answer is in.
 
 #### Scenario: A speaker command right after a speaker preset command
 - **WHEN** the receiver has reported `PSDIRAC OFF` and a Remote sends `SPEAKER_PRESET_2` and then `FRONT_LEFT_UP`
@@ -95,6 +96,14 @@ point. The driver SHALL send that query, and again after each command while no a
 - **WHEN** the receiver answers that `PSDIRAC ?` with `PSDIRAC OFF` and a Remote sends `FRONT_LEFT_UP` again
 - **THEN** the driver sends `CVFL UP`
 
+#### Scenario: A speaker command right after a filter slot select
+- **WHEN** the receiver has reported `PSDIRAC OFF` and a Remote sends `DIRAC_LIVE_FILTER_SLOT1`, the text `PSDIRAC 1` or a slot option of the Dirac filter select, and then `SUBWOOFER_OFF` before the receiver reports the slot
+- **THEN** the driver sends `PSDIRAC 1` and not `PSSWR OFF`, the answer is OK, and the driver asks `PSDIRAC ?`
+
+#### Scenario: Filter off and the filter query
+- **WHEN** the receiver has reported `PSDIRAC OFF` and a Remote sends `DIRAC_LIVE_FILTER_OFF` or the text `PSDIRAC ?`, and then `FRONT_LEFT_UP`
+- **THEN** the driver sends `CVFL UP`
+
 #### Scenario: The receiver reports a new speaker preset
 - **WHEN** the receiver has reported `PSDIRAC OFF` and then reports `SPPR 2`, and a Remote sends `FRONT_LEFT_UP` before the driver has a new answer to `PSDIRAC ?`
 - **THEN** nothing is sent to the receiver and the answer is OK
@@ -102,6 +111,26 @@ point. The driver SHALL send that query, and again after each command while no a
 #### Scenario: A telnet reconnect
 - **WHEN** the telnet connection was down and is up again, and the receiver has not answered a `PSDIRAC ?` since
 - **THEN** a command that changes a speaker setting is not sent, also when the last reported filter was off
+
+#### Scenario: Changes of the receiver state were lost
+- **WHEN** the receiver has reported `PSDIRAC OFF`, the driver is told that it did not get every change of the receiver state, and a Remote sends `FRONT_LEFT_UP` before the driver has a new answer to `PSDIRAC ?`
+- **THEN** nothing is sent to the receiver and the answer is OK, and `CVFL UP` is sent when the command comes again after the receiver answered `PSDIRAC OFF`
+
+#### Scenario: The main zone goes on after the start
+- **WHEN** the receiver has reported `PSDIRAC OFF`, the answers of the start of the connection are in, the main zone goes from standby to on, and a Remote sends `FRONT_LEFT_UP` before the driver has a new answer to `PSDIRAC ?`
+- **THEN** nothing is sent to the receiver and the answer is OK, and `CVFL UP` is sent when the command comes again after the receiver answered `PSDIRAC OFF`
+
+#### Scenario: A speaker command right after a power on of the driver
+- **WHEN** the receiver has reported `PSDIRAC OFF`, the answers of the start of the connection are in, the main zone is in standby, and a Remote sends power on, the power toggle or the text `ZMON` and then `FRONT_LEFT_UP`, also as the next step of one sequence, before the receiver reports the main zone on
+- **THEN** the driver sends `ZMON` and not `CVFL UP`, the answer is OK, and the driver asks `PSDIRAC ?`
+
+#### Scenario: A speaker command later in the same sequence
+- **WHEN** the receiver has reported `PSDIRAC OFF`, the answers of the start of the connection are in, the main zone is on, and a Remote sends one sequence of power on and `FRONT_LEFT_UP` with a delay of 3 s between the steps
+- **THEN** the driver sends `ZMON`, asks `PSDIRAC ?` during the delay, and sends `CVFL UP` after the receiver answered `PSDIRAC OFF`; without a delay it does not send `CVFL UP`
+
+#### Scenario: The main zone goes on during the start
+- **WHEN** the receiver has reported `PSDIRAC OFF`, the main zone goes from standby to on before the answers of the start of the connection are in, and a Remote sends `FRONT_LEFT_UP`
+- **THEN** the driver sends `CVFL UP`
 
 #### Scenario: The receiver does not answer
 - **WHEN** the receiver does not answer `PSDIRAC ?` after a speaker preset change
