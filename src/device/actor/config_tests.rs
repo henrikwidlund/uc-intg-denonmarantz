@@ -8,18 +8,20 @@ use super::config::read_differently;
 use super::connect::FailedPages;
 use super::ctx::Ctx;
 use super::tests::Event;
-use super::tests::test_hooks::{Run, RunCtx, TakeReceiverInfo};
+use super::tests::test_hooks::{LoseConnection, Run, RunCtx, TakeReceiverInfo};
 use super::tests::{
-    CHANNELS_PAGE, FAKE_MAC, FAKE_SERIAL, QUICK, VIDEO_PAGE, WEB_CONFIG, after_the_extra_values,
-    answers_all, cfg, channel_actor, configs, connect_http_only, entity_state, fake_info,
-    http_actor_with_web, local, media_state, older_receiver, on_port, probed_cfg, rig, rig_on,
-    rig_with, status_count, stored, stored_info,
+    ANSWER_QUIET, CHANNELS_PAGE, FAKE_MAC, FAKE_SERIAL, QUICK, Rig, VIDEO_PAGE, WEB_CONFIG,
+    after_the_extra_values, answers_all, cfg, channel_actor, configs, connect_http_only,
+    entity_state, fake_info, http_actor_with_web, local, media_state, older_receiver, on_port,
+    probed_cfg, rig, rig_on, rig_with, rig_with_telnet, status_count, stored, stored_info,
 };
 use crate::config_store::{self, CommApiVersion, DEFAULT_SIGNAL_SECS, DeviceConfig};
 use crate::device::{Command, DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus};
 use crate::entities::sensor::EMPTY;
 use crate::entities::{EntityKind, NumberKind, SelectKind, SensorKind};
-use crate::test_support::{Fake, FakeWeb, plain_listener, refused_web_http, until};
+use crate::test_support::{
+    Fake, FakeTelnet, FakeWeb, plain_listener, quick_http, refused_web_http, until,
+};
 use denon_marantz::{ReceiverType, UpdateMethod, WebPages};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -452,6 +454,336 @@ async fn a_higher_reported_subwoofer_is_saved() {
             entity_state(&rig.events, level, "value") == Some(serde_json::json!(-1.5))
         })
         .await;
+    })
+    .await;
+}
+
+/// The four queries of `LATE_QUERIES`.
+const LATE_LINES: [&str; 4] = ["PSCLV ?", "PSDIC ?", "PSLFE ?", "PSBSC ?"];
+
+/// As `answers_all`. The LFE level query gets a value, and the other queries of `LATE_QUERIES`
+/// get no answer.
+fn only_lfe_answers(line: &str) -> Vec<String> {
+    match line {
+        "PSLFE ?" => vec!["PSLFE 05".into()],
+        line if LATE_LINES.contains(&line) => Vec::new(),
+        line => answers_all(line),
+    }
+}
+
+/// `cfg` with the stored answer of the LFE level.
+fn lfe_answered(mut cfg: DeviceConfig) -> DeviceConfig {
+    let lfe = denon_marantz::QuerySet::EMPTY.with(denon_marantz::Query::LfeLevel);
+    assert!(cfg.add_answered_queries(lfe));
+    cfg
+}
+
+/// How often the client sent each query of `LATE_QUERIES`.
+fn late_counts(rig: &Rig) -> [usize; 4] {
+    LATE_LINES.map(|line| rig.telnet.count(line))
+}
+
+/// The start does not wait for a value of `LATE_QUERIES`, also not for one with a stored
+/// answer: none of them is sent before the start has ended. Each is sent once after it, also
+/// one that gets no answer. The number of a value with a stored answer gets its value from that
+/// ask.
+#[tokio::test]
+async fn the_late_values_are_asked_once_after_the_start() {
+    local(async {
+        // Own limit: the answer wait of the library. The start waits that long for the answer
+        // to the picture mode query, the last extra value, while it is held.
+        ANSWER_QUIET.set(Some(Duration::from_secs(4)));
+        let telnet = FakeTelnet::start(only_lfe_answers).await;
+        let hold = telnet.hold_after("SLP?", "PV?");
+        let rig = rig_with_telnet(
+            Fake::start(true).await,
+            telnet,
+            |_| lfe_answered(cfg()),
+            quick_http().request_timeout,
+            |actor| actor.with_retry_delay(QUICK),
+        )
+        .await;
+        hold.until_waiting().await;
+        // Time for asks that must not come while the start is open.
+        tokio::time::sleep(QUICK * 3).await;
+        assert_eq!([0; 4], late_counts(&rig));
+        hold.release();
+        until("the asks after the start", || late_counts(&rig) == [1; 4]).await;
+        let number = EntityKind::Number(NumberKind::LfeLevel);
+        until("the level", || {
+            entity_state(&rig.events, number, "value") == Some(serde_json::json!(-5.0))
+        })
+        .await;
+        // Time for asks that must not come: no query is asked again on this connection, also not
+        // one without an answer.
+        tokio::time::sleep(QUICK * 8).await;
+        assert_eq!([1; 4], late_counts(&rig));
+    })
+    .await;
+}
+
+/// A value of `LATE_QUERIES` that the receiver reports is saved, so its number is offered.
+#[tokio::test]
+async fn an_answer_to_a_late_value_is_saved() {
+    local(async {
+        let rig = rig(answers_all, QUICK).await;
+        until("the asks after the start", || late_counts(&rig) == [1; 4]).await;
+        let saved = || {
+            configs(&rig.events)
+                .last()
+                .map_or(denon_marantz::QuerySet::EMPTY, |cfg| cfg.answered_queries)
+        };
+        // The fake answers without a value.
+        assert_eq!(denon_marantz::QuerySet::EMPTY, saved());
+        rig.telnet.send("PSLFE 05");
+        let lfe = denon_marantz::QuerySet::EMPTY.with(denon_marantz::Query::LfeLevel);
+        until("the answer saved", || saved() == lfe).await;
+        let number = EntityKind::Number(NumberKind::LfeLevel);
+        until("the level", || {
+            entity_state(&rig.events, number, "value") == Some(serde_json::json!(-5.0))
+        })
+        .await;
+        // Each other value adds its own query.
+        let mut expected = lfe;
+        for (line, query) in [
+            ("PSCLV 50", denon_marantz::Query::CenterLevel),
+            ("PSDIC 02", denon_marantz::Query::DialogControl),
+            ("PSBSC 05", denon_marantz::Query::BassSync),
+        ] {
+            rig.telnet.send(line);
+            expected = expected.with(query);
+            until(line, || saved() == expected).await;
+        }
+    })
+    .await;
+}
+
+/// The ask after the start leaves out a value that the stored probe found absent. A value that
+/// the probe has as unknown is asked.
+#[tokio::test]
+async fn a_late_value_that_the_probe_found_absent_is_not_asked() {
+    local(async {
+        use denon_marantz::{Query, QuerySet};
+        let marked = |_| {
+            let cfg = cfg();
+            let probe = config_store::ProbeResult {
+                absent: QuerySet::EMPTY.with(Query::LfeLevel),
+                unknown: QuerySet::EMPTY.with(Query::CenterLevel),
+                ..cfg.probe().cloned().expect("probe")
+            };
+            cfg.with_probe(Some(probe))
+        };
+        let rig = rig_with(marked, answers_all, QUICK).await;
+        // In the order of `LATE_LINES`: the LFE level is not asked.
+        until("the asks after the start", || {
+            late_counts(&rig) == [1, 1, 0, 1]
+        })
+        .await;
+        // Time for asks that must not come.
+        tokio::time::sleep(QUICK * 3).await;
+        assert_eq!([1, 1, 0, 1], late_counts(&rig));
+    })
+    .await;
+}
+
+/// A telnet link that opens again reads the extra values again and does not ask the values of
+/// `LATE_QUERIES` again, also not one without an answer.
+#[tokio::test]
+async fn a_telnet_link_that_opens_again_does_not_ask_the_late_values() {
+    local(async {
+        let rig = rig(only_lfe_answers, QUICK).await;
+        until("the asks after the start", || late_counts(&rig) == [1; 4]).await;
+        let extras = rig.telnet.count("PV?");
+        rig.telnet.close();
+        until("a new connection", || rig.telnet.connections() >= 2).await;
+        until("the read after the reconnect", || {
+            rig.telnet.count("PV?") > extras
+        })
+        .await;
+        // Time for asks that must not come: past the answer wait of the library (300 ms in a test)
+        // and the retry delay of the rig: a retry of a query without an answer would have come.
+        tokio::time::sleep(Duration::from_millis(300) + QUICK * 4).await;
+        assert_eq!([1; 4], late_counts(&rig));
+    })
+    .await;
+}
+
+/// A send of the actor, as [`sends`] reads it.
+#[derive(Debug, Clone, PartialEq)]
+struct Send {
+    start_pending: bool,
+    keep_late: bool,
+    /// The LFE level number of the send: its state is `UNAVAILABLE`, and its value.
+    lfe: Option<(bool, serde_json::Value)>,
+}
+
+impl Send {
+    /// The send has the LFE level number with the value `value`.
+    fn has_level(&self, value: &serde_json::Value) -> bool {
+        matches!(&self.lfe, Some((_, level)) if level == value)
+    }
+}
+
+/// The sends of the actor from its status `Connected` number `nth` on.
+fn sends(rig: &Rig, nth: usize) -> Vec<Send> {
+    let number = EntityKind::Number(NumberKind::LfeLevel);
+    let mut seen = 0;
+    let mut out = Vec::new();
+    for event in rig.events.lock().expect("lock").iter() {
+        match event {
+            Event::Status {
+                status: DeviceStatus::Connected,
+                ..
+            } => seen += 1,
+            Event::Changes {
+                changes,
+                start_pending,
+                keep_late,
+            } if seen >= nth => {
+                let lfe = changes
+                    .iter()
+                    .find(|(kind, _)| *kind == number)
+                    .map(|(_, attrs)| {
+                        let unavailable =
+                            attrs.get("state") == Some(&serde_json::json!("UNAVAILABLE"));
+                        let value = attrs.get("value").cloned();
+                        (unavailable, value.unwrap_or(serde_json::Value::Null))
+                    });
+                out.push(Send {
+                    start_pending: *start_pending,
+                    keep_late: *keep_late,
+                    lfe,
+                });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Disconnect the receiver of `rig` and wait for the status.
+async fn disconnect(rig: &Rig) {
+    let before = status_count(&rig.events, DeviceStatus::Disconnected);
+    rig.actor
+        .send(DeviceMsg::Disconnect)
+        .await
+        .expect("disconnect");
+    until("the disconnect", || {
+        status_count(&rig.events, DeviceStatus::Disconnected) > before
+    })
+    .await;
+}
+
+/// A new connection has no value of `LATE_QUERIES` when its start ends. Each send with the
+/// sound settings has the `keep_late` mark while the entities are available, so the link keeps
+/// the known value. The value of the ask after the start is sent. A send without the sound
+/// settings and a send of entities that are not available have no mark.
+#[tokio::test]
+async fn a_send_without_a_late_value_has_the_keep_mark() {
+    local(async {
+        let rig = rig_with(|_| lfe_answered(cfg()), only_lfe_answers, QUICK).await;
+        let level = serde_json::json!(-5.0);
+        let has_level = |nth| sends(&rig, nth).last().is_some_and(|s| s.has_level(&level));
+        until("the level", || has_level(1)).await;
+        disconnect(&rig).await;
+        rig.actor.send(DeviceMsg::Connect).await.expect("connect");
+        until("the level of the new connection", || has_level(2)).await;
+        let second = sends(&rig, 2);
+        // The send at the end of the start has no mark of the start and no value.
+        let no_value = Some((false, serde_json::Value::Null));
+        assert!(
+            second
+                .iter()
+                .any(|send| !send.start_pending && send.keep_late && send.lfe == no_value),
+            "{second:?}"
+        );
+        // A change of the volume is a send without the sound settings.
+        rig.telnet.send("MV405");
+        until("the volume", || sends(&rig, 2).len() > second.len()).await;
+        rig.actor.send(LoseConnection).await.expect("lose");
+        until("the entities are not available", || {
+            sends(&rig, 1)
+                .last()
+                .is_some_and(|send| matches!(send.lfe, Some((true, _))))
+        })
+        .await;
+        let all = sends(&rig, 1);
+        assert!(all.iter().any(|send| send.lfe.is_none()), "{all:?}");
+        for send in &all {
+            let wanted = matches!(send.lfe, Some((false, _)));
+            assert_eq!(wanted, send.keep_late, "{send:?}");
+        }
+    })
+    .await;
+}
+
+/// While the main zone is in standby, no send has the mark of the start. A send with the sound
+/// settings has the `keep_late` mark: nothing asks the values of `LATE_QUERIES` again after the
+/// power on.
+#[tokio::test]
+async fn a_send_in_standby_has_the_keep_mark() {
+    local(async {
+        let standby = |line: &str| match line {
+            "PW?" => vec!["PWSTANDBY".into()],
+            "ZM?" => vec!["ZMOFF".into()],
+            line => only_lfe_answers(line),
+        };
+        let http = Fake::start(false).await;
+        let rig = rig_on(http, |_| lfe_answered(cfg()), standby, QUICK).await;
+        let level = serde_json::json!(-5.0);
+        let has_level = |nth| sends(&rig, nth).last().is_some_and(|s| s.has_level(&level));
+        until("the level", || has_level(1)).await;
+        disconnect(&rig).await;
+        rig.actor.send(DeviceMsg::Connect).await.expect("connect");
+        until("the level of the new connection", || has_level(2)).await;
+        let second = sends(&rig, 2);
+        assert_eq!(Some(serde_json::json!("OFF")), media_state(&rig.events));
+        assert!(second.iter().all(|send| !send.start_pending), "{second:?}");
+        let no_value = Some((false, serde_json::Value::Null));
+        assert!(
+            second
+                .iter()
+                .any(|send| send.keep_late && send.lfe == no_value),
+            "{second:?}"
+        );
+        for send in second.iter().filter(|send| send.lfe.is_some()) {
+            assert!(send.keep_late, "{send:?}");
+        }
+    })
+    .await;
+}
+
+/// The ask after the start leaves out a value that the receiver does not offer: a receiver of
+/// 2015 has no center level.
+#[tokio::test]
+async fn a_late_value_that_the_receiver_does_not_offer_is_not_asked() {
+    local(async {
+        let rig = rig_on(older_receiver().await, |_| cfg(), answers_all, QUICK).await;
+        // In the order of `LATE_LINES`: the center level is not asked.
+        until("the asks after the start", || {
+            late_counts(&rig) == [0, 1, 1, 1]
+        })
+        .await;
+        // Time for asks that must not come.
+        tokio::time::sleep(QUICK * 3).await;
+        assert_eq!([0, 1, 1, 1], late_counts(&rig));
+    })
+    .await;
+}
+
+/// HTTP mode sends none of the values of `LATE_QUERIES`.
+#[tokio::test]
+async fn http_mode_does_not_ask_the_late_values() {
+    local(async {
+        let http_only = |_| DeviceConfig {
+            use_telnet: false,
+            ..lfe_answered(cfg())
+        };
+        let rig = rig_with(http_only, answers_all, QUICK).await;
+        until("the first read", || rig.http.app_commands() >= 1).await;
+        // Time for asks that must not come.
+        tokio::time::sleep(QUICK * 5).await;
+        assert_eq!([0; 4], late_counts(&rig));
     })
     .await;
 }

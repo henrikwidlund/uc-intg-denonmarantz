@@ -507,6 +507,7 @@ pub(crate) mod tests {
             tuner_preset_names: Vec::new(),
             network_favorite_names: Vec::new(),
             reported_subwoofers: None,
+            answered_queries: denon_marantz::QuerySet::EMPTY,
             values: crate::config_store::ReceiverValues::default(),
             missing: denon_marantz::MissingSources::default(),
             unknown: crate::config_store::UnknownFields::default(),
@@ -524,6 +525,13 @@ pub(crate) mod tests {
     /// `c` after the receiver reported the levels of four subwoofers.
     pub(crate) fn four_subwoofers(mut c: DeviceConfig) -> DeviceConfig {
         c.raise_reported_subwoofers(4);
+        c
+    }
+
+    /// `c` after the receiver answered each value of `LATE_QUERIES`.
+    pub(crate) fn all_answered(mut c: DeviceConfig) -> DeviceConfig {
+        use crate::device::discovery::LATE_QUERIES;
+        c.add_answered_queries(LATE_QUERIES.into_iter().collect());
         c
     }
 
@@ -963,7 +971,7 @@ pub(crate) mod tests {
     fn the_sound_switches_and_numbers_come_with_telnet_only() {
         use denon_marantz::UpdateMethod;
         let has = |c: &DeviceConfig, kind| EntityKind::all(c).any(|k| k == kind);
-        let telnet = four_subwoofers(cfg(true, true));
+        let telnet = all_answered(four_subwoofers(cfg(true, true)));
         let read = crate::config_store::read_with_version(telnet.clone(), "0301");
         // The command list of receivers with HEOS has no front height and no auto flag detect.
         let older = [
@@ -974,9 +982,10 @@ pub(crate) mod tests {
             assert!(has(&telnet, kind), "{kind:?}");
             assert_eq!(!older.contains(&kind), has(&read, kind), "{kind:?}");
             // The HTTP reads of the driver do not give these values.
-            assert!(!has(&four_subwoofers(cfg(false, true)), kind), "{kind:?}");
+            let http = all_answered(four_subwoofers(cfg(false, true)));
+            assert!(!has(&http, kind), "{kind:?}");
             for method in [UpdateMethod::AppCommand, UpdateMethod::StatusPages] {
-                let http = four_subwoofers(http_read(method, None));
+                let http = all_answered(four_subwoofers(http_read(method, None)));
                 assert!(!has(&http, kind), "{kind:?} {method:?}");
             }
         }
@@ -994,7 +1003,7 @@ pub(crate) mod tests {
         use crate::config_store::{ProbeResult, read_with_version};
         use denon_marantz::{Query, QuerySet};
         let without = |absent: QuerySet| -> Vec<EntityKind> {
-            let c = read_with_version(four_subwoofers(cfg(true, true)), "0301");
+            let c = read_with_version(all_answered(four_subwoofers(cfg(true, true))), "0301");
             let c = c.with_probe(Some(ProbeResult {
                 absent,
                 ..Default::default()
@@ -1052,6 +1061,51 @@ pub(crate) mod tests {
         }
     }
 
+    /// The numbers of `LATE_QUERIES` need a stored answer of the receiver. A probe result alone
+    /// gives none of them, also not one that has the value as absent or unknown. A value that the
+    /// stored probe found absent has no number.
+    #[test]
+    fn a_number_of_a_late_value_needs_an_answer_of_the_receiver() {
+        use crate::config_store::{ProbeResult, read_with_version};
+        use denon_marantz::{Query, QuerySet};
+        let numbers = [
+            (Query::CenterLevel, NumberKind::CenterLevel),
+            (Query::DialogControl, NumberKind::DialogControl),
+            (Query::LfeLevel, NumberKind::LfeLevel),
+            (Query::BassSync, NumberKind::BassSync),
+        ];
+        let offered = |c: &DeviceConfig| -> Vec<Query> {
+            let has = |kind| EntityKind::all(c).any(|k| k == EntityKind::Number(kind));
+            let offered = numbers.into_iter().filter(|&(_, kind)| has(kind));
+            offered.map(|(query, _)| query).collect()
+        };
+        let c = read_with_version(cfg(true, true), "0301");
+        assert_eq!(Vec::<Query>::new(), offered(&cfg(true, true)));
+        assert_eq!(Vec::<Query>::new(), offered(&c));
+        // A probe that got no answer: one value absent, one unknown.
+        let silent = c.clone().with_probe(Some(ProbeResult {
+            absent: QuerySet::EMPTY.with(Query::LfeLevel),
+            unknown: QuerySet::EMPTY.with(Query::CenterLevel),
+            complete: true,
+            ..ProbeResult::default()
+        }));
+        assert_eq!(Vec::<Query>::new(), offered(&silent));
+        // One answer gives that number and no other.
+        let mut one = c;
+        assert!(one.add_answered_queries(QuerySet::EMPTY.with(Query::DialogControl)));
+        assert_eq!(vec![Query::DialogControl], offered(&one));
+        // An answer to the unknown value gives its number. The absent value stays hidden.
+        let mut marked = silent;
+        let both = QuerySet::EMPTY
+            .with(Query::LfeLevel)
+            .with(Query::CenterLevel);
+        assert!(marked.add_answered_queries(both));
+        assert_eq!(vec![Query::CenterLevel], offered(&marked));
+        // HTTP mode does not read the values.
+        let http = all_answered(cfg(false, true));
+        assert_eq!(Vec::<Query>::new(), offered(&http));
+    }
+
     /// Subwoofer 1 has its level number with the plain rule. A higher subwoofer has one only after
     /// the receiver reported its level.
     #[test]
@@ -1089,10 +1143,11 @@ pub(crate) mod tests {
     }
 
     /// A switch and a number show the value of the receiver, so the driver must ask for it after
-    /// the connect: in the start groups of the library or in its own extra queries.
+    /// the connect: in the start groups of the library, in its own extra queries or in its late
+    /// queries.
     #[test]
     fn the_value_of_each_switch_and_number_is_asked_after_the_connect() {
-        use crate::device::discovery::{EXTRA_QUERIES, OLDER_QUERIES};
+        use crate::device::discovery::{EXTRA_QUERIES, LATE_QUERIES, OLDER_QUERIES};
         use denon_marantz::Brand;
         use denon_marantz::proto::telnet::{QueryGroup, queries};
         use strum::VariantArray;
@@ -1100,6 +1155,7 @@ pub(crate) mod tests {
             let driver = EXTRA_QUERIES
                 .iter()
                 .chain(OLDER_QUERIES.iter())
+                .chain(LATE_QUERIES.iter())
                 .filter_map(|query| query.text(brand));
             let asked: Vec<&str> = queries(brand, QueryGroup::START_ORDER)
                 .chain(driver)

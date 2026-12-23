@@ -640,15 +640,17 @@ fn golden_differences(cfg: &DeviceConfig, golden: &str) -> Vec<String> {
 #[test]
 fn definitions_match_the_golden_definitions() {
     use crate::config_store::read_with_version;
-    use crate::entities::tests::cfg as entity_cfg;
-    let marantz = DeviceConfig {
+    use crate::entities::tests::{all_answered, cfg as entity_cfg};
+    let marantz = all_answered(DeviceConfig {
         is_denon: false,
         ..entity_cfg(true, false)
-    };
+    });
     let cases = [
         (
             "telnet_denon",
-            crate::entities::tests::four_subwoofers(entity_cfg(true, true)),
+            all_answered(crate::entities::tests::four_subwoofers(entity_cfg(
+                true, true,
+            ))),
             include_str!("golden/telnet_denon.json"),
         ),
         (
@@ -1223,7 +1225,7 @@ fn the_sound_switches_show_the_value_of_the_receiver() {
 #[test]
 fn the_sound_numbers_show_the_value_of_the_receiver() {
     use NumberKind as N;
-    let cfg = cfg();
+    let cfg = crate::entities::tests::all_answered(cfg());
     let state = state(&[
         "PWON",
         "PSSWL 485",

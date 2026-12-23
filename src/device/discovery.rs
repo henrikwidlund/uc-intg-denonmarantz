@@ -897,7 +897,7 @@ impl Missing {
 
 /// Values that the driver reads after the connect, in addition to the ones of the library. The
 /// entities need them. The picture mode is last.
-pub(crate) const EXTRA_QUERIES: [Query; 22] = [
+pub(crate) const EXTRA_QUERIES: [Query; 18] = [
     Query::Sleep,
     Query::HdmiOutput,
     Query::SpeakerPreset,
@@ -916,12 +916,18 @@ pub(crate) const EXTRA_QUERIES: [Query; 22] = [
     Query::SubwooferLevel,
     Query::Imax,
     Query::TactileChannel,
-    // The numbers of these show the value.
+    Query::PictureMode,
+];
+
+/// Values that some receivers never answer, or only in some sound modes. The start waits for
+/// each value that it asks, so it asks none of these: they are asked once per connection after
+/// the start, see [`read_late_values`]. The number of each value needs a stored answer of the
+/// receiver, see `DeviceConfig::lacks_answer`.
+pub(crate) const LATE_QUERIES: [Query; 4] = [
     Query::CenterLevel,
     Query::DialogControl,
     Query::LfeLevel,
     Query::BassSync,
-    Query::PictureMode,
 ];
 
 /// The values of older receivers. The library tells which ones the receiver has.
@@ -969,6 +975,22 @@ pub async fn read_extra_values(avr: &GatedAvr) {
         .collect();
     if let Err(e) = avr.ask(asks).await {
         debug!("[{}] extra values not read: {e}", info.host);
+    }
+}
+
+/// Queue the values of [`LATE_QUERIES`] that the receiver may have. It does not wait for the
+/// answers. It waits while a probe runs, and leaves out the values that the stored probe found
+/// missing, see [`GatedAvr::ask`]. Call it only after the start has ended: the start waits for
+/// the queries that are queued before its end.
+async fn read_late_values(avr: &GatedAvr) {
+    let info = avr.avr().info();
+    let asks: Vec<Ask<'_>> = LATE_QUERIES
+        .into_iter()
+        .filter(|&query| info.offers(query))
+        .map(Ask::from)
+        .collect();
+    if let Err(e) = avr.ask(asks).await {
+        debug!("[{}] late values not read: {e}", info.host);
     }
 }
 
@@ -1047,6 +1069,8 @@ fn web_unreached(report: &StartReport) -> bool {
 /// `MissingSources::web_interface` is set. This reads the other pages again after a pause, and
 /// asks the `unanswered` telnet queries once more, so that their values do not stay empty until
 /// the next connect. Call it when the answers of the start are in. It calls `synced` first.
+/// Then it asks the late values, see [`read_late_values`]: the start has ended, so it does not
+/// wait for them, and they are not asked again on this connection.
 async fn read_missing_pages(
     avr: GatedAvr,
     mut missing: Missing,
@@ -1056,6 +1080,7 @@ async fn read_missing_pages(
     synced: impl FnOnce(),
 ) {
     synced();
+    read_late_values(&avr).await;
     for attempt in 1..=PAGE_RETRIES {
         if !missing.any() {
             break;

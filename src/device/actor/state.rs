@@ -246,6 +246,7 @@ impl DenonActor {
         self.events.send_event(DeviceEvent::Changes {
             changes,
             start_pending: self.start_pending(),
+            keep_late: dirty.any(Dirty::SOUND_SETTINGS) && self.available(),
         });
     }
 
@@ -753,7 +754,7 @@ impl DenonActor {
                 // A new name can change what the main source plays.
                 Setting::Sources => self.ask_names(),
                 Setting::QuickSelectNames => self.save_reported_quick_selects(),
-                Setting::SoundSettings => self.save_reported_subwoofers(),
+                Setting::SoundSettings => self.save_sound_values(),
                 _ => {}
             }
             self.schedule_emit_for(change, ctx);
@@ -765,7 +766,7 @@ impl DenonActor {
         } else {
             // Changes were lost.
             self.save_reported_quick_selects();
-            self.save_reported_subwoofers();
+            self.save_sound_values();
             self.schedule_emit(ctx);
             // A lost change can be the main-zone power or source.
             self.check_heos_wait(ctx);

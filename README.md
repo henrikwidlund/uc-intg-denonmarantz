@@ -109,6 +109,10 @@ Audyssey. Please report problems as [issues](https://github.com/henrikwidlund/uc
     and audio delay (0 to 500 ms; receivers from before about 2016 take 0 to 200 ms).
   - The level of subwoofer 2, 3 or 4 is offered after the receiver reported a level for that subwoofer or a
     higher one. The driver stores the highest one, see [Values in config.json](#values-in-configjson).
+  - The center level, dialog control, LFE level and bass sync numbers are each offered after the receiver has
+    answered the query of the value once. Some receivers never answer one of them, for example a Denon AVC-A10H
+    the center level: such a receiver does not get that number. The driver stores the answered queries, see
+    [Values in config.json](#values-in-configjson).
   - A subwoofer level change turns subwoofer level adjust on first when the receiver has reported it off, and
     a dialog level change does the same with dialog level adjust: the receiver uses the levels only while it
     is on. A receiver that does not report the setting gets only the level change.
@@ -498,8 +502,9 @@ version is not used: choose the level again. `settings.json` can be deleted.
   page of a new setup. Paste the text.
 - A restore replaces all configured receivers. An empty list removes all receivers.
 - A receiver of the backup that is configured keeps the values that the driver learned from the receiver: the
-  newer probe result, the higher count of reported quick selects and the higher `reported_subwoofers`. The
-  driver writes them to `config.json` again, see [Values in config.json](#values-in-configjson).
+  newer probe result, the higher count of reported quick selects, the higher `reported_subwoofers` and the
+  `answered_queries`. The driver writes them to `config.json` again, see
+  [Values in config.json](#values-in-configjson).
 - The log level is not in the backup.
 - A backup of an earlier version cannot be restored: make a new backup after the update.
 - A restore refuses a backup with a receiver that is not an object, or with an id that is missing, not a
@@ -623,6 +628,11 @@ a file without them loads.
 - `reported_subwoofers`: the highest subwoofer, 1 to 4, for which the receiver reported a level. The level
   numbers of subwoofer 2 to 4 follow it. It only grows: after a subwoofer is removed, its level number stays
   until the receiver is removed from the driver and added again.
+- `answered_queries`: the queries of the center level (`PSCLV ?`), dialog control (`PSDIC ?`), LFE level
+  (`PSLFE ?`) and bass sync (`PSBSC ?`) that the receiver has answered, for example `["PSLFE ?"]`. The number of
+  each value follows it. The driver asks the four queries once after the start of each connection, so they do
+  not make the start slower. The list only grows: a query stays until the receiver is removed from the driver
+  and added again.
 - `info`: what the last full connect found, with the web interface port.
 - `missing`: the HTTP sources and web interface pages that the receiver does not have.
 - `probe`: the result of the last probe.

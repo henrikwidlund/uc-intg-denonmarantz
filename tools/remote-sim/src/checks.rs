@@ -5826,9 +5826,9 @@ pub async fn config_file(ctx: &mut Ctx) -> Check {
 /// all entities show the values of the receiver.
 async fn settle(ctx: &mut Ctx) -> Result<(), Fail> {
     wait_available(ctx, 20).await?;
-    verify_all(ctx, 30)
+    verify_all(ctx, 45)
         .await
-        .map_err(|e| Fail::new(format!("30 s after the start: {e}")))
+        .map_err(|e| Fail::new(format!("45 s after the start: {e}")))
 }
 
 /// The configuration files that the driver moved away because it could not read them.
@@ -6333,7 +6333,21 @@ pub async fn python_config(ctx: &mut Ctx) -> Check {
         // Right after the start the receiver may not be read yet: the driver can offer more
         // entities.
         let before = entity_ids(ctx).await?;
-        let missing: Vec<_> = expected.difference(&before).collect();
+        // A Python configuration has no learned values: these numbers come after the receiver
+        // reports the levels of subwoofer 2 to 4 or answers the query of the number.
+        const LEARNED: [&str; 7] = [
+            "number.subwoofer_2_level.",
+            "number.subwoofer_3_level.",
+            "number.subwoofer_4_level.",
+            "number.center_level.",
+            "number.dialog_control.",
+            "number.lfe_level.",
+            "number.bass_sync.",
+        ];
+        let missing: Vec<_> = expected
+            .difference(&before)
+            .filter(|id| !LEARNED.iter().any(|kind| id.starts_with(kind)))
+            .collect();
         ensure!(
             missing.is_empty(),
             "entities missing with the key {serial}: {missing:?}"

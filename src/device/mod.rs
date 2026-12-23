@@ -52,6 +52,11 @@ pub enum DeviceEvent {
         /// The receiver has not answered all queries of the start: a value that is not known
         /// does not replace a known one, see `entities::Attributes::keep_known`.
         start_pending: bool,
+        /// The same for the numbers of `discovery::LATE_QUERIES`, also after the start and while
+        /// the main zone is not on: the receiver gets these queries once after the start, and it
+        /// may not answer them. Set in a send with the sound settings while the entities are
+        /// available.
+        keep_late: bool,
     },
     /// The connection status changed. Also sent when the status stays
     /// [`DeviceStatus::Disconnected`] and `wanted` changes: a disconnect was asked for after the
@@ -325,6 +330,7 @@ mod tests {
         sink.send_event(DeviceEvent::Changes {
             changes: Vec::new(),
             start_pending: false,
+            keep_late: false,
         });
 
         let changed = configs_rx.try_recv().expect("a configuration");

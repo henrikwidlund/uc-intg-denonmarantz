@@ -147,11 +147,11 @@ const LINES: &[&str] = &[
 ];
 
 fn cfg() -> DeviceConfig {
-    // With the level numbers of all subwoofers.
-    super::tests::four_subwoofers(DeviceConfig {
+    // With the level numbers of all subwoofers and the numbers of the answered late values.
+    super::tests::all_answered(super::tests::four_subwoofers(DeviceConfig {
         signal_poll_secs: Some(0),
         ..super::tests::base_cfg()
-    })
+    }))
 }
 
 fn message(line: &str) -> Message<'_> {

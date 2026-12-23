@@ -13,7 +13,8 @@
 //!   the values that changed. Each update goes to [`EntityHandle::update`], the one of the media
 //!   player through the position pre-filter, which gets each position pair of the actor. While the
 //!   start of a connection runs, a value that is not known does not replace a known one, see
-//!   [`Attributes::keep_known`].
+//!   [`Attributes::keep_known`]. In a send with `keep_late`, the same holds for a number of
+//!   [`number::late`].
 //! - [`DeviceEvent::Status`]: [`DeviceHandle::set_connection`], see [`connection`]. A new
 //!   connection is shown after the next changes of the device, see [`CONNECTED_HOLD`]. Each
 //!   [`DeviceStatus::Connected`] also makes the pre-filter send the next pair.
@@ -29,7 +30,7 @@ use crate::device::{DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus, FIRST_EMIT
 use crate::driver::entity_set::{Entities, NUMBERS, SELECTS, SENSORS, SWITCHES};
 use crate::driver::position::PositionFilter;
 use crate::entities::media_player::PlayerAttrs;
-use crate::entities::number::NumberAttrs;
+use crate::entities::number::{self, NumberAttrs};
 use crate::entities::remote::RemoteAttrs;
 use crate::entities::select::SelectAttrs;
 use crate::entities::sensor::SensorAttrs;
@@ -260,9 +261,10 @@ impl DeviceLink {
             DeviceEvent::Changes {
                 changes,
                 start_pending,
+                keep_late,
             } => {
                 for change in changes {
-                    self.update(change, start_pending).await?;
+                    self.update(change, start_pending, keep_late).await?;
                 }
                 if self.holding == Hold::Waiting {
                     self.holding = Hold::Changed;
@@ -306,8 +308,14 @@ impl DeviceLink {
     }
 
     /// Report what changed in `change` to the library, see [`apply`]. The values of an entity that
-    /// the receiver does not have are kept, but not reported.
-    async fn update(&mut self, change: Change, start_pending: bool) -> Result<(), Error> {
+    /// the receiver does not have are kept, but not reported. With `keep_late`, a number of
+    /// [`number::late`] is handled as with `start_pending`.
+    async fn update(
+        &mut self,
+        change: Change,
+        start_pending: bool,
+        keep_late: bool,
+    ) -> Result<(), Error> {
         let (e, known) = (&self.current, &mut self.known);
         match change {
             Change::MediaPlayer(attrs) => {
@@ -335,7 +343,8 @@ impl DeviceLink {
                 update_slot(e.switches[k as usize].as_ref(), update).await
             }
             Change::Number(k, attrs) => {
-                let update = apply(&mut known.numbers[k as usize], attrs, start_pending);
+                let keep = start_pending || (keep_late && number::late(k));
+                let update = apply(&mut known.numbers[k as usize], attrs, keep);
                 update_slot(e.numbers[k as usize].as_ref(), update).await
             }
         }
@@ -571,6 +580,7 @@ mod tests {
             self.send(DeviceEvent::Changes {
                 changes: vec![change],
                 start_pending,
+                keep_late: false,
             });
         }
 
@@ -1175,6 +1185,59 @@ mod tests {
             // The next change of the sensor is this value: the unknown ones were taken out.
             link.changes(Change::Sensor(sensor, sensor_text(None, "60")), false);
             assert_eq!(json!({ "value": "60" }), change(&mut remote, &id).await);
+            stop(driver, [remote]).await;
+        })
+        .await;
+    }
+
+    /// A send with `keep_late` and without the mark of the start: a number of a late value without
+    /// a value keeps its known value, and a new value goes out. Without a known value, for
+    /// another number, and in a send without `keep_late`, the empty value goes out.
+    #[tokio::test]
+    async fn a_late_number_without_a_value_keeps_the_known_value() {
+        local(async {
+            use crate::entities::NumberKind;
+            let cfg = crate::entities::tests::all_answered(device());
+            let (driver, link) = linked(&cfg).await;
+            let mut remote = driver.remote().await;
+            let [lfe, bass_sync, bass] =
+                [NumberKind::LfeLevel, NumberKind::BassSync, NumberKind::Bass];
+            let ids = [lfe, bass_sync, bass].map(|k| EntityKind::Number(k).entity_id(cfg.key()));
+            let [lfe_id, bass_sync_id, bass_id] = &ids;
+            subscribe(&mut remote, &ids.each_ref().map(String::as_str)).await;
+            let number = |value| NumberAttrs {
+                state: Some(NumberState::On),
+                value: Some(value),
+            };
+            let late = |kind, value| {
+                link.send(DeviceEvent::Changes {
+                    changes: vec![Change::Number(kind, number(value))],
+                    start_pending: false,
+                    keep_late: true,
+                });
+            };
+            late(lfe, Some(-5.0));
+            assert_eq!(json!(-5.0), change(&mut remote, lfe_id).await["value"]);
+            late(bass, Some(2.0));
+            assert_eq!(json!(2.0), change(&mut remote, bass_id).await["value"]);
+            // The start of a new connection has ended: no value yet.
+            late(lfe, None);
+            late(bass_sync, None);
+            late(bass, None);
+            // The next change of any entity is the one of the bass sync: the LFE level sent none.
+            let next = remote
+                .expect_event("entity_change")
+                .await
+                .expect("an event");
+            let data = &next["msg_data"];
+            assert_eq!(*bass_sync_id, data["entity_id"], "{next}");
+            assert_eq!(Some(&Value::Null), data["attributes"].get("value"));
+            assert_eq!(json!({ "value": null }), change(&mut remote, bass_id).await);
+            late(lfe, Some(-3.0));
+            assert_eq!(json!({ "value": -3.0 }), change(&mut remote, lfe_id).await);
+            // Without the mark, the known value of the LFE level is replaced.
+            link.changes(Change::Number(lfe, number(None)), false);
+            assert_eq!(json!({ "value": null }), change(&mut remote, lfe_id).await);
             stop(driver, [remote]).await;
         })
         .await;

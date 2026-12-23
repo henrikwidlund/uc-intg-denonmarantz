@@ -10,7 +10,7 @@ use super::probe::ProbeEvent;
 use crate::config_store::{DeviceConfig, InfoTaken, PortChange, with_signal_marks};
 use crate::device::ConfigChanged;
 use crate::device::discovery;
-use denon_marantz::{Info, MissingSources};
+use denon_marantz::{Info, MissingSources, Query, QuerySet};
 use log::{debug, info};
 use std::sync::Arc;
 use std::time::Duration;
@@ -105,24 +105,57 @@ impl DenonActor {
         }
     }
 
-    /// Store the highest subwoofer whose level the receiver reported, if it is higher than the
-    /// stored one. The device manager saves it. A higher value can add subwoofer level numbers.
-    pub(super) fn save_reported_subwoofers(&mut self) {
+    /// Store what the sound settings of the receiver show, see
+    /// [`Self::save_reported_subwoofers`] and [`Self::save_answered_queries`]. One read of the
+    /// state gives both.
+    pub(super) fn save_sound_values(&mut self) {
         let Some(avr) = &self.avr else { return };
-        let reported = avr.with_state(|state| {
-            let levels = &state.device().sound_settings.subwoofer_levels;
-            levels
+        let (subwoofers, answered) = avr.with_state(|state| {
+            let sound = &state.device().sound_settings;
+            let subwoofers = sound
+                .subwoofer_levels
                 .iter()
                 .rposition(Option::is_some)
-                .map_or(0, |i| i + 1)
+                .map_or(0, |i| i + 1);
+            let answered = [
+                (Query::CenterLevel, sound.center_level.is_some()),
+                (Query::DialogControl, sound.dialog_control.is_some()),
+                (Query::LfeLevel, sound.lfe_level.is_some()),
+                (Query::BassSync, sound.bass_sync.is_some()),
+            ]
+            .into_iter()
+            .filter_map(|(query, reported)| reported.then_some(query))
+            .collect::<QuerySet>();
+            (subwoofers, answered)
         });
-        let reported = u8::try_from(reported).unwrap_or(u8::MAX);
+        self.save_reported_subwoofers(u8::try_from(subwoofers).unwrap_or(u8::MAX));
+        self.save_answered_queries(answered);
+    }
+
+    /// Store `reported`, the highest subwoofer whose level the receiver reported, if it is higher
+    /// than the stored one. The device manager saves it. A higher value can add subwoofer level
+    /// numbers.
+    fn save_reported_subwoofers(&mut self, reported: u8) {
         // The check comes first: `make_mut` clones a configuration that is shared.
         if reported <= self.cfg.reported_subwoofers() {
             return;
         }
         if Arc::make_mut(&mut self.cfg).raise_reported_subwoofers(reported) {
             debug!("[{}] subwoofers reported: {reported}", self.cfg.name);
+            self.send_config();
+        }
+    }
+
+    /// Store `answered`, the values of `LATE_QUERIES` that the receiver reported on this
+    /// connection, if one is not stored yet, see `DeviceConfig::add_answered_queries`. The device
+    /// manager saves them. A new value can add a number entity.
+    fn save_answered_queries(&mut self, answered: QuerySet) {
+        // The check comes first: `make_mut` clones a configuration that is shared.
+        if !self.cfg.has_new_answer(answered) {
+            return;
+        }
+        if Arc::make_mut(&mut self.cfg).add_answered_queries(answered) {
+            debug!("[{}] answered: {answered:?}", self.cfg.name);
             self.send_config();
         }
     }
@@ -443,8 +476,8 @@ impl DenonActor {
         if old.tuner_presets_lettered.is_some() {
             cfg.tuner_presets_lettered = old.tuner_presets_lettered;
         }
-        // The actor stores the probes, the reported quick selects and the reported subwoofers of
-        // its connection: the device manager can still have older ones.
+        // The actor stores the probes, the reported quick selects, the reported subwoofers and
+        // the answered queries of its connection: the device manager can still have older ones.
         cfg.keep_learned(old);
         let new_address = cfg.address != old.address;
         // A configuration without missing sources, for example a new setup, clears them and the

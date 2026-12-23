@@ -1070,12 +1070,14 @@ fn stored_updates(changes: &mut DeviceChanges<DeviceConfig>) -> usize {
     updates
 }
 
-/// A receiver in telnet mode whose learned values add entities: subwoofer 2 reported, and
-/// quick select 6 reported on a receiver that lists none.
+/// A receiver in telnet mode whose learned values add entities: subwoofer 2 reported, quick
+/// select 6 reported on a receiver that lists none, and an answer to the LFE level.
 fn learned_receiver() -> DeviceConfig {
     let mut a = crate::config_store::read_with_quick_selects(receiver(), Some(0));
     assert!(a.raise_reported_quick_selects(6));
     assert!(a.raise_reported_subwoofers(2));
+    let answered = denon_marantz::QuerySet::EMPTY.with(denon_marantz::Query::LfeLevel);
+    assert!(a.add_answered_queries(answered));
     a
 }
 
@@ -1094,7 +1096,9 @@ async fn a_store_change_with_lower_learned_values_keeps_them() {
         no_subwoofers.reported_subwoofers = None;
         let mut no_quick_selects = a.clone();
         no_quick_selects.edit_info(|info| info.reported_quick_selects = 0);
-        for (seconds, lower) in (5..).zip([no_subwoofers, no_quick_selects]) {
+        let mut no_answers = a.clone();
+        no_answers.answered_queries = denon_marantz::QuerySet::EMPTY;
+        for (seconds, lower) in (5..).zip([no_subwoofers, no_quick_selects, no_answers]) {
             assert_ne!(
                 entities_of(&a),
                 entities_of(&lower),
@@ -1494,6 +1498,7 @@ fn connected_and_on(actors: &Actors, index: usize) {
     sink.send_event(DeviceEvent::Changes {
         changes: vec![crate::entities::Change::MediaPlayer(Box::new(on))],
         start_pending: false,
+        keep_late: false,
     });
 }
 

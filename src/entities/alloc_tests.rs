@@ -17,10 +17,11 @@ use denon_marantz::proto::telnet::Message;
 use denon_marantz::{Setting, State, Zone};
 
 fn cfg() -> DeviceConfig {
-    DeviceConfig {
+    // With the numbers of the answered late values.
+    super::tests::all_answered(DeviceConfig {
         signal_poll_secs: Some(0),
         ..super::tests::base_cfg()
-    }
+    })
 }
 
 fn state() -> State {

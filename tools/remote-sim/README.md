@@ -916,6 +916,8 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
 - `python_config` starts the driver with a `config.json` of the Python integration, with the serial number as
   the id. The driver must keep the serial number as the key and add the MAC address and the serial number.
   It writes the saved `config.json` back at the end. It is skipped in HTTP mode: the driver does not probe.
+  The level numbers of subwoofer 2 to 4 and the numbers Center Level, Dialog Control, LFE Level and Bass Sync
+  need not be there right after the start: the Python file does not say what the receiver reported.
 - `broken_config` starts the driver with a `config.json` that is not valid JSON. The driver must run and move
   the file away. It writes the saved `config.json` back at the end.
 - `select_sweep` selects every option of the selects (see `--kinds` in [Options](#options)), checks the

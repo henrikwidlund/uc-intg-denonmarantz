@@ -62,7 +62,8 @@ The driver SHALL offer these numbers when the receiver has the value and the dri
 subwoofer 1 level and center level (-12 to 12 dB, step 0.5, 1 decimal),
 dialog level (-12 to 12 dB), dialog control (0 to 6 dB), LFE level (-10 to 0 dB), bass sync (0 to
 16, no unit) and audio delay (0 to 500 ms). The numbers without a named step SHALL have a step of
-1 and no decimals.
+1 and no decimals. The center level, dialog control, LFE level and bass sync numbers also need a
+stored answer, see the requirement below.
 
 #### Scenario: The definition of a subwoofer level
 - **WHEN** a receiver has the subwoofer 1 level number
@@ -71,6 +72,63 @@ dialog level (-12 to 12 dB), dialog control (0 to 6 dB), LFE level (-10 to 0 dB)
 #### Scenario: The LFE level
 - **WHEN** the receiver reports the LFE level `PSLFE 03`
 - **THEN** the LFE level number shows -3
+
+### Requirement: A number of a value that a receiver may never answer needs a stored answer
+The driver SHALL offer the center level, dialog control, LFE level and bass sync numbers only when
+the stored answered queries of the receiver have the query of the value, and the receiver has the
+value and the driver reads it. A probe result without an answer to the query SHALL NOT give the
+number. When the receiver answers the query for the first time, the number SHALL become an
+available entity without a restart.
+
+#### Scenario: Nothing answered yet
+- **WHEN** a receiver in telnet mode has no stored answered queries
+- **THEN** the receiver has none of the center level, dialog control, LFE level and bass sync numbers
+
+#### Scenario: One query answered
+- **WHEN** the stored answered queries of a receiver in telnet mode are `PSDIC ?`
+- **THEN** the receiver has the dialog control number and not the center level, LFE level and bass sync numbers
+
+#### Scenario: A probe without an answer
+- **WHEN** the stored probe has the center level as unknown and the LFE level as absent, and no answered query is stored
+- **THEN** the receiver has neither the center level number nor the LFE level number
+
+#### Scenario: The first answer on a connection
+- **WHEN** a connected receiver without stored answered queries reports `PSLFE 05`
+- **THEN** the LFE level number becomes an available entity and shows -5
+
+#### Scenario: An answered value that a probe found absent
+- **WHEN** the stored answered queries have `PSLFE ?` and the stored probe has the LFE level as absent
+- **THEN** the receiver does not have the LFE level number until a later probe gets an answer to `PSLFE ?`
+
+### Requirement: A number that is asked after the start keeps its value on a new connection
+While the entities are available, also while the main zone is in standby, the center level,
+dialog control, LFE level and bass sync numbers SHALL keep the value that the Remote has while a
+connection has no value for them. A value of the receiver SHALL replace it. A number without an
+earlier value SHALL show no value. A number that is unavailable SHALL NOT keep the value.
+
+#### Scenario: A new connection
+- **WHEN** the LFE level number shows -5, the receiver connects again with the main zone on, and the start of the connection ends
+- **THEN** the Remote gets no empty value for the LFE level number
+
+#### Scenario: A new connection in standby
+- **WHEN** the LFE level number shows -5, and the receiver connects again with the main zone in standby and has not reported the LFE level
+- **THEN** the Remote gets no empty value for the LFE level number
+
+#### Scenario: The receiver is not reachable
+- **WHEN** the LFE level number shows -5 and the driver loses the receiver
+- **THEN** the LFE level number is unavailable and takes the values of that send
+
+#### Scenario: The answer differs
+- **WHEN** the LFE level number shows -5 and the receiver answers the ask after the start of a new connection with `PSLFE 03`
+- **THEN** the LFE level number shows -3
+
+#### Scenario: No earlier value
+- **WHEN** the bass sync number has had no value and the start of a new connection ends
+- **THEN** the bass sync number shows no value
+
+#### Scenario: A receiver that stays silent
+- **WHEN** the LFE level number shows -5 and the receiver does not answer `PSLFE ?` on a new connection
+- **THEN** the LFE level number shows -5 until the receiver reports the LFE level
 
 ### Requirement: A subwoofer level number needs a reported subwoofer
 The driver SHALL offer the subwoofer 2, 3 and 4 level numbers, with the definition of the subwoofer

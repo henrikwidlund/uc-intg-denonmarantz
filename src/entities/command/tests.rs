@@ -984,7 +984,9 @@ fn entity_cfgs() -> Vec<DeviceConfig> {
         ..cfg(true, true)
     };
     vec![
-        crate::entities::tests::four_subwoofers(cfg(true, true)),
+        crate::entities::tests::all_answered(crate::entities::tests::four_subwoofers(cfg(
+            true, true,
+        ))),
         cfg(false, true),
         read_with_version(cfg(true, true), "0301"),
         read_with_version(cfg(false, false), "0301"),

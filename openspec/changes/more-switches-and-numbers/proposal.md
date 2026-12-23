@@ -19,16 +19,22 @@ holds for the levels that go with them: only bass and treble are numbers.
 - The level number of subwoofer 2, 3 or 4 is offered only after the receiver reported a level for
   that subwoofer or a higher one. The driver stores the highest one.
 - A stored configuration of a configured receiver that the driver has loaded, which lacks a value
-  the driver learned from the receiver (the reported subwoofer, the reported quick select count or
-  a newer probe result), for example after a backup restore, keeps the value of the driver: no
+  the driver learned from the receiver (the reported subwoofer, the answered queries, the reported
+  quick select count or a newer probe result), for example after a backup restore, keeps the value
+  of the driver: no
   entity is removed, and `config.json` gets the value again. Before, the quick select count and
   the probe result stayed lower until the driver started again.
 - A number has its own range, step and unit. Bass and treble keep theirs.
 - Before a subwoofer level change the driver turns Subwoofer Level Adjust on, and before a dialog
   level change Dialog Level Adjust, only when the receiver has reported it off. A receiver that
   does not report the setting gets only the level change.
-- After a connect in telnet mode the driver also asks the center level, the dialog control, the
-  LFE level and the bass sync.
+- In telnet mode the driver asks the center level, the dialog control, the LFE level and the bass
+  sync once per connection, after the answers of the start are in, and does not wait for the
+  answers: some receivers never answer one of them, and the start must not get slower. The number
+  of such a value is offered only after the receiver has answered its query once. The driver
+  stores the answered queries.
+- On a new connection these four numbers keep the value that the Remote has until the receiver
+  reports the value, while the entities are available, also in standby (ADR 0060).
 - Not part of this change: InstaPrevue, Panorama, Effect, the tactile channel (`CVTTR`) and the
   balance (the library has no query for it). The receiver has one on/off setting for all
   subwoofers, so there is one Subwoofer switch.
@@ -39,8 +45,8 @@ Integration API: the entity types `switch` (features `on_off`, `toggle`; command
 
 Receiver commands (telnet, or the same text over HTTP while telnet is not open):
 
-- Read only: `PSCLV ?`, `PSDIC ?`, `PSLFE ?`, `PSBSC ?` after a connect. The other values are
-  read today.
+- Read only: `PSCLV ?`, `PSDIC ?`, `PSLFE ?`, `PSBSC ?`, once per connection after the start
+  has ended. The other values are read today.
 - **Change the receiver state:** `PSSWR ON/OFF` or `CVSW ON/OFF`, `PSSWL ON/OFF`,
   `PSCINEMA EQ.ON/OFF`, `PSLOM ON/OFF`, `PSSPV ON/OFF`, `PSNEURAL ON/OFF`, `PSCES ON/OFF`,
   `PSLFC ON/OFF`, `PSGEQ ON/OFF`, `PSHEQ ON/OFF`, `PSDIL ON/OFF`, `PSFH:ON/OFF`, `PSAFD ON/OFF`,
@@ -48,10 +54,13 @@ Receiver commands (telnet, or the same text over HTTP while telnet is not open):
   `PSDIC`, `PSLFE`, `PSBSC` and `PSDELAY`, each with a value, `UP` or `DOWN`. None changes the
   volume of the main zone.
 
-`config.json`: one new optional value of a receiver, `reported_subwoofers` (a whole number from 1
-to 4, the highest subwoofer for which the receiver reported a level). It is written only after
-the receiver reported a level. A file without it loads, and the Python integration ignores it, as
-the other values that the driver adds. No stored value changes its meaning.
+`config.json`: two new optional values of a receiver. `reported_subwoofers` (a whole number from 1
+to 4, the highest subwoofer for which the receiver reported a level) is written only after the
+receiver reported a level. `answered_queries` (a list of query texts, for example `["PSLFE ?"]`:
+the queries of center level, dialog control, LFE level and bass sync that the receiver has
+answered) is written only after the first answer. A file without them loads, and the Python
+integration ignores them, as the other values that the driver adds. No stored value changes its
+meaning.
 
 No new dependencies. Existing entity ids and names do not change.
 
@@ -69,13 +78,19 @@ None.
   The two step requirements get the titles "One step of the number needs no known value" and "A
   larger step needs a known value".
   New requirements: "The numbers of the sound settings", "A subwoofer level number needs a
-  reported subwoofer", "A subwoofer or dialog level change turns its level adjust on" and "A value
-  outside the range that the receiver lists is not sent".
+  reported subwoofer", "A number of a value that a receiver may never answer needs a stored
+  answer", "A number that is asked after the start keeps its value on a new connection", "A
+  subwoofer or dialog level change turns its level adjust on" and "A value outside the range that
+  the receiver lists is not sent".
 - `configuration-store`: "A setup save keeps learned values and ids" names the higher reported
-  subwoofer. New requirements: "The highest reported subwoofer is stored and only grows" and
-  "A stored configuration that lacks a learned value keeps it".
+  subwoofer and the answered queries. New requirements: "The highest reported subwoofer is stored
+  and only grows", "The answered queries are stored and only grow" and "A stored configuration
+  that lacks a learned value keeps it".
 - `receiver-lifecycle`: "Values found on the receiver are stored" and "Older found values count
-  only in part" name the highest reported subwoofer.
+  only in part" name the highest reported subwoofer and the answered queries.
+- `receiver-reads`: new requirement "Four sound values are asked once after the start".
+- `entity-state`: "Known values stay while the start answers" names the four numbers that keep
+  their value after the start.
 - `setup-flow`: "A setup replaces the receivers only when it ends with one" says that a restored
   receiver that is configured keeps its learned values.
 - `test-conventions`: "Allocation tests fail above their limits" has the new byte limit of
@@ -89,10 +104,13 @@ None.
 ## Impact
 
 - `src/entities/mod.rs` (kinds), `src/entities/switch.rs`, `src/entities/number.rs`,
-  `src/device/discovery.rs` (`EXTRA_QUERIES`), `src/device/state.rs` (the state group of
-  Audyssey LFC).
-- `src/config_store.rs` (`reported_subwoofers`), `src/device/actor/config.rs` and
-  `src/device/actor/state.rs` (the actor stores a higher reported subwoofer), `src/driver/manager.rs`
+  `src/device/discovery.rs` (`LATE_QUERIES` and the ask after the start), `src/device/state.rs`
+  (the state group of Audyssey LFC).
+- `src/device/mod.rs`, `src/device/actor/state.rs` and `src/driver/link.rs` (the `keep_late` mark
+  of a send).
+- `src/config_store.rs` (`reported_subwoofers`, `answered_queries`), `src/device/actor/config.rs`
+  and `src/device/actor/state.rs` (the actor stores a higher reported subwoofer and a new answered
+  query), `src/driver/manager.rs`
   (the device manager keeps the learned values of a stored configuration that lacks them),
   `src/setup/mod.rs` (the new field and a
   comment).

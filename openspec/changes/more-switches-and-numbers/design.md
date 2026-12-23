@@ -85,6 +85,8 @@ an up and a down step (`steps!`, `:230`; `subwoofer_level_up`, `subwoofer_level_
    - A receiver that the stored values do not rule out, but that answers neither `PSSWR ?` nor
      `CVSW`, keeps the switch with the state `UNKNOWN`. No rule hides the switch for this case
      before a device shows it (ADR 0055).
+   - The center level, dialog control, LFE level and bass sync numbers also need a stored answer
+     of the receiver (decision 14).
 2. **A subwoofer level number above 1 needs a stored reported subwoofer.** The entities of a
    receiver come from its stored configuration, not from the live state, and `PSSWL ?` is one
    query for all four levels, so the absent marks of the probe cannot tell the subwoofers apart.
@@ -148,8 +150,8 @@ an up and a down step (`steps!`, `:230`; `subwoofer_level_up`, `subwoofer_level_
    can send another value, so the answer is OK and the log has the reason (ADR 0017).
    - Alternative: build the range of the entity from the listed range. Rejected for now: the
      definition would change when the receiver values are read, for little gain.
-8. **Four new reads** in `EXTRA_QUERIES`: center level, dialog control, LFE level, bass sync. The
-   picture mode stays last.
+8. **Four new reads**: center level, dialog control, LFE level, bass sync. They are not in
+   `EXTRA_QUERIES`: the driver asks them once after the start (`LATE_QUERIES`, decision 14).
 9. **Entity ids** use the snake case names of the kinds; the subwoofer levels are
    `subwoofer_1_level` to `subwoofer_4_level`, as `trigger_1`. The Audyssey LFC switch is
    `audyssey_lfc`.
@@ -196,11 +198,11 @@ an up and a down step (`steps!`, `:230`; `subwoofer_level_up`, `subwoofer_level_
     of a backup, or another writer, can store a receiver with a lower `reported_subwoofers`, a lower
     reported quick select count or an older probe result than the driver has. Without a rule,
     `Manager::updated` (`src/driver/manager.rs:310`) takes the lower configuration and removes
-    entities; the link then forgets their values (`src/driver/link.rs:356`), and the actor keeps
+    entities; the link then forgets their values (`src/driver/link.rs:373`), and the actor keeps
     its higher values (`keep_learned` in `update_config`, `src/device/actor/config.rs`), so it
     reports nothing new until the driver starts again. So `updated` reads
-    `DeviceConfig::lacks_learned` (`src/config_store.rs:1365`) against the receiver in memory
-    and, when it is true, keeps the learned values with `keep_learned` (`:1348`) before it
+    `DeviceConfig::lacks_learned` (`src/config_store.rs:1425`) against the receiver in memory
+    and, when it is true, keeps the learned values with `keep_learned` (`:1401`) before it
     compares, stores in memory and syncs the entities. No entity is removed for a learned value,
     and the actor gets the merged configuration. Then `store_learned`
     (`src/driver/manager.rs:353`) writes the learned values to the store with `keep_learned`.
@@ -216,15 +218,15 @@ an up and a down step (`steps!`, `:230`; `subwoofer_level_up`, `subwoofer_level_
       takes the receiver out of the memory of the manager (`Manager::remove`), and the store
       change of the new receiver is an add, which does not pass `updated`. A setup save of a
       configured receiver is an update under the same key: the setup has kept the learned values
-      already (`keep_stored`, `src/setup/mod.rs:290`), so it lacks nothing.
+      already (`keep_stored`, `src/setup/mod.rs:291`), so it lacks nothing.
     - The quick select count is inside the receiver values (`info`). `keep_learned` raises it
       only when the new configuration has receiver values. A backup of a receiver that was read
       has them. A configuration without them has no listed quick select count either, and the
       next connect reads both again.
-    - `lacks_learned` covers three values: a newer probe result, a higher reported quick select
-      and a higher reported subwoofer. So this also changes the quick select path and the probe
-      path, which had the same gap: all three are values that only the connection of the
-      receiver finds.
+    - `lacks_learned` covers four values: a newer probe result, a higher reported quick select,
+      a higher reported subwoofer and more answered queries (decision 14). So this also changes
+      the quick select path and the probe path, which had the same gap: all four are values that
+      only the connection of the receiver finds.
     - The actor needs no rule of its own. It starts with the configuration of the manager. A
       found value that it sent before it got the new configuration counts as one of an older
       version, and `take_found` takes its learned values. One that reached the manager before
@@ -260,6 +262,86 @@ an up and a down step (`steps!`, `:230`; `subwoofer_level_up`, `subwoofer_level_
       `alloc_sound_settings_update` holds the limit.
     - Tests: `src/entities/group_tests.rs` has a telnet line for each new entity and for the new
       group, and its configuration has all four subwoofer level numbers.
+
+14. **The start never waits for the four new reads, and their numbers need a first answer.** A
+    new entity must not make the start slower: the time until the entities are in sync and
+    commands can be sent. The library waits for each query that the driver asks by name before
+    the start ends, and a query without an answer counts as not answered only after
+    `TelnetConfig::answer_quiet` (2 s). The driver then asks it once more (`read_missing_pages`).
+    A Denon AVC-A10H does not answer `PSCLV ?` in any tested sound mode: with the four reads in
+    the extra values, the start ended about 2 s later (measured on a quiet receiver: the miss
+    of `PSCLV ?` came 5.2 s after the connect, the last other miss 3.5 s after it).
+    - The four queries are `LATE_QUERIES` (`src/device/discovery.rs`), not part of
+      `EXTRA_QUERIES`. The driver asks them once per connection after the start has ended
+      (`read_late_values`, called by `read_missing_pages` right after `synced`), with
+      `Avr::telnet_ask`, which does not wait. This holds for every one of them, also one that the
+      receiver has answered before: a query that answered once can be silent later, for example
+      in another sound mode, and nothing would take it out of the waited queries again.
+    - The ask goes through `GatedAvr::ask`, as the other telnet reads of the driver: it waits
+      while a probe runs, and it leaves out a value that the receiver does not offer or that the
+      stored probe found absent (ADR 0044). `PSCLV ?` is never absent: it depends on the sound
+      mode and no known mode is sure to answer it, so a probe has it as unknown, and it is asked.
+    - The values are not asked again on that connection: not after a telnet link that opens
+      again (`relink_refresh` reads only the extra values), and not after a change of the sound
+      mode or the signal. The reads after a change (`schedule_reload`) do not hold the four
+      queries. In HTTP mode nothing is asked.
+    - A query without an answer after the start is in no list that the driver asks again:
+      `StartReport::telnet_not_answered` is made before it, and the reads after a change wait
+      only for their own queries (`Avr::telnet_ask_wait` "does not wait for the other queries in
+      the queue").
+    - The driver stores which of the four queries the receiver has answered, as the optional
+      list `answered_queries` of the receiver in `config.json` (`DeviceConfig::answered_queries`,
+      the query texts, the stored form of a `QuerySet` of the library, as the absent values of
+      the probe). It is a learned value as `reported_subwoofers` (decision 2): `keep_learned`,
+      `lacks_learned`, `take_found`, `merge` and the rule of the device manager (decision 12)
+      treat it the same way, and it only grows.
+    - It grows from two sources. A probe result lists the query as answered
+      (`ProbeResult::answered_late`, which `DeviceConfig::set_probe` moves to the list; the
+      stored probe result does not have it). Or a value of the query arrives on a connection:
+      the actor reads the four values of the state after each change of the sound settings and
+      after lost changes (`save_answered_queries`, next to `save_reported_subwoofers`; one
+      read of the state gives both, `save_sound_values`).
+    - The list decides only the entities: the number of a query is offered only while the query
+      is in the list (`DeviceConfig::lacks_answer`, read by `number::available`). When the list
+      grows, the actor sends the configuration, the device manager merges it and syncs the
+      entities, and the link asks for all entities: the path of a subwoofer level number after a
+      higher reported subwoofer (decision 13).
+    - The absent values of the probe keep their rule. A query that the stored probe found
+      absent is not asked and has no number, also when it is in the list, until a later probe
+      gets an answer to it (living spec `receiver-probe`). A value for such a query that arrives
+      on a connection, for example the answer to another client, is added to the list and shows
+      nothing until then.
+    - Why the probe result alone does not decide the number: each probe has only the answers of
+      that probe, and the library keeps no union. `PSCLV ?` is unknown in every probe that gets
+      no answer. So the number of a value that answers in some sound modes would come and go
+      with the mode at the probe.
+    - When telnet is not open at the end of the start, the ask is lost for that connection. The
+      values and a first number then come on a later connection or probe.
+    - A new connection has no value of the four when its start ends, and the send at the end of
+      the start is not marked (ADR 0018). So a number that had a value would show no value
+      until the answer to the late ask. Each send with the group of the sound settings therefore
+      has the mark `keep_late` (`DeviceEvent::Changes`) while the entities are available
+      (`DenonActor::available`). With it, the link handles a number of the four (`number::late`)
+      as in a marked send: a number without a value keeps the known value
+      (`NumberAttrs::keep_known`). A number without a known value, the first connection of a
+      driver process and a number with the state `UNAVAILABLE` are as without the mark. The
+      mark reads no receiver state and allocates nothing.
+    - The mark is also set while the main zone is in standby, other than the mark of the start:
+      the Remote can wake up while the receiver is in standby, the new connection has no value
+      of the four, and nothing asks them again after the power on. Without the mark the known
+      value would be lost until the next connection.
+    - ADR 0060 has the rule for values that a receiver may never answer.
+    - Alternative: ask the four before the send at the end of the start. Rejected: it is a wait
+      in the start.
+    - Alternative: show the value of the last connection from the last state of the actor.
+      Rejected: the link has the rule and the value that the Remote got already.
+    - Alternative: ask the four with the extra values once the receiver has answered them.
+      Rejected: a query that is learned from the echo of a set command, or that is silent in
+      some sound modes, would make every later start wait.
+    - Alternative: ask the four only when the stored probe result lists them as answered.
+      Rejected for the reasons above.
+    - Alternative: keep the four in the extra values. Rejected: the start ends later on a
+      receiver that does not answer one of them.
 
 ## Risks / Trade-offs
 
@@ -313,8 +395,31 @@ Failure Mode Analysis (receiver commands that change the state; entities the Rem
   the value that the receiver reports after the step.
 - [Receivers before about 2016 take an audio delay of 0 to 200 ms] → a higher value is sent and
   the receiver ignores it, unless it lists the range (decision 7).
-- [25 more entities slow the start of the Remote connection] → four more telnet queries; the
-  entity sends are per kind as today.
+- [25 more entities slow the start of the Remote connection] → the start waits for no new
+  query: the four new reads are sent after it (decision 14); the entity sends are per kind as
+  today.
+- [A receiver never answers one of the four new reads] → the query is sent once per connection
+  after the start, and the receiver has no number for it (decision 14).
+- [A receiver answers one of the four new reads only in some sound modes] → its number comes with
+  the first answer and stays. In a mode without an answer the number has no value.
+- [A probe finds one of the four new reads absent although the receiver has the value] → the
+  value is not asked and has no number until a later probe gets an answer, as every absent value.
+- [The value of one of the four numbers changes while the telnet link is down] → the receiver
+  sends no event for it and the link that opens again does not ask it, so the number shows the
+  old value until the next change or connection.
+- [Telnet is not open at the end of the start] → the four reads are not sent on that connection
+  (decision 14).
+- [A receiver does not answer one of the four reads on a new connection, and the number had a
+  value] → the number keeps the old value until the receiver reports the value: the value can
+  be old (decision 14).
+- [The main zone is in standby at the end of the start] → the four reads are sent once also
+  then. If the receiver is silent, the number keeps the value that the Remote has, or has none,
+  and gets its value with the next event or connection.
+- [The Remote shows a kept value while the driver has none yet] → one step works. A step above
+  one step is refused with the text of `STEP_NEEDS_VALUE`, answered OK, until the value arrives.
+- [The ask after the start is still open when a probe starts] → the probe first waits for the
+  open queries (`Avr::telnet_sync`), so it can start up to `answer_quiet` later. The start of the
+  connection is not later.
 - [LFC with a Dirac filter] → the library refuses, nothing is sent, answer OK, as Dynamic EQ.
 - [A level command makes the room loud] → no new command changes the volume of the main zone. A
   subwoofer or center level can raise one channel by at most 24 dB, from -12 to 12 dB, and only
@@ -322,7 +427,8 @@ Failure Mode Analysis (receiver commands that change the state; entities the Rem
   changes the LFE level by 1 dB and the audio delay by one step, sets both back, and watches the
   volume meanwhile (decision 11).
 
-Bounds: no new queue, timeout or retry. Four more queries after a telnet connect.
+Bounds: no new queue, timeout or retry. At most four more queries per telnet connection, sent
+once after the start.
 
 ## Migration Plan
 
@@ -330,7 +436,10 @@ Stored data: `config.json` gets the optional value `reported_subwoofers` when a 
 subwoofer level. Nothing is converted: a file without it loads, and an older driver or the Python
 integration reads a file with it. A receiver in telnet mode gets the new entities at the next
 start of the driver; the Remote lists them as available entities. The level numbers of subwoofer
-2 to 4 come after the first connect that reports their level.
+2 to 4 come after the first connect that reports their level. `config.json` also gets the
+optional list `answered_queries` when the receiver answers one of the four new reads; the center
+level, dialog control, LFE level and bass sync numbers come with the first answer to their query,
+which the driver asks after the start of each connection. A file without the list loads.
 
 Verification target: unit tests and tests against the fake receiver (`src/test_support.rs`),
 default features. Then `tools/remote-sim` with a real receiver: the entity list has the new
@@ -347,5 +456,9 @@ not needed.
   `PSDELAY UP` moved the audio delay by 1 ms in the right direction. The receiver did not take
   `PSLFE DOWN` (a Dirac filter was active), so the direction of `PSLFE UP` is still taken from
   the library docs.
+- Decision 14: a Denon AVC-A10H does not answer `PSCLV ?` in any tested sound mode, so Center
+  Level is not offered on it, and the driver asks `PSCLV ?` once per connection after the start.
+  Not tested: whether `PSDIC ?`, `PSLFE ?` and `PSBSC ?` are silent without a signal or with
+  2 channel PCM.
 - The Purpose text of the `number-entities` spec names only bass and treble. A delta cannot change
   it; fix it at archive time.

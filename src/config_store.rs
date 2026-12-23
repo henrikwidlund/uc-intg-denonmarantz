@@ -6,6 +6,7 @@
 //! [`open_devices`] opens `config.json` in a [`DeviceStore`] of `ucr-integration`: the store
 //! writes the file, and the setup flow and the device manager change it.
 
+use crate::device::discovery::LATE_QUERIES;
 use crate::logging::breaks_line;
 use denon_marantz::proto::PresetForm;
 use denon_marantz::{
@@ -135,6 +136,11 @@ pub struct DeviceConfig {
     /// it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reported_subwoofers: Option<u8>,
+    /// The values of `LATE_QUERIES` that the receiver has answered: a probe got an answer, or a
+    /// connection got a value. It only grows. See [`Self::lacks_answer`]. Change it with
+    /// [`Self::add_answered_queries`].
+    #[serde(skip_serializing_if = "is_empty_set")]
+    pub answered_queries: QuerySet,
     /// The receiver values and the result of the last telnet probe (`info` and `probe` in the
     /// file).
     #[serde(flatten)]
@@ -343,6 +349,9 @@ fn read_device(
             let count = v.as_u64().and_then(|count| u8::try_from(count).ok());
             count.filter(|count| (1..=MAX_SUBWOOFERS).contains(count))
         }),
+        answered_queries: fields
+            .parsed("answered_queries")
+            .map_or(QuerySet::EMPTY, late_queries_of),
         values,
         missing: fields.parsed("missing").unwrap_or_default(),
         id,
@@ -631,6 +640,19 @@ pub struct ProbeResult {
     /// result of an older driver version: a new probe is due, see [`DeviceConfig::probe_due`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quick_selects: Option<u8>,
+    /// The values of `LATE_QUERIES` that the receiver answered at the probe. Only a new result
+    /// has them. They are not stored here: `DeviceConfig::add_probe` moves them to
+    /// `DeviceConfig::answered_queries`.
+    #[serde(skip)]
+    pub answered_late: QuerySet,
+}
+
+/// The values of `answered` that are in `LATE_QUERIES`.
+fn late_queries_of(answered: QuerySet) -> QuerySet {
+    LATE_QUERIES
+        .into_iter()
+        .filter(|&query| answered.contains(query))
+        .collect()
 }
 
 impl Default for ProbeResult {
@@ -644,6 +666,7 @@ impl Default for ProbeResult {
             unknown: QuerySet::EMPTY,
             complete: false,
             quick_selects: Some(0),
+            answered_late: QuerySet::EMPTY,
         }
     }
 }
@@ -659,6 +682,7 @@ impl ProbeResult {
             unknown: probe.unknown,
             complete: probe.complete,
             quick_selects: Some(probe.quick_selects.unwrap_or(0)),
+            answered_late: late_queries_of(probe.answered),
         }
     }
 
@@ -1305,14 +1329,43 @@ impl DeviceConfig {
         }
     }
 
-    /// Store the result of a probe, see `ReceiverValues::set_probe`. Returns true if the absent
-    /// values or the number of quick selects changed: then the receiver can have other entities.
+    /// Returns true if `query` is a value of `LATE_QUERIES` that the receiver has not answered
+    /// yet, see [`Self::answered_queries`]. The number of such a value is not offered.
+    pub fn lacks_answer(&self, query: Query) -> bool {
+        LATE_QUERIES.contains(&query) && !self.answered_queries.contains(query)
+    }
+
+    /// Returns true if [`Self::add_answered_queries`] would add a value of `answered`.
+    pub fn has_new_answer(&self, answered: QuerySet) -> bool {
+        LATE_QUERIES
+            .into_iter()
+            .any(|query| answered.contains(query) && !self.answered_queries.contains(query))
+    }
+
+    /// Add the values of `answered` that are in `LATE_QUERIES` to [`Self::answered_queries`].
+    /// Returns true if a value was added: then the receiver can have other entities. The absent
+    /// values of the probe stay: a value that the stored probe found absent is hidden until a
+    /// later probe gets an answer.
+    pub fn add_answered_queries(&mut self, answered: QuerySet) -> bool {
+        if !self.has_new_answer(answered) {
+            return false;
+        }
+        self.answered_queries
+            .extend(late_queries_of(answered).iter());
+        true
+    }
+
+    /// Store the result of a probe, see `ReceiverValues::set_probe`, and add its
+    /// [`ProbeResult::answered_late`] to [`Self::answered_queries`]. Returns true if the absent
+    /// values, the answered queries or the number of quick selects changed: then the receiver
+    /// can have other entities.
     /// Its number stays: use [`Self::add_probe`] or [`Self::keep_newer_probe`].
-    fn set_probe(&mut self, probe: ProbeResult) -> bool {
+    fn set_probe(&mut self, mut probe: ProbeResult) -> bool {
         let slots = self.quick_select_slots(0);
-        let changed = self.absent() != probe.absent;
+        let absent = self.absent();
+        let answered = self.add_answered_queries(std::mem::take(&mut probe.answered_late));
         self.values.set_probe(probe);
-        changed || self.quick_select_slots(0) != slots
+        answered || self.absent() != absent || self.quick_select_slots(0) != slots
     }
 
     /// Store a new result of a probe, with the next [`ProbeResult::number`]. See
@@ -1334,10 +1387,10 @@ impl DeviceConfig {
     }
 
     /// Take what the receiver showed to `old` and this configuration can lack: a newer probe
-    /// result (see [`Self::keep_newer_probe`]), a higher `Info::reported_quick_selects` and a
-    /// higher `reported_subwoofers`. The higher quick select needs receiver values: set them
-    /// first. Returns true if the absent values, the number of quick selects or the subwoofers
-    /// with a level number changed.
+    /// result (see [`Self::keep_newer_probe`]), a higher `Info::reported_quick_selects`, a
+    /// higher `reported_subwoofers` and the `answered_queries`. The higher quick select needs
+    /// receiver values: set them first. Returns true if the absent values, the answered queries,
+    /// the number of quick selects or the subwoofers with a level number changed.
     ///
     /// The setup numbers a probe of its own connection from its stored copy. If the actor raised
     /// its number once in the meantime, the two probes have the same number, and neither is
@@ -1351,8 +1404,15 @@ impl DeviceConfig {
         if let Some(info) = old.info() {
             self.raise_reported_quick_selects(info.reported_quick_selects);
         }
-        let new_subwoofers = self.raise_subwoofer_numbers(old.reported_subwoofers());
-        new_absent || self.quick_select_slots(0) != slots || new_subwoofers
+        let new_numbers = self.keep_numbers(old.reported_subwoofers(), old.answered_queries);
+        new_absent || self.quick_select_slots(0) != slots || new_numbers
+    }
+
+    /// [`Self::raise_subwoofer_numbers`] and [`Self::add_answered_queries`]. Returns true if the
+    /// receiver can have another number entity.
+    fn keep_numbers(&mut self, reported_subwoofers: u8, answered: QuerySet) -> bool {
+        let new_subwoofers = self.raise_subwoofer_numbers(reported_subwoofers);
+        self.add_answered_queries(answered) || new_subwoofers
     }
 
     /// [`Self::raise_reported_subwoofers`]. Returns true if another subwoofer gets a level
@@ -1367,6 +1427,7 @@ impl DeviceConfig {
         old.probe().is_some_and(|probe| self.values.is_newer(probe))
             || (self.info().is_some() && reported(old) > reported(self))
             || old.reported_subwoofers() > self.reported_subwoofers()
+            || self.has_new_answer(old.answered_queries)
     }
 
     /// The receiver may have the setting of `toggle`, see `Info::offers_toggle`. Before the
@@ -1394,18 +1455,18 @@ impl DeviceConfig {
 
     /// Take what a device actor found on the receiver: the address and the host name, the
     /// receiver kind, the ids, the receiver values, a newer probe result with its absent values,
-    /// a higher reported quick select and a higher reported subwoofer (see
+    /// a higher reported quick select, a higher reported subwoofer and the answered queries (see
     /// [`Self::keep_learned`]), the missing sources, the form of the tuner presets and the names
     /// of the presets and favorites. The other fields are settings and keep their values. `None`
     /// if nothing changed, else whether the receiver kind, the receiver values, the absent
-    /// values, the number of quick selects, the subwoofers with a level number or, in HTTP mode,
-    /// the entities of the missing sources changed: then the receiver can have other entities. A
-    /// new web interface port alone does not count. A higher reported quick select counts only if
-    /// the number of quick selects changes.
+    /// values, the answered queries, the number of quick selects, the subwoofers with a level
+    /// number or, in HTTP mode, the entities of the missing sources changed: then the receiver
+    /// can have other entities. A new web interface port alone does not count. A higher reported
+    /// quick select counts only if the number of quick selects changes.
     ///
     /// Without `current`, `found` was sent before the newest setup: only the names, the form of
-    /// the tuner presets, a newer probe result, a higher reported quick select and a higher
-    /// reported subwoofer are taken, since a setup does not set them.
+    /// the tuner presets, a newer probe result, a higher reported quick select, a higher
+    /// reported subwoofer and the answered queries are taken, since a setup does not set them.
     pub fn take_found(&mut self, found: Self, current: bool) -> Option<bool> {
         let new_form = found.tuner_presets_lettered.is_some()
             && self.tuner_presets_lettered != found.tuner_presets_lettered;
@@ -1479,6 +1540,7 @@ impl DeviceConfig {
             && !new_presets
             && !new_favorites
             && reported_subwoofers <= self.reported_subwoofers()
+            && !self.has_new_answer(found.answered_queries)
         {
             return None;
         }
@@ -1509,8 +1571,8 @@ impl DeviceConfig {
             !crate::entities::EntityKind::all(self).eq(before.iter().copied())
         });
         let new_slots = self.quick_select_slots(0) != slots;
-        let new_subwoofers = self.raise_subwoofer_numbers(reported_subwoofers);
-        Some(new_kind || new_values || new_absent || new_entities || new_slots || new_subwoofers)
+        let new_numbers = self.keep_numbers(reported_subwoofers, found.answered_queries);
+        Some(new_kind || new_values || new_absent || new_entities || new_slots || new_numbers)
     }
 
     pub const fn kind(&self) -> ReceiverKind {
@@ -1796,8 +1858,8 @@ pub enum AddressField {
 ///   new id the ones of the old id. A missing serial number or MAC address never removes a stored
 ///   one: the driver finds the receiver by its ids.
 /// - The receiver values (`info`) compare without what a probe sets in them. The newer probe
-///   result, the higher reported quick select and the higher reported subwoofer of both are kept,
-///   see [`DeviceConfig::keep_learned`].
+///   result, the higher reported quick select, the higher reported subwoofer and the answered
+///   queries of both are kept, see [`DeviceConfig::keep_learned`].
 pub fn merge(
     before: Option<&DeviceConfig>,
     stored: &DeviceConfig,
@@ -1828,6 +1890,7 @@ pub fn merge(
         tuner_preset_names,
         network_favorite_names,
         reported_subwoofers,
+        answered_queries,
         mut values,
         missing,
         unknown,
@@ -1865,6 +1928,8 @@ pub fn merge(
         network_favorite_names: kept!(network_favorite_names),
         // `keep_learned` below takes a higher stored value.
         reported_subwoofers,
+        // `keep_learned` below adds the stored values.
+        answered_queries,
         values,
         missing: kept!(missing),
         unknown: kept!(unknown),
@@ -2158,6 +2223,7 @@ mod tests {
             tuner_preset_names: Vec::new(),
             network_favorite_names: Vec::new(),
             reported_subwoofers: None,
+            answered_queries: QuerySet::EMPTY,
             missing: MissingSources::default(),
             values: ReceiverValues::default(),
             unknown: UnknownFields::default(),
@@ -2260,6 +2326,7 @@ mod tests {
             unknown: QuerySet::EMPTY.with(Query::ChannelVolume),
             complete: true,
             quick_selects: Some(0),
+            answered_late: QuerySet::EMPTY,
         }
     }
 
@@ -2655,6 +2722,141 @@ mod tests {
         assert!(cfg.raise_reported_subwoofers(9));
         assert_eq!(Some(MAX_SUBWOOFERS), cfg.reported_subwoofers);
         assert!(!cfg.has_subwoofer(5));
+    }
+
+    #[test]
+    fn a_file_without_the_answered_queries_loads() {
+        let written = serde_json::to_string(&[device()]).expect("json");
+        for file in [PYTHON_CONFIG.to_owned(), written] {
+            let read: Vec<DeviceConfig> = serde_json::from_str(&file).expect("read");
+            assert_eq!(QuerySet::EMPTY, read[0].answered_queries);
+            assert!(LATE_QUERIES.into_iter().all(|q| read[0].lacks_answer(q)));
+            // A receiver without an answer is written without the value.
+            let json = serde_json::to_value(&read[0]).expect("json");
+            assert_eq!(None, json.get("answered_queries"));
+        }
+    }
+
+    #[test]
+    fn the_answered_queries_are_stored_and_read_back() {
+        let mut cfg = device();
+        let answered = QuerySet::EMPTY
+            .with(Query::LfeLevel)
+            .with(Query::CenterLevel);
+        assert!(cfg.add_answered_queries(answered));
+        let json = serde_json::to_value(&cfg).expect("json");
+        // The stored form is the list of the query texts.
+        assert_eq!(
+            Some(&serde_json::json!(["PSLFE ?", "PSCLV ?"])),
+            json.get("answered_queries")
+        );
+        let read: DeviceConfig = serde_json::from_value(json.clone()).expect("read");
+        assert_eq!(cfg, read);
+        assert_eq!(answered, read.answered_queries);
+        // A text that is not one of the four values or not known is left out.
+        let mut other = json.clone();
+        other["answered_queries"] = serde_json::json!(["PSLFE ?", "MV?", "XYZ ?"]);
+        let read: DeviceConfig = serde_json::from_value(other).expect("read");
+        assert_eq!(QuerySet::EMPTY.with(Query::LfeLevel), read.answered_queries);
+        // A value that is not a list of texts is dropped.
+        for bad in [
+            serde_json::json!(2),
+            serde_json::json!("PSLFE ?"),
+            serde_json::json!({"PSLFE ?": true}),
+            serde_json::json!([1]),
+        ] {
+            let mut json = json.clone();
+            json["answered_queries"] = bad.clone();
+            let read: DeviceConfig = serde_json::from_value(json).expect("read");
+            assert_eq!(QuerySet::EMPTY, read.answered_queries, "{bad}");
+        }
+    }
+
+    /// The answered queries grow from a probe result and from a value of a connection. A later
+    /// probe that finds the value absent or unknown removes nothing.
+    #[test]
+    fn the_answered_queries_only_grow() {
+        let lfe = QuerySet::EMPTY.with(Query::LfeLevel);
+        let mut cfg = crate::entities::tests::cfg(true, true);
+        assert!(!cfg.add_answered_queries(QuerySet::EMPTY));
+        // A value that is not one of the four is not stored.
+        assert!(!cfg.add_answered_queries(QuerySet::EMPTY.with(Query::Mute)));
+        assert_eq!(QuerySet::EMPTY, cfg.answered_queries);
+        // A probe that got an answer.
+        let mut silent = Probe {
+            complete: true,
+            ..Probe::default()
+        };
+        let mut answered = silent.clone();
+        answered.answered = lfe.with(Query::Mute);
+        assert!(cfg.add_probe(ProbeResult::new(&answered, QuerySet::EMPTY)));
+        assert_eq!(lfe, cfg.answered_queries);
+        // The stored probe result does not have them: it compares as a loaded one.
+        assert_eq!(QuerySet::EMPTY, cfg.probe().expect("probe").answered_late);
+        // A later probe finds the value absent, and another one unknown.
+        silent.absent = lfe.with(Query::DelayTime);
+        silent.unknown = QuerySet::EMPTY.with(Query::CenterLevel);
+        let stored = cfg.absent();
+        cfg.add_probe(ProbeResult::new(&silent, stored));
+        assert_eq!(lfe, cfg.answered_queries);
+        assert!(!cfg.lacks_answer(Query::LfeLevel));
+        assert!(cfg.lacks_answer(Query::CenterLevel));
+        // The absent mark of the probe stays: it hides the value.
+        assert_eq!(lfe.with(Query::DelayTime), cfg.absent());
+        // A value of a connection, for a value that the probe found absent.
+        assert!(cfg.add_answered_queries(QuerySet::EMPTY.with(Query::BassSync)));
+        assert!(!cfg.add_answered_queries(QuerySet::EMPTY.with(Query::BassSync)));
+        assert_eq!(lfe.with(Query::BassSync), cfg.answered_queries);
+        assert_eq!(lfe.with(Query::DelayTime), cfg.absent());
+        // A later probe with an answer removes the mark.
+        let stored = cfg.absent();
+        cfg.add_probe(ProbeResult::new(&answered, stored));
+        assert_eq!(QuerySet::EMPTY.with(Query::DelayTime), cfg.absent());
+        // A value that is not one of the four never lacks an answer.
+        assert!(!cfg.lacks_answer(Query::Mute));
+    }
+
+    #[test]
+    fn the_answered_queries_are_kept_as_a_learned_value() {
+        use crate::entities::{EntityKind, NumberKind};
+        let lfe = QuerySet::EMPTY.with(Query::LfeLevel);
+        let device = || crate::entities::tests::cfg(true, true);
+        let number = EntityKind::Number(NumberKind::LfeLevel);
+        let has = |cfg: &DeviceConfig| EntityKind::all(cfg).any(|kind| kind == number);
+        let mut old = device();
+        assert!(old.add_answered_queries(lfe));
+        let mut cfg = device();
+        assert!(!has(&cfg));
+        assert!(cfg.lacks_learned(&old));
+        assert!(cfg.keep_learned(&old));
+        assert!(!cfg.lacks_learned(&old));
+        assert_eq!(lfe, cfg.answered_queries);
+        assert!(has(&cfg));
+        // A configuration without the value removes nothing.
+        assert!(!cfg.lacks_learned(&device()));
+        assert!(!cfg.keep_learned(&device()));
+        assert_eq!(lfe, cfg.answered_queries);
+        // Found values, also ones from before the newest setup.
+        for current in [true, false] {
+            let mut cfg = device();
+            assert_eq!(None, cfg.take_found(device(), current), "{current}");
+            assert_eq!(
+                Some(true),
+                cfg.take_found(old.clone(), current),
+                "{current}"
+            );
+            assert_eq!(lfe, cfg.answered_queries);
+            assert!(has(&cfg));
+            assert_eq!(None, cfg.take_found(old.clone(), current), "{current}");
+            // Found values without the answer remove nothing.
+            assert_eq!(None, cfg.take_found(device(), current), "{current}");
+            assert_eq!(lfe, cfg.answered_queries);
+        }
+        // A setup keeps the value of the stored receiver.
+        let merged = merge(Some(&device()), &old, device());
+        assert_eq!(lfe, merged.answered_queries);
+        let merged = merge(None, &old, device());
+        assert_eq!(lfe, merged.answered_queries);
     }
 
     #[test]
@@ -4608,6 +4810,7 @@ mod tests {
             tuner_preset_names,
             network_favorite_names,
             reported_subwoofers,
+            answered_queries,
             values,
             missing,
             unknown,
@@ -4642,6 +4845,7 @@ mod tests {
             tuner_preset_names: [tuner_preset_names.as_slice(), &["FM 9".into()]].concat(),
             network_favorite_names: [network_favorite_names.as_slice(), &["Radio".into()]].concat(),
             reported_subwoofers: Some(reported_subwoofers.map_or(1, |count| count % 4 + 1)),
+            answered_queries: answered_queries.with(Query::LfeLevel),
             values: ReceiverValues::default(),
             missing: MissingSources {
                 tone_control: !missing.tone_control,
@@ -4661,6 +4865,7 @@ mod tests {
         assert_ne!(receiver_type, &changed.receiver_type);
         assert_ne!(update_method, &changed.update_method);
         assert_ne!(comm_api_version, &changed.comm_api_version);
+        assert_ne!(answered_queries, &changed.answered_queries);
         assert_ne!(values, &changed.values);
         assert_ne!(unknown, &changed.unknown);
         changed
@@ -4809,6 +5014,7 @@ mod tests {
             tuner_preset_names: vec!["FM 1".into()],
             network_favorite_names: vec!["Radio".into()],
             reported_subwoofers: Some(3),
+            answered_queries: QuerySet::EMPTY.with(Query::BassSync),
             values,
             missing: MissingSources {
                 web_pages: WebPages::of(VIDEO_PAGE),
@@ -4925,6 +5131,7 @@ mod tests {
             of(any::<u16>()),
             select(&[VolumeStep::Half, VolumeStep::One][..]),
             of(1..=MAX_SUBWOOFERS),
+            proptest::collection::vec(any::<bool>(), LATE_QUERIES.len()),
         );
         let kind = (
             of(select(
@@ -4951,7 +5158,7 @@ mod tests {
             move |(
                 (id_kind, serial, mac, name, address, host),
                 [support_sound_mode, show_all_inputs, use_telnet, is_denon],
-                (is_dirac_supported, signal_poll_secs, volume_step, reported_subwoofers),
+                (is_dirac_supported, signal_poll_secs, volume_step, reported_subwoofers, answered),
                 (
                     receiver_type,
                     update_method,
@@ -4961,33 +5168,40 @@ mod tests {
                     tuner_presets_lettered,
                 ),
                 (tuner_preset_names, network_favorite_names, probe),
-            )| DeviceConfig {
-                id: id.clone(),
-                id_kind,
-                serial,
-                mac,
-                name,
-                address,
-                host,
-                support_sound_mode,
-                show_all_inputs,
-                use_telnet,
-                is_denon,
-                is_dirac_supported,
-                signal_poll_secs,
-                volume_step,
-                receiver_type,
-                update_method,
-                comm_api_version,
-                has_tuner,
-                tuner_presets_lettered,
-                tuner,
-                tuner_preset_names,
-                network_favorite_names,
-                reported_subwoofers,
-                values: ReceiverValues { info: None, probe },
-                missing: MissingSources::default(),
-                unknown: UnknownFields::default(),
+            )| {
+                DeviceConfig {
+                    id: id.clone(),
+                    id_kind,
+                    serial,
+                    mac,
+                    name,
+                    address,
+                    host,
+                    support_sound_mode,
+                    show_all_inputs,
+                    use_telnet,
+                    is_denon,
+                    is_dirac_supported,
+                    signal_poll_secs,
+                    volume_step,
+                    receiver_type,
+                    update_method,
+                    comm_api_version,
+                    has_tuner,
+                    tuner_presets_lettered,
+                    tuner,
+                    tuner_preset_names,
+                    network_favorite_names,
+                    reported_subwoofers,
+                    answered_queries: LATE_QUERIES
+                        .into_iter()
+                        .zip(answered)
+                        .filter_map(|(query, answered)| answered.then_some(query))
+                        .collect(),
+                    values: ReceiverValues { info: None, probe },
+                    missing: MissingSources::default(),
+                    unknown: UnknownFields::default(),
+                }
             },
         )
     }
@@ -5058,6 +5272,7 @@ mod tests {
         "tuner_preset_names",
         "network_favorite_names",
         "reported_subwoofers",
+        "answered_queries",
         "info",
         "probe",
         "missing",

@@ -15,6 +15,10 @@ learned value keeps it" says. A setup that is canceled SHALL keep the configured
 - **WHEN** a user restores a backup with an empty list
 - **THEN** all receivers are removed
 
+#### Scenario: A restore of a backup without the answered queries
+- **WHEN** a user restores a backup in which a configured receiver has no `answered_queries`, and the driver has the answered query `PSLFE ?` for it
+- **THEN** the receiver has the other values of the backup and keeps the answered query and the LFE level number
+
 #### Scenario: A restore of an older backup of a configured receiver
 - **WHEN** a user restores a backup in which a configured receiver has a lower reported quick select count
 - **THEN** the receiver has the other values of the backup and keeps its reported quick select count

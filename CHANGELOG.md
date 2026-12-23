@@ -21,8 +21,11 @@ A section without text stops the release.
 - Numbers for the levels of subwoofer 1 to 4, the center level, the dialog level, the dialog
   control, the LFE level, the bass sync and the audio delay. They need telnet. The level of
   subwoofer 2, 3 or 4 is offered after the receiver reported a level for that subwoofer or a higher
-  one; the driver stores the highest one as `reported_subwoofers` in `config.json`. A subwoofer or
-  dialog level change turns its level adjust on first when the receiver has reported it off.
+  one; the driver stores the highest one as `reported_subwoofers` in `config.json`. The center
+  level, the dialog control, the LFE level and the bass sync are each offered after the receiver
+  has answered the query of the value once; the driver stores these queries as `answered_queries`
+  in `config.json`. A subwoofer or dialog level change turns its level adjust on first when the
+  receiver has reported it off.
 
 ### Changed
 

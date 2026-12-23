@@ -62,6 +62,7 @@ pub(super) enum Event {
     Changes {
         changes: Changes,
         start_pending: bool,
+        keep_late: bool,
     },
     /// A [`DeviceEvent::Status`].
     Status { status: DeviceStatus, wanted: bool },
@@ -82,12 +83,14 @@ impl From<DeviceEvent> for Event {
             DeviceEvent::Changes {
                 changes,
                 start_pending,
+                keep_late,
             } => Self::Changes {
                 changes: changes
                     .iter()
                     .map(|change| (change.kind(), json(change)))
                     .collect(),
                 start_pending,
+                keep_late,
             },
             DeviceEvent::Status { status, wanted } => Self::Status { status, wanted },
             // Only tests send it to a link.

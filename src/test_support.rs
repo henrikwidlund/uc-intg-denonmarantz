@@ -294,6 +294,7 @@ pub fn test_cfg() -> DeviceConfig {
         tuner_preset_names: Vec::new(),
         network_favorite_names: Vec::new(),
         reported_subwoofers: None,
+        answered_queries: denon_marantz::QuerySet::EMPTY,
         values: ReceiverValues::default(),
         missing: MissingSources::default(),
         unknown: crate::config_store::UnknownFields::default(),

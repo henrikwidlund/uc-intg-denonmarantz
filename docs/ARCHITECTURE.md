@@ -87,13 +87,15 @@ connections to the receivers are not closed: they end with the process.
   the entities when the receiver can have other entities, and stores them.
 - Found values that the actor sent before its newest `UpdateConfig` (an older version) count
   only in part: the names of the tuner presets and favorites, the form of the tuner presets, a
-  newer probe, a higher reported quick select and a higher reported subwoofer. The same holds
+  newer probe, a higher reported quick select, a higher reported subwoofer and more answered
+  queries. The same holds
   in the store when another writer, for example a setup, changed the stored receiver after the
   manager read it: the new stored values win, in the store and then in memory. After a failed
   write, a found value is stored only when the actor finds it again, for example at the next
   start. A setup write or a later write of found values replaces it in memory.
 - A stored configuration that lacks a learned value of the receiver in memory (a newer probe, a
-  higher reported quick select or a higher reported subwoofer), for example after a restore,
+  higher reported quick select, a higher reported subwoofer or more answered queries), for
+  example after a restore,
   keeps it: the manager takes the value before it changes the entities, so no entity is removed,
   and writes it to the store. A receiver that was removed and added again is new in memory and
   gets no old value.
@@ -355,8 +357,15 @@ sequenceDiagram
   - An entity that gets the state `UNAVAILABLE` takes all values of the send.
   - While the main zone is not on, no send is marked: most values are empty by rule then, and
     a switch or number without a value loses its value too.
+  - The center level, dialog control, LFE level and bass sync are asked once after the start
+    (`LATE_QUERIES`, `read_late_values` in `src/device/discovery.rs`), and the actor does not
+    wait for the answers: a receiver may never answer one of them. So a new connection has no
+    value for them when the start ends. A send with the sound settings has the mark `keep_late`
+    while the entities are available, also after the start and while the main zone is in
+    standby: the link then keeps the known value of these four numbers when the send has none
+    ([ADR 0060](adr/0060-a-value-that-a-receiver-may-never-answer-is-asked-after-the-start.md)).
   - When the answers are in, or after 30 s (`START_ANSWER_LIMIT`), the actor sends all entities
-    without the mark.
+    without the mark `start_pending`.
 - With HEOS, while the main zone is on and plays network audio, the first send waits until HEOS
   has the play mode, the last value that HEOS gives. It waits 1 s at most (`FIRST_EMIT_LIMIT`).
   After a failed HEOS connect, the wait goes on only if the next try of the library

@@ -5,6 +5,7 @@
 //! sound settings.
 
 use crate::config_store::{BeforeRead, DeviceConfig};
+use crate::device::discovery::LATE_QUERIES;
 use crate::device::state::Dirty;
 use crate::entities::switch::{self, SwitchOp};
 use crate::entities::{
@@ -107,6 +108,13 @@ pub(super) const fn query(kind: NumberKind) -> Query {
     }
 }
 
+/// The value of the number is one of [`LATE_QUERIES`]: a new connection has it only after its
+/// start has ended, or never. The link keeps the known value until then, see
+/// `DeviceEvent::Changes`.
+pub fn late(kind: NumberKind) -> bool {
+    LATE_QUERIES.contains(&query(kind))
+}
+
 /// The subwoofer of a subwoofer level number, counted from 1.
 const fn subwoofer(kind: NumberKind) -> Option<u8> {
     match kind {
@@ -120,11 +128,13 @@ const fn subwoofer(kind: NumberKind) -> Option<u8> {
 
 /// The receiver may have the value (see `DeviceConfig::offers_query`), and the driver gets it (see
 /// `DeviceConfig::reads_value`). A subwoofer level also needs its subwoofer, see
-/// `DeviceConfig::has_subwoofer`.
+/// `DeviceConfig::has_subwoofer`. A value that the receiver has not answered yet has no number,
+/// see `DeviceConfig::lacks_answer`.
 pub fn available(cfg: &DeviceConfig, kind: NumberKind) -> bool {
     let query = query(kind);
     cfg.offers_query(query)
         && cfg.reads_value(query, BeforeRead::Hidden)
+        && !cfg.lacks_answer(query)
         && subwoofer(kind).is_none_or(|number| cfg.has_subwoofer(number))
 }
 
