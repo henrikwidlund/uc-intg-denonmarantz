@@ -25,4 +25,4 @@
 
 - [x] 5.1 Clippy for the driver and the touched tests by name. The sim test `refused_codes_match_the_driver_source`, which reads `src/errors.rs`. Break checks: `BlockReason::level` with debug for the filter reasons makes `only_a_dirac_live_reason_is_logged_at_info` fail; a `no_command` that copies the name and a `check` that builds a text make the two allocation tests fail.
 - [x] 5.2 The full checks of the project context, with the OpenSpec validation.
-- [ ] 5.3 `tools/remote-sim` with a real receiver, in the next combined run: a command under an active Dirac Live filter is still answered OK and logged at info. Ask first. No check needs a real Remote.
+- [x] 5.3 `tools/remote-sim` with a real receiver, in the next combined run: a command that is not possible is still answered OK and logged at debug, and the log step reports no warning. The sim sends no speaker setting command under an active Dirac Live filter, so the info level of the filter reasons is checked by the unit tests only. Ask first. No check needs a real Remote.
