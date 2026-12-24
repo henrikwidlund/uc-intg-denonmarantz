@@ -21,4 +21,4 @@
 
 - [x] 4.1 Clippy with all targets and the touched tests by name. One break check: `action_marks_filter` without `selects_main_source` makes the two tests of 2.1 and 2.3 fail.
 - [x] 4.2 The full checks of the project context, with `cargo deny --locked check` and `cargo audit` for both lock files.
-- [ ] 4.3 `tools/remote-sim` with a real receiver, in the next combined run: the command steps and the Dirac Live guard. Ask first. No check needs a real Remote.
+- [x] 4.3 `tools/remote-sim` with a real receiver, in the next combined run: the command steps and the Dirac Live guard. Ask first. No check needs a real Remote.

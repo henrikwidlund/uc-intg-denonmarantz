@@ -29,6 +29,6 @@
 
 ## 6. Verification (depends on 1 to 5)
 
-- [ ] 6.1 The checks of the project context, with `tools/fmt-comments.sh --check` and the OpenSpec validation in the form of `openspec/config.yaml`.
-- [ ] 6.2 `tools/remote-sim --only standby_run` with a real receiver. Ask first.
+- [x] 6.1 The checks of the project context, with `tools/fmt-comments.sh --check` and the OpenSpec validation in the form of `openspec/config.yaml`.
+- [x] 6.2 `tools/remote-sim --only standby_run` with a real receiver. Ask first.
 - [ ] 6.3 A real Remote with the Remote package of a build: the driver installs, starts and connects. Ask first. Last step.

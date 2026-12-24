@@ -23,5 +23,5 @@
 
 - [x] 4.1 Clippy with all targets and the touched tests by name. One break check: without the three fixes (the mark at a first late report, the mark of the source select, the preset mark through `Marked` after the option check) the three new tests fail.
 - [x] 4.2 `npx @fission-ai/openspec@2.4.1 validate --changes --strict`.
-- [ ] 4.3 The full checks of the project context.
-- [ ] 4.4 `tools/remote-sim` with a real receiver, in the next combined run: the steps that use the selects and the Dirac Live guard. Ask first. No check needs a real Remote.
+- [x] 4.3 The full checks of the project context.
+- [x] 4.4 `tools/remote-sim` with a real receiver, in the next combined run: the steps that use the selects and the Dirac Live guard. Ask first. No check needs a real Remote.
