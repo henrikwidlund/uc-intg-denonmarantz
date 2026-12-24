@@ -10,8 +10,9 @@ publish = false
 
 [features]
 default = ["mdns"]
-# mDNS service publishing. The Remote needs it to find the driver.
-# Pure Rust, works on all platforms and in cross builds.
+# The mDNS announcement of the driver. A Remote finds a driver on a computer with it. The build
+# for the Remote is made without it: the Remote turns the announcement off for a driver that it
+# runs. Pure Rust, works on all platforms and in cross builds.
 mdns = ["ucr-integration/mdns"]
 # Trace logs with the full telnet and HEOS lines. They can hold titles and account names: only
 # for tests, never in a release.

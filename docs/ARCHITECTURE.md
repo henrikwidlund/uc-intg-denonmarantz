@@ -47,8 +47,9 @@ flowchart LR
   `Integration` of `ucr-integration`, and runs the device manager as a local task. All tasks run
   on one thread in a `LocalSet`.
 - `ucr-integration` serves the Remote: the WebSocket API, the mDNS announcement (feature
-  `mdns`), the sessions, the standby of each Remote, the subscriptions, the entity states and the
-  setup pages. It sends an entity change only when a value changed.
+  `mdns`, on by default; the build for the Remote is made without it), the sessions, the standby
+  of each Remote, the subscriptions, the entity states and the setup pages. It sends an entity
+  change only when a value changed.
 - `EntityKind` in `src/entities/mod.rs` lists the entities of a receiver: media player, remote,
   selects, sensors, switches and numbers. The entity id holds the device key.
 - `ucr-integration` tells each link whether a Remote uses its receiver (`Wanted`): a Remote that

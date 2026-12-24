@@ -23,7 +23,8 @@ env:
 jobs:
   check:
     name: Check the tag
-    # Only a valid tag on a commit on main with a CHANGELOG.md section gets an image.
+    # Only a valid tag on a commit on main with a CHANGELOG.md section gets an image. The merge
+    # job also needs a passed CI run for the tag commit.
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     # A step that hangs fails the job at this limit, not at the 6 hour

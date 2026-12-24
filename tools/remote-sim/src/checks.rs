@@ -2578,16 +2578,20 @@ const STANDBY_REPORT_MS: u64 = 5000;
 /// The Remote goes to standby while a long run of the remote entity is active. Runs only with
 /// `--only standby_run`.
 ///
-/// A `send_cmd` with `DIMMER_TOGGLE`, repeat 20 and [`STOPPED_DELAY_MS`] between the steps is
-/// sent, and `enter_standby` [`STANDBY_AFTER_MS`] later. The driver must log the stop of the run
-/// (see [`wait_run_stopped`]) in less than [`STANDBY_RUN_STOP_MS`]. The check waits until the
-/// second connection shows the step that was sent (at most [`STANDBY_REPORT_MS`]); then the
-/// dimmer on the second connection must not change in the time of one more step. Then the Remote
-/// wakes up and the dimmer is set back to its start option, also after a failure. A run whose stop
-/// was not seen gets a new run before the dimmer is set back, see [`stop_run`]. Skips if the start
-/// dimmer option is not known: the toggles could not be set back.
+/// Two runs are checked, one after the other: a `send_cmd` with `DIMMER_TOGGLE` and repeat 20,
+/// and a `send_cmd_sequence` of two `DIMMER_TOGGLE` with repeat 10, both with
+/// [`STOPPED_DELAY_MS`] between the steps. For each run, `enter_standby` is sent
+/// [`STANDBY_AFTER_MS`] after its start. The driver must log the stop of the run (see
+/// [`wait_run_stopped`]) in less than [`STANDBY_RUN_STOP_MS`]. The check waits until the second
+/// connection shows the step that was sent (at most [`STANDBY_REPORT_MS`]); then the dimmer on
+/// the second connection must not change in the time of one more step. The Remote wakes up
+/// before the second run and at the end. Then the dimmer is set back to its start option, also
+/// after a failure. A run whose stop was not seen gets a new run before the dimmer is set back,
+/// see [`stop_run`]. Skips if the start dimmer option is not known: the toggles could not be set
+/// back.
 pub async fn standby_run(ctx: &mut Ctx) -> Check {
     const TOGGLE: &str = "DIMMER_TOGGLE";
+    const SEQUENCE: &str = "send_cmd_sequence";
     ensure_on(ctx).await?;
     // The receiver is slow to take a command while the driver reads the start values.
     wait_start_ended(ctx).await?;
@@ -2597,60 +2601,83 @@ pub async fn standby_run(ctx: &mut Ctx) -> Check {
     if old.is_empty() || old == EMPTY {
         return Err(Fail::skip("the start dimmer option is not known"));
     }
-    let mark = ctx.driver.line_end().await;
-    let (_, at_start) = dimmers(ctx, &sensor);
-    // True while the stop of the run was not seen.
-    let mut open_run = true;
+    // The command, the name of the run in the driver log, and the parameters: 20 steps each.
+    let runs = [
+        (
+            "send_cmd",
+            TOGGLE,
+            json!({ "command": TOGGLE, "repeat": 20, "delay": STOPPED_DELAY_MS }),
+        ),
+        (
+            SEQUENCE,
+            SEQUENCE,
+            json!({ "sequence": [TOGGLE, TOGGLE], "repeat": 10, "delay": STOPPED_DELAY_MS }),
+        ),
+    ];
+    let mut mark = ctx.driver.line_end().await;
+    // The log name of a run whose stop was not seen.
+    let mut open_run = None;
     let mut asleep = false;
     let result = async {
-        ctx.client
-            .command_ok(
-                "remote",
-                &remote,
-                "send_cmd",
-                json!({ "command": TOGGLE, "repeat": 20, "delay": STOPPED_DELAY_MS }),
-            )
-            .await?;
-        ctx.client.listen_ms(STANDBY_AFTER_MS).await?;
-        asleep = true;
-        let start = Instant::now();
-        ctx.client.send_event("enter_standby").await?;
-        let steps = wait_run_stopped(ctx, mark, TOGGLE)
-            .await
-            .map_err(|e| Fail::new(format!("enter_standby did not stop the run: {e}")))?;
-        let took = start.elapsed().as_millis();
-        open_run = false;
-        ensure!(
-            took < STANDBY_RUN_STOP_MS,
-            "the run stopped {took} ms after enter_standby, limit {STANDBY_RUN_STOP_MS} ms"
-        );
-        ensure!(steps < 20, "the driver log says {steps} steps");
-        // The receiver can report a step that was sent before the stop late.
-        if steps > 0 && ctx.oracle.is_some() {
-            let deadline = Instant::now() + Duration::from_millis(STANDBY_REPORT_MS);
-            while dimmers(ctx, &sensor).1 == at_start {
-                ensure!(
-                    Instant::now() < deadline,
-                    "the receiver did not report the dimmer step in {STANDBY_REPORT_MS} ms"
-                );
-                ctx.client.listen_ms(100).await?;
+        let mut notes = Vec::with_capacity(runs.len());
+        for (command, name, params) in runs {
+            if asleep {
+                wake_again(ctx).await?;
+                wait_start_ended(ctx).await?;
+                asleep = false;
             }
+            mark = ctx.driver.line_end().await;
+            let (_, at_start) = dimmers(ctx, &sensor);
+            open_run = Some(name);
+            ctx.client
+                .command_ok("remote", &remote, command, params)
+                .await?;
+            ctx.client.listen_ms(STANDBY_AFTER_MS).await?;
+            asleep = true;
+            let start = Instant::now();
+            ctx.client.send_event("enter_standby").await?;
+            let steps = wait_run_stopped(ctx, mark, name).await.map_err(|e| {
+                Fail::new(format!("enter_standby did not stop the {command} run: {e}"))
+            })?;
+            let took = start.elapsed().as_millis();
+            open_run = None;
+            ensure!(
+                took < STANDBY_RUN_STOP_MS,
+                "the {command} run stopped {took} ms after enter_standby, limit \
+                 {STANDBY_RUN_STOP_MS} ms"
+            );
+            ensure!(steps < 20, "{command}: the driver log says {steps} steps");
+            // The receiver can report a step that was sent before the stop late.
+            if steps > 0 && ctx.oracle.is_some() {
+                let deadline = Instant::now() + Duration::from_millis(STANDBY_REPORT_MS);
+                while dimmers(ctx, &sensor).1 == at_start {
+                    ensure!(
+                        Instant::now() < deadline,
+                        "{command}: the receiver did not report the dimmer step in \
+                         {STANDBY_REPORT_MS} ms"
+                    );
+                    ctx.client.listen_ms(100).await?;
+                }
+            }
+            let (_, before) = dimmers(ctx, &sensor);
+            // A run that goes on sends its next step in this time.
+            ctx.client.listen_ms(STOPPED_DELAY_MS + 500).await?;
+            let (_, after) = dimmers(ctx, &sensor);
+            ensure!(
+                before == after,
+                "{command}: the dimmer of the receiver went from {before} to {after} after the \
+                 run was stopped"
+            );
+            notes.push(format!("{command} after {steps} steps in {took} ms"));
         }
-        let (_, before) = dimmers(ctx, &sensor);
-        // A run that goes on sends its next step in this time.
-        ctx.client.listen_ms(STOPPED_DELAY_MS + 500).await?;
-        let (_, after) = dimmers(ctx, &sensor);
-        ensure!(
-            before == after,
-            "the dimmer of the receiver went from {before} to {after} after the run was stopped"
-        );
         let receiver = if ctx.oracle.is_some() {
             "the dimmer of the receiver did not change after it"
         } else {
             "the dimmer of the receiver is not checked: no second connection"
         };
         Ok(format!(
-            "enter_standby stopped the run after {steps} steps in {took} ms, {receiver}"
+            "enter_standby stopped the runs ({}), {receiver}",
+            notes.join(", ")
         ))
     }
     .await;
@@ -2665,10 +2692,9 @@ pub async fn standby_run(ctx: &mut Ctx) -> Check {
         }
         .await;
         // A run that goes on would toggle the dimmer after its set back.
-        let stopped = if open_run {
-            stop_run(ctx, &remote, mark, TOGGLE).await
-        } else {
-            Ok(())
+        let stopped = match open_run {
+            Some(name) => stop_run(ctx, &remote, mark, name).await,
+            None => Ok(()),
         };
         let back = select_back(ctx, "dimmer", &old, 10, true).await;
         join_errors(awake, join_errors(stopped, back))

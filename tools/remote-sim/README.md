@@ -863,11 +863,13 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
   20 s after the standby, and 1.5 s after the `ZMON` report of the power on. The note has the answers, the time
   from the off command to `ZMOFF` and from the on command to `ZMON`, and each power and filter line with its time.
 - `standby_run` runs only with `--only standby_run`. It sends the standby event while a long run of the remote
-  entity is active: a `send_cmd` with `DIMMER_TOGGLE`, repeat 20 and 2 s between the steps, and the standby event
-  1.5 s later. The driver log must have the line "stopped, steps sent" for the run in less than 1.5 s, and the
+  entity is active. It does this for two runs, one after the other: a `send_cmd` with `DIMMER_TOGGLE` and
+  repeat 20, and a `send_cmd_sequence` of two `DIMMER_TOGGLE` with repeat 10, both with 2 s between the steps.
+  The standby event comes 1.5 s after the start of each run. The driver log must have the line "stopped, steps
+  sent" for the run in less than 1.5 s, and the
   dimmer on the second connection must not change in the next 2.5 s. Without the second connection the dimmer
-  is not checked, and the note says so. Then it sends the wake-up event and sets the dimmer back to its start
-  option, also after a failure. Only the dimmer changes; a receiver in standby is switched on first, as in the other checks, and the end steps
+  is not checked, and the note says so. It sends the wake-up event after each run, and at the end it sets the
+  dimmer back to its start option, also after a failure. Only the dimmer changes; a receiver in standby is switched on first, as in the other checks, and the end steps
   set the power back. The check is skipped if the start dimmer option is not known.
   - A run whose stop was not seen gets a new run of two `DIM ?` queries before the dimmer is set back.
 - `debug_log` checks the log level page of the advanced setup with a driver that is started without

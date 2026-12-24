@@ -92,7 +92,15 @@ impl DenonActor {
                 Ok(connected) if act.want && act.status == DeviceStatus::Connecting => {
                     act.on_connected(connected, version, start, ctx);
                 }
-                Ok(connected) => connected.started.stop(),
+                // Not wanted anymore, or the status changed. No connect runs now, so `Connecting`
+                // becomes `Disconnected`: the next request for the receiver can then connect.
+                Ok(connected) => {
+                    debug_assert!(false, "a connect ended while it was not wanted");
+                    if act.status == DeviceStatus::Connecting {
+                        act.set_status(DeviceStatus::Disconnected);
+                    }
+                    connected.started.stop();
+                }
                 Err(e) => {
                     match e {
                         Some(e) => warn!("[{}] connect failed: {e}", act.cfg.name),

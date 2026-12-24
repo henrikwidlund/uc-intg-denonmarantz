@@ -1,4 +1,4 @@
-# Check the default features: the build that is shipped.
+# Check the default features: they hold every crate of each build that is shipped.
 [graph]
 all-features = false
 no-default-features = false

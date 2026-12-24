@@ -68,6 +68,9 @@ A section without text stops the release.
   logged as an error and counts as not set.
 - Several messages of one step, such as the changes of many entities, reach the Remote without
   a wait of about 40 ms after the first.
+- The package for the Remote is built without the mDNS announcement of the driver. The Remote
+  turns the announcement off for a driver that it runs, so nothing changes there. The other
+  binaries and the Docker image still announce the driver.
 
 ### Fixed
 

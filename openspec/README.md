@@ -27,6 +27,7 @@ npx @fission-ai/openspec@2.4.1 new change <slug>      # start a change (or /open
 npx @fission-ai/openspec@2.4.1 status --change <slug> # which artifacts are done
 OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --changes --strict --no-interactive   # open changes, every check
 OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --specs --strict --no-interactive     # living specs
+OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 schema validate spec-driven-with-adr                # the workflow schema
 npx @fission-ai/openspec@2.4.1 archive <change>       # on completion (or /openspec-archive-change)
 npx @fission-ai/openspec@2.4.1 init --tools <tool> --scope project   # skills for your AI tool (untracked)
 ```
@@ -38,7 +39,7 @@ New here? Start with [docs/workflow.md](../docs/workflow.md).
 `--strict` turns warnings into failures. Two of them matter when writing a requirement: its
 description (the text between `### Requirement:` and its first scenario) is at most 500 characters,
 and every scenario has a WHEN or GIVEN step and a THEN step. CI validates the open changes and the
-living specs with `--strict`.
+living specs with `--strict`, and the workflow schema with `schema validate spec-driven-with-adr`.
 
 ## Keeping the workflow schema in sync with OpenSpec
 

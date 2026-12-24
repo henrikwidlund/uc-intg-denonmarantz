@@ -39,7 +39,7 @@ what is currently in force. See [docs/workflow.md](../workflow.md) and
 | [0007](0007-unwind-and-restart-a-receiver-after-a-panic.md) | Unwind and restart a receiver after a panic | Accepted |
 | [0008](0008-config-json-stays-python-compatible-and-is-checked-on-load.md) | `config.json` stays Python-compatible and is checked on load | Accepted |
 | [0009](0009-merge-a-stored-receiver-per-value.md) | Merge a stored receiver per value | Accepted |
-| [0010](0010-mdns-announcement-through-the-library.md) | mDNS announcement through the library | Accepted |
+| [0010](0010-mdns-announcement-through-the-library.md) | mDNS announcement through the library | Accepted; the reason for the feature `mdns` ("The Remote needs it to find the driver") superseded by 0067 |
 | [0011](0011-setup-on-the-library-device-setup-flow.md) | The setup runs on the standard device setup flow of the library | Accepted |
 | [0012](0012-no-setup-time-limit-by-default.md) | A setup has no time limit by default | Accepted; the sentence "A value that is not a number stops the start of the driver." superseded by 0068 |
 | [0013](0013-probe-over-the-telnet-connection-of-the-driver.md) | The probe reads over the telnet connection of the driver | Accepted |
@@ -65,7 +65,7 @@ what is currently in force. See [docs/workflow.md](../workflow.md) and
 | [0033](0033-ci-runs-on-every-release-target-with-time-limits.md) | CI runs on every release target, with time limits | Accepted |
 | [0034](0034-device-tests-run-in-remote-sim-first.md) | Device tests run in remote-sim first | Accepted |
 | [0035](0035-device-tests-protect-the-receiver-and-the-room.md) | Device tests protect the receiver and the room | Accepted |
-| [0036](0036-test-waits-use-one-shared-limit.md) | Test waits use one shared limit | Accepted |
+| [0036](0036-test-waits-use-one-shared-limit.md) | Test waits use one shared limit | Accepted; that only `TestDriver::remote` builds a simulated Remote superseded by 0069 |
 | [0037](0037-allocation-tests-guard-hot-paths.md) | Allocation tests guard hot paths | Accepted |
 | [0038](0038-golden-files-pin-the-entity-definitions.md) | Golden files pin the entity definitions | Accepted |
 | [0039](0039-strict-lints-and-no-unsafe-code.md) | Strict lints and no unsafe code | Accepted |
@@ -96,4 +96,6 @@ what is currently in force. See [docs/workflow.md](../workflow.md) and
 | [0064](0064-the-receiver-library-decides-which-command-changes-a-speaker-setting.md) | The receiver library decides which command changes a speaker setting | Accepted, supersedes part of 0061 and 0062 |
 | [0065](0065-a-command-that-is-not-possible-carries-a-typed-reason.md) | A command that is not possible carries a typed reason | Accepted |
 | [0066](0066-the-points-that-set-the-filter-mark-hold-for-every-entity.md) | The points that set the filter mark hold for every entity, and the start exception ends with the start | Accepted, supersedes part of 0062 |
+| [0067](0067-the-remote-build-has-no-mdns-announcement.md) | The Remote build has no mDNS announcement | Accepted, supersedes part of 0010 |
 | [0068](0068-an-invalid-setup-timeout-does-not-stop-the-driver.md) | An invalid `UC_SETUP_TIMEOUT` does not stop the driver | Accepted, supersedes part of 0012 |
+| [0069](0069-a-process-test-starts-the-built-driver.md) | A process test starts the built driver | Accepted, supersedes part of 0036 |

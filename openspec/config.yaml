@@ -59,9 +59,10 @@ context: |
   `cargo llvm-cov --locked --all-features --summary-only --ignore-filename-regex '(test_support|tests)\.rs' --fail-under-lines 89`;
   `OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --changes
   --strict --no-interactive`; `OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts
-  @fission-ai/openspec@2.4.1 validate --specs --strict --no-interactive` and
-  `python3 tools/openspec-version.py`. After a change of `Cargo.toml` or `Cargo.lock`, also
-  `cargo deny check` and `cargo audit`, for both lock files.
+  @fission-ai/openspec@2.4.1 validate --specs --strict --no-interactive`;
+  `OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 schema validate
+  spec-driven-with-adr` and `python3 tools/openspec-version.py`. After a change of `Cargo.toml`
+  or `Cargo.lock`, also `cargo deny --locked check` and `cargo audit`, for both lock files.
 
   Tests: unit tests, and end-to-end tests that drive the driver as a Remote with `TestDriver` in
   `src/test_support.rs`; waits use `WAIT_LIMIT` (README.md, "Development"). Behavior that needs a

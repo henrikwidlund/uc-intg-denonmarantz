@@ -556,6 +556,10 @@ The driver, the `denon-marantz` library and `ucr-integration` then write more li
 once and stays on after a restart. When you are done, choose the first item, _Default (info)_, the same way. Debug
 and trace levels make the driver slower.
 
+At the level _trace_ for the whole log, the WebSocket library (`tungstenite`) logs every message between the
+Remote and the driver in full. Such a log holds the values of a setup and the data of a backup: do not share it.
+_Trace for this driver only_ does not log these messages.
+
 The list also has the levels _error_, _warn_, _info_, _debug_ and _trace_ for the whole log, and _Trace for this
 driver only_. A chosen level replaces the level of `UC_LOG_LEVEL` and `RUST_LOG`. The levels per target in
 `RUST_LOG` stay, except for the targets that a _for this driver only_ item sets. A _for this driver only_ item sets
@@ -882,7 +886,9 @@ cargo build --release
 
 The release build for the Remote is a static binary for `aarch64-unknown-linux-musl`. It is built on an arm64
 Linux host with `RUSTFLAGS="-C target-cpu=cortex-a55"`, the CPU of the Remote Two and Remote 3. The C compiler is
-`musl-gcc` (`CC_aarch64_unknown_linux_musl=musl-gcc`). It needs no toolchain download. See
+`musl-gcc` (`CC_aarch64_unknown_linux_musl=musl-gcc`). It needs no toolchain download. It is built with
+`--no-default-features`, which leaves out the mDNS announcement of the driver: the Remote turns the announcement
+off for a driver that it runs. The search for receivers with mDNS is not part of that feature and stays. See
 `.github/workflows/build.yml`.
 
 - A version tag, for example `v1.2.0`, creates a GitHub release with the archive for the Remote and binaries for
@@ -966,12 +972,13 @@ cargo clippy --locked --all-targets --manifest-path tools/remote-sim/Cargo.toml 
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items --manifest-path tools/remote-sim/Cargo.toml
 cargo test --locked --manifest-path tools/remote-sim/Cargo.toml --no-fail-fast
 cargo llvm-cov --locked --all-features --summary-only --ignore-filename-regex '(test_support|tests)\.rs' --fail-under-lines 89
-cargo deny check
-cargo deny --manifest-path tools/remote-sim/Cargo.toml check
+cargo deny --locked check
+cargo deny --locked --manifest-path tools/remote-sim/Cargo.toml check
 cargo audit
 cargo audit --file tools/remote-sim/Cargo.lock
 OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --changes --strict --no-interactive
 OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --specs --strict --no-interactive
+OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 schema validate spec-driven-with-adr
 python3 tools/openspec-version.py
 ```
 
@@ -1034,7 +1041,12 @@ in real time.
   as a sleep of that class.
 
 The test `waits_use_the_wait_limit` in `src/wait_limit_tests.rs` checks the forms that it can find, the labels of
-the sleeps (not whether the class is right), and where a Remote simulator is built.
+the sleeps (not whether the class is right), and where a Remote simulator is built. It reads the files in `src`.
+
+The process test in `tests/process.rs` starts the built driver binary with an empty configuration folder, asks for
+the driver version as a Remote, sends SIGTERM and expects the exit code 0. It runs on Unix only, needs no receiver
+and does not announce the driver with mDNS. It cannot use `src/test_support.rs`, so it builds its own Remote
+simulator and has its own `WAIT_LIMIT` with the same value.
 
 ### Device tests
 

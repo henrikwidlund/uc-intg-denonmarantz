@@ -102,7 +102,7 @@ pub enum ServiceError {
     #[error("Too many commands are waiting for the receiver")]
     TooManyWaiting,
     /// The command is not supported (501): text that is not a simple command and cannot be sent,
-    /// and a hold, release or stop for a remote entity without press-and-hold. The text is
+    /// and a hold, release or stop for an entity without press-and-hold. The text is
     /// `Unknown command: ` and the name. Also a request that the library reports as not
     /// supported by the receiver, with the text of the library.
     #[error("Not supported: {}", RemoteError(.0))]
@@ -135,7 +135,8 @@ impl fmt::Debug for ServiceError {
 
 impl ServiceError {
     /// True if the request or the receiver state does not allow it. This is not a fault of the
-    /// driver, so it is logged at info.
+    /// driver, so it is logged at info. A `Blocked` error is logged at the level of its reason,
+    /// see [`BlockReason::level`].
     pub const fn is_refusal(&self) -> bool {
         // No `_` arm: a new variant must be added to one of the two arms.
         match self {

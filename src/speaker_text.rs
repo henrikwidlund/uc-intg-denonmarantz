@@ -8,24 +8,11 @@
 
 use denon_marantz::proto::telnet::changes_speaker_setting;
 
-/// A command of `name` followed by `value` fits a buffer of this size without a heap allocation.
-/// The longest text of the command table has 27 bytes.
-const JOIN_BUFFER: usize = 48;
-
 /// The command `name` followed by `value` changes a speaker setting. The rule of the library
-/// takes one text, so the two parts are joined: on the stack, or on the heap if they are longer
-/// than [`JOIN_BUFFER`].
+/// takes one text, so the two parts are joined. This runs when the command table is built, not
+/// for a receiver event.
 fn joined_changes_speakers(name: &str, value: &str) -> bool {
-    let mut buffer = [0_u8; JOIN_BUFFER];
-    let Some(line) = buffer.get_mut(..name.len() + value.len()) else {
-        return changes_speaker_setting(&[name, value].concat());
-    };
-    let (start, end) = line.split_at_mut(name.len());
-    start.copy_from_slice(name.as_bytes());
-    end.copy_from_slice(value.as_bytes());
-    // The bytes of two texts in a row are a text, so this is always `Ok`. An error counts as a
-    // change: the guard holds the command back.
-    str::from_utf8(line).map_or(true, changes_speaker_setting)
+    changes_speaker_setting(&[name, value].concat())
 }
 
 /// One of the values in a text of the command table changes a speaker setting. The table has one
@@ -53,14 +40,6 @@ mod tests {
         assert!(!joined_changes_speakers("PSSWR ", "ON"));
         assert!(joined_changes_speakers("PSFH: ", "ON"));
         assert!(!joined_changes_speakers("PSSWR", "?"));
-        // A text that is longer than the buffer.
-        let spaces = " ".repeat(JOIN_BUFFER);
-        assert!(joined_changes_speakers("PSSWR", &format!("{spaces}OFF")));
-        assert!(!joined_changes_speakers("PSSWR", &format!("{spaces}ON")));
-        // A text that fills the buffer.
-        let spaces = " ".repeat(JOIN_BUFFER - 8);
-        assert!(joined_changes_speakers("PSSWR", &format!("{spaces}OFF")));
-        assert!(!joined_changes_speakers("PSSWR", &format!("{spaces}ON?")));
     }
 
     #[test]

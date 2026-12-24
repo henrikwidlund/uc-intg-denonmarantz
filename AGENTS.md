@@ -27,6 +27,8 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 - Use `ucr-integration` and `denon-marantz` first
   ([ADR 0003](docs/adr/0003-run-on-the-ucr-integration-library-and-use-it-first.md)); a change that
   belongs in a library is reported, not built in the driver.
+- Test what the driver decides. Do not test again what `ucr-integration` or `denon-marantz` do;
+  their own tests cover it.
 - Run the check commands in [README.md](README.md#development) (not its install lines) before you
   say that code work is ready.
 - Add a line under `## [Unreleased]` in `CHANGELOG.md` for a change that users of the driver
@@ -43,7 +45,7 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 
 ### Ask First
 
-- New crates and dependencies.
+- New crates and dependencies. Name the license.
 - Large refactors or changes that touch many modules.
 - Breaking changes for users of the driver (`config.json`, entity ids, simple command names). They
   are allowed until the first stable release, but they need approval and a new ADR that supersedes
@@ -64,6 +66,8 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 - Put device addresses or other home setup details into tracked files.
 - Enable the `sensitive-logs` feature in a build that is released (release archive, Docker image),
   or share a log made with it.
+- Put a link to a session of a coding agent, or the id of one, into a commit message, a pull
+  request or a comment.
 - Edit an accepted ADR; supersede it with a new one instead.
 
 ---
