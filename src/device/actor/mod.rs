@@ -119,8 +119,8 @@ enum InternalMsg {
     Early(u64, Arc<Avr>),
     /// Asks for what a command needs to be sent again, see `command::send_again`.
     SendAgain(command::SendAgain, oneshot::Sender<Option<command::Again>>),
-    /// A command has set the mark of the Dirac Live filter with `Expected::mark_around` and its
-    /// send has ended, see `Expected::tell_marks`.
+    /// A command has set the mark of the Dirac Live filter and its send has ended, see
+    /// `Expected::tell_marks`.
     FilterMarked,
 }
 
@@ -513,7 +513,8 @@ impl DenonActor {
     ) -> impl Future<Output = ()> + 'static {
         self.me = OwnAddr(me);
         // A step of a remote run that sets the filter mark gets its filter read planned at
-        // once, not only at the end of the run.
+        // once, not only at the end of the run. A send that ends after its command was answered
+        // with a timeout gets its read planned too.
         let me = self.me.clone();
         self.expected
             .tell_marks(move || me.send(InternalMsg::FilterMarked));

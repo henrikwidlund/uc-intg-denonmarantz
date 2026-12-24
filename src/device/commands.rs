@@ -37,8 +37,9 @@ pub struct Expected {
     mute: Mutex<Option<(Instant, bool)>>,
     /// Set around a command that selects a speaker preset or a Dirac Live filter slot, and
     /// after the start around a command that can turn the main zone on (see
-    /// [`Self::mark_around`]), and by the actor: for a reported speaker preset change, lost
-    /// changes, a telnet link that goes down and a main zone power on after the start.
+    /// [`Self::mark_around`], [`Self::mark_select`] and [`Self::mark_main_on`]), and by the
+    /// actor: for a reported speaker preset change, lost changes, a telnet link that goes down
+    /// and a main zone power on after the start.
     pub filter: speakers::FilterMark,
     /// The start of the connection has ended, see [`Self::start_ended`].
     started: AtomicBool,
@@ -93,11 +94,12 @@ impl Expected {
         self.started.store(true, Ordering::Relaxed);
     }
 
-    /// Call `tell` each time a command has set the filter mark with [`Self::mark_around`], after
-    /// its send has ended. The actor plans its filter read there, so the read does not wait for
-    /// the end of a run of steps. A command of the select entity sets the mark with
-    /// [`speakers::FilterMark::around`] and calls nothing: the actor reads the filter after each
-    /// single command. Only the first call of this function counts.
+    /// Call `tell` each time a command has set the filter mark, after its send has ended. Every
+    /// command sets the mark with a [`Marked`] value: an action with [`Self::mark_around`], a
+    /// command of the select entity with [`Self::mark_select`] or [`Self::mark_main_on`]. The
+    /// actor plans its filter read there, so the read does not wait for the end of a run of
+    /// steps, and a send that ends after its command was answered with a timeout gets a read
+    /// too. Only the first call of this function counts.
     pub fn tell_marks(&self, tell: impl Fn() + Send + Sync + 'static) {
         let _ = self.told.0.set(Box::new(tell));
     }
@@ -108,15 +110,35 @@ impl Expected {
     /// is dropped, the mark is set again and the function of [`Self::tell_marks`] is called.
     #[must_use = "the mark is set again when the value is dropped: keep it until the send ends"]
     fn mark_around(&self, action: &Action) -> Option<Marked<'_>> {
-        action_marks_filter(action, self.started.load(Ordering::Relaxed)).then(|| Marked {
+        action_marks_filter(action, self.started.load(Ordering::Relaxed))
+            .then(|| self.mark_select())
+    }
+
+    /// Set the filter mark around a send that selects a speaker preset or a Dirac Live filter
+    /// slot, see [`speakers::FilterMark::around`]. Keep the value until the send has ended. When
+    /// it is dropped, the mark is set again and the function of [`Self::tell_marks`] is called.
+    #[must_use = "the mark is set again when the value is dropped: keep it until the send ends"]
+    pub fn mark_select(&self) -> Marked<'_> {
+        Marked {
             around: Some(self.filter.around()),
             told: &self.told,
-        })
+        }
+    }
+
+    /// As [`Self::mark_select`], around a send that can turn the main zone on, for example a
+    /// source select. `None` until the start of the connection has ended: the start reads the
+    /// filter itself, see [`Self::start_ended`].
+    #[must_use = "the mark is set again when the value is dropped: keep it until the send ends"]
+    pub fn mark_main_on(&self) -> Option<Marked<'_>> {
+        self.started
+            .load(Ordering::Relaxed)
+            .then(|| self.mark_select())
     }
 }
 
-/// The value of [`Expected::mark_around`].
-struct Marked<'a> {
+/// A filter mark that is set around a send, see [`Expected::mark_select`]. The value of
+/// [`Expected::mark_around`], [`Expected::mark_select`] and [`Expected::mark_main_on`].
+pub struct Marked<'a> {
     around: Option<speakers::Around<'a>>,
     told: &'a Told,
 }
@@ -488,9 +510,7 @@ pub async fn run(
             if is_off(&view) && select_kind != SelectKind::InputSource {
                 return Ok(());
             }
-            let preset = select_kind == SelectKind::SpeakerPreset;
-            let _mark = preset.then(|| expected.filter.around());
-            select_command(avr, &view, &expected.filter, select_kind, op).await
+            select_command(avr, &view, expected, select_kind, op).await
         }
         (EntityKind::Switch(switch_kind), DeviceOp::Switch(op)) => {
             // The receiver ignores most settings while it is off.
@@ -526,21 +546,21 @@ fn receiver_off(avr: &Avr) -> bool {
 async fn select_command(
     avr: &Avr,
     view: &View<'_>,
-    mark: &speakers::FilterMark,
+    expected: &Expected,
     kind: SelectKind,
     op: &SelectOp,
 ) -> Result<(), ServiceError> {
     let choices = || select::choices(view, kind);
     let option = match op {
         SelectOp::Option(option) => {
-            return select::select_option(avr, view, mark, kind, option).await;
+            return select::select_option(avr, view, expected, kind, option).await;
         }
         SelectOp::First => choices().options.first().cloned().ok_or_else(no_option)?,
         SelectOp::Last => choices().options.last().cloned().ok_or_else(no_option)?,
         SelectOp::Next { cycle } => step(&choices(), true, *cycle).ok_or_else(no_option)?,
         SelectOp::Previous { cycle } => step(&choices(), false, *cycle).ok_or_else(no_option)?,
     };
-    select::select_option(avr, view, mark, kind, &option).await
+    select::select_option(avr, view, expected, kind, &option).await
 }
 
 /// The error of a select command that finds no option to select: the list is empty, or a step
@@ -833,8 +853,7 @@ async fn action_run(
         Action::SelectSoundMode(name) => {
             let state = avr.snapshot();
             let view = command_view(&state, cfg);
-            select::select_option(avr, &view, &expected.filter, SelectKind::SoundMode, name)
-                .await?;
+            select::select_option(avr, &view, expected, SelectKind::SoundMode, name).await?;
         }
         Action::Repeat(_) | Action::Shuffle(_) => {
             return Err(ServiceError::Blocked(BlockReason::State(
@@ -1070,8 +1089,8 @@ mod tests {
                 state.apply_message(&Message::parse(line).expect("message"));
             }
             let view = command_view(&state, &cfg);
-            let mark = speakers::FilterMark::default();
-            let result = select_command(&avr, &view, &mark, SelectKind::EcoMode, &op).await;
+            let expected = Expected::default();
+            let result = select_command(&avr, &view, &expected, SelectKind::EcoMode, &op).await;
             assert_eq!(
                 Err(ServiceError::Blocked(BlockReason::State(
                     "No option to select"

@@ -4,9 +4,9 @@
 //! Select entities.
 
 use crate::config_store::{BeforeRead, DeviceConfig, Feature};
+use crate::device::Expected;
 use crate::device::state::Dirty;
 use crate::entities::sensor::EMPTY;
-use crate::entities::speakers::FilterMark;
 use crate::entities::{
     Attributes, EntityKind, SelectKind, View, drop_same, entity_name, is_off, store, take_unknown,
 };
@@ -832,12 +832,17 @@ fn unknown_option(option: &str) -> ServiceError {
 }
 
 /// Select an option. Setters return when the line is written. An option that is not in the list
-/// is `Blocked`, and nothing is sent. `mark` is set around the send of a Dirac Live filter slot,
-/// see [`FilterMark::around`].
+/// is `Blocked`, and nothing is sent, and no filter mark is set.
+///
+/// The filter mark of `expected` is set around the send of an option after which the Dirac Live
+/// filter of the state can be old: a speaker preset and a Dirac Live filter slot
+/// ([`Expected::mark_select`]), and after the start a source, which can turn the main zone on
+/// ([`Expected::mark_main_on`]). The actor is told when the send has ended, see
+/// [`Expected::tell_marks`].
 pub async fn select_option(
     avr: &Avr,
     v: &View<'_>,
-    mark: &FilterMark,
+    expected: &Expected,
     kind: SelectKind,
     option: &str,
 ) -> Result<(), ServiceError> {
@@ -855,11 +860,12 @@ pub async fn select_option(
         }
         SelectKind::InputSource => {
             let source = find_source(v, option)?;
+            let _mark = expected.mark_main_on();
             avr.zone(Zone::Main)?.select_source(source).await?;
         }
         SelectKind::DiracFilter => {
             let filter = dirac_filter(&dirac_labels(v), option).ok_or_else(invalid)?;
-            let _mark = (filter != DiracFilter::Off).then(|| mark.around());
+            let _mark = (filter != DiracFilter::Off).then(|| expected.mark_select());
             avr.dirac()?.set_filter(filter).await?;
         }
         SelectKind::SpeakerPreset => {
@@ -868,6 +874,7 @@ pub async fn select_option(
                 "2" => SpeakerPreset::Two,
                 _ => return Err(invalid()),
             };
+            let _mark = expected.mark_select();
             avr.sound().set_speaker_preset(x).await?;
         }
         SelectKind::ReferenceLevelOffset => {

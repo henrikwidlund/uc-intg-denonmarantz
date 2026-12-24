@@ -43,10 +43,11 @@ A section without text stops the release.
   the dialog level and dialog level adjust, as switches, numbers, simple commands and text for
   the receiver. The same holds for a short time after a speaker preset change, after the driver
   selects a filter slot, after a telnet reconnect, after the main zone goes on and after the
-  driver sends power on or a source select of the media player, until the
-  receiver has reported its filter again. A command that is not sent ends its sequence. The
-  log has the reason at info level. In HTTP mode the filter is never reported, so these commands are never sent there. See
-  "Speaker settings and Dirac Live" in the README.
+  driver sends power on, the power toggle or a source select (media player or input source
+  select), until the receiver has reported its filter again. A command that is not sent ends
+  its sequence. The log has the reason at info level. In HTTP mode the filter is never
+  reported, so these commands are never sent there. See "Speaker settings and Dirac Live" in
+  the README.
 - A command that the receiver has no command for, or that the driver does not know, is always
   answered OK and logged, for every entity (before: an error for some).
 - An error answer for a command that is not supported (501) has the text `Unknown command: ` and

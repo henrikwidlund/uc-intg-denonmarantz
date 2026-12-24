@@ -17,6 +17,7 @@ pub(crate) use actor::FIRST_EMIT_LIMIT;
 pub(crate) use actor::send_capacity;
 #[cfg(test)]
 pub(crate) use actor::tests::test_hooks::TestFn;
+pub(crate) use commands::Expected;
 
 use crate::config_store::{DeviceConfig, ProbeResult};
 use crate::entities::command::{DeviceOp, EntityCommand};

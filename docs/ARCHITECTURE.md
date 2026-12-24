@@ -283,9 +283,11 @@ sequenceDiagram
   of the state can be old (`speakers::FilterMark`: after a speaker preset change, a filter slot
   that the driver selects, a telnet reconnect, a main zone power on after the start of a
   connection and a command of the driver after the start that can turn the main zone on
-  (`commands::action_marks_filter`), until the receiver answers a new filter query;
-  [ADR 0062](adr/0062-when-the-selected-dirac-live-filter-counts-as-not-known.md) has the full
-  list)
+  (`commands::action_marks_filter` for the media player and the remote entity,
+  `select::select_option` for the select entity), until the receiver answers a new filter query;
+  [ADR 0062](adr/0062-when-the-selected-dirac-live-filter-counts-as-not-known.md) and
+  [ADR 0066](adr/0066-the-points-that-set-the-filter-mark-hold-for-every-entity.md) have the
+  full list)
   (`speakers::check`,
   [ADR 0061](adr/0061-speaker-settings-are-not-changed-while-a-dirac-live-filter-is-active.md)).
   The library decides which command changes a speaker setting (`changes_speaker_setting` of

@@ -525,7 +525,8 @@ impl DenonActor {
     /// can turn the main zone on after the start, sets the mark, and a read without an answer is
     /// done again this way. It is also called when such a command tells that its send has ended
     /// (`InternalMsg::FilterMarked`): a step of a remote run does not wait for the end of the
-    /// run. A read that is planned already is not planned twice.
+    /// run, and a send can end after its command was answered with a timeout. A read that is
+    /// planned already is not planned twice.
     pub(super) fn read_old_filter(&mut self, ctx: &mut Ctx<Self>) {
         if self.expected.filter.is_set() && self.has_dirac() {
             self.schedule_reload(ctx, &[Query::DiracFilter]);
@@ -834,9 +835,10 @@ impl DenonActor {
         }
         if let Some(change) = change {
             // Each speaker preset has its own Dirac Live filter. The read below asks for it. The
-            // first report of a connection is no change: the start reads the filter itself.
+            // first report of a connection is no change while the start runs: the start reads
+            // the filter itself. A first report after the start can be a change from outside.
             if change.setting == Setting::SpeakerPreset {
-                if self.preset_seen {
+                if self.preset_seen || !self.start_wait {
                     self.expected.filter.set();
                 }
                 self.preset_seen = true;
@@ -889,7 +891,8 @@ impl DenonActor {
                     // After the start, the filter of the state is from before the standby: its
                     // mark is set, and the read always asks it. The answer to this read takes
                     // the mark away. A command of the driver that can turn the main zone on has
-                    // set the mark before this report, see `Expected::mark_around`.
+                    // set the mark before this report, see `Expected::mark_around` and
+                    // `Expected::mark_main_on`.
                     if change.setting == Setting::Power && self.has_dirac() && self.main_on() {
                         if self.start_wait {
                             self.power_filter_read = true;

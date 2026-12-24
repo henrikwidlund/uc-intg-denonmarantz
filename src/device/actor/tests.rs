@@ -33,7 +33,8 @@ use super::{DenonActor, MAX_MESSAGES_IN_A_ROW, OwnAddr};
 use crate::config_store::{self, DeviceConfig};
 use crate::device::discovery::{TEST_BUILDER, TEST_DISCOVERY, TestBuilder};
 use crate::device::{
-    ConfigChanged, DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus, DeviceStopped, EventSink,
+    Command, ConfigChanged, DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus, DeviceStopped,
+    EventSink,
 };
 use crate::entities::EntityKind;
 use crate::entities::tests::json;
@@ -339,6 +340,22 @@ pub(super) fn answers_all(line: &str) -> Vec<String> {
         }
         _ => vec![prefix.to_owned()],
     }
+}
+
+/// A receiver with Dirac Live and no filter selected: it answers the filter query with
+/// `PSDIRAC OFF`.
+pub(super) fn with_dirac_off(line: &str) -> Vec<String> {
+    if line == "PSDIRAC ?" {
+        vec!["PSDIRAC OFF".into()]
+    } else {
+        answers_all(line)
+    }
+}
+
+/// A `send_cmd` of the remote entity with a simple command or a text for the receiver.
+pub(super) fn send_cmd(command: &str) -> Command {
+    let params = serde_json::json!({ "command": command });
+    Command::api(EntityKind::Remote, "send_cmd", params.as_object().cloned())
 }
 
 /// A receiver that answers every query, except the one for the dynamic EQ.

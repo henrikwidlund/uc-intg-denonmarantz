@@ -7,7 +7,6 @@ use super::Command;
 use super::commands::{Expected, Job, command_view, run, run_steps};
 use crate::config_store::DeviceConfig;
 use crate::entities::command::DeviceOp;
-use crate::entities::speakers::FilterMark;
 use crate::entities::{
     EntityKind, NumberKind, SelectKind, SwitchKind, media_player, remote, select,
 };
@@ -294,12 +293,7 @@ async fn speaker_settings_are_refused_while_the_dirac_filter_is_not_known() {
 /// then decides.
 #[tokio::test]
 async fn a_receiver_that_lists_dirac_live_is_checked_without_the_flag_of_the_setup() {
-    let fake = Fake::start_with_info(
-        b"<Device_Info><CommApiVers>0301</CommApiVers><ModelName>AVC-A10H</ModelName>\
-        <DeviceZones>2</DeviceZones><MacAddress>0123456789AB</MacAddress>\
-        <DeviceCapabilities><Setup><DiracLive/></Setup></DeviceCapabilities></Device_Info>",
-    )
-    .await;
+    let fake = Fake::start_with_dirac().await;
     let avr = crate::device::discovery::GatedAvr::from(fake.avr().await);
     assert!(avr.avr().info().dirac_live);
     let known = fake.commands().len();
@@ -509,6 +503,66 @@ async fn only_a_filter_slot_select_sets_the_filter_mark() {
             assert_eq!(vec![line.to_owned()], commands, "{name}");
         }
         assert_eq!(marked, expected.filter.is_set(), "{name}");
+    }
+}
+
+/// The selects of the select entity that set the filter mark tell when their send has ended, as
+/// the actions do: a speaker preset, a Dirac Live filter slot, and after the start a source. A
+/// source select before the end of the start and filter off set no mark. An option that is not
+/// valid sends nothing, sets no mark and tells nothing.
+#[tokio::test]
+async fn the_selects_that_set_the_filter_mark_tell_when_their_send_has_ended() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let fake = Fake::start_with_dirac().await;
+    let avr = crate::device::discovery::GatedAvr::from(fake.avr().await);
+    let cfg = cfg();
+    let state = avr.avr().snapshot();
+    let sources = select::choices(&command_view(&state, &cfg), SelectKind::InputSource);
+    let source = sources.options.first().expect("a source").as_str();
+    // The kind, the option, the start has ended, the option is sent, the mark is set.
+    for (kind, text, started, sent, marked) in [
+        (SelectKind::SpeakerPreset, "2", false, true, true),
+        (SelectKind::SpeakerPreset, "3", false, false, false),
+        (SelectKind::SpeakerPreset, "", true, false, false),
+        (SelectKind::DiracFilter, "Slot 1", false, true, true),
+        (SelectKind::DiracFilter, "Off", true, true, false),
+        (SelectKind::DiracFilter, "Slot 9", true, false, false),
+        (SelectKind::InputSource, source, false, true, false),
+        (SelectKind::InputSource, source, true, true, true),
+        (
+            SelectKind::InputSource,
+            "No such source",
+            true,
+            false,
+            false,
+        ),
+    ] {
+        let expected = Expected::default();
+        let told = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&told);
+        expected.tell_marks(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        if started {
+            expected.start_ended();
+        }
+        let known = fake.commands().len();
+        let option = params(&json!({ "option": text }));
+        let msg = Command::api(EntityKind::Select(kind), "select_option", Some(option));
+        let result = run(&avr, None, &cfg, &expected, &Job::single(msg)).await;
+        let commands = fake.commands().split_off(known);
+        let name = format!("{kind:?} {text:?} {started}: {result:?} {commands:?}");
+        if sent {
+            assert!(result.is_ok(), "{name}");
+            assert_eq!(1, commands.len(), "{name}");
+        } else {
+            let unknown = matches!(result, Err(ServiceError::Blocked(BlockReason::Text(_))));
+            assert!(unknown, "{name}");
+            assert!(commands.is_empty(), "{name}");
+        }
+        assert_eq!(marked, expected.filter.is_set(), "{name}");
+        assert_eq!(usize::from(marked), told.load(Ordering::Relaxed), "{name}");
     }
 }
 
@@ -804,11 +858,11 @@ async fn a_source_with_a_shared_name_is_selected_by_its_label() {
     let view = command_view(&state, &cfg);
     let fake = Fake::start(true).await;
     let avr = fake.avr().await;
-    let mark = FilterMark::default();
+    let marks = Expected::default();
     for (label, expected) in [("TV (KITCHEN)", "SIKITCHEN"), ("TV (GAME)", "SIGAME")] {
         let known = fake.commands().len();
         let result =
-            select::select_option(&avr, &view, &mark, SelectKind::InputSource, label).await;
+            select::select_option(&avr, &view, &marks, SelectKind::InputSource, label).await;
         assert!(result.is_ok(), "{label}: {result:?}");
         assert_eq!(
             vec![expected.to_owned()],
@@ -816,7 +870,7 @@ async fn a_source_with_a_shared_name_is_selected_by_its_label() {
             "{label}"
         );
     }
-    let result = select::select_option(&avr, &view, &mark, SelectKind::InputSource, "TV").await;
+    let result = select::select_option(&avr, &view, &marks, SelectKind::InputSource, "TV").await;
     assert!(
         matches!(result, Err(ServiceError::Blocked(_))),
         "{result:?}"
@@ -1239,9 +1293,9 @@ async fn a_tuner_preset_uses_the_saved_form() {
     let fake = Fake::start(true).await;
     let avr = fake.avr().await;
     let known = fake.commands().len();
-    let mark = FilterMark::default();
+    let expected = Expected::default();
     let result =
-        select::select_option(&avr, &view, &mark, SelectKind::TunerPreset, "Preset 1").await;
+        select::select_option(&avr, &view, &expected, SelectKind::TunerPreset, "Preset 1").await;
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(vec!["TPANA1"], fake.commands()[known..]);
 }
