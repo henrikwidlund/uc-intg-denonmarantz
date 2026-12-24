@@ -9,10 +9,10 @@ use super::tests::test_hooks::{
     FailPollRead, HoldCommandLock, LoseConnection, ShiftHeosWallTime, WaitingCommands,
 };
 use super::tests::{
-    QUICK, Rig, answers_all, assert_all_entities, attrs_of, cfg, changes_of_connection, configs,
-    entity_state, first_states, held_start_rig, kinds_of, local, marked_changes_of_connection,
-    media_state, rig, rig_of, rig_on, states_after, status_count, until_probe_idle, until_quiet,
-    wants,
+    QUICK, Rig, answers_all, assert_all_entities, attrs_of, cfg, changes_of_connection,
+    closed_port, configs, entity_state, first_states, held_start_rig, kinds_of, local,
+    marked_changes_of_connection, media_state, open, rig, rig_of, rig_on, states_after,
+    status_count, until_probe_idle, until_quiet, wants,
 };
 use crate::config_store::DeviceConfig;
 use crate::device::heos::{TEST_HEOS, TEST_HEOS_WAIT, TEST_HEOS_WAITS};
@@ -610,13 +610,10 @@ async fn a_failed_heos_connect_without_a_try_in_the_time_limit_ends_the_wait() {
 }
 
 /// A rig on a network source whose HEOS port is closed: each HEOS connect is refused. The first
-/// send of a connection waits `limit` at most for HEOS. Returns the rig, the HEOS port and the
-/// time right before the connect.
-async fn rig_with_closed_heos(limit: Duration) -> (Rig, u16, Instant) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("address").port();
-    // A test that runs at the same time can take the free port. That is not likely.
-    drop(listener);
+/// send of a connection waits `limit` at most for HEOS. Returns the rig, the socket of the HEOS
+/// port (see [`closed_port`]) and the time right before the connect.
+async fn rig_with_closed_heos(limit: Duration) -> (Rig, tokio::net::TcpSocket, Instant) {
+    let (socket, port) = closed_port();
     let mut config = FakeHeos::start("127.0.0.1", HeosItem::song())
         .await
         .config();
@@ -643,14 +640,14 @@ async fn rig_with_closed_heos(limit: Duration) -> (Rig, u16, Instant) {
         },
     )
     .await;
-    (rig, port, connect_start.expect("actor made"))
+    (rig, socket, connect_start.expect("actor made"))
 }
 
 #[tokio::test]
 async fn a_failed_heos_connect_with_a_try_in_the_time_limit_keeps_the_wait() {
     local(async {
         // Own limit: the wait for HEOS does not end at its limit in the test.
-        let (rig, port, _) = rig_with_closed_heos(Duration::from_secs(60)).await;
+        let (rig, socket, _) = rig_with_closed_heos(Duration::from_secs(60)).await;
         until("the connection", || {
             status_count(&rig.events, DeviceStatus::Connected) == 1
         })
@@ -667,7 +664,8 @@ async fn a_failed_heos_connect_with_a_try_in_the_time_limit_keeps_the_wait() {
             states_after(&rig.events, DeviceStatus::Connected).is_none(),
             "states after the failed HEOS connect"
         );
-        let heos = FakeHeos::start_at(port, "127.0.0.1", HeosItem::song()).await;
+        let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+        open(socket, heos.config().port);
         until("the states of the connection", || {
             states_after(&rig.events, DeviceStatus::Connected).is_some()
         })
@@ -690,7 +688,7 @@ async fn a_heos_connect_that_keeps_failing_sends_the_first_states_at_the_time_li
         // Own limit: the wait for HEOS that the test lets end. HEOS is tried again in it. It is
         // much longer than the connect, so states that do not wait come before `earliest`.
         let limit = Duration::from_secs(2);
-        let (rig, _port, start) = rig_with_closed_heos(limit).await;
+        let (rig, _socket, start) = rig_with_closed_heos(limit).await;
         until("the states of the connection", || {
             states_after(&rig.events, DeviceStatus::Connected).is_some()
         })
@@ -1403,10 +1401,9 @@ async fn heos_is_opened_again_when_the_receiver_connects_again() {
 #[tokio::test]
 async fn a_failed_first_heos_connect_is_tried_again() {
     local(async {
-        // A closed port: HEOS refuses the first connects, then the fake opens on that port.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("address").port();
-        drop(listener);
+        // A closed port: it refuses the first HEOS connects. Later, the port passes the connects
+        // to the fake.
+        let (socket, port) = closed_port();
         let mut config = FakeHeos::start("127.0.0.1", HeosItem::song())
             .await
             .config();
@@ -1423,7 +1420,8 @@ async fn a_failed_first_heos_connect_is_tried_again() {
         // refused connect ends only at the connect timeout (Windows). A fixed wait: if the end
         // comes late, the test checks less.
         tokio::time::sleep(config.connect_timeout + Duration::from_millis(200)).await;
-        let heos = FakeHeos::start_at(port, "127.0.0.1", HeosItem::song()).await;
+        let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+        open(socket, heos.config().port);
         let title = || entity_state(&rig.events, EntityKind::MediaPlayer, "media_title");
         until("the HEOS title", || title() == Some("A Song".into())).await;
         assert!(heos.count("player/get_players") >= 1);

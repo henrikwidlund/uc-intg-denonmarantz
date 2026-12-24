@@ -257,14 +257,12 @@ async fn the_host_name_is_resolved_when_the_stored_address_fails() {
 }
 
 /// An actor that is connected to a fake receiver whose telnet port refuses connects. Gives the
-/// actor, the fake receiver and the telnet port. Start the fake telnet port on it later.
-async fn connected_without_telnet() -> (DeviceAddr, Fake, u16) {
+/// actor, the fake receiver and the socket of the telnet port. Pass the port on to a fake telnet
+/// port later, with [`open`].
+async fn connected_without_telnet() -> (DeviceAddr, Fake, tokio::net::TcpSocket) {
     let http = Fake::start(true).await;
-    // A free port that refuses connects until the fake telnet port starts on it.
-    let telnet_port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .expect("free port")
-        .port();
+    // A port that refuses connects until it is opened.
+    let (socket, telnet_port) = closed_port();
     let http_port = http.port();
     let setup: TestBuilder =
         Rc::new(move |_, builder| test_builder(http_port, telnet_port, builder));
@@ -278,7 +276,7 @@ async fn connected_without_telnet() -> (DeviceAddr, Fake, u16) {
         status_count(&events, DeviceStatus::Connected) == 1
     })
     .await;
-    (actor, http, telnet_port)
+    (actor, http, socket)
 }
 
 // The library does not try again when the start cannot open telnet, for example while the network
@@ -286,10 +284,11 @@ async fn connected_without_telnet() -> (DeviceAddr, Fake, u16) {
 #[tokio::test]
 async fn telnet_opens_when_the_port_answers_after_the_start() {
     local(async {
-        let (_actor, _http, telnet_port) = connected_without_telnet().await;
+        let (_actor, _http, socket) = connected_without_telnet().await;
         // Only orders the steps: the port opens some time after the start.
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let telnet = FakeTelnet::start_at(telnet_port, answers_all).await;
+        let telnet = FakeTelnet::start(answers_all).await;
+        open(socket, telnet.port);
         until("telnet", || telnet.connections() >= 1).await;
         until("the extra values", || telnet.count("PV?") >= 1).await;
     })
@@ -299,9 +298,10 @@ async fn telnet_opens_when_the_port_answers_after_the_start() {
 #[tokio::test]
 async fn standby_stops_the_telnet_tries() {
     local(async {
-        let (actor, _http, telnet_port) = connected_without_telnet().await;
+        let (actor, _http, socket) = connected_without_telnet().await;
         actor.send(DeviceMsg::Disconnect).await.expect("disconnect");
-        let telnet = FakeTelnet::start_at(telnet_port, answers_all).await;
+        let telnet = FakeTelnet::start(answers_all).await;
+        open(socket, telnet.port);
         // Time for a connect that must not come: the fast tries would connect within 50 ms.
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(0, telnet.connections());
