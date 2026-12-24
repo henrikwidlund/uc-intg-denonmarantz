@@ -40,16 +40,18 @@ A section without text stops the release.
   than 200.
 - Only for receivers with Dirac Live: a command that changes a speaker setting sends nothing and
   is answered OK while a Dirac Live filter is active, or while the receiver has not reported its
-  filter. This holds for subwoofer off, the subwoofer levels and level adjust, the channel levels
-  (not the tactile channel), the center level, front height, the surround back mode, bass sync,
-  the dialog level and dialog level adjust, as switches, numbers, simple commands and text for
-  the receiver. The same holds for a short time after a speaker preset change, after the driver
-  selects a filter slot, after a telnet reconnect, after the main zone goes on and after the
-  driver sends power on, the power toggle or a source select (media player or input source
-  select), until the receiver has reported its filter again. A command that is not sent ends
-  its sequence. The log has the reason at info level. In HTTP mode the filter is never
-  reported, so these commands are never sent there. See "Speaker settings and Dirac Live" in
-  the README.
+  filter. This holds for subwoofer off, the subwoofer levels and level adjust, the channel
+  levels (not the tactile channel), the center level, front height, the surround back mode, bass
+  sync, the dialog level and dialog level adjust, as switches, numbers, simple commands and text
+  for the receiver. The same holds for a short time after a speaker preset change, after the
+  driver selects a filter slot, after a telnet reconnect, after the main zone goes on and after
+  the driver sends power on, the power toggle or a source select (media player, input source
+  select, the source commands `INPUT_PHONO` to `INPUT_HD_RADIO` or text like `SITV`), until the
+  receiver has reported its filter again. Text of these settings with a value in front of the
+  `?`, for example `PSBSC 8?`, counts as a command, not as a query. A command that is not sent
+  ends its sequence. The log has the reason at info level. In HTTP mode the filter is never
+  reported, so these commands are never sent there. See "Speaker settings and Dirac Live" in the
+  README.
 - A command that the receiver has no command for, or that the driver does not know, is always
   answered OK and logged, for every entity (before: an error for some).
 - An error answer for a command that is not supported (501) has the text `Unknown command: ` and

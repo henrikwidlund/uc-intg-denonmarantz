@@ -286,15 +286,17 @@ sequenceDiagram
   connection and a command of the driver after the start that can turn the main zone on
   (`commands::action_marks_filter` for the media player and the remote entity,
   `select::select_option` for the select entity), until the receiver answers a new filter query;
-  [ADR 0062](adr/0062-when-the-selected-dirac-live-filter-counts-as-not-known.md) and
-  [ADR 0066](adr/0066-the-points-that-set-the-filter-mark-hold-for-every-entity.md) have the
-  full list)
+  [ADR 0062](adr/0062-when-the-selected-dirac-live-filter-counts-as-not-known.md),
+  [ADR 0066](adr/0066-the-points-that-set-the-filter-mark-hold-for-every-entity.md) and
+  [ADR 0070](adr/0070-the-receiver-library-decides-which-text-can-turn-the-main-zone-on.md) have
+  the full list)
   (`speakers::check`,
   [ADR 0061](adr/0061-speaker-settings-are-not-changed-while-a-dirac-live-filter-is-active.md)).
   The library decides which command changes a speaker setting (`changes_speaker_setting` of
   `denon_marantz::proto::telnet` for a text and of `Command` for a typed command), and which
   text selects a speaker preset or a filter slot (`selects_speaker_preset`,
-  `selects_dirac_slot`). `src/speaker_text.rs`, which `tools/remote-sim` also builds, splits a
+  `selects_dirac_slot`), turns the main zone on or selects its source (`turns_main_zone_on`,
+  `selects_main_source`). `src/speaker_text.rs`, which `tools/remote-sim` also builds, splits a
   text of the command table into its commands for it. The paths are the switches
   (`switch::command`), the numbers (`number::command`), the simple commands
   (`commands::simple_run`), their toggles (`commands::checked_toggle`) and text of the user

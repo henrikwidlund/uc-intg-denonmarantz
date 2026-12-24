@@ -212,19 +212,22 @@ selected. A receiver without Dirac Live gets every command.
 
 These are always sent: subwoofer on, the speaker presets, the effect speaker selection
 (`EFFECT_SPEAKER_SELECTION_*`), the speaker virtualizer, the tactile channel (`TACTILE_CHANNEL_*`), the tactile
-transducer, the LFE level, the IMAX subwoofer mode, and a query. A query is the name of a setting, at most one
-digit and `?`, for example `PSSWL ?`, `PSSWL2 ?`, `CV?` or `CVFL ?`. Other text of these settings that ends
-with `?`, for example `PSSWR OFF?`, is not sent.
+transducer, the LFE level, the IMAX subwoofer mode, and a query. A query is the name of a setting and `?`, for
+example `PSSWL ?` or `CV?`. `CV` can have the code of a channel in front of the `?`, as in `CVFL ?`, and
+`PSSWL` the digit of a subwoofer, as in `PSSWL2 ?`. Other text of these settings that ends with `?`, for
+example `PSSWR OFF?`, `CVFL 50?` or `PSBSC 8?`, is not sent.
 
 Each speaker preset has its own filter. So the commands of the list are also refused for a short time after a
-speaker preset change, after the telnet connection was down, and after the main zone goes on, until the
-receiver has answered a new filter query of the driver. The same holds after the driver selects a filter slot (the Dirac filter select,
-`DIRAC_LIVE_FILTER_SLOT1` to `3` and text like `PSDIRAC 1`), and after the driver sends power on, the power
-toggle or a source select (of the media player or of the input source select), also when the main zone is on already. The driver asks again after each command while
-there is no answer. In a sequence, a command of the list that comes after one of these commands needs a delay of
-about 2 seconds between the commands. After a power on from standby the time counts from the moment the receiver
-reports that it is on, so the delay must be about half a second longer: an AVC-A10H reports it 0.4 seconds after
-the command. With a shorter delay the command is not sent, and the sequence ends there.
+speaker preset change, after the telnet connection was down, and after the main zone goes on, until the receiver
+has answered a new filter query of the driver. The same holds after the driver selects a filter slot (the Dirac
+filter select, `DIRAC_LIVE_FILTER_SLOT1` to `3` and text like `PSDIRAC 1`), and after the driver sends power on,
+the power toggle or a source select (of the media player, of the input source select, the source commands
+`INPUT_PHONO` to `INPUT_HD_RADIO` or text like `SITV`), also when the main zone is on already. The driver asks
+again after each command while there is no answer. In a sequence, a command of the list that comes after one of
+these commands needs a delay of about 2 seconds between the commands. After a power on from standby the time
+counts from the moment the receiver reports that it is on, so the delay must be about half a second longer: an
+AVC-A10H reports it 0.4 seconds after the command. With a shorter delay the command is not sent, and the
+sequence ends there.
 
 The answer is OK, and the log has one line at info level with the name of the receiver and the reason:
 `Speaker settings are not changed while a Dirac Live filter is active`, or

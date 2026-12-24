@@ -936,7 +936,7 @@ async fn speaker_settings_are_refused_while_a_dirac_filter_is_active() {
 async fn text_of_the_user_is_checked_for_speaker_settings_in_its_edge_cases() {
     local(async {
         let rig = speaker_rig(with_a_dirac_filter, "ON", "Slot 2").await;
-        let refused = ["PSSWR OFF?", "cvsw off", "CVZRL ?", "CVFL 50?"];
+        let refused = ["PSSWR OFF?", "cvsw off", "CVZRL ?", "CVFL 50?", "PSBSC 8?"];
         let sent = ["CVFL ?", "PSSWL2 ?", "CVSW ON", "CVTTR UP"];
         let known = rig.telnet.received().len();
         for text in refused {
@@ -1373,6 +1373,45 @@ async fn a_source_select_of_the_select_entity_after_the_start_holds_speaker_sett
         // The filter is read after the command, without a power report.
         until("the filter query", || rig.telnet.count("PSDIRAC ?") > asked).await;
         assert_eq!(levels, rig.telnet.count("CVFL UP"));
+    })
+    .await;
+}
+
+/// After the start, a source select of the remote entity holds the speaker settings back at
+/// once, as a simple command and as text for the receiver: the library tells which text selects
+/// the source of the main zone. The main zone is on, so the receiver sends no power report. The
+/// driver asks the filter after the command.
+#[tokio::test]
+async fn a_source_select_of_the_remote_entity_after_the_start_holds_speaker_settings_back() {
+    use super::state::RELOAD_DELAY;
+    use super::state_tests::stable_count;
+    use super::tests::until_probe_idle;
+    local(async {
+        let dirac = Fake::start_with_dirac().await;
+        let rig = speaker_rig_on(dirac, with_dirac_off, "ON", "Off").await;
+        after_the_extra_values(&rig).await;
+        until_probe_idle(&rig).await;
+        for (command, line) in [("INPUT_TV", "SITV"), ("SICD", "SICD")] {
+            // The filter is known and off: the command is sent.
+            until_a_level_is_sent(&rig, rig.telnet.count("CVFL UP")).await;
+            // The reads of before are over.
+            let quiet = RELOAD_DELAY + Duration::from_millis(300);
+            let asked = stable_count(&rig, "PSDIRAC ?", quiet).await;
+            let levels = rig.telnet.count("CVFL UP");
+            let sent = rig.telnet.count(line);
+            let answer = rig.actor.send(send_cmd(command)).await.expect("send");
+            answer.unwrap_or_else(|e| panic!("{command}: {e}"));
+            let answer = rig.actor.send(send_cmd("FRONT_LEFT_UP")).await;
+            assert_eq!(
+                Err(ServiceError::Blocked(BlockReason::FilterNotKnown)),
+                answer.expect("send"),
+                "{command}"
+            );
+            until(line, || rig.telnet.count(line) > sent).await;
+            // The filter is read after the command, without a power report.
+            until("the filter query", || rig.telnet.count("PSDIRAC ?") > asked).await;
+            assert_eq!(levels, rig.telnet.count("CVFL UP"), "{command}");
+        }
     })
     .await;
 }

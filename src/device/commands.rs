@@ -15,7 +15,8 @@ use crate::entities::{
 use crate::errors::{BlockReason, ServiceError};
 use denon_marantz::heos::PlayState;
 use denon_marantz::proto::telnet::{
-    changes_speaker_setting, selects_dirac_slot, selects_speaker_preset,
+    changes_speaker_setting, selects_dirac_slot, selects_main_source, selects_speaker_preset,
+    turns_main_zone_on,
 };
 use denon_marantz::proto::{PlayingKind, Power};
 use denon_marantz::{Avr, Command, RemoteKey, State, Toggle, Zone};
@@ -732,19 +733,19 @@ where
 /// speaker preset or a Dirac Live filter slot: the library tells which text does
 /// (`selects_speaker_preset`, `selects_dirac_slot`). Or the start of the connection has ended
 /// (`started`) and the command can turn the main zone on: power on, the power toggle, a source
-/// select, which sends power on first, and text of [`speakers::turns_main_on`]. These count also
-/// when the zone is on. A command for zone 2 or zone 3 does not count.
+/// select, and text that turns the main zone on or selects its source. The library tells which
+/// text does (`turns_main_zone_on`, `selects_main_source`). These count also when the zone is on.
+/// A command for zone 2 or zone 3 does not count.
 fn action_marks_filter(action: &Action, started: bool) -> bool {
     let selects = |text| selects_speaker_preset(text) || selects_dirac_slot(text);
+    let main_on = |text| turns_main_zone_on(text) || selects_main_source(text);
     match action {
         Action::On | Action::Toggle | Action::SelectSource(_) => started,
         Action::Simple(entry) => {
             let text = entry.text(true);
-            selects(text)
-                || (started
-                    && (entry.toggle() == Some(MAIN_POWER) || speakers::turns_main_on(text)))
+            selects(text) || (started && (entry.toggle() == Some(MAIN_POWER) || main_on(text)))
         }
-        Action::Raw(text) => selects(text) || (started && speakers::turns_main_on(text)),
+        Action::Raw(text) => selects(text) || (started && main_on(text)),
         _ => false,
     }
 }
@@ -1132,6 +1133,12 @@ mod tests {
             raw("ZMON"),
             raw("PWON"),
             raw(" zm on "),
+            // A source select of the main zone can turn the zone on.
+            simple("INPUT_TV"),
+            raw("SITV"),
+            raw(" si cd "),
+            raw("SITV?"),
+            raw("SI"),
         ] {
             assert!(action_marks_filter(&action, true), "{action:?}");
             assert!(!action_marks_filter(&action, false), "{action:?}");
@@ -1145,7 +1152,6 @@ mod tests {
             Action::SelectSoundMode("STEREO".into()),
             simple("DIRAC_LIVE_FILTER_OFF"),
             simple("SUBWOOFER_OFF"),
-            simple("INPUT_TV"),
             simple("QUICK_SELECT_1"),
             raw("ZMOFF"),
             raw("PWSTANDBY"),
@@ -1159,7 +1165,10 @@ mod tests {
             raw(" sppr? "),
             raw("PSDIRAC OFF"),
             raw("PSDIRAC ?"),
-            raw("SITV"),
+            raw("SI?"),
+            raw(" si ? "),
+            raw("Z2TV"),
+            raw("SVTV"),
         ] {
             for started in [false, true] {
                 assert!(!action_marks_filter(&action, started), "{action:?}");

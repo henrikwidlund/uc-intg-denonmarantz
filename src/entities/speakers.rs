@@ -130,20 +130,6 @@ impl Drop for Around<'_> {
     }
 }
 
-/// The text of a command can turn the main zone on: it starts with `PWON` or `ZMON`. Spaces and
-/// the case do not count. Power off, a query and the power commands of zone 2 and zone 3 do not
-/// turn it on.
-pub fn turns_main_on(text: &str) -> bool {
-    let text = text
-        .bytes()
-        .filter(|byte| !byte.is_ascii_whitespace())
-        .map(|byte| byte.to_ascii_uppercase());
-    ["PWON", "ZMON"].into_iter().any(|name| {
-        let mut text = text.clone();
-        name.bytes().all(|byte| text.next() == Some(byte))
-    })
-}
-
 /// What [`check`] does for a receiver, see [`rule`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rule {
@@ -356,35 +342,6 @@ mod tests {
         drop(around);
         mark.answered(asked);
         assert!(mark.is_set());
-    }
-
-    #[test]
-    fn the_texts_that_can_turn_the_main_zone_on_are_found() {
-        for text in [
-            "PWON", "ZMON", " zmon ", "pw on", "ZM ON", "Zm\tOn", "ZMON1",
-        ] {
-            assert!(turns_main_on(text), "{text}");
-        }
-        for text in [
-            "PWSTANDBY",
-            "ZMOFF",
-            "PW?",
-            "ZM?",
-            "PW ?",
-            "Z2ON",
-            "Z3ON",
-            "z2 on",
-            "Z2OFF",
-            "PWO",
-            "ZM",
-            "ZMFAVORITE1",
-            "ZMO FF",
-            "XZMON",
-            "SIZMON",
-            "",
-        ] {
-            assert!(!turns_main_on(text), "{text}");
-        }
     }
 
     #[test]
