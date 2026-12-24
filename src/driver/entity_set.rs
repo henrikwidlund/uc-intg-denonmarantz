@@ -343,8 +343,19 @@ mod tests {
             .add_device(cfg.key())
             .await
             .expect("add the device");
-        let remote = driver.remote().await;
+        let mut remote = driver.remote().await;
+        hears_about_entities(&mut remote).await;
         (driver, device, remote)
+    }
+
+    /// Wait until the driver knows the entity types of the Remote: it sends `entity_available`
+    /// events only then. The driver asks for the types when the Remote connects, and the test
+    /// Remote answers while it reads the answer to its first request. The driver reads that
+    /// answer before the second request.
+    async fn hears_about_entities(remote: &mut TestRemote) {
+        for _ in 0..2 {
+            available(remote).await;
+        }
     }
 
     async fn stop(driver: TestDriver, remote: TestRemote) {
