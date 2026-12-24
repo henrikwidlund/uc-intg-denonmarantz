@@ -256,12 +256,12 @@ async fn the_host_name_is_resolved_when_the_stored_address_fails() {
     .await;
 }
 
-/// An actor that is connected to a fake receiver whose telnet port refuses connects. Gives the
+/// An actor that is connected to a fake receiver whose telnet port is closed. Gives the
 /// actor, the fake receiver and the socket of the telnet port. Pass the port on to a fake telnet
 /// port later, with [`open`].
 async fn connected_without_telnet() -> (DeviceAddr, Fake, tokio::net::TcpSocket) {
     let http = Fake::start(true).await;
-    // A port that refuses connects until it is opened.
+    // A port where no connect succeeds until it is opened.
     let (socket, telnet_port) = closed_port();
     let http_port = http.port();
     let setup: TestBuilder =

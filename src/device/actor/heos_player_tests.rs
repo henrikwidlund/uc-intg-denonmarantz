@@ -609,7 +609,7 @@ async fn a_failed_heos_connect_without_a_try_in_the_time_limit_ends_the_wait() {
     .await;
 }
 
-/// A rig on a network source whose HEOS port is closed: each HEOS connect is refused. The first
+/// A rig on a network source whose HEOS port is closed: each HEOS connect fails. The first
 /// send of a connection waits `limit` at most for HEOS. Returns the rig, the socket of the HEOS
 /// port (see [`closed_port`]) and the time right before the connect.
 async fn rig_with_closed_heos(limit: Duration) -> (Rig, tokio::net::TcpSocket, Instant) {
@@ -656,8 +656,8 @@ async fn a_failed_heos_connect_with_a_try_in_the_time_limit_keeps_the_wait() {
             .with(|slot| slot.get())
             .expect("config")
             .connect_timeout;
-        // No state shows this end: the connect of the start has failed by then, also where a
-        // refused connect ends only at the connect timeout (Windows). A fixed wait: if the end
+        // No state shows this end: the connect of the start has failed by then, also where the
+        // connect ends only at the connect timeout (Windows, macOS). A fixed wait: if the end
         // comes late, the test checks less.
         tokio::time::sleep(connect_timeout + Duration::from_millis(200)).await;
         assert!(
@@ -1401,8 +1401,8 @@ async fn heos_is_opened_again_when_the_receiver_connects_again() {
 #[tokio::test]
 async fn a_failed_first_heos_connect_is_tried_again() {
     local(async {
-        // A closed port: it refuses the first HEOS connects. Later, the port passes the connects
-        // to the fake.
+        // A closed port: the first HEOS connects fail. Later, the port passes the connects to the
+        // fake.
         let (socket, port) = closed_port();
         let mut config = FakeHeos::start("127.0.0.1", HeosItem::song())
             .await
@@ -1416,8 +1416,8 @@ async fn a_failed_first_heos_connect_is_tried_again() {
         .await;
         rig.telnet.send("PWON");
         rig.telnet.send("SINET");
-        // No state shows this end: the connect of the start has failed by then, also where a
-        // refused connect ends only at the connect timeout (Windows). A fixed wait: if the end
+        // No state shows this end: the connect of the start has failed by then, also where the
+        // connect ends only at the connect timeout (Windows, macOS). A fixed wait: if the end
         // comes late, the test checks less.
         tokio::time::sleep(config.connect_timeout + Duration::from_millis(200)).await;
         let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;

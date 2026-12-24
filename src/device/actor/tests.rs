@@ -649,16 +649,8 @@ pub(super) async fn fake_info() -> Info {
     stored_info(&rig.events).expect("info")
 }
 
-/// A free port. It refuses connections until `open` passes them to `target`. The socket is bound
-/// but does not listen: no other test can take the port meanwhile.
-pub(super) fn closed_port() -> (tokio::net::TcpSocket, u16) {
-    let socket = tokio::net::TcpSocket::new_v4().expect("socket");
-    socket
-        .bind((std::net::Ipv4Addr::LOCALHOST, 0).into())
-        .expect("bind");
-    let port = socket.local_addr().expect("address").port();
-    (socket, port)
-}
+/// A free port where no connect succeeds until [`open`] passes the connects to a target.
+pub(super) use crate::test_support::closed_port;
 
 /// Pass the connections to the port of `socket` on to `target`.
 pub(super) fn open(socket: tokio::net::TcpSocket, target: u16) {

@@ -12,13 +12,13 @@ use denon_marantz::{Avr, HttpConfig, MissingSources, Pacing, ReceiverType, Telne
 use serde_json::json;
 use std::collections::VecDeque;
 use std::fmt::Debug;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle};
 use ucr_integration::{IntegrationBuilder, IntegrationHandle};
@@ -587,7 +587,9 @@ impl Fake {
     }
 
     /// The receiver leaves its address: the port is closed and open connections get no answer.
+    /// No other fake gets the port as a free port, see [`LEFT_PORTS`].
     pub fn leave(&self) {
+        port_left(self.port);
         self.gone.store(true, Ordering::SeqCst);
         for task in &self.accepts {
             task.abort();
@@ -682,23 +684,85 @@ impl Fake {
     }
 }
 
-/// A listener on a free port of `ip` and its port. The port does not end in 443: the library
-/// uses HTTPS for such a web interface port, and the fakes speak plain HTTP.
-pub async fn plain_listener(ip: &str) -> (TcpListener, u16) {
-    // Held until the end, so that the next bind gets another port.
+/// The ports that must stay closed: the ports of the fakes that left, see [`Fake::leave`] and
+/// [`FakeTelnet::leave`], and the ports of [`refused_port`]. Their tests expect that such a port
+/// refuses each connect. A test that runs at the same time must not get one of them for its own
+/// fake, so [`plain_listener`] and [`closed_port`] skip them.
+static LEFT_PORTS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+
+/// `port` must stay closed: no fake gets it as a free port after this.
+fn port_left(port: u16) {
+    LEFT_PORTS.lock().expect("lock").push(port);
+}
+
+/// A fake may start on `port` when it is given a free port: the port is not in [`LEFT_PORTS`],
+/// and it does not end in 443. The library uses HTTPS for a web interface port that ends in 443,
+/// and the fakes speak plain HTTP.
+fn may_start_on(port: u16) -> bool {
+    port % 1000 != 443 && !must_stay_closed(port)
+}
+
+/// If `port` is in [`LEFT_PORTS`].
+fn must_stay_closed(port: u16) -> bool {
+    LEFT_PORTS.lock().expect("lock").contains(&port)
+}
+
+/// A socket that is bound to a free port of `ip` and does not listen, and its port, see
+/// [`may_start_on`]. No connect to the port succeeds, and no other test can take the port while
+/// the socket lives.
+fn free_port(ip: IpAddr) -> (TcpSocket, u16) {
+    // A skipped socket whose port ends in 443 is held until the end, so that the next bind gets
+    // another port. It does not listen: no connect to it succeeds.
     #[expect(
         clippy::collection_is_never_read,
         reason = "keeps the skipped ports bound"
     )]
     let mut skipped = Vec::new();
     loop {
-        let listener = TcpListener::bind((ip, 0)).await.expect("bind");
-        let port = listener.local_addr().expect("address").port();
-        if port % 1000 != 443 {
-            return (listener, port);
+        let socket = if ip.is_ipv4() {
+            TcpSocket::new_v4()
+        } else {
+            TcpSocket::new_v6()
         }
-        skipped.push(listener);
+        .expect("socket");
+        socket.bind((ip, 0).into()).expect("bind");
+        let port = socket.local_addr().expect("address").port();
+        if may_start_on(port) {
+            return (socket, port);
+        }
+        // A port of `LEFT_PORTS` is not held: its test expects that nothing is bound to it. It
+        // is bound only until the check above.
+        if !must_stay_closed(port) {
+            skipped.push(socket);
+        }
     }
+}
+
+/// A listener on a free port of `ip` and its port, see [`may_start_on`].
+pub async fn plain_listener(ip: &str) -> (TcpListener, u16) {
+    let (socket, port) = free_port(ip.parse().expect("an IP address"));
+    // As `TcpListener::bind` does on Unix: a later listener can bind the port while connections
+    // of this one are still closing. On Windows, a socket with this option can bind a port that
+    // is in use, so it is not set there.
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true).expect("reuse the address");
+    (socket.listen(1024).expect("listen"), port)
+}
+
+/// A free loopback port where no connect succeeds, and its socket, see [`free_port`]. Linux
+/// refuses the connect. macOS does not answer it, so the connect ends at the time limit of the
+/// client. Use [`refused_port`] for a test that needs a refused connect.
+pub fn closed_port() -> (TcpSocket, u16) {
+    free_port(IpAddr::V4(Ipv4Addr::LOCALHOST))
+}
+
+/// A free loopback port that refuses each connect: nothing is bound to it, and no fake gets it
+/// as a free port, see [`LEFT_PORTS`].
+pub async fn refused_port() -> u16 {
+    let (listener, port) = plain_listener("127.0.0.1").await;
+    port_left(port);
+    drop(listener);
+    port
 }
 
 /// Listeners on the IPv4 loopback address and, if the system has it, on the IPv6 one, with the same
@@ -880,9 +944,8 @@ impl FakeWeb {
 
     /// A web interface that refuses the connection.
     pub async fn closed() -> Self {
-        let (_, port) = plain_listener("127.0.0.1").await;
         Self {
-            port,
+            port: refused_port().await,
             paths: Arc::default(),
         }
     }
@@ -1146,8 +1209,10 @@ impl FakeTelnet {
         hold
     }
 
-    /// Close the connection and the port.
+    /// Close the connection and the port. No other fake gets the port as a free port, see
+    /// [`LEFT_PORTS`].
     pub fn leave(&self) {
+        port_left(self.port);
         self.gone.store(true, Ordering::SeqCst);
         for task in &self.accepts {
             task.abort();
@@ -1495,10 +1560,14 @@ impl FakeHeos {
 
     /// As [`FakeHeos::start`], on `port`. 0 picks a free port.
     pub async fn start_at(port: u16, ip: &'static str, item: HeosItem) -> Self {
-        let listener = TcpListener::bind(("127.0.0.1", port))
-            .await
-            .expect("bind the fake HEOS port");
-        let port = listener.local_addr().expect("address").port();
+        let (listener, port) = if port == 0 {
+            plain_listener("127.0.0.1").await
+        } else {
+            let listener = TcpListener::bind(("127.0.0.1", port))
+                .await
+                .expect("bind the fake HEOS port");
+            (listener, port)
+        };
         let item = Arc::new(Mutex::new(item));
         let received = Arc::new(Mutex::new(Vec::new()));
         let events = tokio::sync::broadcast::Sender::new(16);
@@ -1778,6 +1847,32 @@ fn heos_answer(name: &str, args: &str, ip: &str, item: &HeosItem) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`may_start_on`] is false for a port that a fake left and for a port that ends in 443.
+    #[test]
+    fn a_port_that_a_fake_left_is_not_a_free_port() {
+        // The socket keeps the port: no other test has a fake on it.
+        let (_socket, port) = closed_port();
+        assert!(may_start_on(port));
+        port_left(port);
+        assert!(!may_start_on(port));
+        assert!(!may_start_on(1443));
+    }
+
+    /// The port of [`refused_port`] and the port of a fake that left are in [`LEFT_PORTS`].
+    #[tokio::test]
+    async fn the_ports_that_must_stay_closed_are_listed() {
+        let refused = refused_port().await;
+        let receiver = Fake::start(true).await;
+        receiver.leave();
+        let telnet = FakeTelnet::start(|_| Vec::new()).await;
+        telnet.leave();
+        assert_eq!(
+            [true; 3],
+            [refused, receiver.port(), telnet.port].map(must_stay_closed),
+            "the refused port, the receiver, telnet"
+        );
+    }
 
     /// The driver starts with the metadata of `driver.json`, answers a Remote and stops cleanly.
     #[tokio::test]

@@ -20,7 +20,7 @@ use crate::device::{Command, DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus};
 use crate::entities::sensor::EMPTY;
 use crate::entities::{EntityKind, NumberKind, SelectKind, SensorKind};
 use crate::test_support::{
-    Fake, FakeTelnet, FakeWeb, plain_listener, quick_http, refused_web_http, until,
+    Fake, FakeTelnet, FakeWeb, quick_http, refused_port, refused_web_http, until,
 };
 use denon_marantz::{ReceiverType, UpdateMethod, WebPages};
 use std::sync::{Arc, Mutex};
@@ -1091,9 +1091,8 @@ async fn a_stored_web_interface_port_that_does_not_answer_is_looked_up_again() {
             .find_map(|c| c.info().cloned())
             .expect("info");
         // A port that refuses the connection.
-        let (closed, closed_port) = plain_listener("127.0.0.1").await;
-        info.web_interface_port = Some(closed_port);
-        drop(closed);
+        let closed = refused_port().await;
+        info.web_interface_port = Some(closed);
         WEB_CONFIG.set(Some(refused_web_http()));
         let (_actor, events, _http) = http_actor_with_web(cfg().with_info(info), &web).await;
         // The port is removed, and the next connect finds the port of the web interface.
@@ -1115,9 +1114,8 @@ async fn a_stored_web_interface_port_that_does_not_answer_is_looked_up_again_wit
     local(async {
         let mut info = fake_info().await;
         // A port that refuses the connection.
-        let (closed, closed_port) = plain_listener("127.0.0.1").await;
-        drop(closed);
-        info.web_interface_port = Some(closed_port);
+        let closed = refused_port().await;
+        info.web_interface_port = Some(closed);
         WEB_CONFIG.set(Some(refused_web_http()));
         let rig = rig_with(|_| cfg().with_info(info), answers_all, QUICK).await;
         let port = |c: &DeviceConfig| c.info().and_then(|i| i.web_interface_port);
@@ -1129,7 +1127,7 @@ async fn a_stored_web_interface_port_that_does_not_answer_is_looked_up_again_wit
                 .is_some_and(|at| {
                     configs[at..]
                         .iter()
-                        .any(|c| port(c).is_some_and(|p| p != closed_port))
+                        .any(|c| port(c).is_some_and(|p| p != closed))
                 })
         })
         .await;
