@@ -15,8 +15,8 @@
 //! A receiver has at most one running actor and one [`DeviceLink`] at a time, from when it is
 //! added until it is removed. After a panic of the link, the old actor can still be stopping. A
 //! changed receiver keeps its actor, if it has one: the actor gets the new configuration. The
-//! entities change to match it: `entity_set::sync` adds or removes entity kinds and redefines
-//! the entities whose definition changed.
+//! entities change to match it: `entity_set::sync` adds or removes entity kinds and gives the
+//! other entities their definition, which the library sends only when it changed.
 //!
 //! For a panic of the actor, the link or the manager, see [`crate::panics`].
 //!
@@ -131,14 +131,13 @@ impl Device {
         self.actor.do_send(DeviceMsg::Stop);
     }
 
-    /// Change the entities from `old`, the configuration that they have, to `self.cfg`. The
-    /// link sees added and removed entities. `press_and_hold`: see [`Manager::press_and_hold`].
-    async fn sync_entities(&self, old: &DeviceConfig, press_and_hold: bool) -> Result<(), Error> {
+    /// Change the entities to `self.cfg`. The link sees added and removed entities.
+    /// `press_and_hold`: see [`Manager::press_and_hold`].
+    async fn sync_entities(&self, press_and_hold: bool) -> Result<(), Error> {
         let mut entities = self.entities.borrow().clone();
         let result = sync(
             &self.handle,
             &mut entities,
-            old,
             &self.cfg,
             &self.actor,
             press_and_hold,
@@ -332,11 +331,11 @@ impl Manager {
                 .actor
                 .do_send(DeviceMsg::UpdateConfig(Box::new(device.cfg.clone())));
             run.cfg_version += 1;
-            device.sync_entities(&old, self.press_and_hold).await
+            device.sync_entities(self.press_and_hold).await
         } else {
             let started = self.start_again(&old.id).await;
             let synced = match self.devices.get(old.id.as_str()) {
-                Some(device) => device.sync_entities(&old, self.press_and_hold).await,
+                Some(device) => device.sync_entities(self.press_and_hold).await,
                 None => Ok(()),
             };
             // The first error.
@@ -569,7 +568,7 @@ impl Manager {
         info!("[{}] saving what the receiver reported", learned.name);
         let before = std::mem::replace(&mut device.cfg, learned);
         let result = if new_entities {
-            device.sync_entities(&before, self.press_and_hold).await
+            device.sync_entities(self.press_and_hold).await
         } else {
             Ok(())
         };

@@ -1085,16 +1085,9 @@ mod tests {
             );
 
             let mut entities = link.entities.borrow().clone();
-            entity_set::sync(
-                &link.device,
-                &mut entities,
-                &http,
-                &telnet,
-                &link.addr,
-                false,
-            )
-            .await
-            .expect("sync to telnet");
+            entity_set::sync(&link.device, &mut entities, &telnet, &link.addr, false)
+                .await
+                .expect("sync to telnet");
             link.entities.send(entities).expect("the link watches");
             assert_eq!("Cached", change(&mut remote, &id).await["value"]);
             stop(driver, [remote]).await;
@@ -1124,9 +1117,9 @@ mod tests {
             assert_eq!("Old", change(&mut remote, &id).await["value"]);
 
             // Each sync is handled before the title of the player that follows it.
-            let mut synced = async |from: &DeviceConfig, to: &DeviceConfig, title: &str| {
+            let mut synced = async |to: &DeviceConfig, title: &str| {
                 let mut entities = link.entities.borrow().clone();
-                entity_set::sync(&link.device, &mut entities, from, to, &link.addr, false)
+                entity_set::sync(&link.device, &mut entities, to, &link.addr, false)
                     .await
                     .expect("sync");
                 link.entities.send(entities).expect("the link watches");
@@ -1136,8 +1129,8 @@ mod tests {
                     change(&mut remote, &player).await
                 );
             };
-            synced(&telnet, &http, "Removed").await;
-            synced(&http, &telnet, "Added").await;
+            synced(&http, "Removed").await;
+            synced(&telnet, "Added").await;
             // The link asked the actor for all entities after each sync.
             assert_eq!("SendAll", link.actor.next().await);
             assert_eq!("SendAll", link.actor.next().await);

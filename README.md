@@ -456,24 +456,30 @@ After the driver starts, add it on the Remote:
 2. Wait until _Denon and Marantz AVR Network Receivers (Rust)_ shows up in the dialog, and choose it.
 3. The setup starts. Do it as in [Install on the Remote](#install-on-the-remote), from step 3.
 
-| Variable                   | Default           | Description                                                     |
-|----------------------------|-------------------|-----------------------------------------------------------------|
-| `UC_CONFIG_HOME`           | working directory | Folder for the configuration file.                              |
-| `UC_INTEGRATION_INTERFACE` | `0.0.0.0`         | IP address of the network interface to listen on.               |
-| `UC_INTEGRATION_HTTP_PORT` | `9090`            | WebSocket port.                                                 |
-| `UC_DISABLE_MDNS_PUBLISH`  | `false`           | `true` or `1`: do not announce the driver with mDNS.            |
-| `UC_MDNS_LOCAL_HOSTNAME`   | `denonavr-rs`     | Host name that mDNS announces. `.local` is added if missing.    |
-| `UC_SETUP_TIMEOUT`         | no limit          | Setup timeout in seconds. `0`: no limit.                        |
-| `UC_API_MSG_TRACING`       | off               | Log text messages at debug level: `all`, `in` or `out`.         |
-| `UC_LOG_LEVEL`             | `info`            | Log level: `trace`, `debug`, `info`, `warn` or `error`.         |
-| `UC_PRESS_AND_HOLD`        | off               | `1` or `true`: [press-and-hold](#press-and-hold).               |
-| `RUST_LOG`                 | none              | Level and levels per target: `info,denon_marantz=debug`.        |
+| Variable                         | Default           | Description                                                  |
+|----------------------------------|-------------------|--------------------------------------------------------------|
+| `UC_CONFIG_HOME`                 | working directory | Folder for the configuration file.                           |
+| `UC_INTEGRATION_INTERFACE`       | `0.0.0.0`         | IP address of the network interface to listen on.            |
+| `UC_INTEGRATION_HTTP_PORT`       | `9090`            | WebSocket port.                                              |
+| `UC_INTEGRATION_WEBSOCKET_TOKEN` | none              | Token that a Remote must send to use the driver.             |
+| `UC_DISABLE_MDNS_PUBLISH`        | `false`           | `true` or `1`: do not announce the driver with mDNS.         |
+| `UC_MDNS_LOCAL_HOSTNAME`         | `denonavr-rs`     | Host name that mDNS announces. `.local` is added if missing. |
+| `UC_SETUP_TIMEOUT`               | no limit          | Setup timeout in seconds. `0`: no limit.                     |
+| `UC_API_MSG_TRACING`             | off               | Log text messages at debug level: `all`, `in` or `out`.      |
+| `UC_LOG_LEVEL`                   | `info`            | Log level: `trace`, `debug`, `info`, `warn` or `error`.      |
+| `UC_PRESS_AND_HOLD`              | off               | `1` or `true`: [press-and-hold](#press-and-hold).            |
+| `RUST_LOG`                       | none              | Level and levels per target: `info,denon_marantz=debug`.     |
 
 `ucr-integration` reads the `UC_` variables, except `UC_PRESS_AND_HOLD`, which the driver reads once at the start.
-An empty variable counts as not set. The driver does not start when `UC_INTEGRATION_INTERFACE`,
-`UC_INTEGRATION_HTTP_PORT` or `UC_SETUP_TIMEOUT` has a value that cannot be used. A `UC_PRESS_AND_HOLD` other than
+An empty variable counts as not set. The driver does not start when `UC_INTEGRATION_INTERFACE` or
+`UC_INTEGRATION_HTTP_PORT` has a value that cannot be used. A `UC_SETUP_TIMEOUT` that is not a whole number of
+seconds, such as `5m`, counts as not set, with an error in the log. A `UC_PRESS_AND_HOLD` other than
 `1`, `true`, `0` or `false` leaves press-and-hold off, with a warning in the log. Ctrl-C or SIGTERM stops the
 driver.
+
+With `UC_INTEGRATION_WEBSOCKET_TOKEN`, a Remote must send this token before it can use the driver, and the mDNS
+announcement says that a token is needed. The token is not logged. The variable is for a driver that runs on a
+computer.
 
 A level in `RUST_LOG` replaces the level of `UC_LOG_LEVEL`. A `RUST_LOG` with a part that is not valid is ignored
 with a warning in the log. A `UC_LOG_LEVEL` that is not a level gives `info`, with no warning. A log level that was
@@ -495,8 +501,9 @@ Files in the configuration folder:
   `-1`, `-2` and so on. Only the newest 3 of these files are kept. Names with the Unix time in seconds, from
   earlier versions, count as older.
 
-The driver does not check who connects. Each client that can reach the port can send commands, run the setup
-and read the backup. Run the driver only on a network that you trust.
+Without `UC_INTEGRATION_WEBSOCKET_TOKEN`, the driver does not check who connects: each client that can reach the
+port can send commands, run the setup and read the backup. The connection is not encrypted, also with a token.
+Run the driver only on a network that you trust.
 
 ### Docker
 

@@ -44,10 +44,6 @@ pub struct PlayerChange {
     /// The other attributes. `None` if none of them changed. It must not hold the state, the
     /// length or the position: the pre-filter would not see them.
     pub update: Option<lib::MediaPlayerUpdate>,
-    /// Clear the attributes that describe the media with [`lib::MediaPlayerUpdate::clear_media`].
-    /// The state, the length and the position of this change are set after the clear. Media
-    /// attributes in `update` are cleared too.
-    pub clear_media: bool,
     pub state: Option<lib::MediaPlayerState>,
     /// Length in whole seconds. 0 for no length.
     pub duration: Option<u32>,
@@ -247,7 +243,6 @@ impl Attributes for PlayerAttrs {
         }
         PlayerChange {
             update: (u != lib::MediaPlayerUpdate::new()).then_some(u),
-            clear_media: false,
             state: *state,
             duration: *duration,
             position: *position,
@@ -298,7 +293,7 @@ const fn level(volume: f64) -> u8 {
 }
 
 /// The volume and the mute only. They need no list and no text. A value that is not known is left
-/// out: the library cannot send a volume or a mute of null.
+/// out: the Remote keeps its last value.
 fn level_attributes(v: &View<'_>) -> PlayerAttrs {
     let zone = v.state.zone(Zone::Main);
     PlayerAttrs {

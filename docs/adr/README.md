@@ -41,7 +41,7 @@ what is currently in force. See [docs/workflow.md](../workflow.md) and
 | [0009](0009-merge-a-stored-receiver-per-value.md) | Merge a stored receiver per value | Accepted |
 | [0010](0010-mdns-announcement-through-the-library.md) | mDNS announcement through the library | Accepted |
 | [0011](0011-setup-on-the-library-device-setup-flow.md) | The setup runs on the standard device setup flow of the library | Accepted |
-| [0012](0012-no-setup-time-limit-by-default.md) | A setup has no time limit by default | Accepted |
+| [0012](0012-no-setup-time-limit-by-default.md) | A setup has no time limit by default | Accepted; the sentence "A value that is not a number stops the start of the driver." superseded by 0068 |
 | [0013](0013-probe-over-the-telnet-connection-of-the-driver.md) | The probe reads over the telnet connection of the driver | Accepted |
 | [0014](0014-the-mac-address-is-the-device-key.md) | The MAC address is the device key | Accepted |
 | [0015](0015-connect-only-receivers-that-a-remote-uses.md) | Connect only the receivers that a Remote uses | Accepted |
@@ -96,3 +96,4 @@ what is currently in force. See [docs/workflow.md](../workflow.md) and
 | [0064](0064-the-receiver-library-decides-which-command-changes-a-speaker-setting.md) | The receiver library decides which command changes a speaker setting | Accepted, supersedes part of 0061 and 0062 |
 | [0065](0065-a-command-that-is-not-possible-carries-a-typed-reason.md) | A command that is not possible carries a typed reason | Accepted |
 | [0066](0066-the-points-that-set-the-filter-mark-hold-for-every-entity.md) | The points that set the filter mark hold for every entity, and the start exception ends with the start | Accepted, supersedes part of 0062 |
+| [0068](0068-an-invalid-setup-timeout-does-not-stop-the-driver.md) | An invalid `UC_SETUP_TIMEOUT` does not stop the driver | Accepted, supersedes part of 0012 |

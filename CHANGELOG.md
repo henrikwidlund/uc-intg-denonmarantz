@@ -26,6 +26,8 @@ A section without text stops the release.
   has answered the query of the value once; the driver stores these queries as `answered_queries`
   in `config.json`. A subwoofer or dialog level change turns its level adjust on first when the
   receiver has reported it off.
+- `UC_INTEGRATION_WEBSOCKET_TOKEN`: a token that a Remote must send before it can use a driver
+  that runs on a computer.
 
 ### Changed
 
@@ -62,6 +64,10 @@ A section without text stops the release.
   for on and for off.
 - The log has no warning for simple command names over 20 characters: the Integration API
   allows 60.
+- A `UC_SETUP_TIMEOUT` that is not a whole number of seconds does not stop the driver. It is
+  logged as an error and counts as not set.
+- Several messages of one step, such as the changes of many entities, reach the Remote without
+  a wait of about 40 ms after the first.
 
 ### Fixed
 

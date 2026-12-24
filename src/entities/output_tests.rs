@@ -97,8 +97,8 @@ fn volume_sensors_show_db_and_the_remote_scale() {
     assert_eq!(json!("on"), sensor(&v, SensorKind::Mute)["value"]);
 }
 
-/// A volume and a mute that the receiver did not report are left out: the library cannot send
-/// them as null.
+/// A volume and a mute that the receiver did not report are left out: the Remote keeps its last
+/// value.
 #[test]
 fn an_unknown_volume_or_mute_is_left_out() {
     let (cfg, state) = (cfg(), state(&["PWON"]));

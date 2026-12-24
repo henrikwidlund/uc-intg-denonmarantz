@@ -65,8 +65,6 @@ pub struct Synced {
     pub added: Vec<EntityKind>,
     /// The kinds that were removed.
     pub removed: Vec<EntityKind>,
-    /// The kinds that got a new definition.
-    pub redefined: Vec<EntityKind>,
 }
 
 /// Add the entities of the receiver of `cfg` to `device`, with the command handlers that send to
@@ -110,17 +108,16 @@ pub async fn add_entities(
     Ok(entities)
 }
 
-/// Change the entities of `device` from the configuration `old` to `new`: remove each entity
-/// whose kind `new` does not have, add the new kinds with handlers that send to `actor`, and
-/// redefine each other entity whose definition changed. The library keeps the attributes and
-/// subscriptions of a redefined entity. An error does not stop the other kinds: the first error is
-/// returned at the end, and `entities` has the entities that the library has. `press_and_hold`:
-/// the media player and the remote entity have the press-and-hold feature, as in
-/// [`add_entities`].
+/// Change the entities of `device` to the configuration `new`: remove each entity whose kind
+/// `new` does not have, add the new kinds with handlers that send to `actor`, and give each other
+/// entity the definition of `new`. The library sends nothing for a definition that the entity has
+/// already, and keeps the attributes and subscriptions of a redefined entity. An error does not
+/// stop the other kinds: the first error is returned at the end, and `entities` has the entities
+/// that the library has. `press_and_hold`: the media player and the remote entity have the
+/// press-and-hold feature, as in [`add_entities`].
 pub async fn sync(
     device: &DeviceHandle,
     entities: &mut Entities,
-    old: &DeviceConfig,
     new: &DeviceConfig,
     actor: &DeviceAddr,
     press_and_hold: bool,
@@ -135,7 +132,7 @@ pub async fn sync(
             Err(e) => keep_first(&mut first_error, e),
         }
     }
-    // A kind of `new` without an entity is added, also when `old` has it.
+    // A kind of `new` without an entity is added.
     for kind in EntityKind::all(new) {
         if !entities.has(kind) {
             match add(device, entities, new, kind, actor).await {
@@ -144,10 +141,8 @@ pub async fn sync(
             }
             continue;
         }
-        match redefine_kind(entities, kind, old, new, press_and_hold).await {
-            Ok(true) => synced.redefined.push(kind),
-            Ok(false) => {}
-            Err(e) => keep_first(&mut first_error, e),
+        if let Err(e) = redefine_kind(entities, kind, new, press_and_hold).await {
+            keep_first(&mut first_error, e);
         }
     }
     first_error.map_or(Ok(synced), Err)
@@ -226,66 +221,50 @@ async fn remove_one<K: LibKind>(slot: &mut Option<EntityHandle<K>>) -> Result<bo
     Ok(true)
 }
 
-/// Give the entity `kind` the definition of `new` when it differs from the one of `old`. Returns
-/// whether it did. `press_and_hold`: the media player and the remote entity have the
+/// Give the entity `kind` the definition of `new`. The library sends nothing for a definition
+/// that the entity has already. `press_and_hold`: the media player and the remote entity have the
 /// press-and-hold feature.
 async fn redefine_kind(
     entities: &Entities,
     kind: EntityKind,
-    old: &DeviceConfig,
     new: &DeviceConfig,
     press_and_hold: bool,
-) -> Result<bool, Error> {
+) -> Result<(), Error> {
     let e = entities;
     match kind {
         EntityKind::MediaPlayer => {
-            let (old, new) = (
-                media_player::entity(old, press_and_hold),
-                media_player::entity(new, press_and_hold),
-            );
-            redefine(Some(&e.media_player), old, new).await
+            let new = media_player::entity(new, press_and_hold);
+            redefine(Some(&e.media_player), new).await
         }
-        EntityKind::Remote => {
-            let (old, new) = (
-                remote::entity(old, press_and_hold),
-                remote::entity(new, press_and_hold),
-            );
-            redefine(Some(&e.remote), old, new).await
-        }
+        EntityKind::Remote => redefine(Some(&e.remote), remote::entity(new, press_and_hold)).await,
         EntityKind::Select(k) => {
             let slot = e.selects[k as usize].as_ref();
-            redefine(slot, select::entity(old, k), select::entity(new, k)).await
+            redefine(slot, select::entity(new, k)).await
         }
         EntityKind::Sensor(k) => {
             let slot = e.sensors[k as usize].as_ref();
-            redefine(slot, sensor::entity(old, k), sensor::entity(new, k)).await
+            redefine(slot, sensor::entity(new, k)).await
         }
         EntityKind::Switch(k) => {
             let slot = e.switches[k as usize].as_ref();
-            redefine(slot, switch::entity(old, k), switch::entity(new, k)).await
+            redefine(slot, switch::entity(new, k)).await
         }
         EntityKind::Number(k) => {
             let slot = e.numbers[k as usize].as_ref();
-            redefine(slot, number::entity(old, k), number::entity(new, k)).await
+            redefine(slot, number::entity(new, k)).await
         }
     }
 }
 
-/// Give `entity` the definition `new` when it differs from `old`. Returns whether it did.
-/// Without an entity, nothing is done.
+/// Give `entity` the definition `new`. Without an entity, nothing is done.
 async fn redefine<K: LibKind>(
     entity: Option<&EntityHandle<K>>,
-    old: Entity<K>,
     new: Entity<K>,
-) -> Result<bool, Error> {
-    let Some(entity) = entity else {
-        return Ok(false);
-    };
-    if old.definition() == new.definition() {
-        return Ok(false);
+) -> Result<(), Error> {
+    match entity {
+        Some(entity) => entity.redefine(new).await,
+        None => Ok(()),
     }
-    entity.redefine(new).await?;
-    Ok(true)
 }
 
 #[cfg(test)]
@@ -316,6 +295,26 @@ mod tests {
         match answer["msg_data"]["available_entities"].take() {
             Value::Array(entities) => entities,
             other => panic!("no available entities: {other}"),
+        }
+    }
+
+    /// The ids of the entities that the Remote got an `entity_available` event for, up to now.
+    /// The answer to a request marks the end: the driver sends it after the events.
+    async fn announced(remote: &mut TestRemote) -> Vec<String> {
+        let request = remote
+            .send_request("get_available_entities", None)
+            .await
+            .expect("send the request");
+        let mut ids = Vec::new();
+        loop {
+            let message = remote.next_message().await.expect("a message");
+            if message["kind"] == "resp" && message["req_id"] == request {
+                return ids;
+            }
+            if message["msg"] == "entity_available" {
+                let id = message["msg_data"]["entity_id"].as_str();
+                ids.push(id.expect("an entity id").to_owned());
+            }
         }
     }
 
@@ -397,10 +396,9 @@ mod tests {
             };
             assert_eq!([press_and_hold; 2], has_press_and_hold(&mut remote).await);
 
-            let synced = sync(&device, &mut entities, &old, &new, &actor, press_and_hold)
+            sync(&device, &mut entities, &new, &actor, press_and_hold)
                 .await
                 .expect("sync");
-            assert!(synced.redefined.contains(&EntityKind::MediaPlayer));
             assert_eq!([press_and_hold; 2], has_press_and_hold(&mut remote).await);
             stop(driver, remote).await;
         }
@@ -421,40 +419,19 @@ mod tests {
         let telnet_only: Vec<_> = EntityKind::all(&telnet).filter(|k| !k.has(&http)).collect();
         assert!(!telnet_only.is_empty(), "the test needs a telnet kind");
 
-        let synced = sync(&device, &mut entities, &telnet, &http, &actor, false)
+        let synced = sync(&device, &mut entities, &http, &actor, false)
             .await
             .expect("sync to HTTP");
         assert_eq!(telnet_only, synced.removed);
         assert!(synced.added.is_empty(), "{synced:?}");
         assert_kinds(&mut remote, &entities, &http).await;
 
-        let synced = sync(&device, &mut entities, &http, &telnet, &actor, false)
+        let synced = sync(&device, &mut entities, &telnet, &actor, false)
             .await
             .expect("sync to telnet");
         assert_eq!(telnet_only, synced.added);
         assert!(synced.removed.is_empty(), "{synced:?}");
         assert_kinds(&mut remote, &entities, &telnet).await;
-        stop(driver, remote).await;
-    }
-
-    /// An entity that `new` does not have is removed, also when `old` does not have it.
-    #[tokio::test]
-    async fn sync_removes_every_entity_that_new_does_not_have() {
-        let telnet = cfg(true, true);
-        let http = cfg(false, true);
-        let (tx, _actor) = mpsc::unbounded_channel();
-        let actor = DeviceAddr::new(tx);
-        let (driver, device, mut remote) = start(&telnet).await;
-        let mut entities = add_entities(&device, &telnet, &actor, false)
-            .await
-            .expect("add the entities");
-        let telnet_only: Vec<_> = EntityKind::all(&telnet).filter(|k| !k.has(&http)).collect();
-
-        let synced = sync(&device, &mut entities, &http, &http, &actor, false)
-            .await
-            .expect("sync");
-        assert_eq!(telnet_only, synced.removed);
-        assert_kinds(&mut remote, &entities, &http).await;
         stop(driver, remote).await;
     }
 
@@ -476,7 +453,7 @@ mod tests {
         // Each call of the library fails after the stop.
         stop(driver, remote).await;
 
-        let result = sync(&device, &mut entities, &telnet, &http, &actor, false).await;
+        let result = sync(&device, &mut entities, &http, &actor, false).await;
         assert!(matches!(result, Err(Error::Stopped)), "{result:?}");
         for kind in telnet_only {
             assert!(!entities.has(kind), "{kind:?}");
@@ -499,7 +476,7 @@ mod tests {
             name: "Den".into(),
             ..telnet.clone()
         };
-        let result = sync(&device, &mut entities, &http, &new, &actor, false).await;
+        let result = sync(&device, &mut entities, &new, &actor, false).await;
         assert!(matches!(result, Err(Error::UnknownEntity(_))), "{result:?}");
         let available = available(&mut remote).await;
         assert_eq!(EntityKind::all(&new).count() - 1, available.len());
@@ -509,7 +486,8 @@ mod tests {
         stop(driver, remote).await;
     }
 
-    /// A new name redefines every entity, and the Remote gets the new names.
+    /// A new name redefines every entity: the Remote gets an `entity_available` event for each,
+    /// and the new names.
     #[tokio::test]
     async fn a_new_name_redefines_every_entity() {
         for old in configs() {
@@ -523,19 +501,18 @@ mod tests {
             let mut entities = add_entities(&device, &old, &actor, false)
                 .await
                 .expect("add the entities");
+            // The events of the added entities.
+            announced(&mut remote).await;
 
-            let synced = sync(&device, &mut entities, &old, &new, &actor, false)
+            let synced = sync(&device, &mut entities, &new, &actor, false)
                 .await
                 .expect("sync");
 
-            let redefined: Vec<_> = EntityKind::all(&new).collect();
-            assert_eq!(
-                Synced {
-                    redefined,
-                    ..Synced::default()
-                },
-                synced
-            );
+            assert_eq!(Synced::default(), synced);
+            let ids: Vec<_> = EntityKind::all(&new)
+                .map(|kind| kind.entity_id(new.key()))
+                .collect();
+            assert_eq!(ids, announced(&mut remote).await);
             for entity in available(&mut remote).await {
                 assert!(entity["name"].to_string().contains("Den"), "{entity}");
             }
@@ -543,9 +520,9 @@ mod tests {
         }
     }
 
-    /// An equal configuration changes nothing.
+    /// An equal configuration changes nothing: the Remote gets no `entity_available` event.
     #[tokio::test]
-    async fn an_equal_definition_is_not_redefined() {
+    async fn an_equal_definition_sends_no_entity_available() {
         for cfg in configs() {
             let (tx, _actor) = mpsc::unbounded_channel();
             let actor = DeviceAddr::new(tx);
@@ -553,12 +530,15 @@ mod tests {
             let mut entities = add_entities(&device, &cfg, &actor, false)
                 .await
                 .expect("add the entities");
+            // The events of the added entities.
+            announced(&mut remote).await;
 
-            let synced = sync(&device, &mut entities, &cfg, &cfg.clone(), &actor, false)
+            let synced = sync(&device, &mut entities, &cfg.clone(), &actor, false)
                 .await
                 .expect("sync");
 
             assert_eq!(Synced::default(), synced);
+            assert_eq!(Vec::<String>::new(), announced(&mut remote).await);
             assert_kinds(&mut remote, &entities, &cfg).await;
             stop(driver, remote).await;
         }
