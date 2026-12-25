@@ -4151,8 +4151,10 @@ pub async fn volume_step(ctx: &mut Ctx) -> Check {
     .await;
     // Always set back, also after a failure.
     let undo = async {
-        set_volume_step(ctx, one_at_start).await?;
-        volume_back(ctx, start).await
+        // The volume is set back also when the option is not.
+        let option = set_volume_step(ctx, one_at_start).await;
+        let volume = volume_back(ctx, start).await;
+        join_errors(option, volume)
     }
     .await;
     first_error(result, undo)
@@ -6719,7 +6721,9 @@ pub async fn restore_power(ctx: &mut Ctx) -> Check {
         return Ok("the receiver is off again, like at the start".into());
     }
     let Some((muted, volume)) = ctx.start.as_ref().map(|s| (s.muted, s.volume)) else {
-        return Ok(String::new());
+        return Ok(
+            "no start values (the states step did not read them), nothing is set back".into(),
+        );
     };
     let mut notes: Vec<String> = Vec::new();
     ctx.client.listen_ms(300).await?;

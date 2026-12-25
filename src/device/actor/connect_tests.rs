@@ -14,11 +14,12 @@ use super::tests::{
     Changes, FAKE_MAC, FAKE_SERIAL, PORT_PAGE, QUICK, Rig, TELNET_SETUP, VIDEO_PAGE, answers_all,
     assert_all_entities, attrs_of, avr_on, cfg, changes_count, changes_of_connection,
     channel_actor, closed_port, collector, configs, connect_http_only, connect_http_only_to,
-    dynamic_eq_queries_after_the_start, entity_state, failed_connect_rig, fake_info, first_states,
-    forward, held_start_rig, http_actor_with_timeout, kinds_of, leaves_out_the_dynamic_eq, local,
-    lock_free, marked_changes_after, marked_changes_of_connection, media_state, on_port, open,
-    probe_status, rig, rig_on_timeout, rig_with, setup_change_during_the_disconnect_wait,
-    states_after, status_count, stored_info, until_probe_idle, until_quiet, wants,
+    disconnect, dynamic_eq_queries_after_the_start, entity_state, failed_connect_rig, fake_info,
+    first_states, forward, held_start_rig, http_actor_with_timeout, kinds_of,
+    leaves_out_the_dynamic_eq, local, lock_free, marked_changes_after,
+    marked_changes_of_connection, media_state, on_port, open, probe_status, rig, rig_on_timeout,
+    rig_with, setup_change_during_the_disconnect_wait, states_after, status_count, stored_info,
+    until_probe_idle, until_quiet, wants,
 };
 use crate::config_store::{self, DeviceConfig};
 use crate::device::discovery::{
@@ -882,14 +883,7 @@ async fn until_first_values(rig: &Rig) {
 /// Disconnect, and connect again once the disconnect is done. Returns when the first states of
 /// the second connection are sent.
 async fn connect_again_after_a_disconnect(rig: &Rig) {
-    rig.actor
-        .send(DeviceMsg::Disconnect)
-        .await
-        .expect("disconnect");
-    until("the disconnect", || {
-        status_count(&rig.events, DeviceStatus::Disconnected) > 0
-    })
-    .await;
+    disconnect(rig).await;
     rig.actor.send(DeviceMsg::Connect).await.expect("connect");
     until("the states of the second connection", || {
         !changes_of_connection(&rig.events, 2).is_empty()
@@ -1328,14 +1322,7 @@ async fn a_disconnect_right_after_a_connect_keeps_the_states_of_the_connection()
             status_count(&rig.events, DeviceStatus::Connected) == 1
         })
         .await;
-        rig.actor
-            .send(DeviceMsg::Disconnect)
-            .await
-            .expect("disconnect");
-        until("the disconnect", || {
-            status_count(&rig.events, DeviceStatus::Disconnected) > 0
-        })
-        .await;
+        disconnect(&rig).await;
         // The entities keep the state of the connection.
         let kinds = states_after(&rig.events, DeviceStatus::Connected)
             .expect("event")
@@ -1844,15 +1831,7 @@ async fn a_disconnect_with_a_live_link_keeps_the_state_of_the_entities() {
         until("the first read", || rig.telnet.count("SLP?") >= 1).await;
         rig.telnet.send("ZMOFF");
         until("off", || media_state(&rig.events) == Some("OFF".into())).await;
-        let disconnected = status_count(&rig.events, DeviceStatus::Disconnected);
-        rig.actor
-            .send(DeviceMsg::Disconnect)
-            .await
-            .expect("disconnect");
-        until("the disconnect", || {
-            status_count(&rig.events, DeviceStatus::Disconnected) > disconnected
-        })
-        .await;
+        disconnect(&rig).await;
         entities_after_a_rename(&rig).await;
         assert_eq!(Some("OFF".into()), media_state(&rig.events));
     })
@@ -2398,14 +2377,7 @@ async fn a_connect_that_works_starts_a_new_count_of_attempts() {
         let mut other = stored_info(&rig.events).expect("info");
         other.mac_address = Some("AABBCCDDEEFF".into());
         other.serial_number = Some("OTHER".into());
-        rig.actor
-            .send(DeviceMsg::Disconnect)
-            .await
-            .expect("disconnect");
-        until("disconnected", || {
-            status_count(&rig.events, DeviceStatus::Disconnected) >= 1
-        })
-        .await;
+        disconnect(&rig).await;
         // A connect of the reconnect timer after many failed attempts.
         rig.actor
             .send(RunCtx(|act: &mut DenonActor, ctx: &mut Ctx<_>| {

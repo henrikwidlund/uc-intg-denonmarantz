@@ -311,6 +311,20 @@ pub(super) fn status_count(events: &Mutex<Vec<Event>>, wanted: DeviceStatus) -> 
         .count()
 }
 
+/// Disconnect the receiver of `rig` and wait for the `Disconnected` status of this disconnect.
+/// A failed connect before can have sent that status already.
+pub(super) async fn disconnect(rig: &Rig) {
+    let before = status_count(&rig.events, DeviceStatus::Disconnected);
+    rig.actor
+        .send(DeviceMsg::Disconnect)
+        .await
+        .expect("disconnect");
+    until("the disconnect", || {
+        status_count(&rig.events, DeviceStatus::Disconnected) > before
+    })
+    .await;
+}
+
 /// Answers for the toggles of a receiver.
 fn toggles(line: &str) -> Vec<String> {
     match line {

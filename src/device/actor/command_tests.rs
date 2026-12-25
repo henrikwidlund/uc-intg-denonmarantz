@@ -1298,7 +1298,7 @@ async fn a_power_on_command_after_the_start_holds_speaker_settings_back_at_once(
         ];
         for (name, power_on, single) in commands {
             // The filter is known and off: the command is sent.
-            until_a_level_is_sent(&rig, 0).await;
+            until_a_level_is_sent(&rig, rig.telnet.count("CVFL UP")).await;
             power_shown(["ZMOFF", "PWSTANDBY"], "OFF").await;
             // The reads of before the standby are over.
             let quiet = RELOAD_DELAY + Duration::from_millis(300);
@@ -1322,7 +1322,7 @@ async fn a_power_on_command_after_the_start_holds_speaker_settings_back_at_once(
             assert_eq!(levels, rig.telnet.count("CVFL UP"), "{name}");
             power_shown(["PWON", "ZMON"], "ON").await;
         }
-        until_a_level_is_sent(&rig, 0).await;
+        until_a_level_is_sent(&rig, rig.telnet.count("CVFL UP")).await;
     })
     .await;
 }
@@ -1444,7 +1444,7 @@ async fn a_speaker_step_is_sent_after_the_filter_read_of_a_step_before_it() {
         let quiet = RELOAD_DELAY + Duration::from_millis(300);
         for (first, line) in [("on", "ZMON"), ("DIRAC_LIVE_FILTER_SLOT1", "PSDIRAC 1")] {
             // The filter is known and off: the command is sent.
-            until_a_level_is_sent(&rig, 0).await;
+            until_a_level_is_sent(&rig, rig.telnet.count("CVFL UP")).await;
             // No delay: the speaker step is refused, and the filter is asked after it.
             let asked = stable_count(&rig, "PSDIRAC ?", quiet).await;
             let (levels, sent) = (rig.telnet.count("CVFL UP"), rig.telnet.count(line));
@@ -1453,7 +1453,7 @@ async fn a_speaker_step_is_sent_after_the_filter_read_of_a_step_before_it() {
             until(first, || rig.telnet.count(line) > sent).await;
             until("the filter query", || rig.telnet.count("PSDIRAC ?") > asked).await;
             assert_eq!(levels, rig.telnet.count("CVFL UP"), "{first}");
-            until_a_level_is_sent(&rig, 0).await;
+            until_a_level_is_sent(&rig, rig.telnet.count("CVFL UP")).await;
             // With a delay: the filter is asked during the sequence, then the step is sent.
             let asked = stable_count(&rig, "PSDIRAC ?", quiet).await;
             let (levels, sent) = (rig.telnet.count("CVFL UP"), rig.telnet.count(line));

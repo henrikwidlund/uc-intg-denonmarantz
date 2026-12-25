@@ -439,7 +439,7 @@ shows the address.
 With the '.local' name the setup also ends with success in a few seconds, the address field then shows
 the name, and the entities stay available. This matters most with the driver installed on the Remote:
 there the name is looked up by the Remote, not by the Mac." \
-"local_names; $LOG_PROBLEMS"
+"local_names; read -r -p 'Do the steps above, then press Enter to show the log: ' _; $LOG_PROBLEMS"
 
 step "Setup: entities" \
 "Setup is done." \

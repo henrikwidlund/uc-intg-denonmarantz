@@ -204,8 +204,8 @@ slot 1, 2 or 3 as selected), or while the receiver has not reported its filter y
 - bass sync: the number and `BASS_SYNC_UP` and `_DOWN`;
 - the dialog level and dialog level adjust: the number, the switch, `DIALOG_LEVEL_UP` and `_DOWN`,
   `DIALOG_LEVEL_ADJUST_ON`, `_OFF` and `_TOGGLE`;
-- text that starts with `PSSWR OFF`, `CVSW OFF`, `PSSWL`, `CV` (but not `CVTTR`), `PSCLV`, `PSFH:`, `PSSB:`,
-  `PSBSC` or `PSDIL`, in upper or lower case and with any spaces.
+- text that starts with `PSSWR OFF`, `CVSW OFF`, `PSSWL`, `CV` (but not `CVTTR` or `CVSW ON`), `PSCLV`, `PSFH:`,
+  `PSSB:`, `PSBSC` or `PSDIL`, in upper or lower case and with any spaces.
 
 Turn the Dirac Live filter off first: the commands are sent once the receiver has reported that no filter is
 selected. A receiver without Dirac Live gets every command.

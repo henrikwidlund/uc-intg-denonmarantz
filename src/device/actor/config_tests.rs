@@ -12,8 +12,8 @@ use super::tests::test_hooks::{LoseConnection, Run, RunCtx, TakeReceiverInfo};
 use super::tests::{
     ANSWER_QUIET, CHANNELS_PAGE, FAKE_MAC, FAKE_SERIAL, QUICK, Rig, VIDEO_PAGE, WEB_CONFIG,
     after_the_extra_values, answers_all, cfg, channel_actor, configs, connect_http_only,
-    entity_state, fake_info, http_actor_with_web, local, media_state, older_receiver, on_port,
-    probed_cfg, rig, rig_on, rig_with, rig_with_telnet, status_count, stored, stored_info,
+    disconnect, entity_state, fake_info, http_actor_with_web, local, media_state, older_receiver,
+    on_port, probed_cfg, rig, rig_on, rig_with, rig_with_telnet, status_count, stored, stored_info,
 };
 use crate::config_store::{self, CommApiVersion, DEFAULT_SIGNAL_SECS, DeviceConfig};
 use crate::device::{Command, DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus};
@@ -661,19 +661,6 @@ fn sends(rig: &Rig, nth: usize) -> Vec<Send> {
     out
 }
 
-/// Disconnect the receiver of `rig` and wait for the status.
-async fn disconnect(rig: &Rig) {
-    let before = status_count(&rig.events, DeviceStatus::Disconnected);
-    rig.actor
-        .send(DeviceMsg::Disconnect)
-        .await
-        .expect("disconnect");
-    until("the disconnect", || {
-        status_count(&rig.events, DeviceStatus::Disconnected) > before
-    })
-    .await;
-}
-
 /// A new connection has no value of `LATE_QUERIES` when its start ends. Each send with the
 /// sound settings has the `keep_late` mark while the entities are available, so the link keeps
 /// the known value. The value of the ask after the start is sent. A send without the sound
@@ -885,16 +872,7 @@ async fn a_connect_stores_the_receiver_values_and_the_next_one_uses_them() {
         let stored = stored.expect("config");
         let text = serde_json::to_string(&stored).expect("json");
         assert_eq!(stored, serde_json::from_str(&text).expect("read"));
-        // A failed connect before can have sent this status already.
-        let before = status_count(&rig.events, DeviceStatus::Disconnected);
-        rig.actor
-            .send(DeviceMsg::Disconnect)
-            .await
-            .expect("disconnect");
-        until("the disconnect", || {
-            status_count(&rig.events, DeviceStatus::Disconnected) > before
-        })
-        .await;
+        disconnect(&rig).await;
         let connected = status_count(&rig.events, DeviceStatus::Connected);
         rig.actor.send(DeviceMsg::Connect).await.expect("connect");
         until("the new connection", || {
@@ -920,6 +898,8 @@ async fn changed_receiver_values_are_stored_without_a_new_connect() {
         .await;
         assert_eq!(0, rig.http.description_reads());
         assert_eq!(1, status_count(&rig.events, DeviceStatus::Connected));
+        // A new connect sends this status in the actor turn that sends the configuration.
+        assert_eq!(1, status_count(&rig.events, DeviceStatus::Connecting));
     })
     .await;
 }
@@ -1007,6 +987,8 @@ async fn changed_values_update_the_receiver_kind_without_a_new_connect() {
         };
         until("the new receiver kind", updated).await;
         assert_eq!(1, status_count(&rig.events, DeviceStatus::Connected));
+        // A new connect sends this status in the actor turn that sends the configuration.
+        assert_eq!(1, status_count(&rig.events, DeviceStatus::Connecting));
     })
     .await;
 }

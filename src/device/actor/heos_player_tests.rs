@@ -10,9 +10,9 @@ use super::tests::test_hooks::{
 };
 use super::tests::{
     QUICK, Rig, answers_all, assert_all_entities, attrs_of, cfg, changes_of_connection,
-    closed_port, configs, entity_state, first_states, held_start_rig, kinds_of, local,
-    marked_changes_of_connection, media_state, open, rig, rig_of, rig_on, states_after,
-    status_count, until_probe_idle, until_quiet, wants,
+    closed_port, configs, disconnect, entity_state, first_states, held_start_rig, kinds_of, local,
+    marked_changes_of_connection, media_state, older_receiver, open, rig, rig_of, rig_on,
+    states_after, status_count, until_probe_idle, until_quiet, wants,
 };
 use crate::config_store::DeviceConfig;
 use crate::device::heos::{TEST_HEOS, TEST_HEOS_WAIT, TEST_HEOS_WAITS};
@@ -319,14 +319,7 @@ async fn a_disconnect_during_the_wait_for_heos_sends_the_states_of_the_connectio
         // Time for states that must not come.
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(states_after(&rig.events, DeviceStatus::Connected).is_none());
-        rig.actor
-            .send(DeviceMsg::Disconnect)
-            .await
-            .expect("disconnect");
-        until("the disconnect", || {
-            status_count(&rig.events, DeviceStatus::Disconnected) > 0
-        })
-        .await;
+        disconnect(&rig).await;
         // The entities keep the state of the connection.
         let kinds = states_after(&rig.events, DeviceStatus::Connected)
             .expect("event")
@@ -358,14 +351,7 @@ async fn a_disconnect_without_a_link_during_the_wait_for_heos_sends_the_unavaila
         // during the wait for HEOS.
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(states_after(&rig.events, DeviceStatus::Connected).is_none());
-        rig.actor
-            .send(DeviceMsg::Disconnect)
-            .await
-            .expect("disconnect");
-        until("the disconnect", || {
-            status_count(&rig.events, DeviceStatus::Disconnected) > 0
-        })
-        .await;
+        disconnect(&rig).await;
         let kinds = states_after(&rig.events, DeviceStatus::Connected)
             .expect("event")
             .expect("states");
@@ -736,14 +722,7 @@ async fn an_item_that_still_plays_after_a_reconnect_keeps_its_position() {
         until("the song", || !sends_with_title(&rig, "A Song").is_empty()).await;
         let first = sends_with_title(&rig, "A Song").remove(0);
         assert_eq!(Some(&Value::from(0)), first.get("media_position"));
-        rig.actor
-            .send(DeviceMsg::Disconnect)
-            .await
-            .expect("disconnect");
-        until("the disconnect", || {
-            status_count(&rig.events, DeviceStatus::Disconnected) > 0
-        })
-        .await;
+        disconnect(&rig).await;
         let before = sends_with_title(&rig, "A Song").len();
         rig.actor.send(DeviceMsg::Connect).await.expect("connect");
         until("the song of the new connection", || {
@@ -765,15 +744,7 @@ async fn a_new_item_after_a_reconnect_has_no_length_until_heos_reports_the_posit
     local(async {
         let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
         let rig = rig_at_100(&heos).await;
-        let closed = status_count(&rig.events, DeviceStatus::Disconnected);
-        rig.actor
-            .send(DeviceMsg::Disconnect)
-            .await
-            .expect("disconnect");
-        until("the disconnect", || {
-            status_count(&rig.events, DeviceStatus::Disconnected) > closed
-        })
-        .await;
+        disconnect(&rig).await;
         heos.play(HeosItem {
             song: "Another Song",
             ..HeosItem::song()
@@ -1291,16 +1262,9 @@ async fn heos_is_not_asked_below_comm_api_version_0301() {
     local(async {
         let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
         TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
-        let http = Fake::start_with_info(
-            b"<Device_Info><CommApiVers>0300</CommApiVers><ModelName>AVR-X2100W</ModelName>\
-            <DeviceZones>2</DeviceZones><MacAddress>0123456789AB</MacAddress></Device_Info>",
-        )
-        .await;
-        let rig = rig_on(http, |_| cfg(), answers_all, QUICK).await;
+        let rig = rig_on(older_receiver().await, |_| cfg(), answers_all, QUICK).await;
         until("connected", || {
-            rig.events.lock().expect("lock").iter().any(|event| {
-                matches!(event, Event::Status { status, .. } if *status == DeviceStatus::Connected)
-            })
+            status_count(&rig.events, DeviceStatus::Connected) >= 1
         })
         .await;
         // Time for HEOS commands that must not come.
@@ -1437,14 +1401,7 @@ async fn the_heos_client_is_new_after_a_disconnect() {
         let rig = rig(answers_all, QUICK).await;
         until("HEOS connected", || heos.count("player/get_players") >= 1).await;
         let reads = heos.count("player/get_players");
-        rig.actor
-            .send(DeviceMsg::Disconnect)
-            .await
-            .expect("disconnect");
-        until("disconnected", || {
-            status_count(&rig.events, DeviceStatus::Disconnected) >= 1
-        })
-        .await;
+        disconnect(&rig).await;
         let connected = status_count(&rig.events, DeviceStatus::Connected);
         rig.actor.send(DeviceMsg::Connect).await.expect("connect");
         until("connected again", || {
@@ -1542,15 +1499,7 @@ async fn first_player(rig: &Rig, nth: usize) -> (bool, serde_json::Map<String, V
 /// Close the connection with a [`DeviceMsg::Disconnect`], so the entities keep their state, and
 /// connect again: a wake-up from standby.
 async fn wake_up(rig: &Rig) {
-    let closed = status_count(&rig.events, DeviceStatus::Disconnected);
-    rig.actor
-        .send(DeviceMsg::Disconnect)
-        .await
-        .expect("disconnect");
-    until("the disconnect", || {
-        status_count(&rig.events, DeviceStatus::Disconnected) > closed
-    })
-    .await;
+    disconnect(rig).await;
     rig.actor.send(DeviceMsg::Connect).await.expect("connect");
 }
 

@@ -164,8 +164,8 @@ impl TestDriver {
     /// The library reads its environment variables at the start: an invalid
     /// `UC_INTEGRATION_HTTP_PORT` or `UC_INTEGRATION_INTERFACE` makes the start fail, an invalid
     /// `UC_SETUP_TIMEOUT` is logged as an error and counts as not set, a valid
-    /// `UC_API_MSG_TRACING` is used, and a `UC_INTEGRATION_WEBSOCKET_TOKEN` makes the driver ask
-    /// each Remote for that token.
+    /// `UC_API_MSG_TRACING` is used, and a `UC_INTEGRATION_WEBSOCKET_TOKEN` makes the test Remotes
+    /// fail to connect, so a test run must not set it.
     pub async fn start_with(
         configure: impl FnOnce(IntegrationBuilder) -> IntegrationBuilder,
     ) -> Self {
@@ -1555,19 +1555,7 @@ struct Closes {
 
 impl FakeHeos {
     pub async fn start(ip: &'static str, item: HeosItem) -> Self {
-        Self::start_at(0, ip, item).await
-    }
-
-    /// As [`FakeHeos::start`], on `port`. 0 picks a free port.
-    pub async fn start_at(port: u16, ip: &'static str, item: HeosItem) -> Self {
-        let (listener, port) = if port == 0 {
-            plain_listener("127.0.0.1").await
-        } else {
-            let listener = TcpListener::bind(("127.0.0.1", port))
-                .await
-                .expect("bind the fake HEOS port");
-            (listener, port)
-        };
+        let (listener, port) = plain_listener("127.0.0.1").await;
         let item = Arc::new(Mutex::new(item));
         let received = Arc::new(Mutex::new(Vec::new()));
         let events = tokio::sync::broadcast::Sender::new(16);

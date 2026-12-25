@@ -40,6 +40,9 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
   rules of
   [ADR 0061](docs/adr/0061-speaker-settings-are-not-changed-while-a-dirac-live-filter-is-active.md)
   is reviewed like driver code, and so are the tests and fake devices of the driver.
+- A new or changed device test script sends each action itself when a command can do it, and logs
+  each command with its time. A person acts only where no command can do it, and only on a cue from
+  the script, because a person cannot time an action to the second.
 - Write code, comments and docs in short, simple American English. Comments describe the code as
   it is; they never refer to chats or to earlier versions of the code.
 
