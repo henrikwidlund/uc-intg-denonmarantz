@@ -23,4 +23,4 @@
 - [x] 4.1 `cargo clippy --all-targets` and the touched tests with the setup, link, allocation, entity set and position tests.
 - [x] 4.2 The checks of the project context.
 - [x] 4.3 `tools/remote-sim` with a real receiver: the regression run. Ask first.
-- [ ] 4.4 `tools/manual_test.sh` with a real Remote: the setup pages show their texts, and a button press that wakes the Remote reaches the receiver. Ask first.
+- [x] 4.4 `tools/manual_test.sh` with a real Remote: the setup pages show their texts, and a button press that wakes the Remote reaches the receiver. Ask first.
