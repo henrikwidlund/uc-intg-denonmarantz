@@ -2878,7 +2878,19 @@ pub async fn suspended_wake(ctx: &mut Ctx) -> Check {
                     ctx.client.listen_ms(100).await?;
                 }
             }
-            let (_, before) = dimmers(ctx, &sensor);
+            // A step whose delay ended while the driver was paused is sent when the driver goes
+            // on, before the stop. Wait until the dimmer has had one value for 1 s.
+            let (_, mut before) = dimmers(ctx, &sensor);
+            let mut same_since = Instant::now();
+            let deadline = Instant::now() + Duration::from_millis(STANDBY_REPORT_MS);
+            while same_since.elapsed() < Duration::from_secs(1) && Instant::now() < deadline {
+                ctx.client.listen_ms(100).await?;
+                let (_, now) = dimmers(ctx, &sensor);
+                if now != before {
+                    before = now;
+                    same_since = Instant::now();
+                }
+            }
             // A run that goes on sends its next step in this time.
             ctx.client.listen_ms(STOPPED_DELAY_MS + 500).await?;
             let (_, after) = dimmers(ctx, &sensor);

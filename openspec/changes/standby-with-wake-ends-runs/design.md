@@ -189,6 +189,14 @@ the default features, without them and with `sensitive-logs`. Then `tools/remote
 real receiver: the step `suspended_wake`, and `standby` and `quick_wake`, which must still pass.
 The real Remote check is part of the next Remote test: a button that wakes the Remote is sent.
 
+Receiver run on 2026-12-25 (AVC-A10H, `tools/remote-sim`): `standby` and `quick_wake` passed.
+`suspended_wake` passed in both cases: the driver read the standby and its end together, the
+link logged "standby ended before it was seen, ending the runs that send", the run stopped
+after 2 steps and the connection stayed. The second step of the run was due while the driver
+was paused and went out when the driver ran again, before the stop. A first run of the step
+failed for that reason in the check itself: it read the dimmer before the receiver had
+reported that step. The step now waits until the dimmer has had one value for 1 s.
+
 ## Open Questions
 
 None. The owner decided to port the model of the Apple TV driver, also for a hold that waits

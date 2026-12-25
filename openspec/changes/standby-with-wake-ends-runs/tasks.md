@@ -31,5 +31,5 @@ touches only `tools/remote-sim`. Phase 5 depends on all others.
 - [x] 5.1 Clippy with all targets and the touched tests by name. Break checks: with a `stop_sends` that does nothing, the new actor tests of the run and the hold fail; with the stop checks of a waiting hold and of a waiting run turned around, the tests of 1.4 for them fail.
 - [x] 5.2 `OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --changes --strict --no-interactive`.
 - [x] 5.3 The check commands of `README.md`, section "Development", once.
-- [ ] 5.4 `tools/remote-sim` with a real receiver, run by the owner: `--only suspended_wake`, then `standby` and `quick_wake`. Ask first. Write the result into design.md (Migration Plan).
+- [x] 5.4 `tools/remote-sim` with a real receiver, run by the owner: `--only suspended_wake`, then `standby` and `quick_wake`. Ask first. Write the result into design.md (Migration Plan).
 - [ ] 5.5 Real Remote, in the next Remote test: a button that wakes the Remote is sent, and a sequence that ran at the standby does not go on.

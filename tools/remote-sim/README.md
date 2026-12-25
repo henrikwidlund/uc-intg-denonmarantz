@@ -881,8 +881,10 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
     steps. After 1.5 s the driver is stopped and the standby event is sent. After 8 s the wake-up event and
     the command of the case are sent, with no wait for an answer, and the driver runs again (SIGCONT).
   - The command must be answered with code 200. The driver log must have the line "stopped, steps sent" for
-    the run within 3 s, and the dimmer on the second connection must not change in the next 2.5 s. Without
-    the second connection the dimmer is not checked, and the note says so.
+    the run within 3 s. The second step of the run is due while the driver is stopped, so the driver can
+    send it right when it runs again, before the stop: the check waits until the dimmer on the second
+    connection has had one value for 1 s. The dimmer must then not change in the next 2.5 s. Without the
+    second connection the dimmer is not checked, and the note says so.
   - The connection to the receiver must stay: no status line of the driver, no lost telnet link, no driver
     line at level WARN or ERROR, and no entity that becomes unavailable.
   - A new command ends a run also without a standby, so only the case with the wake-up alone shows that the
