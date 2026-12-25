@@ -45,7 +45,7 @@ The driver SHALL not send a pair equal to the sent pair. When the state and leng
 ones, it SHALL also not send: while playing with a length, a pair with the same start (time minus
 position) as the sent pair; while not playing, or playing without a length, the sent position with
 any time; while playing without a length, also a pair with the same start. This does not hold for
-the next pair after a wake-up, a new connection or a clear of the media.
+the next pair after a wake-up or a new connection.
 
 #### Scenario: HEOS plays on
 - **WHEN** HEOS plays a song with a length and the next send has a pair with the same start

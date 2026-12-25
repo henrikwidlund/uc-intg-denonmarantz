@@ -96,6 +96,14 @@ before its removal.
 - **WHEN** a receiver is switched from telnet to the HTTP connection mode
 - **THEN** the entities that need telnet leave the available entities, and the media player and the remote entity stay
 
+#### Scenario: A new name
+- **WHEN** the name of a receiver changes
+- **THEN** the Remote gets an `entity_available` event with the new name for each entity of the receiver
+
+#### Scenario: A change that no definition shows
+- **WHEN** the configuration of a receiver changes in a value that no entity definition has
+- **THEN** the Remote gets no `entity_available` event
+
 ### Requirement: Entities of a receiver go out in kind order
 The driver SHALL add the entities of a receiver, and send the states that it reports in one
 change, in this order: the media player, the remote entity, the selects, the sensors, the
