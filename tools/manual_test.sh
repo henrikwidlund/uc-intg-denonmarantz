@@ -5,8 +5,8 @@
 # Guided manual test with a real Remote and receiver.
 #
 # This script covers only what needs a real Remote: the driver is found with mDNS, the setup
-# pages, the entities on the Remote, the pages of the remote entity and a held button, the sleep
-# and wake of the Remote, press-and-hold (UC_PRESS_AND_HOLD=1, not with the driver installed on
+# pages (also with a `.local` host name), the entities on the Remote, the pages of the remote entity
+# and a held button, the sleep and wake of the Remote, press-and-hold (UC_PRESS_AND_HOLD=1, not with the driver installed on
 # the Remote) and, with the driver installed on the Remote, a log export from the Remote. The
 # program tools/remote-sim tests everything else, also the checks that ask the owner a question.
 # Run it first.
@@ -200,6 +200,24 @@ download_package() {
         return
     fi
     echo "$PWD/test-results/remote-package/$name"
+}
+
+# Lists the receivers that announce a web page with mDNS, with their `.local` host names. A
+# Denon or Marantz receiver is one of them.
+local_names() {
+    local names name
+    names=$( (dns-sd -B _http._tcp local. & sleep 4; kill $!) 2>/dev/null |
+        awk '$2 == "Add" { $1 = $2 = $3 = $4 = $5 = $6 = ""; sub(/^ +/, ""); print }' | sort -u)
+    if [[ -z "$names" ]]; then
+        echo "No web page found with mDNS. Take the name from the router or the receiver menu and add .local."
+        return
+    fi
+    while IFS= read -r name; do
+        (dns-sd -L "$name" _http._tcp local. & sleep 2; kill $!) 2>/dev/null |
+            awk -v n="$name" '/can be reached at/ {
+                for (i = 1; i <= NF; i++) if ($i == "at") { h = $(i + 1); sub(/\.:[0-9]+$/, "", h); print n ": " h; exit }
+            }'
+    done <<<"$names"
 }
 
 # Counts the driver lines of a log export from the Remote since TEST_START_UTC and shows its
@@ -405,9 +423,10 @@ step "Setup: discovery and options" \
 Pick the receiver. Press Next. Keep the defaults on the page 'Options for ...'. Press Next.
 Then start the setup again: 'Configuration mode' > 'Configure a receiver' > Next. Press Next on the
 next page without a change.
-Then start the setup again with 'Advanced setup' ticked, and choose 'Configure a receiver': write the host
-name of the receiver in the address field (for example the name that the router shows). Press Next. Open
-'Configure a receiver' again, then cancel." \
+Then start the setup again with 'Advanced setup' ticked, and choose 'Configure a receiver': write the
+'.local' host name of the receiver in the address field. Press Enter to list the names: use the line of the
+receiver. Press Next. Open 'Configure a receiver' again, then cancel.
+At the end, set the IP address of the receiver again in the same way." \
 "A page 'Choose your Denon or Marantz AVR' has the receiver. The page 'Options for <name> (<model> -
 <address>)' has these fields, with the defaults of the chosen receiver: show all sources, manufacturer,
 connection mode, Dirac, AM/FM tuner, signal check time (5 s; not on receivers from before about 2016) and a
@@ -417,8 +436,10 @@ On each page, all notes and field labels show in full: no text is cut or ends wi
 The setup ends with success in about a second.
 The page 'Configure <name>' shows the same fields with the saved values. With 'Advanced setup' it also
 shows the address.
-With the host name the setup also ends with success, and the address field then shows the host name." \
-"recent_log 'discovering|added|not found|host name|WARN|ERROR'"
+With the '.local' name the setup also ends with success in a few seconds, the address field then shows
+the name, and the entities stay available. This matters most with the driver installed on the Remote:
+there the name is looked up by the Remote, not by the Mac." \
+"local_names; $LOG_PROBLEMS"
 
 step "Setup: entities" \
 "Setup is done." \

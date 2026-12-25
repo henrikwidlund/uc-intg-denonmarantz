@@ -21,6 +21,7 @@
 ## 4. Sim (file-disjoint from 1 to 3, except that it builds `src/speaker_text.rs`)
 
 - [x] 4.1 `tools/remote-sim/src/checks.rs`: `standby_run` checks a `send_cmd` and a `send_cmd_sequence`. `tools/remote-sim/README.md`: the text of the step.
+- [x] 4.2 `tools/manual_test.sh`: the setup step uses the `.local` host name of the receiver and lists the names with `dns-sd`.
 
 ## 5. Docs
 
