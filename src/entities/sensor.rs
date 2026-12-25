@@ -252,8 +252,9 @@ pub const fn groups(kind: SensorKind) -> Dirty {
     use SensorKind as S;
     match kind {
         S::VolumeDb | S::VolumeAbsolute => Dirty::VOLUME,
-        // The signal gives the name of the sound, else the sound mode does.
-        S::SoundMode => Dirty::SIGNAL.or(Dirty::SOUND_MODE),
+        // The signal gives the name of the sound, else the sound mode does, with the name of the
+        // sound mode list.
+        S::SoundMode => Dirty::SIGNAL.or(Dirty::SOUND_MODE).or(Dirty::SOUND_MODES),
         S::InputSource => Dirty::SOURCE.or(Dirty::SOURCES),
         S::Mute => Dirty::MUTE,
         S::Dimmer => Dirty::DIMMER,
@@ -342,6 +343,22 @@ fn pick<T, R>(io: &InOut<T>, input: bool, f: impl FnOnce(&T) -> R) -> Option<R> 
     value.as_ref().map(f)
 }
 
+/// The sound mode of the `MS` event, with the name of the sound mode list when a name has the same
+/// words: `DOLBY ATMOS` shows `Dolby Atmos`, as the audio information of the receiver does. Without
+/// such a name it is the text of the receiver.
+fn sound_mode_name<'a>(
+    device: &'a denon_marantz::DeviceState,
+    zone: &'a denon_marantz::ZoneState,
+) -> Option<&'a str> {
+    let raw = zone.sound_mode.as_deref()?;
+    Some(
+        device
+            .sound_modes
+            .entry_named(raw)
+            .map_or(raw, |entry| entry.name.as_str()),
+    )
+}
+
 /// Value and unit of a sensor. `None`: the value has no unit.
 fn value(v: &View<'_>, kind: SensorKind) -> (SensorValue, Option<&'static str>) {
     let zone = v.state.zone(Zone::Main);
@@ -360,7 +377,12 @@ fn value(v: &View<'_>, kind: SensorKind) -> (SensorValue, Option<&'static str>) 
     let value = match kind {
         SensorKind::VolumeDb => number(zone.volume.map(|x| round1(f64::from(x.db())))),
         SensorKind::VolumeAbsolute => number(zone.volume.map(absolute_volume)),
-        SensorKind::SoundMode => text(signal.audio_sound.as_deref().or(zone.sound_mode.as_deref())),
+        SensorKind::SoundMode => text(
+            signal
+                .audio_sound
+                .as_deref()
+                .or_else(|| sound_mode_name(device, zone)),
+        ),
         SensorKind::InputSource => text(
             zone.source
                 .as_ref()

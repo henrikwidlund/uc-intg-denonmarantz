@@ -10,6 +10,12 @@ A section without text stops the release.
 
 ## [Unreleased]
 
+### Changed
+
+- While the receiver sends no audio information, the Audio Output sensor shows the name of the
+  receiver's sound mode list (for example `Dolby Atmos`) for the mode that the receiver reports in
+  capitals (`DOLBY ATMOS`), when the list has a name with the same words.
+
 ## [0.0.9-pre13] - 2026-12-24
 
 ### Added
