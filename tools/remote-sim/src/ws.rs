@@ -119,6 +119,16 @@ fn close_text(reason: &DisconnectReason) -> String {
     }
 }
 
+/// The `msg_data` of an `entity_command` request.
+fn command_data(entity_type: &str, entity_id: &str, cmd_id: &str, params: Value) -> Value {
+    json!({
+        "entity_type": entity_type,
+        "entity_id": entity_id,
+        "cmd_id": cmd_id,
+        "params": params,
+    })
+}
+
 impl Client {
     pub async fn connect(port: u16) -> Result<Self, Fail> {
         let (tx, inbound) = mpsc::unbounded_channel();
@@ -222,10 +232,23 @@ impl Client {
 
     /// Send a request and wait for the response.
     pub async fn request(&mut self, msg: &str, data: Value) -> Result<Value, Fail> {
+        let id = self.send_request(msg, data).await?;
+        self.response(id, msg).await
+    }
+
+    /// Send a request without a wait, for example while the driver is stopped. Returns the id for
+    /// [`Self::response`]. Call [`Self::response`] before any other wait of the client: other
+    /// waits drop the response.
+    pub async fn send_request(&mut self, msg: &str, data: Value) -> Result<u32, Fail> {
         self.next_id += 1;
         let id = self.next_id;
         self.send(json!({ "kind": "req", "id": id, "msg": msg, "msg_data": data }))
             .await?;
+        Ok(id)
+    }
+
+    /// Wait for the response to the request `id` of `msg`.
+    pub async fn response(&mut self, id: u32, msg: &str) -> Result<Value, Fail> {
         let deadline = Instant::now() + ANSWER_LIMIT;
         loop {
             match self.pump(deadline).await? {
@@ -271,15 +294,25 @@ impl Client {
         let response = self
             .request(
                 "entity_command",
-                json!({
-                    "entity_type": entity_type,
-                    "entity_id": entity_id,
-                    "cmd_id": cmd_id,
-                    "params": params,
-                }),
+                command_data(entity_type, entity_id, cmd_id, params),
             )
             .await?;
         Ok((response, start.elapsed()))
+    }
+
+    /// Send an entity command without a wait, see [`Self::send_request`].
+    pub async fn send_command(
+        &mut self,
+        entity_type: &str,
+        entity_id: &str,
+        cmd_id: &str,
+        params: Value,
+    ) -> Result<u32, Fail> {
+        self.send_request(
+            "entity_command",
+            command_data(entity_type, entity_id, cmd_id, params),
+        )
+        .await
     }
 
     /// A command that must work and be answered in less than 10 s.

@@ -16,6 +16,12 @@ A section without text stops the release.
   receiver's sound mode list (for example `Dolby Atmos`) for the mode that the receiver reports in
   capitals (`DOLBY ATMOS`), when the list has a name with the same words.
 
+### Fixed
+
+- A remote sequence, a repeat or a held button (`UC_PRESS_AND_HOLD`) that ran when the Remote
+  went to standby ends also when the standby is over before the driver sees it, for example
+  because the driver was suspended with the Remote. It went on after the wake.
+
 ## [0.0.9-pre13] - 2026-12-24
 
 ### Added

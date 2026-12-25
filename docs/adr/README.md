@@ -100,3 +100,4 @@ what is currently in force. See [docs/workflow.md](../workflow.md) and
 | [0068](0068-an-invalid-setup-timeout-does-not-stop-the-driver.md) | An invalid `UC_SETUP_TIMEOUT` does not stop the driver | Accepted, supersedes part of 0012 |
 | [0069](0069-a-process-test-starts-the-built-driver.md) | A process test starts the built driver | Accepted, supersedes part of 0036 |
 | [0070](0070-the-receiver-library-decides-which-text-can-turn-the-main-zone-on.md) | The receiver library decides which text can turn the main zone on | Accepted, supersedes part of 0061, 0062, 0064 and 0066 |
+| [0071](0071-a-standby-that-ended-before-the-link-saw-it-ends-the-runs-that-send.md) | A standby that ended before the link saw it ends the runs that send and keeps the commands that wait | Accepted |

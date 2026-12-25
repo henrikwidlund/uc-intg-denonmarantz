@@ -917,6 +917,23 @@ impl DenonActor {
         self.schedule_emit(ctx);
     }
 
+    /// See [`DeviceMsg::StandbyEnded`]. The command that woke the Remote can wait in the same
+    /// mailbox batch, so only what sends from before ends, see [`Self::stop_sends`]. It does
+    /// not raise `disconnects`, does not clear `want`, and closes nothing. Then as
+    /// [`DeviceMsg::Connect`]: the connect for a Remote ends a reconnect wait and keeps a running
+    /// connect.
+    ///
+    /// [`DeviceMsg::StandbyEnded`]: crate::device::DeviceMsg::StandbyEnded
+    /// [`DeviceMsg::Connect`]: crate::device::DeviceMsg::Connect
+    pub(super) fn standby_ended(&mut self, ctx: &mut Ctx<Self>) {
+        debug!(
+            "[{}] standby ended before it was seen, the runs that send end",
+            self.cfg.name
+        );
+        self.stop_sends();
+        self.start_connect_for_remote(ctx);
+    }
+
     /// Disconnect, and stay disconnected, see [`DeviceMsg::Disconnect`].
     ///
     /// [`DeviceMsg::Disconnect`]: crate::device::DeviceMsg::Disconnect

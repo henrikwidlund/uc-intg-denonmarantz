@@ -157,9 +157,12 @@ impl Drop for Marked<'_> {
 /// Run the steps of a remote command one after the other: the whole list of actions, `repeat`
 /// times (`[A, B]` twice is `A B A B`). The lock is taken for each step only, so that other
 /// commands, for example the volume buttons, do not wait for a long run. The run ends before the
-/// next step when `stop` gets a new value or its sender is dropped, also while it waits for the
-/// delay or the lock. `Ok(Some(n))`: the run stopped after `n` steps. `Ok(None)`: all steps were
-/// sent.
+/// next step when a stop comes, also while it waits for the delay or the lock. `Ok(Some(n))`:
+/// the run stopped after `n` steps. `Ok(None)`: all steps were sent.
+///
+/// Until the first step has the lock, a stop is a new value of `stop` or the drop of its
+/// sender. From then on, a stop is a new value of `sends`, which the run subscribes to at that
+/// point. A new value of `sends` while the first step waits for the lock does not stop the run.
 ///
 /// A step that sets the filter mark tells the actor when its send has ended, see
 /// [`Expected::mark_around`]. A later step that changes a speaker setting is sent only after the
@@ -172,10 +175,11 @@ pub async fn run_steps(
     expected: &Expected,
     run: &remote::RemoteRun,
     lock: &tokio::sync::Mutex<()>,
-    mut stop: watch::Receiver<()>,
+    (mut stop, sends): (watch::Receiver<()>, &watch::Sender<()>),
 ) -> Result<Option<u64>, ServiceError> {
     let avr: &Avr = target.avr();
     let mut sent: u64 = 0;
+    let mut waits = true;
     let mut values = RunValues::default();
     for _ in 0..run.repeat {
         for action in &run.actions {
@@ -191,6 +195,15 @@ pub async fn run_steps(
                 _ = stop.changed() => return Ok(Some(sent)),
                 guard = lock.lock() => guard,
             };
+            if waits {
+                waits = false;
+                // Subscribed before the check: a stop that gives both channels a new value is
+                // seen in one of them.
+                let waited = std::mem::replace(&mut stop, sends.subscribe());
+                if waited.has_changed().unwrap_or(true) {
+                    return Ok(Some(sent));
+                }
+            }
             if let Some(toggle) = action_toggle(action) {
                 let state = values.state(avr);
                 let _mark = expected.mark_around(action);

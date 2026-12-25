@@ -122,6 +122,13 @@ pub enum DeviceMsg {
     Connect,
     /// Disconnect, and stay disconnected.
     Disconnect,
+    /// The Remote went to standby and left it before the link saw the standby, for example
+    /// while the driver was suspended with the Remote. The release can also be another release
+    /// of the last Remote, such as a disconnect or an unsubscribe. The remote runs that send and
+    /// the repeat of a held button end. Commands and remote runs that wait for the connect or
+    /// for the command before them are kept and sent. A hold whose first send has not ended is
+    /// sent and repeats until its release. Then as `Connect`. Nothing closes.
+    StandbyEnded,
     /// Send the media player with the HEOS position of now, if the main zone plays HEOS and HEOS
     /// gave a position, or if the HEOS position changed, also when HEOS cleared it. Else nothing
     /// is sent. A Remote that wakes up needs a position with a new time: it does not count on from

@@ -566,7 +566,8 @@ Volume during the set back:
 
 The steps run in this order: `metadata`, `setup`, `entities`, `states`, `position_sends`, `values`, `signal`, `heos`,
 `media_keys`, `media_info`, `remote_ui`, `standby`, `remote_wake`, `quick_wake`, `unused_receiver`, `selects`,
-`remote_commands`, `standby_run`, `dirac_power_probe`, `mute`, `source`, `sound_mode`, `volume`, `power`, `abort_setup`,
+`remote_commands`, `standby_run`, `suspended_wake`, `dirac_power_probe`, `mute`, `source`, `sound_mode`, `volume`,
+`power`, `abort_setup`,
 `setup_off`, `http_mode`, `configure_options`, `volume_step`, `hold`, `probe_again`, `backup_restore`,
 `unreachable`, `config_file`, `address_lookup`, `driver_restart`, `start_commands`, `debug_log`, `python_config`, `broken_config`,
 `select_sweep`, `extra_entities`, `sound_number_steps`, `settings_restore`, `simple_commands`, `receiver_restart`,
@@ -872,6 +873,29 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
   dimmer back to its start option, also after a failure. Only the dimmer changes; a receiver in standby is switched on first, as in the other checks, and the end steps
   set the power back. The check is skipped if the start dimmer option is not known.
   - A run whose stop was not seen gets a new run of two `DIM ?` queries before the dimmer is set back.
+- `suspended_wake` stops the driver process with SIGSTOP, like a Remote that stops its drivers in standby, while
+  a long run of the remote entity is active. The driver then reads the standby event and the wake-up event at
+  the same time. macOS and Linux only; on other systems the check is skipped.
+  - It does this for two cases, one after the other: a wake-up alone, and a wake-up with a single command, the
+    dimmer query `DIM ?`. Each case starts a `send_cmd` with `DIMMER_TOGGLE`, repeat 20 and 2 s between the
+    steps. After 1.5 s the driver is stopped and the standby event is sent. After 8 s the wake-up event and
+    the command of the case are sent, with no wait for an answer, and the driver runs again (SIGCONT).
+  - The command must be answered with code 200. The driver log must have the line "stopped, steps sent" for
+    the run within 3 s, and the dimmer on the second connection must not change in the next 2.5 s. Without
+    the second connection the dimmer is not checked, and the note says so.
+  - The connection to the receiver must stay: no status line of the driver, no lost telnet link, no driver
+    line at level WARN or ERROR, and no entity that becomes unavailable.
+  - A new command ends a run also without a standby, so only the case with the wake-up alone shows that the
+    end of the standby stops the run. In that case the driver log must have the line "standby ended before it
+    was seen, ending the runs that send" of the link. If it is missing, the check fails and says whether the
+    line "not used by an awake Remote, disconnecting" came in its place.
+  - The driver is stopped for 8 s: `ucr-integration` closes a WebSocket connection after 40 s without data. A
+    longer standby needs a real Remote. The driver can still read the standby before the wake-up: it then
+    disconnects, and the check fails.
+  - At the end it sets the dimmer back to its start option, also after a failure. A driver that is still
+    stopped runs again first, and a run whose stop was not seen gets a new run of two `DIM ?` queries before
+    the dimmer is set back. Only the dimmer changes; a receiver in standby is switched on first, as in the
+    other checks. The check is skipped if the start dimmer option is not known.
 - `debug_log` checks the log level page of the advanced setup with a driver that is started without
   `RUST_LOG` and `UC_LOG_LEVEL`. It sets `log_level.json` back at the end, also after a failure.
   - The driver is started with no chosen level (no `log_level.json`).
@@ -972,8 +996,9 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
   driver must stop by itself after SIGTERM, with the line "Stopped" and exit code 0. The driver must offer the
   same entities right after the start, show the power of the main zone, and then show the values of the
   receiver.
-  - The tool stops the driver with SIGTERM on macOS and Linux and waits up to 6 s for its end. A driver
-    that still runs is killed. On other systems the driver is killed at once.
+  - The tool stops the driver with SIGTERM on macOS and Linux and waits up to 6 s for its end. SIGCONT
+    follows the SIGTERM, so a driver that `suspended_wake` stopped can end. A driver that still runs is killed.
+    On other systems the driver is killed at once.
 - `python_config` starts the driver with a `config.json` of the Python integration, with the serial number as
   the id. The driver must keep the serial number as the key and add the MAC address and the serial number.
   It writes the saved `config.json` back at the end. It is skipped in HTTP mode: the driver does not probe.

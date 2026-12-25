@@ -32,7 +32,7 @@ flowchart LR
     link -- "Panicked" --> mgr
     lib_intg -- "entity command" --> handlers
     handlers -- "Command" --> dev
-    link -- "Connect, Disconnect,<br/>RefreshPosition, SendAll" --> dev
+    link -- "Connect, Disconnect, StandbyEnded,<br/>RefreshPosition, SendAll" --> dev
     dev -- "DeviceEvent:<br/>Changes, Status" --> link
     link -- "entity updates, connection" --> lib_intg
     dev -- "connect, look up" --> disc
@@ -110,6 +110,15 @@ connections to the receivers are not closed: they end with the process.
 - `DeviceLink` (`driver/link.rs`) connects the actor when a Remote starts to use the receiver,
   and disconnects it when no Remote uses it. It sends the changes of the actor to the entities
   and the status of the actor as the connection of the device.
+- The link counts each time the receiver stops being used (`Wanted::released`), also when a
+  Remote uses it again before the link looks. This happens when the driver is suspended with
+  the Remote: after the resume, the link finds the standby and its end together. The link then
+  sends one `StandbyEnded` in place of `Disconnect` and `Connect`, and `RefreshPosition` when
+  the actor is connected. The actor ends the remote runs that send and the repeat of a held
+  button (`stop_sends`), keeps the commands and remote runs that wait for the connect or for the
+  command before them, closes nothing, counts no disconnect, and then does what `Connect` does
+  ([ADR 0071](adr/0071-a-standby-that-ended-before-the-link-saw-it-ends-the-runs-that-send.md)).
+  A release before the `Connect` of the link disconnects nothing.
 - If the receiver can have other entities, the manager syncs them. The Remote keeps the
   definitions of the media player and the remote entity that it got when they were added: they
   must be added again.
@@ -309,8 +318,10 @@ sequenceDiagram
   during the start of a connection asks only while the state has no filter or the filter of the
   state can be old, and it does not mark the filter as old.
 - A remote command with more than one step runs in the background. Any new command that can be
-  sent, a `Disconnect` (standby of the Remote) or a closed connection ends it. A command past its
-  deadline does not. Without press-and-hold, `stop_send` is not supported.
+  sent, a `Disconnect` (standby of the Remote) or a closed connection ends it. A `StandbyEnded`
+  (a standby that ended before the link saw it) ends it only when it sends already: a run that
+  waits for the connect or for the command before it is kept and sent. A command past its
+  deadline does not end it. Without press-and-hold, `stop_send` is not supported.
 - Press-and-hold is off by default. `UC_PRESS_AND_HOLD` (`1` or `true`), read once at the start,
   turns it on: the remote entity and the media player then have the feature `press_and_hold`,
   and the library sends a held button as one hold and, when the hold ends, one release. A
@@ -351,6 +362,9 @@ sequenceDiagram
   a new command, the release, the stop, a `Disconnect` (also at standby) and a close of the
   connection. A run or a repeat also ends after a send that fails. A hold that ends before its
   first send ended sends no repeat.
+- `stop_sends` ends the runs that send and the repeat at a `StandbyEnded`. A hold that has not
+  ended its first send at the `StandbyEnded` is kept with its repeat: it is sent and repeats
+  until its release. The library sends the release of a hold from before the standby.
 - Play, pause, stop, next, previous, repeat and shuffle go to HEOS while the media player shows
   HEOS.
 

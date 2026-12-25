@@ -93,10 +93,10 @@ async fn sent_by_run(p: Value) -> Vec<String> {
     let avr = crate::device::discovery::GatedAvr::from(fake.avr().await);
     let run = remote_run(&p);
     let lock = tokio::sync::Mutex::new(());
-    let (_stop_tx, stop) = watch::channel(());
+    let (stop_tx, stop) = watch::channel(());
     let (cfg, expected) = (cfg(), Expected::default());
     let known = fake.commands().len();
-    let stopped = run_steps(&avr, None, &cfg, &expected, &run, &lock, stop)
+    let stopped = run_steps(&avr, None, &cfg, &expected, &run, &lock, (stop, &stop_tx))
         .await
         .expect("the run works");
     assert_eq!(None, stopped);
@@ -330,9 +330,10 @@ async fn a_sequence_ends_at_a_speaker_setting_while_the_dirac_filter_is_not_know
         let avr = crate::device::discovery::GatedAvr::from(fake.avr().await);
         let run = remote_run(&json!({ "sequence": ["cursor_up", name], "repeat": 2 }));
         let lock = tokio::sync::Mutex::new(());
-        let (_stop_tx, stop) = watch::channel(());
+        let (stop_tx, stop) = watch::channel(());
         let known = fake.commands().len();
-        let result = run_steps(&avr, None, &cfg(), &Expected::default(), &run, &lock, stop).await;
+        let stops = (stop, &stop_tx);
+        let result = run_steps(&avr, None, &cfg(), &Expected::default(), &run, &lock, stops).await;
         assert_eq!(
             Err(ServiceError::Blocked(BlockReason::FilterNotKnown)),
             result,
@@ -1175,9 +1176,10 @@ async fn steps_after_wait(
     let run = cursor_up_run(0);
     let lock = tokio::sync::Mutex::new(());
     let (stop_tx, stop) = watch::channel(());
+    let (sends, _) = watch::channel(());
     let (cfg, expected) = (cfg(), Expected::default());
     let held = lock.lock().await;
-    let steps = run_steps(&avr, None, &cfg, &expected, &run, &lock, stop);
+    let steps = run_steps(&avr, None, &cfg, &expected, &run, &lock, (stop, &sends));
     let release = async {
         tokio::task::yield_now().await;
         let kept = end(stop_tx);
@@ -1224,7 +1226,7 @@ async fn a_stop_before_the_subscribe_does_not_stop_the_run() {
     let run = cursor_up_run(0);
     let lock = tokio::sync::Mutex::new(());
     let (cfg, expected) = (cfg(), Expected::default());
-    let steps = run_steps(&avr, None, &cfg, &expected, &run, &lock, stop);
+    let steps = run_steps(&avr, None, &cfg, &expected, &run, &lock, (stop, &stop_tx));
     let stopped = tokio::time::timeout(crate::test_support::WAIT_LIMIT, steps)
         .await
         .expect("the run ends")
@@ -1241,7 +1243,7 @@ async fn a_stop_during_the_delay_ends_the_run_at_once() {
     let lock = tokio::sync::Mutex::new(());
     let (stop_tx, stop) = watch::channel(());
     let (cfg, expected) = (cfg(), Expected::default());
-    let steps = run_steps(&avr, None, &cfg, &expected, &run, &lock, stop);
+    let steps = run_steps(&avr, None, &cfg, &expected, &run, &lock, (stop, &stop_tx));
     let stopper = async {
         crate::test_support::until("the first step", || !fake.commands().is_empty()).await;
         // The first step was received. A stop during the step or the delay ends the run before the
@@ -1271,7 +1273,7 @@ async fn a_stop_ends_a_repeated_sequence_before_the_next_action() {
     let lock = tokio::sync::Mutex::new(());
     let (stop_tx, stop) = watch::channel(());
     let (cfg, expected) = (cfg(), Expected::default());
-    let steps = run_steps(&avr, None, &cfg, &expected, &run, &lock, stop);
+    let steps = run_steps(&avr, None, &cfg, &expected, &run, &lock, (stop, &stop_tx));
     let stopper = async {
         crate::test_support::until("the first step", || !fake.commands().is_empty()).await;
         stop_tx.send_replace(());

@@ -367,9 +367,14 @@ pub struct DenonActor {
     /// one is dropped at `command::MAX_WAITING_CMDS`.
     waiting_cmds: usize,
     /// Gets a new value at each `stop_runs`: a new command that can be sent, the release of a
-    /// hold, a stop of the Remote, a `Disconnect` and a close of the connection. A remote run and
-    /// the repeat of a hold stop when they get one after their command was received.
+    /// hold, a stop of the Remote, a `Disconnect` and a close of the connection. A remote run
+    /// whose first step has not taken the command lock stops when it gets one after its command
+    /// was received. A hold that gets one before its first send has ended starts no repeat.
     run_stop: watch::Sender<()>,
+    /// Gets a new value at each `stop_runs` and at each `stop_sends`
+    /// ([`DeviceMsg::StandbyEnded`]). A remote run stops when it gets one after its first step
+    /// took the command lock, and the repeat of a hold when it gets one after it started.
+    send_stop: watch::Sender<()>,
     expected: Arc<Expected>,
     timers: Timers,
     /// Stops the start task of the library. Dropping `Started` does not stop it, and it holds
@@ -454,6 +459,7 @@ impl DenonActor {
             cmd_lock: Arc::default(),
             waiting_cmds: 0,
             run_stop: watch::Sender::new(()),
+            send_stop: watch::Sender::new(()),
             expected: Arc::default(),
             timers: Timers::default(),
             start_stopper: None,
@@ -593,6 +599,7 @@ impl DenonActor {
         match msg {
             DeviceMsg::Connect => self.start_connect_for_remote(ctx),
             DeviceMsg::Disconnect => self.disconnect(ctx),
+            DeviceMsg::StandbyEnded => self.standby_ended(ctx),
             DeviceMsg::RefreshPosition => self.refresh_position(ctx),
             DeviceMsg::SendAll => self.emit(),
             DeviceMsg::Stop => {

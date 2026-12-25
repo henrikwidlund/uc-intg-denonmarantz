@@ -53,7 +53,9 @@ struct HeldRepeat {
     /// See [`commands::Job::without_state`]: before the start ends, the repeat goes to the
     /// receiver of the running connect, as the first send did.
     without_state: bool,
-    /// Subscribed after the `stop_runs` of the hold: a later end of the runs ends the repeat.
+    /// Subscribed to `run_stop` after the `stop_runs` of the hold: a later end of the runs
+    /// before the first send has ended starts no repeat. A `stop_sends` in that time does not
+    /// count.
     stop: watch::Receiver<()>,
 }
 
@@ -119,7 +121,8 @@ impl DenonActor {
     /// until the deadline of `msg`. A new command ends the wait and the run (see
     /// [`Self::stop_runs`]). A close of the connection also stops the run. A run that still waits
     /// for the connect then logs why it is not sent, see [`sent`]. A run in progress logs the
-    /// number of sent steps at debug.
+    /// number of sent steps at debug. [`Self::stop_sends`] ends the run only after its first step
+    /// has taken the command lock.
     fn spawn_run(
         &self,
         run: remote::RemoteRun,
@@ -150,6 +153,8 @@ impl DenonActor {
         ctx.spawn(wait, move |(stop, stopped), act: &mut Self, ctx| {
             let avr = act.gated();
             let heos = act.heos.clone();
+            // The run subscribes when its first step has the command lock.
+            let sends = act.send_stop.clone();
             let stale = act.stale(attempt.as_ref(), disconnects);
             // No connection, and no connect that a command waits for.
             let no_link = avr.is_none() && act.running_connect().is_none();
@@ -178,8 +183,9 @@ impl DenonActor {
                     return;
                 };
                 log_sending(name, &msg, received, false);
+                let stops = (stop, &sends);
                 let result =
-                    commands::run_steps(&avr, heos.as_ref(), &cfg, &expected, &run, &lock, stop)
+                    commands::run_steps(&avr, heos.as_ref(), &cfg, &expected, &run, &lock, stops)
                         .await;
                 if let Ok(Some(steps)) = result {
                     debug!(
@@ -647,10 +653,22 @@ impl DenonActor {
     /// start ends when its receiver is not used anymore (see [`Self::spawn_repeat`]).
     pub(super) fn stop_runs(&self) {
         self.run_stop.send_replace(());
+        self.send_stop.send_replace(());
+    }
+
+    /// The end of the remote runs that send and of the repeat of a held button, for
+    /// [`DeviceMsg::StandbyEnded`]. A remote run whose first step has not taken the command lock
+    /// goes on: it waits for the connect or for the command before it. A hold whose first send
+    /// has not ended keeps its repeat, which then runs until the release.
+    ///
+    /// [`DeviceMsg::StandbyEnded`]: crate::device::DeviceMsg::StandbyEnded
+    pub(super) fn stop_sends(&self) {
+        self.send_stop.send_replace(());
     }
 
     /// The repeat of the hold in `job`, if its button repeats, for [`Self::spawn_repeat`]. Called
-    /// after [`Self::stop_runs`] of the hold: a later end of the runs ends the repeat.
+    /// after [`Self::stop_runs`] of the hold: a later end of the runs before the first send has
+    /// ended starts no repeat. A [`Self::stop_sends`] in that time does not count.
     fn held_repeat(&self, job: &commands::Job) -> Option<HeldRepeat> {
         let (action, pace) = job.hold_repeat()?;
         Some(HeldRepeat {
@@ -666,24 +684,29 @@ impl DenonActor {
 
     /// Start the repeat of a held button after its first send, see
     /// [`commands::repeat_action`]. `started` is the start of the first send. Nothing repeats
-    /// when the hold ended before: `stop` has a new value, for example from the release.
+    /// when the hold ended before: `stop` has a new value, for example from the release. A
+    /// [`Self::stop_sends`] before this call does not end the hold.
     ///
     /// The repeat goes to the receiver that [`Self::target`] gives when the first send ends:
     /// before the start ends, an action that does not read the state goes to the receiver of the
     /// running connect. That receiver becomes the live one when the start works, and the repeat
-    /// goes on. The repeat ends at each [`Self::stop_runs`], which includes a close. Before the
-    /// start ends, it also ends when that receiver is not used anymore, see `early_end`.
+    /// goes on. The repeat ends at each later [`Self::stop_runs`], which includes a close, and at
+    /// each later [`Self::stop_sends`]. Before the start ends, it also ends when that receiver is
+    /// not used anymore, see `early_end`.
     fn spawn_repeat(&self, hold: HeldRepeat, started: Instant, ctx: &mut Ctx<Self>) {
         let HeldRepeat {
             name,
             action,
             pace,
             without_state,
-            mut stop,
+            stop,
         } = hold;
         if stop.has_changed().unwrap_or(true) {
             return;
         }
+        // Subscribed in the same pass of the actor as the check: each later `stop_runs` and
+        // `stop_sends` is seen.
+        let mut stop = self.send_stop.subscribe();
         let early = self.avr.is_none();
         let Some(avr) = self.target(without_state).avr else {
             debug!(

@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use ws::Client;
 
 /// All steps in the order of [`run`].
-const STEPS: [&str; 48] = [
+const STEPS: [&str; 49] = [
     "metadata",
     "setup",
     "entities",
@@ -53,6 +53,7 @@ const STEPS: [&str; 48] = [
     "selects",
     "remote_commands",
     "standby_run",
+    "suspended_wake",
     "dirac_power_probe",
     "mute",
     "source",
@@ -1392,6 +1393,8 @@ async fn middle_steps(ctx: &mut Ctx) {
     ctx.step("remote_commands", checks::remote_commands).await;
     // Runs only with `--only standby_run`.
     ctx.step("standby_run", checks::standby_run).await;
+    // Stops the driver process over a standby, like a Remote in standby.
+    ctx.step("suspended_wake", checks::suspended_wake).await;
     // Runs only with `--only dirac_power_probe`.
     ctx.step("dirac_power_probe", checks::dirac_power_probe)
         .await;

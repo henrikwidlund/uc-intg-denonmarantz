@@ -2703,6 +2703,243 @@ pub async fn standby_run(ctx: &mut Ctx) -> Check {
     first_error(result, undo)
 }
 
+/// Time in s that [`suspended_wake`] keeps the driver process stopped. Far below the 40 s after
+/// which `ucr-integration` closes a WebSocket connection with no data.
+const SUSPEND_SECS: u64 = 8;
+
+/// The single command that [`suspended_wake`] sends with the wake-up: a query of the dimmer, so
+/// it changes nothing on the receiver.
+const WAKE_QUERY: &str = "DIM ?";
+
+/// Part of the driver line when the link finds a standby together with its end. The id of the
+/// receiver comes before it.
+const STANDBY_ENDED_LINE: &str = "] standby ended before it was seen, ending the runs that send";
+
+/// Checks that the link found the standby together with its end: the driver log has
+/// [`STANDBY_ENDED_LINE`]. The error says which line of the link came in its place:
+/// [`NOT_IN_USE_LINE`] of a standby that the driver read before the wake-up, or none.
+fn found_with_its_end(log: &LogText) -> Result<(), String> {
+    if log.driver_has(STANDBY_ENDED_LINE) {
+        return Ok(());
+    }
+    let came = if log.driver_has(NOT_IN_USE_LINE) {
+        format!("{NOT_IN_USE_LINE:?} came, the driver read the standby before the wake-up")
+    } else {
+        "no line of the link came".to_owned()
+    };
+    Err(format!("no driver line {STANDBY_ENDED_LINE:?}: {came}"))
+}
+
+/// Checks the driver log of a standby that ended while the driver process was stopped: the
+/// connection to the receiver must stay. No status line of the driver, no lost telnet link and no
+/// driver line at level WARN or ERROR.
+fn after_suspended(log: &LogText) -> Result<(), String> {
+    let statuses: Vec<&str> = log
+        .entries()
+        .filter(|l| new_status(l).is_some())
+        .map(|l| l.line)
+        .collect();
+    if !statuses.is_empty() {
+        return Err(format!(
+            "the connection did not stay: {}",
+            statuses.join(" | ")
+        ));
+    }
+    if log.entries().any(|l| is_loss(&l)) {
+        return Err("telnet link lost".to_owned());
+    }
+    let problems: Vec<&str> = log
+        .driver_lines()
+        .filter(LogLine::is_problem)
+        .map(|l| l.line)
+        .collect();
+    if !problems.is_empty() {
+        return Err(format!(
+            "driver lines at WARN or ERROR: {}",
+            problems.join(" | ")
+        ));
+    }
+    Ok(())
+}
+
+/// The Remote stops the driver process in its standby, so the driver can read a standby and the
+/// wake-up after it at the same time. Unix only: the driver process is stopped with SIGSTOP.
+///
+/// Two cases are checked, one after the other: a wake-up alone, and a wake-up with a single
+/// command ([`WAKE_QUERY`]). For each case, a `send_cmd` with `DIMMER_TOGGLE` and repeat 20 is
+/// started with [`STOPPED_DELAY_MS`] between the steps. [`STANDBY_AFTER_MS`] later the driver is
+/// stopped, `enter_standby` is sent, and after [`SUSPEND_SECS`] `exit_standby` and the command of
+/// the case, with no wait for an answer. Then the driver runs again. The command must be answered
+/// with code 200. The driver must log the stop of the run (see [`wait_run_stopped`]), and the
+/// dimmer on the second connection must not change in the time of one more step. The connection
+/// to the receiver must stay (see [`after_suspended`]), and no entity may become unavailable.
+///
+/// A new command ends a run also without a standby, so only the first case shows that the end of
+/// the standby stops the run. In the first case the link of the driver must log that it found
+/// the standby with its end (see [`found_with_its_end`]). The driver can still read the standby
+/// before the wake-up: it then disconnects, and the check fails.
+///
+/// At the end the dimmer is set back to its start option, also after a failure. A driver that is
+/// still stopped runs again first, and a run whose stop was not seen gets a new run before the
+/// dimmer is set back, see [`stop_run`]. Skips if the start dimmer option is not known: the
+/// toggles could not be set back.
+pub async fn suspended_wake(ctx: &mut Ctx) -> Check {
+    const TOGGLE: &str = "DIMMER_TOGGLE";
+    if !cfg!(unix) {
+        return Err(Fail::skip("SIGSTOP needs unix"));
+    }
+    if !ctx.driver.alive() {
+        return Err(Fail::skip(
+            "no driver process that the tool started: SIGSTOP needs its process id",
+        ));
+    }
+    ensure_on(ctx).await?;
+    // The receiver is slow to take a command while the driver reads the start values.
+    wait_start_ended(ctx).await?;
+    let remote = ctx.remote();
+    let mp = ctx.mp();
+    let sensor = ctx.sensor("dimmer");
+    let old = ctx.client.text(&ctx.select("dimmer"), "current_option");
+    if old.is_empty() || old == EMPTY {
+        return Err(Fail::skip("the start dimmer option is not known"));
+    }
+    let mut mark = ctx.driver.line_end().await;
+    // The run was sent and its stop was not seen.
+    let mut open_run = false;
+    // SIGSTOP was sent, or its send failed, and SIGCONT was not sent after it.
+    let mut paused = false;
+    let result = async {
+        let mut notes = Vec::with_capacity(2);
+        for with_command in [false, true] {
+            let case = if with_command {
+                "wake-up with a command"
+            } else {
+                "wake-up alone"
+            };
+            mark = ctx.driver.line_end().await;
+            let (_, at_start) = dimmers(ctx, &sensor);
+            let changes = ctx.client.change_count();
+            open_run = true;
+            ctx.client
+                .command_ok(
+                    "remote",
+                    &remote,
+                    "send_cmd",
+                    json!({ "command": TOGGLE, "repeat": 20, "delay": STOPPED_DELAY_MS }),
+                )
+                .await?;
+            ctx.client.listen_ms(STANDBY_AFTER_MS).await?;
+            paused = true;
+            ensure!(ctx.driver.pause().await, "SIGSTOP of the driver not sent");
+            ctx.client.send_event("enter_standby").await?;
+            ctx.client.listen(SUSPEND_SECS).await?;
+            ctx.client.send_event("exit_standby").await?;
+            let id = if with_command {
+                let query = json!({ "command": WAKE_QUERY });
+                Some(
+                    ctx.client
+                        .send_command("remote", &remote, "send_cmd", query)
+                        .await?,
+                )
+            } else {
+                None
+            };
+            ensure!(ctx.driver.resume().await, "SIGCONT of the driver not sent");
+            paused = false;
+            // Before any other wait of the client: other waits drop the response.
+            if let Some(id) = id {
+                let response = ctx.client.response(id, "entity_command").await?;
+                ensure!(
+                    response["code"] == 200,
+                    "{case}: {WAKE_QUERY} answered with code {}, {}",
+                    response["code"],
+                    response["msg_data"]
+                );
+            }
+            let stopped = wait_run_stopped(ctx, mark, TOGGLE).await;
+            // Before the error of the run: a run that goes on has this cause.
+            if !with_command {
+                let (log, _) = ctx.driver.log_lines(mark).await;
+                found_with_its_end(&log).map_err(|e| Fail::new(format!("{case}: {e}")))?;
+            }
+            let steps =
+                stopped.map_err(|e| Fail::new(format!("{case}: the run was not stopped: {e}")))?;
+            open_run = false;
+            ensure!(steps < 20, "{case}: the driver log says {steps} steps");
+            // The receiver can report a step that was sent before the stop late.
+            if steps > 0 && ctx.oracle.is_some() {
+                let deadline = Instant::now() + Duration::from_millis(STANDBY_REPORT_MS);
+                while dimmers(ctx, &sensor).1 == at_start {
+                    ensure!(
+                        Instant::now() < deadline,
+                        "{case}: the receiver did not report the dimmer step in \
+                         {STANDBY_REPORT_MS} ms"
+                    );
+                    ctx.client.listen_ms(100).await?;
+                }
+            }
+            let (_, before) = dimmers(ctx, &sensor);
+            // A run that goes on sends its next step in this time.
+            ctx.client.listen_ms(STOPPED_DELAY_MS + 500).await?;
+            let (_, after) = dimmers(ctx, &sensor);
+            ensure!(
+                before == after,
+                "{case}: the dimmer of the receiver went from {before} to {after} after the run \
+                 was stopped"
+            );
+            let (log, _) = ctx.driver.log_lines(mark).await;
+            after_suspended(&log).map_err(|e| Fail::new(format!("{case}: {e}")))?;
+            let gone: Vec<&str> = ctx
+                .client
+                .changes_from(changes)
+                .filter(|(_, name, value)| *name == "state" && *value == "UNAVAILABLE")
+                .map(|(entity, _, _)| entity)
+                .collect();
+            ensure!(
+                gone.is_empty(),
+                "{case}: entities became unavailable: {}",
+                gone.join(", ")
+            );
+            notes.push(format!("{case}: run stopped after {steps} steps"));
+        }
+        ctx.client.refresh_states().await?;
+        let state = ctx.client.text(&mp, "state");
+        ensure!(
+            !state.is_empty() && state != "UNAVAILABLE",
+            "state of the media player at the end: {state:?}"
+        );
+        let receiver = if ctx.oracle.is_some() {
+            "the dimmer of the receiver did not change after it"
+        } else {
+            "the dimmer of the receiver is not checked: no second connection"
+        };
+        Ok(format!(
+            "driver stopped {SUSPEND_SECS} s over each standby, connection kept ({}), \
+             {receiver}, state {state}",
+            notes.join(", ")
+        ))
+    }
+    .await;
+    let undo = async {
+        // A driver that stays stopped answers nothing: the other set backs need it.
+        let resumed = if paused && !ctx.driver.resume().await {
+            Err(Fail::new("SIGCONT of the driver not sent"))
+        } else {
+            Ok(())
+        };
+        // A run that goes on would toggle the dimmer after its set back.
+        let stopped = if open_run {
+            stop_run(ctx, &remote, mark, TOGGLE).await
+        } else {
+            Ok(())
+        };
+        let back = select_back(ctx, "dimmer", &old, 10, true).await;
+        join_errors(resumed, join_errors(stopped, back))
+    }
+    .await;
+    first_error(result, undo)
+}
+
 /// Mute and unmute. Runs only if the receiver is not muted and its volume is at or below the
 /// limit: the unmute at the end must not make it loud. Skips while the mute guard holds its mute
 /// ([`guard::mute_held`]). The unmute and its set back after an error go through
@@ -10406,7 +10643,15 @@ mod tests {
             ("ADDRESS_LINE", format!("{ADDRESS_LINE}{{}} -> "), actor),
             (
                 "NOT_IN_USE_LINE",
-                format!("\"[{{}}{NOT_IN_USE_LINE}\", self.device.id()"),
+                format!("\"[{{}}{NOT_IN_USE_LINE}\","),
+                (
+                    "src/driver/link.rs",
+                    include_str!("../../../src/driver/link.rs"),
+                ),
+            ),
+            (
+                "STANDBY_ENDED_LINE",
+                format!("\"[{{}}{STANDBY_ENDED_LINE}\","),
                 (
                     "src/driver/link.rs",
                     include_str!("../../../src/driver/link.rs"),
@@ -12619,6 +12864,55 @@ mod tests {
             mark(0),
             wake_start(&other, mark(0)),
             "only a traced line counts"
+        );
+    }
+
+    #[test]
+    fn found_with_its_end_needs_the_line_of_the_link() {
+        const LINK: &str = "uc_intg_denonmarantz::driver::link";
+        let check = |message: &str| {
+            let text = test_line("DEBUG", LINK, message);
+            found_with_its_end(&LogText::of(&text))
+        };
+        assert_eq!(Ok(()), check(&format!("[A{STANDBY_ENDED_LINE}")));
+        let read_before = check(&format!("[A{NOT_IN_USE_LINE}"));
+        assert!(
+            read_before.is_err_and(|e| e.contains("disconnecting\" came")),
+            "the line that came is named"
+        );
+        let none = found_with_its_end(&LogText::of(""));
+        assert!(none.is_err_and(|e| e.ends_with("no line of the link came")));
+    }
+
+    #[test]
+    fn after_suspended_needs_a_kept_connection() {
+        let check = |text: &str| after_suspended(&LogText::of(text));
+        let stopped = actor(&["[A] \"DIMMER_TOGGLE\" stopped, steps sent: 1"]);
+        assert_eq!(Ok(()), check(""));
+        assert_eq!(Ok(()), check(&stopped));
+        for status in [
+            "[A] status Connected -> Disconnected",
+            "[A] status Disconnected -> Connecting",
+            "[A] status Connecting -> Connected",
+        ] {
+            let text = format!("{stopped}{}", actor(&[status]));
+            assert!(
+                check(&text).is_err_and(|e| e.starts_with("the connection did not stay: ")),
+                "{status}"
+            );
+        }
+        let lost = test_line("WARN", "denon_marantz::telnet", LIBRARY_LOSS);
+        assert_eq!(
+            Err("telnet link lost".to_owned()),
+            check(&format!("{stopped}{lost}"))
+        );
+        let warn = test_line("WARN", ACTOR, "[A] HTTP read failed: timeout");
+        assert_eq!(
+            Err(format!(
+                "driver lines at WARN or ERROR: {}",
+                warn.trim_end()
+            )),
+            check(&format!("{stopped}{warn}"))
         );
     }
 

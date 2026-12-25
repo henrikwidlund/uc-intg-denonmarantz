@@ -13,7 +13,7 @@ use super::tests::test_hooks::{
     Wants,
 };
 use super::tests::{
-    QUICK, Rig, RunCtx, after_the_extra_values, answers_all, avr_on, cfg, changes_count,
+    QUICK, Rig, Run, RunCtx, after_the_extra_values, answers_all, avr_on, cfg, changes_count,
     closed_port, collector, entity_state, local, lock_free, media_state, open, own_addr, rig,
     rig_on, rig_on_timeout, rig_with, send_cmd, setup_change_during_the_disconnect_wait,
     status_count, stored_info, until_quiet, with_dirac_off,
@@ -2540,6 +2540,298 @@ async fn a_command_that_waits_for_a_connect_is_not_sent_after_a_disconnect() {
         // Time for a command that must not come.
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(0, mute_lines(&rig));
+    })
+    .await;
+}
+
+/// What a standby found with its end must not change: the count of `Disconnected` statuses, and
+/// the disconnects and the `want` of the actor. While connected, the connection generation
+/// stays too: each connect and each close raise it.
+async fn close_counts(rig: &Rig) -> (usize, u64, bool, u64) {
+    let (disconnects, want, generation) = rig
+        .actor
+        .send(Run(|act: &mut DenonActor| {
+            (act.disconnects, act.want, act.generation)
+        }))
+        .await
+        .expect("send");
+    let disconnected = status_count(&rig.events, DeviceStatus::Disconnected);
+    (disconnected, disconnects, want, generation)
+}
+
+/// A standby found with its end stops a remote run that sends. The connection stays open, and
+/// the standby counts as no disconnect.
+#[tokio::test]
+async fn a_standby_end_stops_a_remote_run_that_sends() {
+    local(async {
+        let rig = run_in_progress().await;
+        let before = close_counts(&rig).await;
+        rig.actor
+            .send(DeviceMsg::StandbyEnded)
+            .await
+            .expect("standby ended");
+        the_run_has_ended(&rig).await;
+        assert_eq!(before, close_counts(&rig).await);
+        // The connection takes the next command.
+        rig.actor
+            .send(media_command("cursor_down"))
+            .await
+            .expect("send")
+            .expect("cursor down");
+        until("the next command", || rig.telnet.count("MNCDN") == 1).await;
+    })
+    .await;
+}
+
+/// A standby found with its end ends the repeat of a held button, also while the start of the
+/// connection still runs. Nothing closes.
+#[tokio::test]
+async fn a_standby_end_ends_the_repeat_of_a_held_button() {
+    local(async {
+        let rig = hold_in_progress().await;
+        let before = close_counts(&rig).await;
+        rig.actor
+            .send(DeviceMsg::StandbyEnded)
+            .await
+            .expect("standby ended");
+        the_hold_has_ended(&rig).await;
+        assert_eq!(before, close_counts(&rig).await);
+
+        // Longer than the hold below.
+        let (rig, connected) =
+            slow_start_rig_with(Duration::from_millis(600), quick_http().request_timeout).await;
+        let mvup = || sent_lines(&rig, "MVUP");
+        rig.actor
+            .send(hold("volume_up"))
+            .await
+            .expect("send")
+            .expect("hold");
+        until("the first send and 3 repeats", || mvup() >= 4).await;
+        assert_eq!(
+            connected,
+            status_count(&rig.events, DeviceStatus::Connected),
+            "the start still runs"
+        );
+        rig.actor
+            .send(DeviceMsg::StandbyEnded)
+            .await
+            .expect("standby ended");
+        let stopped = mvup();
+        // Time for repeats that must not come.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(mvup() <= stopped + 1, "the hold goes on");
+    })
+    .await;
+}
+
+/// A hold whose first send waits at a standby found with its end is kept with its repeat: it is
+/// sent and repeats until its release.
+#[tokio::test]
+async fn a_hold_that_waits_at_a_standby_end_repeats_until_its_release() {
+    local(async {
+        let rig = rig(answers_all, QUICK).await;
+        until("the first read", || rig.telnet.count("SLP?") >= 1).await;
+        rig.telnet.send("PWON");
+        let before = rig.telnet.count("MVDOWN");
+        rig.actor
+            .send(HoldCommandLock(Duration::from_millis(300)))
+            .await
+            .expect("send");
+        let held = rig.actor.send(hold("volume_down"));
+        rig.actor
+            .send(DeviceMsg::StandbyEnded)
+            .await
+            .expect("standby ended");
+        assert_eq!(Ok(()), held.await.expect("send"));
+        until("the first send and 3 repeats", || {
+            rig.telnet.count("MVDOWN") >= before + 4
+        })
+        .await;
+        let [release, _] = hold_ends();
+        rig.actor
+            .send(release)
+            .await
+            .expect("send")
+            .expect("release");
+        the_hold_has_ended(&rig).await;
+    })
+    .await;
+}
+
+/// A hold whose release comes while its first send waits is sent once and does not repeat, also
+/// when a standby found with its end comes after the release.
+#[tokio::test]
+async fn a_hold_released_while_it_waits_does_not_repeat_after_a_standby_end() {
+    local(async {
+        let rig = rig(answers_all, QUICK).await;
+        until("the first read", || rig.telnet.count("SLP?") >= 1).await;
+        rig.telnet.send("PWON");
+        let before = rig.telnet.count("MVDOWN");
+        rig.actor
+            .send(HoldCommandLock(Duration::from_millis(300)))
+            .await
+            .expect("send");
+        let held = rig.actor.send(hold("volume_down"));
+        let [release, _] = hold_ends();
+        rig.actor
+            .send(release)
+            .await
+            .expect("send")
+            .expect("release");
+        rig.actor
+            .send(DeviceMsg::StandbyEnded)
+            .await
+            .expect("standby ended");
+        assert_eq!(Ok(()), held.await.expect("send"));
+        until("the first send", || rig.telnet.count("MVDOWN") > before).await;
+        // Time for repeats that must not come.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(before + 1, rig.telnet.count("MVDOWN"));
+    })
+    .await;
+}
+
+/// A rig with a remote run of 3 `cursor_up` steps whose first step waits for the command lock,
+/// which is held for 300 ms.
+async fn run_that_waits_for_the_lock() -> Rig {
+    let rig = rig(answers_all, QUICK).await;
+    until("the first read", || rig.telnet.count("SLP?") >= 1).await;
+    rig.telnet.send("PWON");
+    rig.actor
+        .send(HoldCommandLock(Duration::from_millis(300)))
+        .await
+        .expect("send");
+    rig.actor
+        .send(cursor_up_sequence())
+        .await
+        .expect("send")
+        .expect("run");
+    // Time for a step of the run that must not come. No state shows that the run waits for the
+    // lock: if the run comes to the lock late, the test checks less.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(0, mncup_sent(&rig), "the run waits");
+    rig
+}
+
+/// A remote run whose first step waits for the command before it at a standby found with its
+/// end is kept: all its steps are sent when the lock is free.
+#[tokio::test]
+async fn a_sequence_that_waits_for_the_lock_is_sent_after_a_standby_end() {
+    local(async {
+        let rig = run_that_waits_for_the_lock().await;
+        rig.actor
+            .send(DeviceMsg::StandbyEnded)
+            .await
+            .expect("standby ended");
+        until("the steps", || mncup_sent(&rig) >= 3).await;
+    })
+    .await;
+}
+
+/// A new command stops a remote run whose first step waits for the command before it.
+#[tokio::test]
+async fn a_new_command_stops_a_sequence_that_waits_for_the_lock() {
+    local(async {
+        let rig = run_that_waits_for_the_lock().await;
+        rig.actor
+            .send(media_command("cursor_down"))
+            .await
+            .expect("send")
+            .expect("cursor down");
+        until("the new command", || rig.telnet.count("MNCDN") == 1).await;
+        // Time for steps that must not come.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(0, mncup_sent(&rig), "the run was stopped");
+    })
+    .await;
+}
+
+/// A command that waits for the connect at a standby found with its end is kept and sent: the
+/// press that woke the Remote is not dropped. The running connect goes on.
+#[tokio::test]
+async fn a_command_that_waits_for_a_connect_is_sent_after_a_standby_end() {
+    local(async {
+        // The start takes about 6 s.
+        let (rig, connected) =
+            slow_start_rig_with(Duration::from_secs(5), Duration::from_secs(8)).await;
+        let toggle = rig.actor.send(media_command("mute_toggle"));
+        // The command waits for the connect.
+        until_lock_held(&rig).await;
+        rig.http.set_read_delay(Duration::ZERO);
+        let before = close_counts(&rig).await;
+        rig.actor
+            .send(DeviceMsg::StandbyEnded)
+            .await
+            .expect("standby ended");
+        assert_eq!(Ok(()), toggle.await.expect("send"));
+        until("the command", || mute_lines(&rig) == 1).await;
+        assert_eq!(
+            connected + 1,
+            status_count(&rig.events, DeviceStatus::Connected)
+        );
+        // The connect that ran has raised the generation.
+        let after = close_counts(&rig).await;
+        assert_eq!((before.0, before.1, before.2), (after.0, after.1, after.2));
+    })
+    .await;
+}
+
+/// A remote run that waits for the connect at a standby found with its end is kept: all its
+/// steps are sent after the connect.
+#[tokio::test]
+async fn a_sequence_that_waits_for_a_connect_is_sent_after_a_standby_end() {
+    local(async {
+        // The start takes about 6 s.
+        let (rig, connected) =
+            slow_start_rig_with(Duration::from_secs(5), Duration::from_secs(8)).await;
+        rig.actor
+            .send(cursor_up_sequence())
+            .await
+            .expect("send")
+            .expect("run");
+        // No state shows this end: the run waits for the connect (it holds no lock). A fixed wait:
+        // if the end comes late, the test checks less.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        rig.http.set_read_delay(Duration::ZERO);
+        rig.actor
+            .send(DeviceMsg::StandbyEnded)
+            .await
+            .expect("standby ended");
+        until("connected", || {
+            status_count(&rig.events, DeviceStatus::Connected) > connected
+        })
+        .await;
+        until("the steps", || mncup_sent(&rig) >= 3).await;
+    })
+    .await;
+}
+
+/// A standby found with its end in the wait of a `Disconnect` keeps the connection, as a
+/// `Connect` in that wait does.
+#[tokio::test]
+async fn a_standby_end_in_a_disconnect_wait_keeps_the_connection() {
+    local(async {
+        let rig = rig(answers_all, QUICK).await;
+        until("the first read", || rig.telnet.count("SLP?") >= 1).await;
+        let disconnected = status_count(&rig.events, DeviceStatus::Disconnected);
+        rig.actor
+            .send(HoldCommandLock(Duration::from_millis(300)))
+            .await
+            .expect("send");
+        rig.actor.do_send(DeviceMsg::Disconnect);
+        rig.actor
+            .send(DeviceMsg::StandbyEnded)
+            .await
+            .expect("standby ended");
+        // Time for a close at the end of the wait that must not come.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let wants = rig.actor.send(Wants).await.expect("send");
+        assert_eq!((true, DeviceStatus::Connected), (wants.want, wants.status));
+        assert_eq!(
+            disconnected,
+            status_count(&rig.events, DeviceStatus::Disconnected),
+            "the connection was kept"
+        );
     })
     .await;
 }
