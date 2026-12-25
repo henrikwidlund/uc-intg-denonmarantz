@@ -9,9 +9,10 @@ after the checks of the Remote simulator.
 
 ### Requirement: The guided test covers only what needs a real Remote
 The guided test SHALL have steps only for behavior that needs a real Remote: the Remote finds the
-driver with mDNS, the setup pages, the entities on the Remote, the pages of the remote entity and a
-held button, the sleep and wake of the Remote, press-and-hold (optional), and a check of the driver
-log (a log export from the Remote when the driver runs there).
+driver with mDNS, the setup pages (also with a `.local` host name), the entities on the Remote, the
+pages of the remote entity and a held button, the sleep and wake of the Remote, press-and-hold
+(optional), and a check of the driver log (a log export from the Remote when the driver runs
+there).
 
 #### Scenario: The list of steps
 - **WHEN** a maintainer runs `tools/manual_test.sh` with the driver started by the script
