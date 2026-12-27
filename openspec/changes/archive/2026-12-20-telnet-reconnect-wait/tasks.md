@@ -21,5 +21,5 @@
 
 ## 4. Verification
 
-- [ ] 4.1 The checks of the project context.
-- [ ] 4.2 `tools/remote-sim` with a real receiver: telnet connects and the sim wakes; the log shows no repeated telnet connects. Ask first.
+- [x] 4.1 The checks of the project context.
+- [x] 4.2 `tools/remote-sim` with a real receiver: telnet connects and the sim wakes; the log shows no repeated telnet connects. Ask first.
