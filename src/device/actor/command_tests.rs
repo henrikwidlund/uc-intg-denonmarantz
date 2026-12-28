@@ -2720,6 +2720,58 @@ async fn a_command_in_one_batch_with_a_standby_end_is_sent() {
     .await;
 }
 
+/// A remote run and a hold that come after a `StandbyEnded`, while the receiver is connected: a
+/// sequence and a `send_cmd` with a repeat send all their steps, and a hold repeats until its
+/// release. A command handler that finds the end of a standby before the link sends the two in
+/// this order.
+#[tokio::test]
+async fn a_sequence_a_repeat_and_a_hold_after_a_standby_end_are_sent_in_full() {
+    local(async {
+        let repeat = serde_json::json!({ "command": "cursor_down", "repeat": 3 });
+        let repeat = Command::api(EntityKind::Remote, "send_cmd", repeat.as_object().cloned());
+        for (run, line) in [(cursor_up_sequence(), "MNCUP"), (repeat, "MNCDN")] {
+            let rig = rig(answers_all, QUICK).await;
+            until("the first read", || rig.telnet.count("SLP?") >= 1).await;
+            rig.telnet.send("PWON");
+            rig.actor
+                .send(DeviceMsg::StandbyEnded)
+                .await
+                .expect("standby ended");
+            rig.actor.send(run).await.expect("send").expect("run");
+            until("the steps", || rig.telnet.count(line) >= 3).await;
+            // Time for steps that must not come.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(3, rig.telnet.count(line), "{line}");
+        }
+
+        let rig = rig(answers_all, QUICK).await;
+        until("the first read", || rig.telnet.count("SLP?") >= 1).await;
+        rig.telnet.send("PWON");
+        let before = rig.telnet.count("MVDOWN");
+        rig.actor
+            .send(DeviceMsg::StandbyEnded)
+            .await
+            .expect("standby ended");
+        rig.actor
+            .send(hold("volume_down"))
+            .await
+            .expect("send")
+            .expect("hold");
+        until("the first send and 3 repeats", || {
+            rig.telnet.count("MVDOWN") >= before + 4
+        })
+        .await;
+        let [release, _] = hold_ends();
+        rig.actor
+            .send(release)
+            .await
+            .expect("send")
+            .expect("release");
+        the_hold_has_ended(&rig).await;
+    })
+    .await;
+}
+
 /// End the running connect of `rig` as a connect that failed. After a `Connect` while it ran,
 /// the next connect starts at once.
 async fn fail_the_connect(rig: &Rig) {

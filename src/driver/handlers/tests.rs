@@ -217,13 +217,22 @@ async fn a_refused_command_is_not_sent() {
 async fn a_command_for_a_stopped_actor_is_refused() {
     let (tx, actor) = mpsc::unbounded_channel();
     let addr = DeviceAddr::new(tx);
+    // A gate without a release, of a device that no Remote uses.
+    let idle = TestDriver::start().await;
+    let device = idle
+        .handle()
+        .add_device("gate")
+        .await
+        .expect("add the device");
+    let gate = ReleaseGate::new(device.wanted());
     let cmd = || Command::api(EntityKind::MediaPlayer, "on", None);
-    assert!(queue(&addr, cmd(), "media_player.a").is_ok());
+    assert!(queue(&addr, &gate, cmd(), "media_player.a").is_ok());
     drop(actor);
     assert!(matches!(
-        queue(&addr, cmd(), "media_player.a"),
+        queue(&addr, &gate, cmd(), "media_player.a"),
         Err(CommandError::ServiceUnavailable(_))
     ));
+    idle.stop().await.expect("a clean stop");
 
     let (tx, actor) = mpsc::unbounded_channel();
     let (driver, mut remote) = driver(DeviceAddr::new(tx)).await;
@@ -235,7 +244,9 @@ async fn a_command_for_a_stopped_actor_is_refused() {
 }
 
 /// A command that wakes a Remote while its receiver is not connected reaches the actor at once:
-/// the library does not hold it, the actor waits for the connection itself.
+/// the library does not hold it, the actor waits for the connection itself. No link runs here,
+/// so the handler is the first to find the standby with its end: it sends `StandbyEnded` before
+/// the command.
 #[tokio::test]
 async fn a_command_that_wakes_the_remote_is_not_held_by_the_library() {
     let (tx, mut actor) = mpsc::unbounded_channel();
@@ -267,6 +278,10 @@ async fn a_command_that_wakes_the_remote_is_not_held_by_the_library() {
         .send_request("entity_command", Some(data))
         .await
         .expect("send the command");
+    let first = tokio::time::timeout(WAIT_LIMIT, actor.recv())
+        .await
+        .expect("a message in time");
+    assert!(matches!(first, Some(DeviceMsg::StandbyEnded)));
     assert_eq!("on", next(&mut actor).await.name);
     let answer = remote.expect_response(request).await.expect("an answer");
     assert_eq!(200, answer["code"], "{answer}");

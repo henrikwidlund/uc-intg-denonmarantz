@@ -31,7 +31,7 @@ flowchart LR
     dev -- "ConfigChanged, Panicked" --> mgr
     link -- "Panicked" --> mgr
     lib_intg -- "entity command" --> handlers
-    handlers -- "Command" --> dev
+    handlers -- "Command, StandbyEnded" --> dev
     link -- "Connect, Disconnect, StandbyEnded,<br/>RefreshPosition, SendAll" --> dev
     dev -- "DeviceEvent:<br/>Changes, Status" --> link
     link -- "entity updates, connection" --> lib_intg
@@ -119,6 +119,17 @@ connections to the receivers are not closed: they end with the process.
   command before them, closes nothing, counts no disconnect, and then does what `Connect` does
   ([ADR 0071](adr/0071-a-standby-that-ended-before-the-link-saw-it-ends-the-runs-that-send.md)).
   A release before the `Connect` of the link disconnects nothing.
+- The command handlers run on another task than the link, so the press that woke the Remote can
+  reach the actor before the link looks. A `StandbyEnded` after that press would end its run
+  after the first step. The link and the handlers of a receiver share a release gate
+  (`ReleaseGate` in `driver/release_gate.rs`, kept in `Entities`): the first of them that finds
+  a release with the receiver wanted takes it and sends `StandbyEnded`, a handler before its
+  command and while it holds the gate. The link then sends no second `StandbyEnded`; it still
+  sends `RefreshPosition` when the actor is connected. A handler takes no release while the
+  receiver is not wanted: the link sends `Disconnect` for it. The link takes the releases of
+  the gate as seen at a `Disconnect` and at a wake while it has no open `Connect`, which is also
+  its start
+  ([ADR 0073](adr/0073-the-command-that-finds-the-end-of-a-standby-first-sends-standbyended-before-itself.md)).
 - If the receiver can have other entities, the manager syncs them. The Remote keeps the
   definitions of the media player and the remote entity that it got when they were added: they
   must be added again.
@@ -283,6 +294,9 @@ sequenceDiagram
   no connect. A command for an actor that has stopped answers 503.
 - The handler answers right after the parse and does not wait for the result: all entities of a
   receiver share one command lane in the library. The actor logs each error.
+- When a handler finds the end of a standby before the link does, it sends `StandbyEnded` to
+  the actor before its command (the release gate, see
+  [Device manager and link](#device-manager-and-link)).
 - The wait for the connect and the commands before it ends 1 s before the deadline. Then
   nothing is sent, and the log has a line.
 - The library does not hold a command while the receiver connects: `configuration::builder`
@@ -330,7 +344,9 @@ sequenceDiagram
 - A remote command with more than one step runs in the background. Any new command that can be
   sent, a `Disconnect` (standby of the Remote) or a closed connection ends it. A `StandbyEnded`
   (a standby that ended before the link saw it) ends it only when it sends already: a run that
-  waits for the connect or for the command before it is kept and sent. A failed connect that
+  waits for the connect or for the command before it is kept and sent. The run of the press
+  that woke the Remote comes after the `StandbyEnded` (the release gate), so it is sent in
+  full. A failed connect that
   the driver tries again at once, because a Remote asked for the receiver during it, does not
   end a run that waits for the connect: the run waits for the next connect, until the deadline
   of its command. A command past its deadline does not end it. Without press-and-hold,
@@ -378,7 +394,8 @@ sequenceDiagram
   ends before its first send ended sends no repeat.
 - `stop_sends` ends the runs that send and the repeat at a `StandbyEnded`. A hold that has not
   ended its first send at the `StandbyEnded` is kept with its repeat: it is sent and repeats
-  until its release. The library sends the release of a hold from before the standby.
+  until its release. The library sends the release of a hold from before the standby. The hold
+  that woke the Remote comes after the `StandbyEnded` (the release gate), so its repeat goes on.
 - `stop_sends` also ends the repeat at the close of a failed connect that the driver tries again
   at once. A hold whose first send still waits (for the connect or for the command before it)
   is kept with its repeat. A hold whose first send went to the receiver of the failed connect

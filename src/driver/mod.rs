@@ -9,3 +9,4 @@ pub mod handlers;
 pub mod link;
 pub mod manager;
 pub mod position;
+pub mod release_gate;

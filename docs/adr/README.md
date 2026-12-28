@@ -100,5 +100,6 @@ what is currently in force. See [docs/workflow.md](../workflow.md) and
 | [0068](0068-an-invalid-setup-timeout-does-not-stop-the-driver.md) | An invalid `UC_SETUP_TIMEOUT` does not stop the driver | Accepted, supersedes part of 0012 |
 | [0069](0069-a-process-test-starts-the-built-driver.md) | A process test starts the built driver | Accepted, supersedes part of 0036 |
 | [0070](0070-the-receiver-library-decides-which-text-can-turn-the-main-zone-on.md) | The receiver library decides which text can turn the main zone on | Accepted, supersedes part of 0061, 0062, 0064 and 0066 |
-| [0071](0071-a-standby-that-ended-before-the-link-saw-it-ends-the-runs-that-send.md) | A standby that ended before the link saw it ends the runs that send and keeps the commands that wait | Accepted |
+| [0071](0071-a-standby-that-ended-before-the-link-saw-it-ends-the-runs-that-send.md) | A standby that ended before the link saw it ends the runs that send and keeps the commands that wait | Accepted; the cost "A run that woke the Remote and whose steps started before the actor got `StandbyEnded` ends after the steps it has sent." superseded by 0073 |
 | [0072](0072-the-close-of-a-failed-connect-that-is-retried-at-once-keeps-what-waits.md) | The close of a failed connect that is retried at once keeps what waits | Accepted |
+| [0073](0073-the-command-that-finds-the-end-of-a-standby-first-sends-standbyended-before-itself.md) | The command that finds the end of a standby first sends `StandbyEnded` before itself | Accepted, supersedes part of 0071 |

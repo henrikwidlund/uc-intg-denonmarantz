@@ -13,6 +13,11 @@
 //!   which the device is wanted, sends only [`DeviceMsg::StandbyEnded`], and
 //!   [`DeviceMsg::RefreshPosition`] when connected: the press that woke the Remote can wait in the
 //!   actor, and a `Disconnect` would stop it.
+//! - The command handlers of the device run on another task, and the press that woke the Remote can
+//!   reach the actor before the link looks. The link and the handlers share a [`ReleaseGate`]: the
+//!   first of them that finds the release with the device wanted sends `StandbyEnded`, a handler
+//!   before its command. The link then sends no second one. So the actor gets `StandbyEnded` before
+//!   the press, and does not end the run of the press with it.
 //! - [`DeviceEvent::Changes`]: [`apply`] keeps the attributes in [`Known`] and gives the update of
 //!   the values that changed. Each update goes to [`EntityHandle::update`], the one of the media
 //!   player through the position pre-filter, which gets each position pair of the actor. While the
@@ -29,10 +34,13 @@
 //!   old values. Then the link sends [`DeviceMsg::SendAll`] and the actor sends all entities: the
 //!   known attributes of an entity can be missing or not complete, and the actor sends an entity
 //!   only when one of its values changes.
+//!
+//! [`ReleaseGate`]: crate::driver::release_gate::ReleaseGate
 
 use crate::device::{DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus, FIRST_EMIT_LIMIT};
 use crate::driver::entity_set::{Entities, NUMBERS, SELECTS, SENSORS, SWITCHES};
 use crate::driver::position::PositionFilter;
+use crate::driver::release_gate::poll_once;
 use crate::entities::media_player::PlayerAttrs;
 use crate::entities::number::{self, NumberAttrs};
 use crate::entities::remote::RemoteAttrs;
@@ -40,7 +48,6 @@ use crate::entities::select::SelectAttrs;
 use crate::entities::sensor::SensorAttrs;
 use crate::entities::switch::SwitchAttrs;
 use crate::entities::{Attributes, Change};
-use futures::FutureExt;
 use log::debug;
 use std::pin::Pin;
 use std::time::Duration;
@@ -184,7 +191,7 @@ impl DeviceLink {
         let mut woken = self.wanted.clone();
         let mut unwanted = self.wanted.clone();
         // A wake before the start is handled by the start.
-        let _ = woken.woken().now_or_never();
+        let _ = poll_once(woken.woken());
         // The link sent `Connect`, and no `Disconnect` after it. A `StandbyEnded` keeps it set.
         let mut asked = self.wake(&woken, &mut unwanted, false);
         // The device manager keeps the sender of the entities while the link runs.
@@ -238,17 +245,32 @@ impl DeviceLink {
     /// `Disconnect`. The wake is taken first and the releases so far after it: a release that
     /// comes after the wake is then counted, and the next turn of the loop sends `Disconnect`
     /// for it. Otherwise send [`DeviceMsg::Disconnect`].
+    ///
+    /// `StandbyEnded` is sent only when the [`ReleaseGate`] still has the release, and while the
+    /// gate is held. A command handler that took the release has sent `StandbyEnded` before its
+    /// command. A `Disconnect` takes the releases of the gate as seen: they are handled.
+    ///
+    /// [`ReleaseGate`]: crate::driver::release_gate::ReleaseGate
     fn release(&mut self, woken: &mut Wanted, unwanted: &mut Wanted) -> bool {
-        let woke = matches!(woken.woken().now_or_never(), Some(Ok(())));
+        let woke = matches!(poll_once(woken.woken()), Some(Ok(())));
         if woke {
-            let _ = unwanted.released().now_or_never();
+            let _ = poll_once(unwanted.released());
             if woken.get() {
-                debug!(
-                    "[{}] standby ended before it was seen, ending the runs that send",
-                    self.device.id()
-                );
                 self.position.forget_pair();
-                self.actor.do_send(DeviceMsg::StandbyEnded);
+                let mut gate = self.current.gate.hold();
+                if gate.take_standby_end() {
+                    debug!(
+                        "[{}] standby ended before it was seen, ending the runs that send",
+                        self.device.id()
+                    );
+                    self.actor.do_send(DeviceMsg::StandbyEnded);
+                } else {
+                    debug!(
+                        "[{}] standby ended before it was seen, a command told the actor",
+                        self.device.id()
+                    );
+                }
+                drop(gate);
                 if self.connected {
                     self.actor.do_send(DeviceMsg::RefreshPosition);
                 }
@@ -259,6 +281,7 @@ impl DeviceLink {
             "[{}] not used by an awake Remote, disconnecting",
             self.device.id()
         );
+        self.current.gate.hold().forget();
         self.actor.do_send(DeviceMsg::Disconnect);
         // No wake, a wake that is not wanted anymore, or the device was removed: the loop ends
         // at the next wait, or the next wake sends `Connect`.
@@ -270,10 +293,15 @@ impl DeviceLink {
     /// it. Returns the new `asked`.
     ///
     /// Without `asked`, the releases so far are taken as seen in `unwanted` first: they came
-    /// before this `Connect`, and must not disconnect it.
+    /// before this `Connect`, and must not disconnect it. The [`ReleaseGate`] takes them as seen
+    /// too: a release from before this `Connect` gives no `StandbyEnded` later. This is also the
+    /// start of the link, so a link that starts for a new actor gets a gate without a release.
+    ///
+    /// [`ReleaseGate`]: crate::driver::release_gate::ReleaseGate
     fn wake(&self, woken: &Wanted, unwanted: &mut Wanted, asked: bool) -> bool {
         if !asked {
-            let _ = unwanted.released().now_or_never();
+            let _ = poll_once(unwanted.released());
+            self.current.gate.hold().forget();
         }
         let connect = woken.get();
         if connect {
@@ -436,6 +464,7 @@ mod tests {
     use crate::panics::{PanicReport, Part};
     use crate::test_support::alloc_count::{Allocs, RUNS, measure};
     use crate::test_support::{TestDriver, WAIT_LIMIT, local, subscribe, until};
+    use futures::FutureExt;
     use jiff::Timestamp;
     use serde_json::{Value, json};
     use std::cell::Cell;
@@ -526,6 +555,7 @@ mod tests {
                 DeviceMsg::StandbyEnded => "StandbyEnded",
                 DeviceMsg::RefreshPosition => "RefreshPosition",
                 DeviceMsg::SendAll => "SendAll",
+                DeviceMsg::Command(..) => "Command",
                 _ => "another message",
             }
         }
@@ -710,6 +740,29 @@ mod tests {
 
     async fn event(remote: &mut TestRemote, msg: &str) {
         remote.send_event(msg, None).await.expect("send the event");
+    }
+
+    /// Sends `on` for the media player of `cfg` and waits for the answer OK: its command
+    /// handler has run.
+    async fn command(remote: &mut TestRemote, cfg: &DeviceConfig) {
+        command_of(remote, cfg, EntityKind::MediaPlayer, "on").await;
+    }
+
+    /// Sends the command `cmd_id` for the entity `kind` of `cfg` and waits for the answer OK: its
+    /// command handler has run.
+    async fn command_of(
+        remote: &mut TestRemote,
+        cfg: &DeviceConfig,
+        kind: EntityKind,
+        cmd_id: &str,
+    ) {
+        let id = kind.entity_id(cfg.key());
+        let data = json!({ "entity_id": id, "cmd_id": cmd_id });
+        let answer = remote
+            .request("entity_command", Some(data))
+            .await
+            .expect("an answer");
+        assert_eq!(200, answer["code"], "{answer}");
     }
 
     /// The attributes of the next `entity_change` of entity `id`.
@@ -1018,6 +1071,229 @@ mod tests {
         .await;
     }
 
+    /// `enter_standby`, `exit_standby` and a command that the driver finds at once, and the
+    /// command handler runs before the link: the handler sends `StandbyEnded` before the command.
+    /// The link then sends no second `StandbyEnded`, only `RefreshPosition`, as the actor is
+    /// connected. Its `Connect` stays open, so a later standby disconnects.
+    #[tokio::test]
+    async fn a_command_before_the_link_sends_standby_ended_first() {
+        local(async {
+            let cfg = device();
+            let (driver, mut link) = linked(&cfg).await;
+            let mut remote = driver.remote().await;
+            let player = EntityKind::MediaPlayer.entity_id(cfg.key());
+            subscribe(&mut remote, &[&player]).await;
+            assert_eq!("Connect", link.actor.next().await);
+            // The link has handled the status when the change after it reaches the Remote.
+            link.status(DeviceStatus::Connected, true);
+            link.player(with_state(S::Playing));
+            assert_eq!(json!("PLAYING"), state(&mut remote, &player).await);
+
+            link.suspend();
+            event(&mut remote, "enter_standby").await;
+            until("the device is not wanted", || !link.wanted.get()).await;
+            event(&mut remote, "exit_standby").await;
+            until("the device is wanted again", || link.wanted.get()).await;
+            command(&mut remote, &cfg).await;
+            assert_eq!(vec!["StandbyEnded", "Command"], link.actor.queued());
+            link.resume();
+            assert_eq!("RefreshPosition", link.actor.next().await);
+            // Time for a message that must not come.
+            tokio::time::sleep(QUIET).await;
+            assert!(link.actor.idle());
+
+            event(&mut remote, "enter_standby").await;
+            assert_eq!("Disconnect", link.actor.next().await);
+            stop(driver, [remote]).await;
+        })
+        .await;
+    }
+
+    /// The link finds a standby with its end before the command handler runs: the link sends
+    /// `StandbyEnded`, and the handler sends only the command.
+    #[tokio::test]
+    async fn a_command_after_the_link_sends_no_standby_ended() {
+        local(async {
+            let cfg = device();
+            let (driver, mut link) = linked(&cfg).await;
+            let mut remote = driver.remote().await;
+            let player = EntityKind::MediaPlayer.entity_id(cfg.key());
+            subscribe(&mut remote, &[&player]).await;
+            assert_eq!("Connect", link.actor.next().await);
+            link.suspended_standby(&mut remote).await;
+            assert_eq!("StandbyEnded", link.actor.next().await);
+            command(&mut remote, &cfg).await;
+            assert_eq!("Command", link.actor.next().await);
+            // Time for a message that must not come.
+            tokio::time::sleep(QUIET).await;
+            assert!(link.actor.idle());
+            stop(driver, [remote]).await;
+        })
+        .await;
+    }
+
+    /// A command while the device is not wanted, from a Remote that did not subscribe: the
+    /// handler sends only the command, and the link still sends `Disconnect` for the standby.
+    #[tokio::test]
+    async fn a_command_in_a_standby_leaves_the_disconnect_to_the_link() {
+        local(async {
+            let cfg = device();
+            let (driver, mut link) = linked(&cfg).await;
+            let mut remote = driver.remote().await;
+            let player = EntityKind::MediaPlayer.entity_id(cfg.key());
+            subscribe(&mut remote, &[&player]).await;
+            assert_eq!("Connect", link.actor.next().await);
+            let mut other = driver.remote().await;
+
+            link.suspend();
+            event(&mut remote, "enter_standby").await;
+            until("the device is not wanted", || !link.wanted.get()).await;
+            command(&mut other, &cfg).await;
+            assert!(!link.wanted.get(), "the command is no wake");
+            assert_eq!(vec!["Command"], link.actor.queued());
+            link.resume();
+            assert_eq!("Disconnect", link.actor.next().await);
+            // Time for a message that must not come.
+            tokio::time::sleep(QUIET).await;
+            assert!(link.actor.idle());
+            stop(driver, [remote, other]).await;
+        })
+        .await;
+    }
+
+    /// Without a standby, the handler sends only the command.
+    #[tokio::test]
+    async fn a_command_without_a_release_is_sent_alone() {
+        local(async {
+            let cfg = device();
+            let (driver, mut link) = linked(&cfg).await;
+            let mut remote = driver.remote().await;
+            let player = EntityKind::MediaPlayer.entity_id(cfg.key());
+            subscribe(&mut remote, &[&player]).await;
+            assert_eq!("Connect", link.actor.next().await);
+            command(&mut remote, &cfg).await;
+            assert_eq!("Command", link.actor.next().await);
+            // Time for a message that must not come.
+            tokio::time::sleep(QUIET).await;
+            assert!(link.actor.idle());
+            stop(driver, [remote]).await;
+        })
+        .await;
+    }
+
+    /// A standby that the link saw, and then a wake with a command whose handler runs before the
+    /// link: the `Disconnect` of the link took the release of the gate as seen, so the handler
+    /// sends only the command, and the link sends `Connect`.
+    #[tokio::test]
+    async fn a_command_after_a_standby_that_the_link_saw_sends_no_standby_ended() {
+        local(async {
+            let cfg = device();
+            let (driver, mut link) = linked(&cfg).await;
+            let mut remote = driver.remote().await;
+            let player = EntityKind::MediaPlayer.entity_id(cfg.key());
+            subscribe(&mut remote, &[&player]).await;
+            assert_eq!("Connect", link.actor.next().await);
+            event(&mut remote, "enter_standby").await;
+            assert_eq!("Disconnect", link.actor.next().await);
+
+            link.suspend();
+            event(&mut remote, "exit_standby").await;
+            until("the device is wanted again", || link.wanted.get()).await;
+            command(&mut remote, &cfg).await;
+            assert_eq!(vec!["Command"], link.actor.queued());
+            link.resume();
+            assert_eq!("Connect", link.actor.next().await);
+            // Time for a message that must not come.
+            tokio::time::sleep(QUIET).await;
+            assert!(link.actor.idle());
+            stop(driver, [remote]).await;
+        })
+        .await;
+    }
+
+    /// A standby and its end before the start of the link, for example of a link that starts
+    /// for a new actor: the start takes the release of the gate as seen, so the handler sends
+    /// only the command.
+    #[tokio::test]
+    async fn the_start_of_the_link_takes_the_releases_of_the_gate_as_seen() {
+        local(async {
+            let cfg = device();
+            let driver = TestDriver::start().await;
+            let added = add_device(&driver, &cfg).await;
+            let probe = added.wanted.clone();
+            let mut remote = driver.remote().await;
+            let player = EntityKind::MediaPlayer.entity_id(cfg.key());
+            subscribe(&mut remote, &[&player]).await;
+            until("the device is wanted", || probe.get()).await;
+            event(&mut remote, "enter_standby").await;
+            until("the device is not wanted", || !probe.get()).await;
+            event(&mut remote, "exit_standby").await;
+            until("the device is wanted again", || probe.get()).await;
+            let mut link = Link::start(added);
+            assert_eq!("Connect", link.actor.next().await);
+            command(&mut remote, &cfg).await;
+            assert_eq!("Command", link.actor.next().await);
+            // Time for a message that must not come.
+            tokio::time::sleep(QUIET).await;
+            assert!(link.actor.idle());
+            stop(driver, [remote]).await;
+        })
+        .await;
+    }
+
+    /// The handlers of all entities of a receiver share one gate, also the handler of an entity
+    /// that a sync adds later: after a standby with its end, the first command sends
+    /// `StandbyEnded`, and the commands of the other entities send none.
+    #[tokio::test]
+    async fn the_commands_of_all_entities_send_one_standby_ended() {
+        local(async {
+            let http = cfg(false, true);
+            let telnet = device();
+            let select = first(&http, |k| matches!(k, EntityKind::Select(_)));
+            let late = first(&telnet, |k| {
+                matches!(k, EntityKind::Switch(_)) && !k.has(&http)
+            });
+            let driver = TestDriver::start().await;
+            let mut link = Link::start(add_device(&driver, &http).await);
+            let mut remote = driver.remote().await;
+            let player = EntityKind::MediaPlayer.entity_id(http.key());
+            subscribe(&mut remote, &[&player]).await;
+            assert_eq!("Connect", link.actor.next().await);
+            let mut entities = link.entities.borrow().clone();
+            entity_set::sync(&link.device, &mut entities, &telnet, &link.addr, false)
+                .await
+                .expect("sync to telnet");
+            assert!(entities.has(late), "the sync added the switch");
+            link.entities.send(entities).expect("the link watches");
+            assert_eq!("SendAll", link.actor.next().await);
+
+            link.suspend();
+            event(&mut remote, "enter_standby").await;
+            until("the device is not wanted", || !link.wanted.get()).await;
+            event(&mut remote, "exit_standby").await;
+            until("the device is wanted again", || link.wanted.get()).await;
+            let commands = [
+                (EntityKind::MediaPlayer, "on"),
+                (EntityKind::Remote, "on"),
+                (select, "select_first"),
+                (late, "on"),
+            ];
+            for (kind, cmd_id) in commands {
+                command_of(&mut remote, &telnet, kind, cmd_id).await;
+            }
+            assert_eq!(
+                vec!["StandbyEnded", "Command", "Command", "Command", "Command"],
+                link.actor.queued()
+            );
+            link.resume();
+            // Time for a message that must not come.
+            tokio::time::sleep(QUIET).await;
+            assert!(link.actor.idle());
+            stop(driver, [remote]).await;
+        })
+        .await;
+    }
+
     /// A link that does not run, for calls of its methods, with the actor that it sends to and
     /// the sender of its entities.
     fn link_for_calls(added: Added) -> (DeviceLink, FakeActor, watch::Sender<Entities>) {
@@ -1035,7 +1311,7 @@ mod tests {
     }
 
     /// A wake of a link that has no open `Connect` takes the releases so far as seen, also after
-    /// the start of the link. A wake with an open `Connect` keeps them.
+    /// the start of the link, and so does its gate. A wake with an open `Connect` keeps them.
     #[tokio::test]
     async fn a_wake_without_a_connect_takes_the_releases_as_seen() {
         local(async {
@@ -1062,11 +1338,14 @@ mod tests {
                 unwanted.released().now_or_never().is_none(),
                 "taken as seen"
             );
+            let gate = link.current.gate.clone();
+            assert!(!gate.hold().take_standby_end(), "taken as seen");
             quick_standby(&mut remote).await;
             assert!(link.wake(&woken, &mut unwanted, true));
             assert_eq!(vec!["Connect"], actor.queued());
             let kept = unwanted.released().now_or_never();
             assert!(matches!(kept, Some(Ok(()))), "the release is kept");
+            assert!(gate.hold().take_standby_end(), "the release is kept");
             stop(driver, [remote]).await;
         })
         .await;

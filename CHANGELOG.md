@@ -24,7 +24,8 @@ A section without text stops the release.
 
 - A remote sequence, a repeat or a held button (`UC_PRESS_AND_HOLD`) that ran when the Remote
   went to standby ends also when the standby is over before the driver sees it, for example
-  because the driver was suspended with the Remote. It went on after the wake.
+  because the driver was suspended with the Remote. It went on after the wake. The press that
+  wakes the Remote is sent in full.
 - A remote sequence, a repeat or a held button (`UC_PRESS_AND_HOLD`) that the user starts right
   after the Remote woke is not lost when one try to connect to the receiver fails and the next
   one works. The sequence and the repeat were not sent, and the held button was sent once and

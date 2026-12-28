@@ -10,6 +10,7 @@
 use super::handlers::{
     MediaPlayerHandler, NumberHandler, RemoteHandler, SelectHandler, SwitchHandler,
 };
+use super::release_gate::ReleaseGate;
 use crate::config_store::DeviceConfig;
 use crate::device::DeviceAddr;
 use crate::entities::{
@@ -37,6 +38,9 @@ pub const NUMBERS: usize = NumberKind::VARIANTS.len();
 /// receiver does not have.
 #[derive(Clone)]
 pub struct Entities {
+    /// The release gate of the receiver. Each command handler of these entities has a clone, and
+    /// the link uses it too.
+    pub gate: ReleaseGate,
     pub media_player: EntityHandle<MediaPlayer>,
     pub remote: EntityHandle<Remote>,
     pub selects: [Option<EntityHandle<Select>>; SELECTS],
@@ -69,18 +73,21 @@ pub struct Synced {
 
 /// Add the entities of the receiver of `cfg` to `device`, with the command handlers that send to
 /// `actor`. `press_and_hold`: the media player and the remote entity have the press-and-hold
-/// feature.
+/// feature. The handlers share a new [`ReleaseGate`], which [`Entities::gate`] keeps.
 pub async fn add_entities(
     device: &DeviceHandle,
     cfg: &DeviceConfig,
     actor: &DeviceAddr,
     press_and_hold: bool,
 ) -> Result<Entities, Error> {
+    // Before the first entity: a Remote can start to use the device as soon as it has one.
+    let gate = ReleaseGate::new(device.wanted());
     let media_player = device
         .add_entity(
             media_player::entity(cfg, press_and_hold),
             MediaPlayerHandler {
                 actor: actor.clone(),
+                gate: gate.clone(),
                 press_and_hold,
             },
         )
@@ -90,11 +97,13 @@ pub async fn add_entities(
             remote::entity(cfg, press_and_hold),
             RemoteHandler {
                 actor: actor.clone(),
+                gate: gate.clone(),
                 press_and_hold,
             },
         )
         .await?;
     let mut entities = Entities {
+        gate,
         media_player,
         remote,
         selects: [const { None }; SELECTS],
@@ -156,8 +165,8 @@ fn keep_first(first: &mut Option<Error>, e: Error) {
 }
 
 /// Add the entity `kind` of `cfg` to `device` and `entities`, with the command handler that sends
-/// to `actor`. The media player and the remote are left out: [`add_entities`] adds them, and every
-/// receiver has them.
+/// to `actor` and has the gate of `entities`. The media player and the remote are left out:
+/// [`add_entities`] adds them, and every receiver has them.
 async fn add(
     device: &DeviceHandle,
     entities: &mut Entities,
@@ -166,10 +175,11 @@ async fn add(
     actor: &DeviceAddr,
 ) -> Result<(), Error> {
     let actor = actor.clone();
+    let gate = entities.gate.clone();
     match kind {
         EntityKind::MediaPlayer | EntityKind::Remote => {}
         EntityKind::Select(kind) => {
-            let handler = SelectHandler { actor, kind };
+            let handler = SelectHandler { actor, gate, kind };
             let entity = device
                 .add_entity(select::entity(cfg, kind), handler)
                 .await?;
@@ -182,14 +192,14 @@ async fn add(
             entities.sensors[kind as usize] = Some(entity);
         }
         EntityKind::Switch(kind) => {
-            let handler = SwitchHandler { actor, kind };
+            let handler = SwitchHandler { actor, gate, kind };
             let entity = device
                 .add_entity(switch::entity(cfg, kind), handler)
                 .await?;
             entities.switches[kind as usize] = Some(entity);
         }
         EntityKind::Number(kind) => {
-            let handler = NumberHandler { actor, kind };
+            let handler = NumberHandler { actor, gate, kind };
             let entity = device
                 .add_entity(number::entity(cfg, kind), handler)
                 .await?;
