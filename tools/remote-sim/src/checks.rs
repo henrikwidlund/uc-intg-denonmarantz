@@ -2707,9 +2707,40 @@ pub async fn standby_run(ctx: &mut Ctx) -> Check {
 /// which `ucr-integration` closes a WebSocket connection with no data.
 const SUSPEND_SECS: u64 = 8;
 
-/// The single command that [`suspended_wake`] sends with the wake-up: a query of the dimmer, so
-/// it changes nothing on the receiver.
+/// The command that [`suspended_wake`] sends with the wake-up: a query of the dimmer, so it
+/// changes nothing on the receiver.
 const WAKE_QUERY: &str = "DIM ?";
+
+/// How often [`suspended_wake`] sends [`WAKE_QUERY`] in the run of the wake-up. Not 4: the driver
+/// runs a repeat of 4 one time.
+const WAKE_REPEAT: u64 = 3;
+
+/// Pause in ms between the steps of the run of the wake-up.
+const WAKE_DELAY_MS: u64 = 300;
+
+/// Part of the driver line when a command or a run starts to send. The id of the receiver comes
+/// before it and the command name in quotes after it.
+const SENDING_LINE: &str = "] sending ";
+
+/// Checks that the run of `command` in the lines of `log` from `since` on started to send and
+/// was not cut: the driver log has its [`SENDING_LINE`] and no line that says how it ended (see
+/// [`command_end`]). A run that sends all its steps logs no end line.
+fn run_not_cut(log: &LogText, command: &str, since: LogMark) -> Result<(), String> {
+    let sending = format!("{SENDING_LINE}\"{command}\" after ");
+    let sent = log
+        .driver_lines()
+        .any(|l| l.mark() >= since && l.message.contains(&sending));
+    if !sent {
+        return Err(format!("no driver line {sending:?}: the run did not start"));
+    }
+    match command_end(log, command, since) {
+        Some((kind, reason)) => Err(format!(
+            "the run did not send all its steps: \"{command}\"{}: {reason}",
+            kind.part()
+        )),
+        None => Ok(()),
+    }
+}
 
 /// Part of the driver line when the link finds a standby together with its end. The id of the
 /// receiver comes before it.
@@ -2765,14 +2796,20 @@ fn after_suspended(log: &LogText) -> Result<(), String> {
 /// The Remote stops the driver process in its standby, so the driver can read a standby and the
 /// wake-up after it at the same time. Unix only: the driver process is stopped with SIGSTOP.
 ///
-/// Two cases are checked, one after the other: a wake-up alone, and a wake-up with a single
-/// command ([`WAKE_QUERY`]). For each case, a `send_cmd` with `DIMMER_TOGGLE` and repeat 20 is
+/// Two cases are checked, one after the other: a wake-up alone, and a wake-up with a command
+/// ([`WAKE_QUERY`] with repeat [`WAKE_REPEAT`] and [`WAKE_DELAY_MS`] between the steps). For
+/// each case, a `send_cmd` with `DIMMER_TOGGLE` and repeat 20 is
 /// started with [`STOPPED_DELAY_MS`] between the steps. [`STANDBY_AFTER_MS`] later the driver is
 /// stopped, `enter_standby` is sent, and after [`SUSPEND_SECS`] `exit_standby` and the command of
 /// the case, with no wait for an answer. Then the driver runs again. The command must be answered
 /// with code 200. The driver must log the stop of the run (see [`wait_run_stopped`]), and the
 /// dimmer on the second connection must not change in the time of one more step. The connection
 /// to the receiver must stay (see [`after_suspended`]), and no entity may become unavailable.
+///
+/// The driver answers a command before the device actor runs it, so the code says nothing about
+/// the run of the wake-up. The end of the standby must not cut that run: the driver log must
+/// show that it started to send and must have no line that says how it ended (see
+/// [`run_not_cut`]).
 ///
 /// A new command ends a run also without a standby, so only the first case shows that the end of
 /// the standby stops the run. In the first case the link of the driver must log that it found
@@ -2835,7 +2872,11 @@ pub async fn suspended_wake(ctx: &mut Ctx) -> Check {
             ctx.client.listen(SUSPEND_SECS).await?;
             ctx.client.send_event("exit_standby").await?;
             let id = if with_command {
-                let query = json!({ "command": WAKE_QUERY });
+                let query = json!({
+                    "command": WAKE_QUERY,
+                    "repeat": WAKE_REPEAT,
+                    "delay": WAKE_DELAY_MS,
+                });
                 Some(
                     ctx.client
                         .send_command("remote", &remote, "send_cmd", query)
@@ -2901,6 +2942,12 @@ pub async fn suspended_wake(ctx: &mut Ctx) -> Check {
             );
             let (log, _) = ctx.driver.log_lines(mark).await;
             after_suspended(&log).map_err(|e| Fail::new(format!("{case}: {e}")))?;
+            // The run of the wake-up has had the time of all its steps: the waits above are
+            // longer than its pauses.
+            if with_command {
+                run_not_cut(&log, WAKE_QUERY, mark)
+                    .map_err(|e| Fail::new(format!("{case}: the run of {WAKE_QUERY}: {e}")))?;
+            }
             let gone: Vec<&str> = ctx
                 .client
                 .changes_from(changes)
@@ -2912,7 +2959,12 @@ pub async fn suspended_wake(ctx: &mut Ctx) -> Check {
                 "{case}: entities became unavailable: {}",
                 gone.join(", ")
             );
-            notes.push(format!("{case}: run stopped after {steps} steps"));
+            let wake_run = if with_command {
+                ", the run of the wake-up was not cut"
+            } else {
+                ""
+            };
+            notes.push(format!("{case}: run stopped after {steps} steps{wake_run}"));
         }
         ctx.client.refresh_states().await?;
         let state = ctx.client.text(&mp, "state");
@@ -10635,6 +10687,11 @@ mod tests {
                 actor,
             ),
             (
+                "SENDING_LINE",
+                format!("\"[{{name}}{SENDING_LINE}{{}} after {{waited}} ms{{when}}\","),
+                actor,
+            ),
+            (
                 "TELNET_RETRY",
                 TELNET_RETRY.to_owned(),
                 (
@@ -12285,6 +12342,35 @@ mod tests {
             r#"[A] "DIMMER_TOGGLE" stopped, steps sent: x"#,
         );
         assert_eq!(None, steps_sent(&LogText::of(&cut), "DIMMER_TOGGLE"));
+    }
+
+    #[test]
+    fn run_not_cut_needs_the_sending_line_and_no_end_line() {
+        let actor = "uc_intg_denonmarantz::device::actor::command";
+        let sending = test_line("DEBUG", actor, r#"[A] sending "DIM ?" after 2 ms"#);
+        let other = test_line(
+            "DEBUG",
+            actor,
+            r#"[A] "DIMMER_TOGGLE" stopped, steps sent: 1"#,
+        );
+        let log = LogText::of(&format!("{other}{sending}"));
+        assert_eq!(Ok(()), run_not_cut(&log, "DIM ?", LogMark::START));
+        let no_start = run_not_cut(&LogText::of(&other), "DIM ?", LogMark::START);
+        assert!(no_start.is_err_and(|e| e.contains("did not start")));
+        let ends = [
+            r#"[A] "DIM ?" stopped, steps sent: 1"#,
+            r#"[A] "DIM ?" not sent: no time left"#,
+            r#"[A] "DIM ?" failed: Timeout"#,
+        ];
+        for end in ends {
+            let end = test_line("DEBUG", actor, end);
+            let log = LogText::of(&format!("{sending}{end}"));
+            let cut = run_not_cut(&log, "DIM ?", LogMark::START);
+            assert!(
+                cut.is_err_and(|e| e.contains("did not send all its steps")),
+                "{end}"
+            );
+        }
     }
 
     #[test]

@@ -27,19 +27,23 @@ Contents:
 ## Run
 
 ```shell
-cargo run --release --manifest-path tools/remote-sim/Cargo.toml -- <receiver address>
+cargo run --manifest-path tools/remote-sim/Cargo.toml -- <receiver address>
 ```
 
-- Before it starts the driver, the tool builds it with `cargo build --release --locked` in the repository folder.
-  It starts the binary that cargo names, so the target folder of cargo is used, for example from
-  `CARGO_TARGET_DIR`. If the build fails, the tool stops before it connects to the receiver.
+- Before it starts the driver, the tool builds it with `cargo build --locked` (the dev profile) in the
+  repository folder. It starts the binary that cargo names, so the target folder of cargo is used, for example
+  from `CARGO_TARGET_DIR`. If the build fails, the tool stops before it connects to the receiver.
+- `--release` builds the driver with `cargo build --release --locked`. The release build takes much longer.
+  Use it when the result depends on the speed of the driver: the times of `start_commands`, the times after
+  the connect in the note of `standby`, or the last run before a release. The tool itself needs no release
+  build.
 - It starts the driver without mDNS.
 - The results go to `test-results/remote-sim-results-<time>.md` in the repository folder.
 
 To check only the selects and the switches:
 
 ```shell
-cargo run --release --manifest-path tools/remote-sim/Cargo.toml -- <receiver address> \
+cargo run --manifest-path tools/remote-sim/Cargo.toml -- <receiver address> \
   --only selects,select_sweep,extra_entities --no-power
 ```
 
@@ -876,15 +880,20 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
 - `suspended_wake` stops the driver process with SIGSTOP, like a Remote that stops its drivers in standby, while
   a long run of the remote entity is active. The driver then reads the standby event and the wake-up event at
   the same time. macOS and Linux only; on other systems the check is skipped.
-  - It does this for two cases, one after the other: a wake-up alone, and a wake-up with a single command, the
-    dimmer query `DIM ?`. Each case starts a `send_cmd` with `DIMMER_TOGGLE`, repeat 20 and 2 s between the
-    steps. After 1.5 s the driver is stopped and the standby event is sent. After 8 s the wake-up event and
-    the command of the case are sent, with no wait for an answer, and the driver runs again (SIGCONT).
+  - It does this for two cases, one after the other: a wake-up alone, and a wake-up with a command, the
+    dimmer query `DIM ?` with repeat 3 and 300 ms between the steps. Each case starts a `send_cmd` with
+    `DIMMER_TOGGLE`, repeat 20 and 2 s between the steps. After 1.5 s the driver is stopped and the standby
+    event is sent. After 8 s the wake-up event and the command of the case are sent, with no wait for an
+    answer, and the driver runs again (SIGCONT).
   - The command must be answered with code 200. The driver log must have the line "stopped, steps sent" for
     the run within 3 s. The second step of the run is due while the driver is stopped, so the driver can
     send it right when it runs again, before the stop: the check waits until the dimmer on the second
     connection has had one value for 1 s. The dimmer must then not change in the next 2.5 s. Without the
     second connection the dimmer is not checked, and the note says so.
+  - The driver answers a command before it runs it, so the code says nothing about the run of `DIM ?`. The end
+    of the standby must not cut that run: the driver log must have its line "sending" and no line that says how
+    it ended ("stopped, steps sent", "not sent", "failed", "ignored", "not run"). A run that sends all its
+    steps logs no such line. `DIM ?` is a query: it changes nothing on the receiver.
   - The connection to the receiver must stay: no status line of the driver, no lost telnet link, no driver
     line at level WARN or ERROR, and no entity that becomes unavailable.
   - A new command ends a run also without a standby, so only the case with the wake-up alone shows that the
@@ -1076,6 +1085,7 @@ source back.
 | `--avoid-sources a,b`   | Sources that the checks never select                    | the names in `avoid-sources.txt` |
 | `--host-name <name>`    | Host name for the `address_lookup` check                | none                             |
 | `--no-build`            | Starts the driver binary as it is, without a build      | the tool builds the driver       |
+| `--release`             | Builds and starts the driver of the release profile     | the dev profile                  |
 | `--driver <path>`       | Starts this driver binary as it is, without a build     | the binary that the build gives  |
 | `--no-power`            | Skips the `power` check                                 | the check runs                   |
 | `--no-oracle`           | Does not open the second connection                     | the connection is opened         |
@@ -1142,11 +1152,14 @@ Only one receiver address is allowed. An unknown option is refused.
 `--host-name <name>`: the host name of the receiver for the `address_lookup` check. Without it, the host name
 part of that check is skipped.
 
-`--no-build` and `--driver <path>`:
+`--no-build`, `--release` and `--driver <path>`:
 
 - `--no-build` does not build the driver: the tool starts the default driver binary as it is. This is
-  `target/release/uc-intg-denonmarantz` in the repository folder.
-- `--driver <path>` starts that binary as it is, also together with `--no-build`.
+  `target/debug/uc-intg-denonmarantz` in the repository folder, or `target/release/uc-intg-denonmarantz` with
+  `--release`.
+- `--release` uses the release profile for the build and for the default binary of `--no-build`. Without it,
+  both use the dev profile.
+- `--driver <path>` starts that binary as it is, also together with `--no-build` or `--release`.
 - If the default binary is missing with `--no-build`, or the path of `--driver` is not a file, the run stops
   before the receiver is contacted.
 - If the binary is in a repository and may be older than its source, the tool prints a warning and goes on.
@@ -1201,7 +1214,7 @@ steps run in HTTP mode. `setup` fails if `config.json` still has telnet. Skipped
 - Only the `debug_log` check starts the driver without `RUST_LOG`, so that its level is info or the level
   chosen in the setup. The tool always starts the driver without `UC_LOG_LEVEL`.
 - The trace shows the full telnet and HEOS lines only if the driver is built with
-  `cargo build --release --features sensitive-logs`. Start the tool with `--no-build` then, else its own build
+  `cargo build --features sensitive-logs`. Start the tool with `--no-build` then, else its own build
   replaces that binary. These lines can hold titles and account names: do not share such a log.
 
 ## Checks of the tool

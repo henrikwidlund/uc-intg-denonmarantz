@@ -6,12 +6,12 @@
 //! is never set above the limit in `checks::MAX_VOLUME`. The names in [`AVOID_FILE`] are always
 //! added to `--avoid-sources`.
 //!
-//! Before the driver starts, it is built with [`BUILD_ARGS`], unless `--no-build` or `--driver` is
-//! given.
+//! Before the driver starts, it is built with [`build_args`], unless `--no-build` or `--driver`
+//! is given. The build uses the dev profile, or the release profile with `--release`.
 //!
 //! Usage: `remote-sim <receiver address> [--driver <path>] [--only a,b] [--skip a,b]
 //! [--kinds a,b] [--avoid-sources a,b] [--host-name <name>] [--no-power] [--no-oracle]
-//! [--http] [--no-build] [--port <port>] [--commands <path>]`
+//! [--http] [--no-build] [--release] [--port <port>] [--commands <path>]`
 
 // All texts go through `say` or `out`: a print to a closed terminal panics.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
@@ -160,8 +160,15 @@ fn avoid_names(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Arguments of `cargo` that build the driver in the repository folder.
-const BUILD_ARGS: [&str; 3] = ["build", "--release", "--locked"];
+/// Arguments of `cargo` that build the driver in the repository folder: the dev profile, or the
+/// release profile with `release`.
+const fn build_args(release: bool) -> &'static [&'static str] {
+    if release {
+        &["build", "--release", "--locked"]
+    } else {
+        &["build", "--locked"]
+    }
+}
 
 /// Argument of `cargo` that writes the build messages as JSON lines to stdout. The diagnostics and
 /// the progress go to stderr as text.
@@ -170,20 +177,21 @@ const MESSAGE_ARG: &str = "--message-format=json-render-diagnostics";
 /// Name of the driver binary.
 const BIN_NAME: &str = "uc-intg-denonmarantz";
 
-/// Build the driver with [`BUILD_ARGS`] and return the path of the binary that cargo gives. It is
-/// in the target folder of cargo, for example from `CARGO_TARGET_DIR`. The diagnostics and the
+/// Build the driver with [`build_args`] and return the path of the binary that cargo gives. It
+/// is in the target folder of cargo, for example from `CARGO_TARGET_DIR`. The diagnostics and the
 /// progress of cargo go to the terminal.
-async fn build_driver() -> Result<PathBuf, String> {
+async fn build_driver(release: bool) -> Result<PathBuf, String> {
     let manifest = repo_root().join("Cargo.toml");
+    let build_args = build_args(release);
     out(format_args!(
         "Building the driver: cargo {} --manifest-path {}",
-        BUILD_ARGS.join(" "),
+        build_args.join(" "),
         manifest.display()
     ));
     let build = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
         use std::io::BufRead;
         let mut child = std::process::Command::new("cargo")
-            .args(BUILD_ARGS)
+            .args(build_args)
             .arg(MESSAGE_ARG)
             .arg("--manifest-path")
             .arg(&manifest)
@@ -284,23 +292,27 @@ pub type Check = Result<String, Fail>;
 /// Where the driver binary comes from.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Build {
-    /// Built with [`BUILD_ARGS`] before the start.
+    /// Built with [`build_args`] before the start.
     Cargo,
     /// `--no-build`: [`repo_bin`] as it is.
     Repo,
-    /// `--driver <path>`: that binary as it is. It wins over `--no-build`.
+    /// `--driver <path>`: that binary as it is. It wins over `--no-build` and `--release`.
     Custom(PathBuf),
 }
 
-/// The release binary of the driver in the target folder of the repository.
-fn repo_bin() -> PathBuf {
-    repo_root().join("target/release").join(BIN_NAME)
+/// The binary of the driver in the target folder of the repository: of the dev profile, or of
+/// the release profile with `release`.
+fn repo_bin(release: bool) -> PathBuf {
+    let profile = if release { "release" } else { "debug" };
+    repo_root().join("target").join(profile).join(BIN_NAME)
 }
 
 pub struct Options {
     pub address: String,
     /// Where the driver binary comes from.
     pub build: Build,
+    /// `--release`: the build and `--no-build` use the release profile, not the dev profile.
+    pub release: bool,
     pub only: Vec<String>,
     pub skip: Vec<String>,
     pub no_power: bool,
@@ -950,6 +962,7 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
     let mut opt = Options {
         address: String::new(),
         build: Build::Cargo,
+        release: false,
         only: Vec::new(),
         skip: Vec::new(),
         no_power: false,
@@ -996,6 +1009,7 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
                     opt.build = Build::Repo;
                 }
             }
+            "--release" => opt.release = true,
             "--no-power" => opt.no_power = true,
             "--http" => opt.http = true,
             "--port" => {
@@ -1100,7 +1114,7 @@ async fn main() {
         Ok(o) => o,
         Err(e) => {
             say(format_args!(
-                "{e}\nUsage: remote-sim <receiver address> [--driver <path>] [--only a,b] [--skip a,b] [--kinds a,b] [--avoid-sources a,b] [--host-name <name>] [--no-power] [--no-oracle] [--http] [--no-build] [--port <port>] [--commands <path>]"
+                "{e}\nUsage: remote-sim <receiver address> [--driver <path>] [--only a,b] [--skip a,b] [--kinds a,b] [--avoid-sources a,b] [--host-name <name>] [--no-power] [--no-oracle] [--http] [--no-build] [--release] [--port <port>] [--commands <path>]"
             ));
             std::process::exit(2);
         }
@@ -1131,7 +1145,7 @@ async fn main() {
         early_exit(&e.msg);
     }
     // Before the receiver is contacted: a failed build or a missing binary stops the run.
-    let bin = driver_bin(&opt.build)
+    let bin = driver_bin(&opt.build, opt.release)
         .await
         .unwrap_or_else(|e| early_exit(&e));
     if opt.build != Build::Cargo
@@ -1240,11 +1254,12 @@ fn early_exit(msg: &str) -> ! {
     std::process::exit(2);
 }
 
-/// The driver binary for `build`. [`Build::Cargo`] builds it first.
-async fn driver_bin(build: &Build) -> Result<PathBuf, String> {
+/// The driver binary for `build`. [`Build::Cargo`] builds it first. `release` chooses the
+/// profile of [`Build::Cargo`] and of [`Build::Repo`].
+async fn driver_bin(build: &Build, release: bool) -> Result<PathBuf, String> {
     match build {
-        Build::Cargo => build_driver().await,
-        Build::Repo => existing_repo_bin(repo_bin()),
+        Build::Cargo => build_driver(release).await,
+        Build::Repo => existing_repo_bin(repo_bin(release)),
         Build::Custom(bin) => existing_custom_bin(bin),
     }
 }
@@ -1276,7 +1291,8 @@ fn existing_repo_bin(bin: PathBuf) -> Result<PathBuf, String> {
 /// A warning if the driver binary is older than a file in `src` or `resources`, or than
 /// `Cargo.toml`, `Cargo.lock` or `build.rs` of its repo. The repo is the folder above
 /// `target/<profile>/` with a `Cargo.toml`. `None` if it is not older or not in a repo. For
-/// [`Build::Repo`] the hint names [`BUILD_ARGS`] and says to leave out `--no-build`.
+/// [`Build::Repo`] the hint names the [`build_args`] of the profile and says to leave out
+/// `--no-build`.
 fn old_driver(bin: &Path, build: &Build) -> Option<String> {
     let built = std::fs::metadata(bin).ok()?.modified().ok()?;
     let profile = bin.parent()?.file_name()?.to_str()?;
@@ -1291,7 +1307,8 @@ fn old_driver(bin: &Path, build: &Build) -> Option<String> {
     }
     let hint = match profile {
         _ if *build == Build::Repo => {
-            format!("cargo {} or leave out --no-build", BUILD_ARGS.join(" "))
+            let build_args = build_args(profile == "release").join(" ");
+            format!("cargo {build_args} or leave out --no-build")
         }
         "debug" => "cargo build".to_owned(),
         "release" => "cargo build --release".to_owned(),
@@ -1442,6 +1459,7 @@ pub mod tests {
         Options {
             address: String::new(),
             build: Build::Cargo,
+            release: false,
             only: Vec::new(),
             skip: Vec::new(),
             no_power: false,
@@ -2096,7 +2114,18 @@ pub mod tests {
             build(&["192.0.2.1", "--no-build", "--driver", "/bin/driver"])
         );
         assert!(parse(&["192.0.2.1", "--driver"]).is_err(), "no path");
-        assert_eq!(["build", "--release", "--locked"], BUILD_ARGS);
+    }
+
+    #[test]
+    fn release_option() {
+        let opt = |args: &[&str]| parse(args).expect("valid");
+        assert!(!opt(&["192.0.2.1"]).release);
+        assert!(!opt(&["192.0.2.1", "--no-build"]).release);
+        assert!(opt(&["192.0.2.1", "--release"]).release);
+        let repo = opt(&["192.0.2.1", "--no-build", "--release"]);
+        assert_eq!((&Build::Repo, true), (&repo.build, repo.release));
+        assert_eq!(["build", "--locked"], build_args(false));
+        assert_eq!(["build", "--release", "--locked"], build_args(true));
     }
 
     #[test]
@@ -2130,6 +2159,19 @@ pub mod tests {
             warning.contains("run cargo build --release --locked or leave out --no-build (ignore"),
             "{warning}"
         );
+        let dev = root.join("target/debug/driver");
+        std::fs::create_dir_all(dev.parent().expect("parent")).expect("target");
+        std::fs::write(&dev, "").expect("dev binary");
+        std::fs::File::options()
+            .write(true)
+            .open(&dev)
+            .and_then(|f| f.set_modified(now - Duration::from_secs(100)))
+            .expect("set time");
+        let warning = old_driver(&dev, &Build::Repo).expect("older than the source");
+        assert!(
+            warning.contains("run cargo build --locked or leave out --no-build (ignore"),
+            "{warning}"
+        );
         std::fs::remove_file(root.join("Cargo.toml")).expect("remove Cargo.toml");
         assert!(old_driver(&bin, &custom).is_none(), "not in a repo");
         std::fs::write(root.join("Cargo.toml"), "").expect("Cargo.toml");
@@ -2161,7 +2203,7 @@ pub mod tests {
         let custom = PathBuf::from("/no/such/driver");
         assert_eq!(
             Err("/no/such/driver not found. Check the path of --driver".to_owned()),
-            driver_bin(&Build::Custom(custom.clone())).await
+            driver_bin(&Build::Custom(custom.clone()), false).await
         );
         assert_eq!(
             Err(
@@ -2176,7 +2218,7 @@ pub mod tests {
         assert_eq!(Ok(file.clone()), existing_repo_bin(file.clone()));
         assert_eq!(
             Ok(file.clone()),
-            driver_bin(&Build::Custom(file.clone())).await,
+            driver_bin(&Build::Custom(file.clone()), false).await,
             "a file is taken as it is"
         );
         let _ = std::fs::remove_file(&file);
@@ -2251,8 +2293,9 @@ pub mod tests {
     #[test]
     fn default_paths_are_in_the_repository() {
         let opt = parse(&["192.0.2.1"]).expect("valid");
-        assert!(repo_bin().ends_with("target/release/uc-intg-denonmarantz"));
-        assert!(repo_bin().starts_with(repo_root()));
+        assert!(repo_bin(false).ends_with("target/debug/uc-intg-denonmarantz"));
+        assert!(repo_bin(true).ends_with("target/release/uc-intg-denonmarantz"));
+        assert!(repo_bin(false).starts_with(repo_root()));
         assert!(opt.commands.starts_with(repo_root()));
         assert!(repo_root().join("resources/commands.tsv").is_file());
     }

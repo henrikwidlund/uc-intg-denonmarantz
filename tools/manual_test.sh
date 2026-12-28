@@ -20,7 +20,9 @@
 # - IDE: the driver runs in RustRover (or another IDE). The script asks for the log file.
 # - Remote: the driver is installed on the Remote. Its log is in the log export of the Remote.
 #
-# Usage: tools/manual_test.sh [steps]
+# Usage: tools/manual_test.sh [--release] [steps]
+#   --release: build and start the driver of the release profile. Without it: the dev profile. Use
+#   it for the last run before a release. It must be the first argument.
 #   No steps: run all steps.
 #   Steps: numbers and ranges, for example: 2 4-6 8
 #   A number with + runs that step and all steps after it, for example: 5+
@@ -35,7 +37,15 @@ cd "$(dirname "$0")/.." || exit 1
 
 mkdir -p test-results || exit 1
 RESULTS="$PWD/test-results/manual-test-results-$(date +%Y%m%d-%H%M%S).md"
-BIN="$PWD/target/release/uc-intg-denonmarantz"
+# Arguments of cargo that build the driver, and the folder of its profile in `target`.
+BUILD="cargo build"
+PROFILE=debug
+if [[ "${1:-}" = "--release" ]]; then
+    BUILD="cargo build --release"
+    PROFILE=release
+    shift
+fi
+BIN="$PWD/target/$PROFILE/uc-intg-denonmarantz"
 DRIVER_PID=""
 # Value of UC_PRESS_AND_HOLD for the driver that the script starts. Empty: not set, also when the
 # caller has set it. Only the press-and-hold step sets it.
@@ -368,7 +378,7 @@ save "# Manual test $(date '+%Y-%m-%d %H:%M')" "" \
 if [[ "$MODE" = script ]] && ! selected 1; then
     echo
     echo "Building and starting the driver..."
-    cargo build --release && start_driver
+    $BUILD && start_driver
 fi
 
 if [[ "$MODE" = remote ]]; then
@@ -400,7 +410,7 @@ be stopped, but only one integration should be connected to the receiver." \
 "Press Enter. The script builds the driver and starts it in the background." \
 "The build ends without errors.
 The output shows 'Driver started' and 'Listening on: 0.0.0.0:9090'." \
-"cargo build --release && start_driver"
+"$BUILD && start_driver"
 fi
 
 if [[ "$MODE" != remote ]]; then
