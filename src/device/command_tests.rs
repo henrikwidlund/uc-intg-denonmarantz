@@ -1166,10 +1166,11 @@ fn cursor_up_run(delay_ms: u64) -> remote::RemoteRun {
 }
 
 /// Run three steps while the lock is held by another command. `end` runs while the run waits for
-/// the lock, then the lock is free. The sender that `end` returns lives until the run ends.
-/// Returns the result of the run and the commands that the receiver got.
+/// the lock, then the lock is free. It gets the sender of `stop` and the one of `sends`. The
+/// sender that `end` returns lives until the run ends. Returns the result of the run and the
+/// commands that the receiver got.
 async fn steps_after_wait(
-    end: impl FnOnce(watch::Sender<()>) -> Option<watch::Sender<()>>,
+    end: impl FnOnce(watch::Sender<()>, &watch::Sender<()>) -> Option<watch::Sender<()>>,
 ) -> (Option<u64>, Vec<String>) {
     let fake = Fake::start(true).await;
     let avr = crate::device::discovery::GatedAvr::from(fake.avr().await);
@@ -1182,7 +1183,7 @@ async fn steps_after_wait(
     let steps = run_steps(&avr, None, &cfg, &expected, &run, &lock, (stop, &sends));
     let release = async {
         tokio::task::yield_now().await;
-        let kept = end(stop_tx);
+        let kept = end(stop_tx, &sends);
         drop(held);
         kept
     };
@@ -1196,14 +1197,27 @@ async fn steps_after_wait(
 
 #[tokio::test]
 async fn a_run_sends_all_steps_after_the_lock_is_free() {
-    let (stopped, commands) = steps_after_wait(Some).await;
+    let (stopped, commands) = steps_after_wait(|stop, _| Some(stop)).await;
+    assert_eq!(None, stopped);
+    assert_eq!(3, commands.len(), "{commands:?}");
+}
+
+/// A new value of `sends` while the first step waits for the lock does not stop the run: the run
+/// subscribes to `sends` when that step has the lock.
+#[tokio::test]
+async fn a_new_value_of_sends_while_the_run_waits_for_the_lock_does_not_stop_it() {
+    let (stopped, commands) = steps_after_wait(|stop, sends| {
+        sends.send_replace(());
+        Some(stop)
+    })
+    .await;
     assert_eq!(None, stopped);
     assert_eq!(3, commands.len(), "{commands:?}");
 }
 
 #[tokio::test]
 async fn a_stop_while_the_run_waits_for_the_lock_sends_nothing() {
-    let result = steps_after_wait(|stop| {
+    let result = steps_after_wait(|stop, _| {
         stop.send_replace(());
         Some(stop)
     })
@@ -1213,7 +1227,7 @@ async fn a_stop_while_the_run_waits_for_the_lock_sends_nothing() {
 
 #[tokio::test]
 async fn a_run_ends_when_the_stop_sender_is_dropped() {
-    assert_eq!((Some(0), Vec::new()), steps_after_wait(|_| None).await);
+    assert_eq!((Some(0), Vec::new()), steps_after_wait(|_, _| None).await);
 }
 
 #[tokio::test]

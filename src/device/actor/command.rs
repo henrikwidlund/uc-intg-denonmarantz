@@ -57,6 +57,33 @@ struct HeldRepeat {
     /// before the first send has ended starts no repeat. A `stop_sends` in that time does not
     /// count.
     stop: watch::Receiver<()>,
+    /// The connect attempt when the wait for the turn of the first send ends, see
+    /// [`Target::attempt`]. Set when there is no live receiver then and the action does not read
+    /// the state, also while the running connect has no receiver yet. A close or a new connect
+    /// attempt before the first send has ended starts no repeat.
+    early: Option<watch::Receiver<u64>>,
+}
+
+impl HeldRepeat {
+    /// The hold ended before its first send ended: nothing repeats.
+    fn ended(&self) -> bool {
+        let closed = |attempt: &watch::Receiver<u64>| attempt.has_changed().unwrap_or(true);
+        self.stop.has_changed().unwrap_or(true) || self.early.as_ref().is_some_and(closed)
+    }
+}
+
+/// A remote run that waits for a running connect, see [`DenonActor::wait_for_run`].
+struct WaitingRun {
+    run: remote::RemoteRun,
+    msg: Command,
+    /// When the command came.
+    received: Instant,
+    /// Subscribed to `run_stop` when the command came.
+    stop: watch::Receiver<()>,
+    /// The value of `DenonActor::disconnects` when the command came.
+    disconnects: u64,
+    /// The attempt of the connect that ran when the command came, see [`stale`].
+    attempt: Option<watch::Receiver<u64>>,
 }
 
 /// Asks for what a command needs to be sent again, see [`send_again`]. The answer is `None` after
@@ -123,6 +150,10 @@ impl DenonActor {
     /// for the connect then logs why it is not sent, see [`sent`]. A run in progress logs the
     /// number of sent steps at debug. [`Self::stop_sends`] ends the run only after its first step
     /// has taken the command lock.
+    ///
+    /// The close of a failed connect that is retried at once (`CloseKind::ConnectRetry`) does not
+    /// stop a run that waits for the connect: the run waits for the next connect, until the same
+    /// deadline.
     fn spawn_run(
         &self,
         run: remote::RemoteRun,
@@ -130,34 +161,63 @@ impl DenonActor {
         connecting: Option<Connecting>,
         ctx: &mut Ctx<Self>,
     ) {
+        let waiting = WaitingRun {
+            run,
+            msg,
+            received: Instant::now(),
+            stop: self.run_stop.subscribe(),
+            disconnects: self.disconnects,
+            attempt: connecting.as_ref().map(|c| c.attempt.clone()),
+        };
+        self.wait_for_run(waiting, connecting, ctx);
+    }
+
+    /// Wait for `connecting` and then run the steps of `waiting`, see [`Self::spawn_run`].
+    fn wait_for_run(
+        &self,
+        mut waiting: WaitingRun,
+        connecting: Option<Connecting>,
+        ctx: &mut Ctx<Self>,
+    ) {
         let lock = self.cmd_lock.clone();
         let cfg = Arc::clone(&self.cfg);
         let expected = self.expected.clone();
-        let received = Instant::now();
-        let mut stop = self.run_stop.subscribe();
-        let disconnects = self.disconnects;
-        let attempt = connecting.as_ref().map(|c| c.attempt.clone());
-        let deadline = msg.deadline;
+        let deadline = waiting.msg.deadline;
         let wait = async move {
             // A new command or a close ends the wait for the connect.
             let stopped = tokio::select! {
                 biased;
-                _ = stop.changed() => true,
+                _ = waiting.stop.changed() => true,
                 _ = timeout_at(deadline, connect_ended(connecting)) => false,
             };
-            (stop, stopped)
+            (waiting, stopped)
         };
         // Two steps: the run below is polled in the next pass, so messages can come between the
-        // steps. A new command and a close of the connection change `stop`: the run checks it at
-        // its first poll and sends nothing.
-        ctx.spawn(wait, move |(stop, stopped), act: &mut Self, ctx| {
+        // steps. A new command and a close that ends the runs change `stop`: the run checks it
+        // at its first poll and sends nothing.
+        ctx.spawn(wait, move |(waiting, stopped), act: &mut Self, ctx| {
             let avr = act.gated();
+            let connecting = act.running_connect();
+            // The connect failed and the next one runs, see `CloseKind::ConnectRetry`: the run
+            // waits for it. A stop in between ends that wait at once.
+            if !stopped && avr.is_none() && connecting.is_some() && Instant::now() < deadline {
+                act.wait_for_run(waiting, connecting, ctx);
+                return;
+            }
+            let WaitingRun {
+                run,
+                msg,
+                received,
+                stop,
+                disconnects,
+                attempt,
+            } = waiting;
             let heos = act.heos.clone();
             // The run subscribes when its first step has the command lock.
             let sends = act.send_stop.clone();
             let stale = act.stale(attempt.as_ref(), disconnects);
             // No connection, and no connect that a command waits for.
-            let no_link = avr.is_none() && act.running_connect().is_none();
+            let no_link = avr.is_none() && connecting.is_none();
             let steps = async move {
                 let name = cfg.name.as_str();
                 // A close of the connection also stops the run: its reason is logged first.
@@ -252,12 +312,12 @@ async fn wait_turn(
 /// the output of the send, and `true` when the answer was a timeout. `log_timeout` writes the log
 /// line for the timeout. The caller remembers a pause only after an OK answer: a pause is not
 /// remembered when the send ends after the timeout answer.
-async fn answer_by<T>(
+async fn answer_by<T, R>(
     send: impl Future<Output = T> + 'static,
     deadline: Instant,
     log_timeout: impl FnOnce(),
-    finish: impl FnOnce(T, bool) -> Result<(), ServiceError> + 'static,
-) -> Result<(), ServiceError> {
+    finish: impl FnOnce(T, bool) -> Result<R, ServiceError> + 'static,
+) -> Result<R, ServiceError> {
     let mut send = Box::pin(send);
     tokio::select! {
         biased;
@@ -399,13 +459,16 @@ impl Resend {
 }
 
 /// Send a command to `target`, and with [`send_again`] once more if it was surely not sent.
+/// Returns the start of the send that was done. A send that [`send_command`] stopped is `Ok`
+/// too, with the start of that try.
 async fn send_to(
     target: Target,
     resend: &Resend,
     cfg: &DeviceConfig,
     expected: &Expected,
     job: &commands::Job,
-) -> Result<(), Failure> {
+) -> Result<Instant, Failure> {
+    let started = Instant::now();
     let first = match &target.avr {
         Some(avr) => {
             let heos = target.heos.as_ref();
@@ -416,7 +479,8 @@ async fn send_to(
     match first {
         // Boxed: the state of a resend is not kept in the future of every command.
         Err(ServiceError::NotConnected) => Box::pin(send_again(resend, cfg, expected, job)).await,
-        other => other.map_err(Failure::from),
+        Ok(()) => Ok(started),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -425,7 +489,8 @@ async fn send_to(
 /// until [`SEND_TIME`] before the deadline of the command. Nothing is sent after a
 /// [`Disconnect`] or a reconnect after a setup change since the command came. When nothing is
 /// sent, the answer is `Timeout` if the time was over or the connect still runs after the wait,
-/// else `NotConnected`, with the reason for the log, see [`sent`].
+/// else `NotConnected`, with the reason for the log, see [`sent`]. Returns the start of the send,
+/// after the wait.
 /// A source command sends power on and then the source: power on can be sent twice.
 ///
 /// [`Disconnect`]: crate::device::DeviceMsg::Disconnect
@@ -434,7 +499,7 @@ pub(super) async fn send_again(
     cfg: &DeviceConfig,
     expected: &Expected,
     job: &commands::Job,
-) -> Result<(), Failure> {
+) -> Result<Instant, Failure> {
     let name = cfg.name.as_str();
     let msg = job.msg();
     let cmd = command_name(msg);
@@ -484,6 +549,7 @@ pub(super) async fn send_again(
     }
     let waited = resend.received.elapsed().as_millis();
     info!("[{name}] {cmd} not sent, sending again after {waited} ms");
+    let started = Instant::now();
     send_command(
         &avr,
         target.heos.as_ref(),
@@ -492,8 +558,8 @@ pub(super) async fn send_again(
         job,
         target.attempt,
     )
-    .await
-    .map_err(Failure::from)
+    .await?;
+    Ok(started)
 }
 
 /// Why a command was not sent, for the log line of its error, see [`sent`].
@@ -648,7 +714,8 @@ impl DenonActor {
     /// The end of the remote runs that run or wait, and of the repeat of a held button. Each run
     /// stops before its next step, so the next command does not wait for the rest of the run.
     /// Called for a new command that can be sent, the release of a hold and a stop of the Remote
-    /// ([`DeviceOp::EndRuns`]), a `Disconnect` (also at standby) and a close of the connection.
+    /// ([`DeviceOp::EndRuns`]), a `Disconnect` (also at standby) and a close of the connection,
+    /// but not the close of `CloseKind::ConnectRetry`.
     /// A run or a repeat also ends by itself when a send fails, and a repeat before the end of the
     /// start ends when its receiver is not used anymore (see [`Self::spawn_repeat`]).
     pub(super) fn stop_runs(&self) {
@@ -657,9 +724,12 @@ impl DenonActor {
     }
 
     /// The end of the remote runs that send and of the repeat of a held button, for
-    /// [`DeviceMsg::StandbyEnded`]. A remote run whose first step has not taken the command lock
-    /// goes on: it waits for the connect or for the command before it. A hold whose first send
-    /// has not ended keeps its repeat, which then runs until the release.
+    /// [`DeviceMsg::StandbyEnded`] and the close of `CloseKind::ConnectRetry`. A remote run whose
+    /// first step has not taken the command lock goes on: it waits for the connect or for the
+    /// command before it. A hold whose first send has not ended keeps its repeat, which then runs
+    /// until the release. At the close of `CloseKind::ConnectRetry`, this is a hold whose first
+    /// send still waits (for the connect or for the command before it): a first send that went
+    /// to the receiver of the failed connect starts no repeat, see [`HeldRepeat::ended`].
     ///
     /// [`DeviceMsg::StandbyEnded`]: crate::device::DeviceMsg::StandbyEnded
     pub(super) fn stop_sends(&self) {
@@ -679,31 +749,34 @@ impl DenonActor {
             pace,
             without_state: job.without_state(&self.cfg),
             stop: self.run_stop.subscribe(),
+            early: None,
         })
     }
 
     /// Start the repeat of a held button after its first send, see
-    /// [`commands::repeat_action`]. `started` is the start of the first send. Nothing repeats
-    /// when the hold ended before: `stop` has a new value, for example from the release. A
-    /// [`Self::stop_sends`] before this call does not end the hold.
+    /// [`commands::repeat_action`]. `started` is the start of the first send, after its wait for
+    /// a connect (see [`send_to`]). Nothing repeats when the hold ended before, see
+    /// [`HeldRepeat::ended`]: `stop` has a new value, for example from the release, or the
+    /// connect whose receiver got the first send was closed. A [`Self::stop_sends`] before this
+    /// call does not end the hold.
     ///
     /// The repeat goes to the receiver that [`Self::target`] gives when the first send ends:
     /// before the start ends, an action that does not read the state goes to the receiver of the
     /// running connect. That receiver becomes the live one when the start works, and the repeat
-    /// goes on. The repeat ends at each later [`Self::stop_runs`], which includes a close, and at
-    /// each later [`Self::stop_sends`]. Before the start ends, it also ends when that receiver is
-    /// not used anymore, see `early_end`.
+    /// goes on. The repeat ends at each later [`Self::stop_runs`] and at each later
+    /// [`Self::stop_sends`]: each close calls one of them. Before the start ends, it also ends
+    /// when that receiver is not used anymore, see `early_end`.
     fn spawn_repeat(&self, hold: HeldRepeat, started: Instant, ctx: &mut Ctx<Self>) {
+        if hold.ended() {
+            return;
+        }
         let HeldRepeat {
             name,
             action,
             pace,
             without_state,
-            stop,
+            ..
         } = hold;
-        if stop.has_changed().unwrap_or(true) {
-            return;
-        }
         // Subscribed in the same pass of the actor as the check: each later `stop_runs` and
         // `stop_sends` is seen.
         let mut stop = self.send_stop.subscribe();
@@ -863,6 +936,11 @@ impl DenonActor {
             // The wait has ended: the command has the lock, or its time is over.
             act.waiting_cmds -= 1;
             let mut target = act.target(without_state);
+            // The first send of a hold can go to the receiver of the running connect.
+            let hold = hold.map(|hold| HeldRepeat {
+                early: target.attempt.clone(),
+                ..hold
+            });
             let link = act.attempt.subscribe();
             let addr = act.me.clone();
             let stale = act.stale(attempt.as_ref(), disconnects);
@@ -904,17 +982,21 @@ impl DenonActor {
                     let result = send_to(target, &resend, &cfg, &expected, &job).await;
                     (result, cfg, job)
                 };
+                // Gives the start of the send that was done, see `send_to`.
                 let finish = |(result, cfg, job): (
-                    Result<(), Failure>,
+                    Result<Instant, Failure>,
                     Arc<DeviceConfig>,
                     commands::Job,
                 ),
                               late| {
-                    sent(result, &cfg.name, command_name(job.msg()), late)
+                    let started = result.as_ref().ok().copied();
+                    sent(result.map(drop), &cfg.name, command_name(job.msg()), late)
+                        .map(|()| started)
                 };
-                let started = Instant::now();
-                let answer = answer_by(send, deadline, log_timeout, finish).await;
-                (answer, Some(started))
+                match answer_by(send, deadline, log_timeout, finish).await {
+                    Ok(started) => (Ok(()), started),
+                    Err(e) => (Err(e), None),
+                }
             };
             ctx.spawn(send, move |(result, started), act: &mut Self, ctx| {
                 // The receiver does not tell a pause from a stop: the pause is remembered here, as
@@ -985,6 +1067,30 @@ mod tests {
         assert!(stale(Some(&attempt), 0, 1));
         // A reconnect that is not a disconnect or a setup change.
         assert!(!stale(Some(&attempt), 1, 1));
+    }
+
+    /// A hold starts no repeat when the runs ended before its first send ended, or when the
+    /// connect whose receiver got the first send was closed.
+    #[test]
+    fn a_hold_that_ended_before_its_first_send_ended_does_not_repeat() {
+        let (run_stop, _) = watch::channel(());
+        let (attempt, _) = watch::channel(0_u64);
+        let hold = |early: bool| HeldRepeat {
+            name: "x".into(),
+            action: Action::VolumeUp,
+            pace: Duration::ZERO,
+            without_state: true,
+            stop: run_stop.subscribe(),
+            early: early.then(|| attempt.subscribe()),
+        };
+        let (waits, early) = (hold(false), hold(true));
+        assert!(!waits.ended() && !early.ended());
+        // A close, also one that keeps the holds that wait.
+        attempt.send_modify(|a| *a += 1);
+        assert!(!waits.ended());
+        assert!(early.ended());
+        run_stop.send_replace(());
+        assert!(waits.ended());
     }
 
     #[tokio::test]
@@ -1099,7 +1205,7 @@ mod tests {
         local(async {
             // Own limit: the deadline of the send that the test checks.
             let deadline = Instant::now() + Duration::from_secs(1);
-            let failed = async { Err(ServiceError::NotConnected) };
+            let failed = async { Err::<(), _>(ServiceError::NotConnected) };
             assert_eq!(
                 Err(ServiceError::NotConnected),
                 answer_by(

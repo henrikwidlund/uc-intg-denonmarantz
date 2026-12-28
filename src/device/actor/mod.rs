@@ -102,6 +102,20 @@ struct Connecting {
     attempt: watch::Receiver<u64>,
 }
 
+/// Why the connection closes, see [`DenonActor::close_for`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseKind {
+    /// Each close but the one below. It ends the remote runs and the repeat of a held button
+    /// (`stop_runs`).
+    Plain,
+    /// A connect failed, and the next one starts at once, because a Remote asked for the
+    /// receiver while it ran. No connection existed. A remote run that waits for the connect
+    /// and a hold whose first send still waits (for the connect or for the command before it)
+    /// go on with the next connect. Only a repeat on the receiver of the failed connect ends
+    /// (`stop_sends`).
+    ConnectRetry,
+}
+
 /// A message of the actor to itself, from one of its futures, see [`DeviceMsg::Internal`].
 pub struct Internal(InternalMsg);
 
@@ -367,13 +381,15 @@ pub struct DenonActor {
     /// one is dropped at `command::MAX_WAITING_CMDS`.
     waiting_cmds: usize,
     /// Gets a new value at each `stop_runs`: a new command that can be sent, the release of a
-    /// hold, a stop of the Remote, a `Disconnect` and a close of the connection. A remote run
-    /// whose first step has not taken the command lock stops when it gets one after its command
-    /// was received. A hold that gets one before its first send has ended starts no repeat.
+    /// hold, a stop of the Remote, a `Disconnect` and a close of the connection, but not the
+    /// close of [`CloseKind::ConnectRetry`]. A remote run whose first step has not taken the
+    /// command lock stops when it gets one after its command was received. A hold that gets one
+    /// before its first send has ended starts no repeat.
     run_stop: watch::Sender<()>,
     /// Gets a new value at each `stop_runs` and at each `stop_sends`
-    /// ([`DeviceMsg::StandbyEnded`]). A remote run stops when it gets one after its first step
-    /// took the command lock, and the repeat of a hold when it gets one after it started.
+    /// ([`DeviceMsg::StandbyEnded`] and the close of [`CloseKind::ConnectRetry`]). A remote run
+    /// stops when it gets one after its first step took the command lock, and the repeat of a
+    /// hold when it gets one after it started.
     send_stop: watch::Sender<()>,
     expected: Arc<Expected>,
     timers: Timers,

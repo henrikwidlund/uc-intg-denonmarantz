@@ -198,7 +198,17 @@ stateDiagram-v2
 - A `Connect` while a connect runs, for example after the Remote woke: commands wait for this
   connect. If it fails or does not find the receiver, the entities become unavailable and the
   next connect starts at once. The Remote wants the receiver now, so it does not wait for the
-  timer. A command does not do this.
+  timer. A command does not do this. The close of such a failed connect (`CloseKind::ConnectRetry`,
+  [ADR 0072](adr/0072-the-close-of-a-failed-connect-that-is-retried-at-once-keeps-what-waits.md))
+  keeps what has sent nothing and still waits: a remote run that waits for the connect waits
+  for the next one, until the deadline of its command, and a hold whose first send still waits
+  (for the connect or for the command before it) is sent on the next connection when that
+  connect works, and repeats until its release. A single command that waits for the connect is
+  sent on the next connection. A hold or a single command that waited for the failed connect
+  waits for one more connect only: if that one fails too and is tried again at once, it is not
+  sent and its answer is `Timeout`. No connection existed, so no run sends at this close. A
+  repeat on the receiver of the failed connect ends, and a hold whose first send went to that
+  receiver does not repeat.
 - After a failed connect, a command fails at once and does not start a connect. This holds
   during the reconnect wait and during the next tries. A connect that a command started gets
   reconnect tries too. They end only at a `Disconnect`.
@@ -320,8 +330,11 @@ sequenceDiagram
 - A remote command with more than one step runs in the background. Any new command that can be
   sent, a `Disconnect` (standby of the Remote) or a closed connection ends it. A `StandbyEnded`
   (a standby that ended before the link saw it) ends it only when it sends already: a run that
-  waits for the connect or for the command before it is kept and sent. A command past its
-  deadline does not end it. Without press-and-hold, `stop_send` is not supported.
+  waits for the connect or for the command before it is kept and sent. A failed connect that
+  the driver tries again at once, because a Remote asked for the receiver during it, does not
+  end a run that waits for the connect: the run waits for the next connect, until the deadline
+  of its command. A command past its deadline does not end it. Without press-and-hold,
+  `stop_send` is not supported.
 - Press-and-hold is off by default. `UC_PRESS_AND_HOLD` (`1` or `true`), read once at the start,
   turns it on: the remote entity and the media player then have the feature `press_and_hold`,
   and the library sends a held button as one hold and, when the hold ends, one release. A
@@ -360,11 +373,16 @@ sequenceDiagram
     the HTTP reads of the start wait (`basic_synced`), until the hold ends.
 - The release and the stop are answered OK at once. `stop_runs` ends the runs and the repeat at
   a new command, the release, the stop, a `Disconnect` (also at standby) and a close of the
-  connection. A run or a repeat also ends after a send that fails. A hold that ends before its
-  first send ended sends no repeat.
+  connection, but not the close of a failed connect that the driver tries again at once
+  (`CloseKind::ConnectRetry`). A run or a repeat also ends after a send that fails. A hold that
+  ends before its first send ended sends no repeat.
 - `stop_sends` ends the runs that send and the repeat at a `StandbyEnded`. A hold that has not
   ended its first send at the `StandbyEnded` is kept with its repeat: it is sent and repeats
   until its release. The library sends the release of a hold from before the standby.
+- `stop_sends` also ends the repeat at the close of a failed connect that the driver tries again
+  at once. A hold whose first send still waits (for the connect or for the command before it)
+  is kept with its repeat. A hold whose first send went to the receiver of the failed connect
+  starts no repeat (`HeldRepeat::ended`).
 - Play, pause, stop, next, previous, repeat and shuffle go to HEOS while the media player shows
   HEOS.
 

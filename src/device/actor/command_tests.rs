@@ -14,9 +14,10 @@ use super::tests::test_hooks::{
 };
 use super::tests::{
     QUICK, Rig, Run, RunCtx, after_the_extra_values, answers_all, avr_on, cfg, changes_count,
-    closed_port, collector, entity_state, local, lock_free, media_state, open, own_addr, rig,
-    rig_on, rig_on_timeout, rig_with, send_cmd, setup_change_during_the_disconnect_wait,
-    status_count, stored_info, until_quiet, with_dirac_off,
+    closed_port, collector, end_connect, entity_state, local, lock_free, media_state, open,
+    own_addr, rig, rig_on, rig_on_timeout, rig_with, send_cmd,
+    setup_change_during_the_disconnect_wait, status_count, stored_info, until_quiet,
+    with_dirac_off,
 };
 use crate::config_store::{DeviceConfig, VolumeStep};
 use crate::device::discovery::{self, GatedAvr};
@@ -2612,6 +2613,7 @@ async fn a_standby_end_ends_the_repeat_of_a_held_button() {
             status_count(&rig.events, DeviceStatus::Connected),
             "the start still runs"
         );
+        let before = close_counts(&rig).await;
         rig.actor
             .send(DeviceMsg::StandbyEnded)
             .await
@@ -2620,6 +2622,9 @@ async fn a_standby_end_ends_the_repeat_of_a_held_button() {
         // Time for repeats that must not come.
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(mvup() <= stopped + 1, "the hold goes on");
+        // The start can end meanwhile, which raises the generation.
+        let after = close_counts(&rig).await;
+        assert_eq!((before.0, before.1, before.2), (after.0, after.1, after.2));
     })
     .await;
 }
@@ -2687,6 +2692,304 @@ async fn a_hold_released_while_it_waits_does_not_repeat_after_a_standby_end() {
         // Time for repeats that must not come.
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(before + 1, rig.telnet.count("MVDOWN"));
+    })
+    .await;
+}
+
+/// A command and a `StandbyEnded` in one mailbox batch, while the receiver is connected and the
+/// command lock is free: the command is sent, and so are all steps of a remote run.
+#[tokio::test]
+async fn a_command_in_one_batch_with_a_standby_end_is_sent() {
+    local(async {
+        for (command, line, count) in [
+            (media_command("cursor_down"), "MNCDN", 1),
+            (cursor_up_sequence(), "MNCUP", 3),
+        ] {
+            let rig = rig(answers_all, QUICK).await;
+            until("the first read", || rig.telnet.count("SLP?") >= 1).await;
+            rig.telnet.send("PWON");
+            // No await between the two: the actor takes both in one batch.
+            rig.actor.do_send(command);
+            rig.actor.do_send(DeviceMsg::StandbyEnded);
+            until("the command", || rig.telnet.count(line) >= count).await;
+            // Time for steps that must not come.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(count, rig.telnet.count(line), "{line}");
+        }
+    })
+    .await;
+}
+
+/// End the running connect of `rig` as a connect that failed. After a `Connect` while it ran,
+/// the next connect starts at once.
+async fn fail_the_connect(rig: &Rig) {
+    fail_the_connect_with(rig, false).await;
+}
+
+/// As [`fail_the_connect`]. With `last`, the reconnect timer is stopped in the same pass of the
+/// actor, so that no later connect comes. Use `last` only when no Remote asked during the connect.
+async fn fail_the_connect_with(rig: &Rig, last: bool) {
+    let fail = RunCtx(move |act: &mut DenonActor, ctx: &mut Ctx<_>| {
+        assert!(act.timers.connect.is_some(), "a connect runs");
+        end_connect(act, ctx);
+        act.connect_failed(Instant::now(), ctx);
+        if last {
+            let timer = act.timers.reconnect.take().expect("a reconnect timer");
+            ctx.cancel(timer);
+        }
+    });
+    rig.actor.send(fail).await.expect("send");
+}
+
+/// A remote run that waits for a connect that fails is sent after the next connect when that
+/// one starts at once, because a Remote asked for the receiver during the failed connect.
+/// Without that request the run ends: no step goes to a later connection.
+#[tokio::test]
+async fn a_sequence_that_waits_for_a_failed_connect_is_sent_after_a_retry_at_once() {
+    local(async {
+        for (asked, steps) in [(true, 3), (false, 0)] {
+            let (rig, connected) = reads_held_start_rig().await;
+            if asked {
+                rig.actor.send(DeviceMsg::Connect).await.expect("connect");
+            }
+            rig.actor
+                .send(cursor_up_sequence())
+                .await
+                .expect("send")
+                .expect("run");
+            fail_the_connect(&rig).await;
+            rig.http.reads().release();
+            until("connected", || {
+                status_count(&rig.events, DeviceStatus::Connected) > connected
+            })
+            .await;
+            if asked {
+                until("the steps", || mncup_sent(&rig) >= 3).await;
+            }
+            // Time for steps that must not come.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(steps, mncup_sent(&rig), "asked: {asked}");
+        }
+    })
+    .await;
+}
+
+/// A hold whose first send waits at a connect that fails is sent and repeats until its release
+/// when the next connect starts at once, because a Remote asked for the receiver during the
+/// failed connect. Without that request the hold ends: nothing is sent. That case stops the
+/// reconnect timer: a later connect could end before the hold has the command lock, and the hold
+/// would then be sent.
+#[tokio::test]
+async fn a_hold_that_waits_at_a_failed_connect_repeats_after_a_retry_at_once() {
+    local(async {
+        for asked in [true, false] {
+            let (rig, _) = reads_held_start_rig().await;
+            let mvup = || sent_lines(&rig, "MVUP");
+            if asked {
+                rig.actor.send(DeviceMsg::Connect).await.expect("connect");
+            }
+            // The first send of the hold waits for the command lock.
+            rig.actor
+                .send(HoldCommandLock(Duration::from_millis(300)))
+                .await
+                .expect("send");
+            let held = rig.actor.send(hold("volume_up"));
+            fail_the_connect_with(&rig, !asked).await;
+            rig.http.reads().release();
+            let result = held.await.expect("send");
+            if asked {
+                assert_eq!(Ok(()), result);
+                until("the first send and 3 repeats", || mvup() >= 4).await;
+                let [release, _] = hold_ends();
+                rig.actor
+                    .send(release)
+                    .await
+                    .expect("send")
+                    .expect("release");
+            } else {
+                assert_eq!(Err(ServiceError::NotConnected), result);
+            }
+            let stopped = mvup();
+            // Time for sends that must not come.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let sent = mvup();
+            if asked {
+                assert!(sent <= stopped + 1, "the hold goes on");
+            } else {
+                assert_eq!(0, sent);
+            }
+        }
+    })
+    .await;
+}
+
+/// A hold that repeats on the receiver of a connect that fails ends there, also when the next
+/// connect starts at once.
+#[tokio::test]
+async fn a_hold_during_the_start_ends_at_a_failed_connect_that_is_retried() {
+    local(async {
+        let (rig, _) = reads_held_start_rig().await;
+        let mvup = || sent_lines(&rig, "MVUP");
+        rig.actor.send(DeviceMsg::Connect).await.expect("connect");
+        rig.actor
+            .send(hold("volume_up"))
+            .await
+            .expect("send")
+            .expect("hold");
+        until("the first send and 3 repeats", || mvup() >= 4).await;
+        fail_the_connect(&rig).await;
+        let stopped = mvup();
+        // Time for repeats that must not come.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(mvup() <= stopped + 1, "the hold goes on");
+    })
+    .await;
+}
+
+/// The deadline of a remote run that waits again, after a failed connect that is retried at
+/// once, passes during the next connect: no step is sent, also when that connect works.
+#[tokio::test]
+async fn a_sequence_that_waits_for_a_retried_connect_is_not_sent_after_its_deadline() {
+    local(async {
+        let (rig, connected) = reads_held_start_rig().await;
+        rig.actor.send(DeviceMsg::Connect).await.expect("connect");
+        let sequence = Command {
+            // Own limit: the run waits this long, less than the next connect takes.
+            deadline: Instant::now() + Duration::from_millis(600),
+            ..cursor_up_sequence()
+        };
+        rig.actor.send(sequence).await.expect("send").expect("run");
+        fail_the_connect(&rig).await;
+        // Part of the time check: the deadline of the run passes during the next connect.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(
+            connected,
+            status_count(&rig.events, DeviceStatus::Connected),
+            "the next connect still runs"
+        );
+        rig.http.reads().release();
+        until("connected", || {
+            status_count(&rig.events, DeviceStatus::Connected) > connected
+        })
+        .await;
+        // Time for steps that must not come.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(0, mncup_sent(&rig));
+    })
+    .await;
+}
+
+/// A new command during the next connect, after a failed connect that is retried at once, ends
+/// the remote run that waits again: only the new command is sent.
+#[tokio::test]
+async fn a_new_command_ends_a_sequence_that_waits_for_a_retried_connect() {
+    local(async {
+        let (rig, connected) = reads_held_start_rig().await;
+        rig.actor.send(DeviceMsg::Connect).await.expect("connect");
+        rig.actor
+            .send(cursor_up_sequence())
+            .await
+            .expect("send")
+            .expect("run");
+        fail_the_connect(&rig).await;
+        rig.actor
+            .send(media_command("cursor_down"))
+            .await
+            .expect("send")
+            .expect("the new command");
+        rig.http.reads().release();
+        until("connected", || {
+            status_count(&rig.events, DeviceStatus::Connected) > connected
+        })
+        .await;
+        assert_eq!(1, sent_lines(&rig, "MNCDN"));
+        // Time for steps that must not come.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(0, mncup_sent(&rig));
+    })
+    .await;
+}
+
+/// A hold at the front of the queue whose first send waits for the next connect, after a failed
+/// connect that is retried at once: the first repeat comes one pace after the start of that
+/// send, not right after it. The send starts after the release of the reads, so the check does
+/// not fail on a slow computer.
+#[tokio::test]
+async fn a_hold_whose_first_send_waits_for_the_next_connect_repeats_at_its_pace() {
+    local(async {
+        let pace = crate::entities::remote::HOLD_LEVEL_PACE;
+        let (rig, _) = reads_held_start_rig().await;
+        let steps = || sent_lines(&rig, "PSBAS UP") + sent_lines(&rig, "PSBAS%20UP");
+        rig.actor.send(DeviceMsg::Connect).await.expect("connect");
+        // A level step reads the state: its first send waits for the end of the connect.
+        let held = rig.actor.send(hold("BASS_UP"));
+        fail_the_connect(&rig).await;
+        // Part of the time check: the first send waits longer than the pace for the next connect.
+        tokio::time::sleep(3 * pace).await;
+        assert_eq!(0, steps());
+        // The next connect ends only after the release: the first send starts after this time.
+        let released = Instant::now();
+        rig.http.reads().release();
+        // The answer comes when the first send has ended.
+        assert_eq!(Ok(()), held.await.expect("send"));
+        until("the first repeat", || steps() >= 2).await;
+        assert!(
+            released.elapsed() >= pace,
+            "the first repeat does not wait for the pace"
+        );
+        let [release, _] = hold_ends();
+        rig.actor
+            .send(release)
+            .await
+            .expect("send")
+            .expect("release");
+    })
+    .await;
+}
+
+/// A hold whose first send is in flight on the receiver of a connect that fails starts no
+/// repeat on the receiver of the next connect, which starts at once.
+#[tokio::test]
+async fn a_hold_in_flight_at_a_failed_connect_that_is_retried_does_not_repeat() {
+    local(async {
+        let (rig, _) = reads_held_start_rig().await;
+        rig.actor.send(DeviceMsg::Connect).await.expect("connect");
+        // The receiver of the running connect takes commands: the hold does not wait for it.
+        rig.actor
+            .send(media_command("cursor_down"))
+            .await
+            .expect("send")
+            .expect("a command before the start ends");
+        assert_eq!(vec!["MNCDN".to_owned()], rig.http.commands());
+        // The receiver of the next connect.
+        let next = Fake::start(true).await;
+        let other = Arc::new(avr_on(&next, next.port(), Duration::ZERO).await);
+        // The first send of the hold is in flight for this time.
+        rig.http.set_command_delay(Duration::from_secs(1));
+        let held = rig.actor.send(hold("volume_up"));
+        until_async(
+            "the first send",
+            async || lock_free(&rig).await,
+            |free| !free,
+        )
+        .await;
+        // No state shows this end: the request of the first send is at the receiver. When it
+        // comes later, the test checks a first send that was not started.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let fail = RunCtx(move |act: &mut DenonActor, ctx: &mut Ctx<_>| {
+            assert!(act.timers.connect.is_some(), "a connect runs");
+            end_connect(act, ctx);
+            act.connect_failed(Instant::now(), ctx);
+            // The next connect has a receiver that takes commands. Its start does not end.
+            end_connect(act, ctx);
+            act.early(*act.attempt.borrow(), other);
+        });
+        rig.actor.send(fail).await.expect("send");
+        assert_eq!(Ok(()), held.await.expect("send"));
+        // Time for repeats that must not come. The receiver records the first send in it.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(Vec::<String>::new(), next.commands());
+        assert!(sent_lines(&rig, "MVUP") <= 1, "the hold repeats");
     })
     .await;
 }
@@ -2855,6 +3158,7 @@ async fn a_command_that_was_not_sent_is_sent_again_on_the_current_receiver() {
         let msg = media_command("volume_up");
         let result = send_again(&resend(&rig, false, 0), &cfg, &expected, &job(&msg))
             .await
+            .map(drop)
             .map_err(|f| f.error);
         assert_eq!(Ok(()), result);
         until("the command", || rig.telnet.count("MVUP") == 1).await;
@@ -2871,6 +3175,7 @@ async fn a_command_that_does_not_read_the_state_is_sent_again_before_the_start_e
         // `slow_start_rig` disconnected once.
         let result = send_again(&resend(&rig, true, 1), &cfg, &expected, &job(&msg))
             .await
+            .map(drop)
             .map_err(|f| f.error);
         assert_eq!(Ok(()), result);
         assert_eq!(

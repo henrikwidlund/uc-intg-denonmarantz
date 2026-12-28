@@ -5,7 +5,7 @@
 
 use super::ctx::Ctx;
 use super::probe::ProbeEvent;
-use super::{Connected, Connecting, DenonActor, InternalMsg, OwnAddr, Timers};
+use super::{CloseKind, Connected, Connecting, DenonActor, InternalMsg, OwnAddr, Timers};
 use crate::config_store::DeviceConfig;
 use crate::device::DeviceStatus;
 use crate::device::discovery::{self, GatedAvr};
@@ -115,17 +115,21 @@ impl DenonActor {
 
     /// A connect failed or did not find the receiver. While wanted, the entities become
     /// unavailable. After a [`Self::start_connect_for_remote`] while it ran, a new count of
-    /// attempts starts at once, see [`Self::connect_anew`]: a Remote wants the receiver now. Else
-    /// the next connect waits for the reconnect timer. `start` is the start of the connect.
+    /// attempts starts at once, see [`Self::connect_anew`]: a Remote wants the receiver now. The
+    /// close then keeps a remote run that waits for the connect and a hold whose first send
+    /// still waits (for the connect or for the command before it), see
+    /// [`CloseKind::ConnectRetry`]: they go on with the next connect. Else the next connect
+    /// waits for the reconnect timer. `start` is the start of the connect.
     pub(super) fn connect_failed(&mut self, start: Instant, ctx: &mut Ctx<Self>) {
-        self.lost_connection(ctx);
         if self.retry_at_once && self.want {
+            self.lost_connection_for(CloseKind::ConnectRetry, ctx);
             info!(
                 "[{}] connect asked during the failed connect, connecting again",
                 self.cfg.name
             );
             self.connect_anew(ctx);
         } else {
+            self.lost_connection(ctx);
             self.schedule_reconnect(start, ctx);
         }
     }
@@ -265,11 +269,16 @@ impl DenonActor {
         self.read_old_filter(ctx);
     }
 
-    /// Drop the connection and mark the entities unavailable. Without `want`, a `Disconnect`
-    /// waits for a running command: the loss is handled as that disconnect, and the entities
-    /// keep their state.
+    /// [`Self::lost_connection_for`] with [`CloseKind::Plain`].
     pub(super) fn lost_connection(&mut self, ctx: &mut Ctx<Self>) {
-        self.close(ctx);
+        self.lost_connection_for(CloseKind::Plain, ctx);
+    }
+
+    /// Drop the connection, with `kind` for [`Self::close_for`], and mark the entities
+    /// unavailable. Without `want`, a `Disconnect` waits for a running command: the loss is
+    /// handled as that disconnect, and the entities keep their state.
+    fn lost_connection_for(&mut self, kind: CloseKind, ctx: &mut Ctx<Self>) {
+        self.close_for(kind, ctx);
         self.set_status(DeviceStatus::Disconnected);
         if !self.want {
             return;
@@ -281,12 +290,20 @@ impl DenonActor {
     /// Close the connection, cancel the timers and reads of it and stop the start task of the
     /// library. Dropping the `Avr` closes telnet and HEOS gracefully in the background, when the
     /// last task that holds it ends. Commands, telnet asks and the other tasks of the library end
-    /// on their own. A remote run is stopped: it ends before its next step.
+    /// on their own. A remote run is stopped: it ends before its next step. With
+    /// [`CloseKind::ConnectRetry`], a remote run that waits for the connect and a hold whose
+    /// first send still waits (for the connect or for the command before it) are kept.
     ///
     /// It ends the wait for HEOS. Without `want`, a first send that waits for HEOS goes out
     /// first: with a link or `keep_state` it has the state of this connection, else the
     /// entities are unavailable.
     pub(super) fn close(&mut self, ctx: &mut Ctx<Self>) {
+        self.close_for(CloseKind::Plain, ctx);
+    }
+
+    /// [`Self::close`], with what `kind` keeps.
+    fn close_for(&mut self, kind: CloseKind, ctx: &mut Ctx<Self>) {
+        debug_assert!(kind == CloseKind::Plain || (self.want && self.avr.is_none()));
         // Names that came before the close are saved now: the next connection may not ask again.
         if let Some(handle) = self.timers.names.take() {
             ctx.cancel(handle);
@@ -299,8 +316,13 @@ impl DenonActor {
         }
         self.generation += 1;
         self.attempt.send_modify(|a| *a += 1);
-        // A remote run holds the old `Avr`: it ends before its next step.
-        self.stop_runs();
+        match kind {
+            // A remote run holds the old `Avr`: it ends before its next step.
+            CloseKind::Plain => self.stop_runs(),
+            // No connection existed, so no remote run holds an `Avr`. A repeat on the receiver
+            // of the failed connect ends.
+            CloseKind::ConnectRetry => self.stop_sends(),
+        }
         self.stale_config = false;
         self.connected_at = None;
         // The `Avr` owns the HEOS connection.

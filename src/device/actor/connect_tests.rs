@@ -14,8 +14,8 @@ use super::tests::{
     Changes, FAKE_MAC, FAKE_SERIAL, PORT_PAGE, QUICK, Rig, TELNET_SETUP, VIDEO_PAGE, answers_all,
     assert_all_entities, attrs_of, avr_on, cfg, changes_count, changes_of_connection,
     channel_actor, closed_port, collector, configs, connect_http_only, connect_http_only_to,
-    disconnect, dynamic_eq_queries_after_the_start, entity_state, failed_connect_rig, fake_info,
-    first_states, forward, held_start_rig, http_actor_with_timeout, kinds_of,
+    disconnect, dynamic_eq_queries_after_the_start, end_connect, entity_state, failed_connect_rig,
+    fake_info, first_states, forward, held_start_rig, http_actor_with_timeout, kinds_of,
     leaves_out_the_dynamic_eq, local, lock_free, marked_changes_after,
     marked_changes_of_connection, media_state, on_port, open, probe_status, rig, rig_on_timeout,
     rig_with, setup_change_during_the_disconnect_wait, states_after, status_count, stored_info,
@@ -2086,12 +2086,8 @@ async fn after_end(
     state
 }
 
-/// End the running connect as its future would: its slot is free.
-fn end_connect(act: &mut DenonActor, ctx: &mut Ctx<DenonActor>) {
-    if let Some(handle) = act.timers.connect.take() {
-        ctx.cancel(handle);
-    }
-}
+/// Makes a message that asks for the receiver.
+type Ask = fn() -> DeviceMsg;
 
 /// A setup change, new receiver values and a web interface port that does not answer connect
 /// again at once, with the status `Connecting`. The entities keep their state through that
@@ -2289,27 +2285,35 @@ async fn a_setup_change_connects_again_without_unavailable_entities() {
     .await;
 }
 
-/// After a `Connect` while a connect runs, a failed connect starts the next one at once with a
-/// new count. Without that request, the next connect waits.
+/// After a `Connect` or a `StandbyEnded` while a connect runs, a failed connect starts the next
+/// one at once with a new count, and its close does not stop the remote runs. Without that
+/// request, the next connect waits and the close stops them.
 #[tokio::test]
 async fn a_connect_asked_during_a_connect_retries_at_once() {
     local(async {
         use DeviceStatus::{Connecting, Disconnected};
-        // Status, attempts, reconnect timer, flag, a connect runs.
-        for (asked, expected) in [
-            (false, (Disconnected, 4, true, false, false)),
-            (true, (Connecting, 0, false, false, true)),
-        ] {
+        let asks: [(&str, Option<Ask>); 3] = [
+            ("no request", None),
+            ("Connect", Some(|| DeviceMsg::Connect)),
+            ("StandbyEnded", Some(|| DeviceMsg::StandbyEnded)),
+        ];
+        for (asked, ask) in asks {
+            // Status, attempts, reconnect timer, flag, a connect runs, the remote runs are stopped.
+            let expected = match ask {
+                None => (Disconnected, 4, true, false, false, true),
+                Some(_) => (Connecting, 0, false, false, true, false),
+            };
             let (actor, _events) = channel_actor();
             // One turn of the actor: the connect is stopped before its first poll, so the test
             // does no IO.
             let state = actor.send(RunCtx(move |act: &mut DenonActor, ctx: &mut Ctx<_>| {
                 act.dispatch(DeviceMsg::Connect, ctx);
-                if asked {
-                    act.dispatch(DeviceMsg::Connect, ctx);
+                if let Some(ask) = ask {
+                    act.dispatch(ask(), ctx);
                 }
                 act.attempts = 3;
                 end_connect(act, ctx);
+                let stop = act.run_stop.subscribe();
                 act.connect_failed(Instant::now(), ctx);
                 let state = (
                     act.status,
@@ -2317,6 +2321,7 @@ async fn a_connect_asked_during_a_connect_retries_at_once() {
                     act.timers.reconnect.is_some(),
                     act.retry_at_once,
                     act.timers.connect.is_some(),
+                    matches!(stop.has_changed(), Ok(true)),
                 );
                 act.close(ctx);
                 if let Some(handle) = act.timers.reconnect.take() {
@@ -2325,6 +2330,49 @@ async fn a_connect_asked_during_a_connect_retries_at_once() {
                 state
             }));
             assert_eq!(expected, state.await.expect("send"), "asked: {asked}");
+        }
+    })
+    .await;
+}
+
+/// A `StandbyEnded` while the reconnect timer waits ends the wait, as a `Connect` does: the
+/// connect starts at once with a new count of attempts.
+#[tokio::test]
+async fn a_standby_end_ends_a_reconnect_wait() {
+    local(async {
+        use DeviceStatus::{Connecting, Disconnected};
+        let asks: [(&str, Ask); 2] = [
+            ("Connect", || DeviceMsg::Connect),
+            ("StandbyEnded", || DeviceMsg::StandbyEnded),
+        ];
+        for (asked, ask) in asks {
+            let (actor, _events) = channel_actor();
+            // One turn of the actor: the connect is stopped before its first poll, so the test
+            // does no IO.
+            let state = actor.send(RunCtx(move |act: &mut DenonActor, ctx: &mut Ctx<_>| {
+                act.dispatch(DeviceMsg::Connect, ctx);
+                end_connect(act, ctx);
+                act.connect_failed(Instant::now(), ctx);
+                // Status, attempts, reconnect timer, a connect runs.
+                let read = |act: &DenonActor| {
+                    (
+                        act.status,
+                        act.attempts,
+                        act.timers.reconnect.is_some(),
+                        act.timers.connect.is_some(),
+                    )
+                };
+                let waits = read(act);
+                act.dispatch(ask(), ctx);
+                let connects = read(act);
+                act.close(ctx);
+                (waits, connects)
+            }));
+            assert_eq!(
+                ((Disconnected, 1, true, false), (Connecting, 0, false, true)),
+                state.await.expect("send"),
+                "asked: {asked}"
+            );
         }
     })
     .await;

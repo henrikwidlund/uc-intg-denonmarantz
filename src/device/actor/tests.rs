@@ -852,6 +852,13 @@ pub(super) async fn wants(rig: &Rig) -> WantState {
     rig.actor.send(Wants).await.expect("send")
 }
 
+/// End the running connect as its future would: its slot is free.
+pub(super) fn end_connect(act: &mut DenonActor, ctx: &mut Ctx<DenonActor>) {
+    if let Some(handle) = act.timers.connect.take() {
+        ctx.cancel(handle);
+    }
+}
+
 /// The address that the futures of `actor` use to send to it. It does not keep the actor alive.
 pub(super) fn own_addr(actor: &DeviceAddr) -> OwnAddr {
     OwnAddr(actor.downgrade())
