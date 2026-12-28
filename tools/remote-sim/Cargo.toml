@@ -10,8 +10,8 @@ publish = false
 [workspace]
 
 [dependencies]
-denon-marantz = { git = "https://github.com/henrikwidlund/rusty-denon-marantz", rev = "70db8f7b80f9d8c29cacb0c40fd5a8e00eb1593f", default-features = false, features = ["telnet", "http", "mdns", "serde"] }
-denon-marantz-heos = { git = "https://github.com/henrikwidlund/rusty-denon-marantz", rev = "70db8f7b80f9d8c29cacb0c40fd5a8e00eb1593f" }
+denon-marantz = { git = "https://github.com/henrikwidlund/rusty-denon-marantz", rev = "18d05e5d1c731bdcf130aed21ef819b687f285ba", default-features = false, features = ["telnet", "http", "mdns", "serde"] }
+denon-marantz-heos = { git = "https://github.com/henrikwidlund/rusty-denon-marantz", rev = "18d05e5d1c731bdcf130aed21ef819b687f285ba" }
 jiff = { version = "1.0", default-features = false, features = ["std"] }
 serde_json = "1.0"
 tokio = { version = "1.54", features = ["fs", "macros", "net", "process", "rt", "signal", "sync", "time"] }
