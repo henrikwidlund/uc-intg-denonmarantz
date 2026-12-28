@@ -2,7 +2,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /// Build information, for example the time and the version.
-#[allow(dead_code, clippy::pedantic)]
+#[allow(
+    dead_code,
+    clippy::pedantic,
+    clippy::allow_attributes_without_reason,
+    reason = "the included files are written at build time"
+)]
 pub mod built_info {
     include!(concat!(env!("OUT_DIR"), "/built.rs"));
     include!(concat!(env!("OUT_DIR"), "/git_built.rs"));

@@ -1,8 +1,7 @@
 // Copyright (c) 2022 Unfolded Circle ApS, Markus Zehnder <markus.z@unfoldedcircle.com>
 // SPDX-License-Identifier: MPL-2.0
 
-// Build scripts fail on errors.
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, reason = "build scripts fail on errors")]
 
 use std::env;
 use std::fs::File;

@@ -653,8 +653,10 @@ fn candidate_ids() {
     assert_eq!("192.0.2.7", candidate_id(&control, &[]));
 }
 
-// The `#[proptest]` macro writes full paths that the lint finds not needed.
-#[allow(unused_qualifications)]
+#[allow(
+    unused_qualifications,
+    reason = "the `#[proptest]` macro writes full paths"
+)]
 mod props {
     use crate::config_store::{AddressField, DeviceConfig, merge};
     use crate::test_support::test_cfg;

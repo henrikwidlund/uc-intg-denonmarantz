@@ -277,7 +277,7 @@ async fn soft_stop(child: &mut Child) -> Option<ExitStatus> {
 
 /// No SIGTERM on this system.
 #[cfg(not(unix))]
-#[allow(clippy::unused_async)]
+#[allow(clippy::unused_async, reason = "the same signature as on unix")]
 async fn soft_stop(_child: &mut Child) -> Option<ExitStatus> {
     None
 }

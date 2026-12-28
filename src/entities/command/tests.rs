@@ -1132,8 +1132,10 @@ fn in_bounds(op: &DeviceOp) -> bool {
     }
 }
 
-// The `#[proptest]` macro writes full paths, which `unused_qualifications` flags.
-#[allow(unused_qualifications)]
+#[allow(
+    unused_qualifications,
+    reason = "the `#[proptest]` macro writes full paths"
+)]
 mod props {
     use super::{DeviceOp, EntityCommand, in_bounds, parsed};
     use crate::entities::EntityKind;

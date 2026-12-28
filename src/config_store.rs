@@ -731,7 +731,10 @@ pub enum IdKind {
 }
 
 impl IdKind {
-    #[allow(clippy::trivially_copy_pass_by_ref)] // The signature that serde needs.
+    #[allow(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "the signature that serde needs"
+    )]
     const fn is_serial(&self) -> bool {
         matches!(self, Self::Serial)
     }
@@ -756,7 +759,10 @@ impl VolumeStep {
         }
     }
 
-    #[allow(clippy::trivially_copy_pass_by_ref)] // The signature that serde needs.
+    #[allow(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "the signature that serde needs"
+    )]
     const fn is_half(&self) -> bool {
         matches!(self, Self::Half)
     }
@@ -2113,7 +2119,10 @@ pub fn mac_text(text: &str) -> Option<String> {
     MacAddress::parse(text).map(|m| m.to_string())
 }
 
-#[allow(clippy::trivially_copy_pass_by_ref)] // The signature that serde needs.
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "the signature that serde needs"
+)]
 const fn is_empty_set(set: &QuerySet) -> bool {
     set.is_empty()
 }
@@ -2126,7 +2135,10 @@ const fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
-#[allow(clippy::trivially_copy_pass_by_ref)] // The signature that serde needs.
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "the signature that serde needs"
+)]
 fn is_default(v: &MissingSources) -> bool {
     *v == MissingSources::default()
 }
