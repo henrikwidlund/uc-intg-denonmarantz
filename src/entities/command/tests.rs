@@ -97,7 +97,7 @@ fn send_cmd(params: Value) -> Result<RemoteRun, ServiceError> {
 fn media_params() -> Value {
     json!({
         "volume": 40, "source": "CD", "mode": "STEREO", "repeat": "ALL", "shuffle": true,
-        "media_position": 10, "media_id": "x"
+        "media_position": 10, "media_id": "x", "group_members": ["media_player.kitchen"]
     })
 }
 
@@ -271,6 +271,56 @@ fn a_media_player_command_id_is_an_action_or_blocked() {
                 "{name}: {result:?}"
             );
         }
+    }
+}
+
+/// The group and playback transfer commands of the API send nothing to the receiver, from the
+/// media player and from the remote entity: they are `Blocked`, or a bad request (400) without a
+/// parameter that they need. A hold of one sends nothing either.
+#[test]
+fn group_and_transfer_commands_send_nothing() {
+    const IDS: [&str; 10] = [
+        "join",
+        "unjoin",
+        "set_group",
+        "group_volume",
+        "group_volume_up",
+        "group_volume_down",
+        "group_mute_toggle",
+        "group_mute",
+        "group_unmute",
+        "transfer_playback",
+    ];
+    const NEED_A_PARAMETER: [&str; 3] = ["join", "set_group", "group_volume"];
+    let refused = |name: &'static str, result: Result<DeviceOp, ServiceError>| {
+        if NEED_A_PARAMETER.contains(&name) {
+            assert!(
+                matches!(result, Err(ServiceError::BadRequest(_))),
+                "{name}: {result:?}"
+            );
+        } else {
+            assert_eq!(Err(media_player::no_command(name)), result, "{name}");
+        }
+    };
+    for name in IDS {
+        let with_parameters = parsed(EntityKind::MediaPlayer, name, media_params());
+        let blocked = Err(media_player::no_command(name));
+        assert_eq!(blocked, with_parameters, "{name}");
+        refused(name, parsed(EntityKind::MediaPlayer, name, json!({})));
+        if let Some(hold) = lib::MediaPlayer::held(name.to_owned(), None) {
+            let held = EntityCommand::MediaPlayerPressAndHold(hold).parse().1;
+            assert_eq!(blocked, held, "{name}");
+        }
+        let named = media_player::named(name);
+        assert!(named.is_err(), "{name}: {named:?}");
+        let send = json!({ "command": name });
+        refused(name, parsed(EntityKind::Remote, "send_cmd", send));
+        refused(name, held_parse(hold(name), true).1);
+        let sequence = json!({ "sequence": ["back", name] });
+        refused(
+            name,
+            parsed(EntityKind::Remote, "send_cmd_sequence", sequence),
+        );
     }
 }
 

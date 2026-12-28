@@ -15,6 +15,10 @@ A section without text stops the release.
 - While the receiver sends no audio information, the Audio Output sensor shows the name of the
   receiver's sound mode list (for example `Dolby Atmos`) for the mode that the receiver reports in
   capitals (`DOLBY ATMOS`), when the list has a name with the same words.
+- The names of the speaker group and playback transfer commands of the Integration API (`join`,
+  `unjoin`, `set_group`, `group_volume`, `group_volume_up`, `group_volume_down`,
+  `group_mute_toggle`, `group_mute`, `group_unmute`, `transfer_playback`) are not sent to the
+  receiver as text.
 
 ### Fixed
 
