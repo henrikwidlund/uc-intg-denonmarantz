@@ -590,7 +590,8 @@ version is not used: choose the level again. `settings.json` can be deleted.
 - The texts that the driver learned from the receiver, for example its name and serial number, do not make a
   restore fail: control characters are removed, and a name or serial number over 100 characters is cut.
   `config.json` is read in the same way.
-- The driver never writes the backup data to the log.
+- The driver never writes the backup data to the log, but the level _trace_ for the whole log does, see
+  [Debug log](#debug-log).
 
 ## Details
 
@@ -988,7 +989,8 @@ python3 tools/openspec-version.py
 These are the checks of CI. CI sets `RUSTFLAGS=-D warnings` for its jobs, in place of `-- -D warnings`. CI also
 runs the tests on the computer targets of the release, and `cargo check --locked --all-targets`
 with the minimum Rust version (`rust-version` in `Cargo.toml`). The `test` line checks that the Rust version of
-the `Dockerfile` is the one in `rust-toolchain.toml`.
+the `Dockerfile` is the one in `rust-toolchain.toml`. `cargo audit` and `cargo deny` run when a `Cargo.toml`, a
+`Cargo.lock` or `deny.toml` changes, and daily.
 
 With the `sensitive-logs` feature, the trace logs show the full telnet and HEOS lines, not only the
 command, and the HEOS debug logs show the text of JSON errors. Set

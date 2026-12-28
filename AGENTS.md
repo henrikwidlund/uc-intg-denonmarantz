@@ -29,6 +29,9 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
   belongs in a library is reported, not built in the driver.
 - Test what the driver decides. Do not test again what `ucr-integration` or `denon-marantz` do;
   their own tests cover it.
+- Follow
+  [ADR 0055](docs/adr/0055-receiver-quirks-wait-for-device-evidence-except-a-small-safe-fix.md)
+  for a fix of a receiver quirk.
 - Run the check commands in [README.md](README.md#development) (not its install lines) before you
   say that code work is ready.
 - Add a line under `## [Unreleased]` in `CHANGELOG.md` for a change that users of the driver

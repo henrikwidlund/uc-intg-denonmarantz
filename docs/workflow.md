@@ -59,13 +59,8 @@ behavior change reviewable next to the code.
 ## Applying a change
 
 - Complete the artifacts, then **apply** — work the `tasks.md` checklist. Every pull request passes
-  the checks CI runs: the same Rust version in the Dockerfile and `rust-toolchain.toml`, format,
-  the comment wrap (`tools/fmt-comments.sh --check`), clippy (also without default features and
-  with `sensitive-logs`), docs, the third-party license list, the SPDX lines, the release notes
-  check (`tools/release.sh --check-notes`), the tests, format, plain clippy, docs and tests for
-  `tools/remote-sim`,
-  the build with the minimum supported Rust version, coverage, and the OpenSpec validation
-  ([README.md](../README.md#development)).
+  the checks CI runs. The checks and the commands to run them are in
+  [README.md, Development](../README.md#development).
 - Behavior that needs a receiver is tested with `tools/remote-sim` first, then with
   `tools/manual_test.sh` for what needs a real Remote ([README.md](../README.md#device-tests)).
   These runs change the receiver state: they follow the volume rules in
