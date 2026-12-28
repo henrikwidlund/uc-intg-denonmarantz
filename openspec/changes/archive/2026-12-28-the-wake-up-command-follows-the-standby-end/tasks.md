@@ -29,4 +29,4 @@ Phase 4 needs a receiver and comes last.
 
 ## 4. Device test (depends on 3)
 
-- [ ] 4.1 `tools/remote-sim` with a real receiver, `--only suspended_wake`: the step passes, and in the case with a command the driver log has no "stopped, steps sent" line for the run of the wake-up (`DIM ?`). Only the dimmer changes, and the step sets it back.
+- [x] 4.1 `tools/remote-sim` with a real receiver, `--only suspended_wake`: the step passes, and in the case with a command the driver log has no "stopped, steps sent" line for the run of the wake-up (`DIM ?`). Only the dimmer changes, and the step sets it back.
