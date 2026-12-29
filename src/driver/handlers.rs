@@ -137,7 +137,8 @@ impl CommandHandler<Number> for NumberHandler {
 }
 
 /// Parse `command` and queue it to the actor, see [`queue`]. The answer does not wait for the
-/// actor: the actor logs each error that comes later.
+/// actor: the actor logs each error that comes later. A refused command does not look at the
+/// gate.
 fn send<K: LibKind>(
     actor: &DeviceAddr,
     gate: &ReleaseGate,

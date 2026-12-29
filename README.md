@@ -591,8 +591,8 @@ version is not used: choose the level again. `settings.json` can be deleted.
 - The texts that the driver learned from the receiver, for example its name and serial number, do not make a
   restore fail: control characters are removed, and a name or serial number over 100 characters is cut.
   `config.json` is read in the same way.
-- The driver never writes the backup data to the log, but the level _trace_ for the whole log does, see
-  [Debug log](#debug-log).
+- The driver never writes the backup data to the log, but a `RUST_LOG` with the trace level for `tungstenite`
+  does, see [Debug log](#debug-log).
 
 ## Details
 
@@ -1061,10 +1061,11 @@ real receiver. See [tools/remote-sim/README.md](tools/remote-sim/README.md).
 
 `tools/manual_test.sh` runs the tests that need a real Remote, one step at a time: the Remote finds the driver
 with mDNS, the setup pages, the entities on the Remote, the pages of the remote entity and a held button, the
-sleep and wake of the Remote, press-and-hold (optional, not with the driver on the Remote), and, with the driver
-installed on the Remote, a log export from the Remote. The driver runs on the computer, in an IDE, or installed
-on the Remote (the script downloads the Remote package of HEAD with `gh`). It saves the results to
-`test-results/manual-test-results-<time>.md`. Run `tools/remote-sim` first: it tests everything else.
+sleep and wake of the Remote, press-and-hold (optional, not with the driver on the Remote), a changed feature
+without adding the entity again, and, with the driver installed on the Remote, a log export from the Remote. The
+driver runs on the computer, in an IDE, or installed on the Remote (the script downloads the Remote package of
+HEAD with `gh`). It saves the results to `test-results/manual-test-results-<time>.md`. Run `tools/remote-sim`
+first: it tests everything else.
 
 ## Links
 

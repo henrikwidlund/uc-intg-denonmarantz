@@ -1,6 +1,8 @@
 doc-valid-idents = ["AVR", "Denon", "Marantz", "WebSocket", ".."]
 allow-unwrap-in-tests = true
-allow-expect-in-tests = true
+await-holding-invalid-types = [
+    { path = "uc_intg_denonmarantz::driver::release_gate::Held", reason = "the gate stays held for the link and the other command handlers; drop it before the `.await`" },
+]
 # Reads of a receiver connection must wait while a telnet probe runs on it: use
 # `discovery::GatedAvr`.
 disallowed-methods = [

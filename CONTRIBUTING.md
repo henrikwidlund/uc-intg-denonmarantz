@@ -33,7 +33,7 @@ Please do not:
 
 ## Breaking Changes
 
-Describe breaking changes in the PR and explain why they are needed.
+Describe breaking changes in the PR and explain why they are needed. A breaking change for users of the driver (`config.json`, entity ids, simple command names) needs approval before the pull request: open an issue first.
 
 ## Suggested Workflow
 

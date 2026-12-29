@@ -19,6 +19,9 @@ A section without text stops the release.
   `unjoin`, `set_group`, `group_volume`, `group_volume_up`, `group_volume_down`,
   `group_mute_toggle`, `group_mute`, `group_unmute`, `transfer_playback`) are not sent to the
   receiver as text.
+- The command names `join`, `set_group`, `group_volume`, `seek` and `play_media` of the remote
+  entity send nothing, answer OK and write a line to the log, as each other command name that the
+  receiver has no command for. They answered with an error (400).
 - A held button (`UC_PRESS_AND_HOLD`) whose release got lost stops repeating 500 ms after the
   last request of the Remote. It was 300 ms.
 

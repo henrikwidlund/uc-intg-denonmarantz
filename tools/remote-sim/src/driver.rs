@@ -567,11 +567,11 @@ mod tests {
         let _serial = TEST_SERIAL.lock().await;
         let (mut driver, pid) = endless_driver("stop-test");
         assert!(driver.alive());
-        // No wait: the stop is polled one time and then dropped.
+        // No wait: the stop is polled one time and then dropped. It waits for the `kill` command
+        // at its first poll.
         let cut = tokio::time::timeout(Duration::ZERO, driver.stop()).await;
-        if cut.is_err() {
-            assert!(driver.child.is_some(), "the next stop needs the child");
-        }
+        assert!(cut.is_err(), "the stop ended at its first poll");
+        assert!(driver.child.is_some(), "the next stop needs the child");
         driver.stop().await;
         assert!(driver.child.is_none());
         assert!(ended(pid), "stop waits for the end of the child");

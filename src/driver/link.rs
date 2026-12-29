@@ -1132,6 +1132,59 @@ mod tests {
         .await;
     }
 
+    /// After a standby with its end that a command found first, the link still sends the next
+    /// position pair, as after each wake.
+    #[tokio::test]
+    async fn a_wake_that_a_command_found_first_sends_the_next_pair() {
+        local(async {
+            let cfg = device();
+            let (driver, mut link) = linked(&cfg).await;
+            let mut remote = driver.remote().await;
+            let player = EntityKind::MediaPlayer.entity_id(cfg.key());
+            subscribe(&mut remote, &[&player]).await;
+            assert_eq!("Connect", link.actor.next().await);
+            let start: Timestamp = "2026-12-11T10:00:00Z".parse().expect("time");
+            // A pair at `seconds` with the start of the first pair.
+            let playing = |seconds: u32| PlayerAttrs {
+                duration: Some(300),
+                position: pair(seconds, Some(after(start, seconds.into()))),
+                ..with_state(S::Playing)
+            };
+            // The actor is connected: the link sends `RefreshPosition` when it finds the standby.
+            link.status(DeviceStatus::Connected, true);
+            link.player(playing(10));
+            assert_eq!(
+                json!(10),
+                change(&mut remote, &player).await["media_position"]
+            );
+            // The pair at 11 is filtered: the next change of the player is the title.
+            link.player(playing(11));
+            link.player(with_title("Song 11"));
+            assert_eq!(
+                json!({ "media_title": "Song 11" }),
+                change(&mut remote, &player).await
+            );
+
+            link.suspend();
+            event(&mut remote, "enter_standby").await;
+            until("the device is not wanted", || !link.wanted.get()).await;
+            event(&mut remote, "exit_standby").await;
+            until("the device is wanted again", || link.wanted.get()).await;
+            command(&mut remote, &cfg).await;
+            assert_eq!(vec!["StandbyEnded", "Command"], link.actor.queued());
+            link.resume();
+            // The link has found the standby when this message comes.
+            assert_eq!("RefreshPosition", link.actor.next().await);
+            link.player(playing(12));
+            assert_eq!(
+                json!(12),
+                change(&mut remote, &player).await["media_position"]
+            );
+            stop(driver, [remote]).await;
+        })
+        .await;
+    }
+
     /// A command while the device is not wanted, from a Remote that did not subscribe: the
     /// handler sends only the command, and the link still sends `Disconnect` for the standby.
     #[tokio::test]
@@ -1250,6 +1303,8 @@ mod tests {
             let http = cfg(false, true);
             let telnet = device();
             let select = first(&http, |k| matches!(k, EntityKind::Select(_)));
+            // The numbers need telnet: the sync adds them.
+            let number = first(&telnet, |k| matches!(k, EntityKind::Number(_)));
             let late = first(&telnet, |k| {
                 matches!(k, EntityKind::Switch(_)) && !k.has(&http)
             });
@@ -1276,19 +1331,63 @@ mod tests {
                 (EntityKind::MediaPlayer, "on"),
                 (EntityKind::Remote, "on"),
                 (select, "select_first"),
+                (number, "increment"),
                 (late, "on"),
             ];
             for (kind, cmd_id) in commands {
                 command_of(&mut remote, &telnet, kind, cmd_id).await;
             }
             assert_eq!(
-                vec!["StandbyEnded", "Command", "Command", "Command", "Command"],
+                vec![
+                    "StandbyEnded",
+                    "Command",
+                    "Command",
+                    "Command",
+                    "Command",
+                    "Command"
+                ],
                 link.actor.queued()
             );
             link.resume();
             // Time for a message that must not come.
             tokio::time::sleep(QUIET).await;
             assert!(link.actor.idle());
+            stop(driver, [remote]).await;
+        })
+        .await;
+    }
+
+    /// A command that is refused before it is sent does not take the release: the link sends
+    /// `StandbyEnded`.
+    #[tokio::test]
+    async fn a_refused_command_leaves_the_release_to_the_link() {
+        local(async {
+            let cfg = device();
+            let (driver, mut link) = linked(&cfg).await;
+            let mut remote = driver.remote().await;
+            let player = EntityKind::MediaPlayer.entity_id(cfg.key());
+            subscribe(&mut remote, &[&player]).await;
+            assert_eq!("Connect", link.actor.next().await);
+
+            link.suspend();
+            event(&mut remote, "enter_standby").await;
+            until("the device is not wanted", || !link.wanted.get()).await;
+            event(&mut remote, "exit_standby").await;
+            until("the device is wanted again", || link.wanted.get()).await;
+            let data = json!({
+                "entity_id": EntityKind::Remote.entity_id(cfg.key()),
+                "cmd_id": "send_cmd",
+                "params": { "command": "remote.on" }
+            });
+            let answer = remote
+                .request("entity_command", Some(data))
+                .await
+                .expect("an answer");
+            // A name of an entity command of the Remote.
+            assert_eq!(400, answer["code"], "{answer}");
+            assert!(link.actor.idle(), "nothing sent");
+            link.resume();
+            assert_eq!("StandbyEnded", link.actor.next().await);
             stop(driver, [remote]).await;
         })
         .await;

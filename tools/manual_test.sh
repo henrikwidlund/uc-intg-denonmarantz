@@ -7,7 +7,8 @@
 # This script covers only what needs a real Remote: the driver is found with mDNS, the setup
 # pages (also with a `.local` host name), the entities on the Remote, the pages of the remote entity
 # and a held button, the sleep and wake of the Remote, press-and-hold (UC_PRESS_AND_HOLD=1, not with the driver installed on
-# the Remote) and, with the driver installed on the Remote, a log export from the Remote. The
+# the Remote), whether the Remote takes a changed feature of the media player without adding the entity
+# again and, with the driver installed on the Remote, a log export from the Remote. The
 # program tools/remote-sim tests everything else, also the checks that ask the owner a question.
 # Run it first.
 #
@@ -261,6 +262,45 @@ save() {
     printf '%s\n' "$@" >>"$RESULTS"
 }
 
+# Asks the question $1 until the answer is y or n. Sets REPLY to yes or no.
+ask_yes_no() {
+    local answer=""
+    while [[ ! "$answer" =~ ^[yYnN]$ ]]; do
+        read -r -p "$1 y + Enter = yes, n + Enter = no: " answer
+    done
+    if [[ "$answer" =~ ^[yY]$ ]]; then
+        REPLY=yes
+    else
+        REPLY=no
+    fi
+}
+
+# Result lines of the command of the current step. `step` saves them after its result line.
+STEP_LINES=()
+
+# Gives the cues of the step "Changed feature without adding the entity again" one at a time and
+# asks what the Remote shows. Sends nothing to the receiver.
+feature_check() {
+    local option="Receiver has an AM/FM tuner"
+    STEP_LINES=()
+    read -r -p "Open the media player of the receiver on the Remote. Then press Enter: " _
+    ask_yes_no "Does the media player screen show channel up and down buttons?"
+    STEP_LINES+=("- Channel buttons at the start: $REPLY")
+    echo "Leave the media player screen open on the Remote. Press no button on it."
+    echo "In the web configurator, start the setup: 'Configuration mode' > 'Configure a receiver' > Next."
+    echo "Change only '$option' to its other value. Press Next."
+    read -r -p "When the setup has ended with success, press Enter: " _
+    ask_yes_no "Screen left open: does it show channel up and down buttons now?"
+    STEP_LINES+=("- After the change of '$option', screen left open: $REPLY")
+    read -r -p "Close the media player screen on the Remote and open it again. Then press Enter: " _
+    ask_yes_no "Screen opened again: does it show channel up and down buttons now?"
+    STEP_LINES+=("- After the change of '$option', screen opened again: $REPLY")
+    echo "Set the option back: start the setup again and change only '$option' to its first value."
+    read -r -p "When the setup has ended with success, close and open the media player screen. Then press Enter: " _
+    ask_yes_no "Option set back, screen opened again: does it show channel up and down buttons now?"
+    STEP_LINES+=("- After the option is set back, screen opened again: $REPLY")
+}
+
 # step TITLE PREPARE DO WATCH [COMMAND]
 step() {
     STEP=$((STEP + 1))
@@ -324,6 +364,10 @@ step() {
                 save "" "## $STEP. $title" "" "- Result: NOT OK"
                 ;;
         esac
+        if ((${#STEP_LINES[@]})); then
+            save "${STEP_LINES[@]}"
+            STEP_LINES=()
+        fi
         if [[ -n "${note:-}" ]]; then
             save "- Note: $note"
         fi
@@ -534,6 +578,25 @@ else
         echo "Step $STEP (Press-and-hold) is not used when the driver is installed on the Remote."
     fi
 fi
+
+# ---------------------------------------------------------------- changed feature
+
+step "Changed feature without adding the entity again" \
+"$RECEIVER_ON The media player of the receiver is added on the Remote.
+The step changes the setup option 'Receiver has an AM/FM tuner' (the label can have more text in
+brackets) and sets it back. With the option on, the media player has the channel up and down feature.
+The script sends nothing to the receiver. Press no channel button: on a receiver with a tuner it changes
+the station. The driver offers the tuner entities only while the option is on." \
+"Press Enter. The script then gives one cue at a time and asks what the media player screen shows:
+at the start, after the change of the option with the screen left open, after the screen is closed
+and opened again, and after the option is set back. Do not remove or add the entity." \
+"The step finds out if the Remote takes a changed feature of an entity that is not added again.
+Each answer is a result, so there is no wrong answer. At the end, answer y if you did all parts, else n.
+If the buttons follow the option, the Remote takes the new feature list. If they show only after the
+entity is added again, it keeps the list from the time when the entity was added. If the buttons never
+show, also with the option on, the step proves nothing: the Remote may not show channel buttons on this
+screen. Write that in the note." \
+"feature_check"
 
 if [[ "$MODE" = remote ]]; then
     step "Log export from the Remote" \

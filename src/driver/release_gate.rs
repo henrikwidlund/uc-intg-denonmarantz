@@ -15,9 +15,10 @@
 //! `StandbyEnded`, while it holds the gate. A handler queues its command before it lets go, so
 //! the link cannot put its message between the two.
 //!
-//! A handler takes a release only while the receiver is wanted. The release of a standby that
-//! goes on stays in the gate: the link sends [`DeviceMsg::Disconnect`] for it from its own
-//! count, and a wake that follows finds the release in the gate.
+//! A handler takes a release only while the receiver is wanted. While the standby goes on, the
+//! release stays in the gate. If the link looks first, it sends [`DeviceMsg::Disconnect`] from
+//! its own count and takes the releases of the gate as seen. If a wake comes first, the first
+//! handler after it, or the link, finds the release.
 //!
 //! [`DeviceMsg::StandbyEnded`]: crate::device::DeviceMsg::StandbyEnded
 //! [`DeviceMsg::Disconnect`]: crate::device::DeviceMsg::Disconnect
@@ -46,6 +47,7 @@ impl ReleaseGate {
     ///
     /// A panic while the gate is held leaves its value valid: [`Wanted`] stores what it has seen
     /// in one step. So a poisoned lock is used as it is.
+    #[must_use = "the gate is held only while the value lives"]
     pub fn hold(&self) -> Held<'_> {
         Held(self.seen.lock().unwrap_or_else(PoisonError::into_inner))
     }
@@ -190,6 +192,25 @@ mod tests {
         until("the device is wanted again", || probe.get()).await;
         assert!(gate.hold().take_standby_end());
         assert!(!gate.hold().take_standby_end());
+        stop(driver, remote).await;
+    }
+
+    /// A release is found also when the coop budget of the task is used up: a handler runs in a
+    /// task of the library that can have used it. Many gates look in one poll of the task, more
+    /// than the budget allows.
+    #[tokio::test]
+    async fn a_release_is_found_with_the_budget_used_up() {
+        let (driver, _gate, probe, mut remote) = gated().await;
+        let gates: Vec<_> = (0..1000).map(|_| ReleaseGate::new(probe.clone())).collect();
+        event(&mut remote, "enter_standby").await;
+        until("the device is not wanted", || !probe.get()).await;
+        event(&mut remote, "exit_standby").await;
+        until("the device is wanted again", || probe.get()).await;
+        let found = gates
+            .iter()
+            .filter(|gate| gate.hold().take_standby_end())
+            .count();
+        assert_eq!(gates.len(), found);
         stop(driver, remote).await;
     }
 

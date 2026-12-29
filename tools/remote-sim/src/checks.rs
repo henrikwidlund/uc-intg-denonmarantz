@@ -2793,6 +2793,14 @@ fn after_suspended(log: &LogText) -> Result<(), String> {
     Ok(())
 }
 
+/// Write `action` to stderr with the ms since `begin`.
+fn step_line(begin: Instant, action: impl std::fmt::Display) {
+    crate::say(format_args!(
+        "  {} ms: {action}",
+        begin.elapsed().as_millis()
+    ));
+}
+
 /// The Remote stops the driver process in its standby, so the driver can read a standby and the
 /// wake-up after it at the same time. Unix only: the driver process is stopped with SIGSTOP.
 ///
@@ -2822,6 +2830,7 @@ fn after_suspended(log: &LogText) -> Result<(), String> {
 /// toggles could not be set back.
 pub async fn suspended_wake(ctx: &mut Ctx) -> Check {
     const TOGGLE: &str = "DIMMER_TOGGLE";
+    let begin = Instant::now();
     if !cfg!(unix) {
         return Err(Fail::skip("SIGSTOP needs unix"));
     }
@@ -2857,6 +2866,10 @@ pub async fn suspended_wake(ctx: &mut Ctx) -> Check {
             let (_, at_start) = dimmers(ctx, &sensor);
             let changes = ctx.client.change_count();
             open_run = true;
+            step_line(
+                begin,
+                format_args!("{case}: send_cmd {TOGGLE} with repeat 20 is sent"),
+            );
             ctx.client
                 .command_ok(
                     "remote",
@@ -2867,9 +2880,12 @@ pub async fn suspended_wake(ctx: &mut Ctx) -> Check {
                 .await?;
             ctx.client.listen_ms(STANDBY_AFTER_MS).await?;
             paused = true;
+            step_line(begin, format_args!("{case}: SIGSTOP is sent to the driver"));
             ensure!(ctx.driver.pause().await, "SIGSTOP of the driver not sent");
+            step_line(begin, format_args!("{case}: enter_standby is sent"));
             ctx.client.send_event("enter_standby").await?;
             ctx.client.listen(SUSPEND_SECS).await?;
+            step_line(begin, format_args!("{case}: exit_standby is sent"));
             ctx.client.send_event("exit_standby").await?;
             let id = if with_command {
                 let query = json!({
@@ -2877,6 +2893,10 @@ pub async fn suspended_wake(ctx: &mut Ctx) -> Check {
                     "repeat": WAKE_REPEAT,
                     "delay": WAKE_DELAY_MS,
                 });
+                step_line(
+                    begin,
+                    format_args!("{case}: send_cmd {WAKE_QUERY} with repeat {WAKE_REPEAT} is sent"),
+                );
                 Some(
                     ctx.client
                         .send_command("remote", &remote, "send_cmd", query)
@@ -2885,6 +2905,7 @@ pub async fn suspended_wake(ctx: &mut Ctx) -> Check {
             } else {
                 None
             };
+            step_line(begin, format_args!("{case}: SIGCONT is sent to the driver"));
             ensure!(ctx.driver.resume().await, "SIGCONT of the driver not sent");
             paused = false;
             // Before any other wait of the client: other waits drop the response.

@@ -13,6 +13,7 @@ use serde_json::json;
 use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -133,6 +134,42 @@ pub async fn subscribe(remote: &mut TestRemote, ids: &[&str]) {
 pub fn local<F: Future>(test: F) -> impl Future<Output = F::Output> {
     let test = Box::pin(test);
     async move { tokio::task::LocalSet::new().run_until(test).await }
+}
+
+/// Counts the tasks of a fake that panicked. A panic in a task ends only that task, so the fake
+/// panics when it is dropped after one. A panic after the fake is dropped is not checked.
+#[derive(Default)]
+struct TaskPanics(AtomicUsize);
+
+impl TaskPanics {
+    /// Runs `task` as a tokio task and counts it if it panics.
+    fn spawn(self: &Arc<Self>, task: impl Future<Output = ()> + Send + 'static) -> AbortHandle {
+        let panics = self.clone();
+        tokio::spawn(async move {
+            let mut task = std::pin::pin!(task);
+            std::future::poll_fn(|context| {
+                catch_unwind(AssertUnwindSafe(|| task.as_mut().poll(context))).unwrap_or_else(
+                    |panic| {
+                        // Counted in the poll that panicked: on a current-thread runtime, no
+                        // other task runs before the count.
+                        panics.0.fetch_add(1, Ordering::SeqCst);
+                        resume_unwind(panic)
+                    },
+                )
+            })
+            .await;
+        })
+        .abort_handle()
+    }
+
+    /// Panics if a task panicked. Does nothing while the thread already panics.
+    fn check(&self) {
+        let count = self.0.load(Ordering::SeqCst);
+        assert!(
+            count == 0 || std::thread::panicking(),
+            "{count} task(s) of the fake panicked"
+        );
+    }
 }
 
 /// A driver of `ucr-integration` that runs in the background on a free local port, with the
@@ -432,6 +469,15 @@ pub struct Fake {
     gone: Arc<AtomicBool>,
     /// The tasks that accept connections. They end when the receiver leaves.
     accepts: Vec<AbortHandle>,
+    /// The panics of the tasks of the fake.
+    panics: Arc<TaskPanics>,
+}
+
+/// A [`Fake`] checks the task panics when it is dropped.
+impl Drop for Fake {
+    fn drop(&mut self) {
+        self.panics.check();
+    }
 }
 
 /// The description with empty serial numbers. Each part keeps its `serialNumber` element: the
@@ -552,17 +598,19 @@ impl Fake {
         let app_commands = Arc::new(AtomicUsize::new(0));
         let audyssey_reads = Arc::new(AtomicUsize::new(0));
         let gone = Arc::new(AtomicBool::new(false));
+        let panics = Arc::new(TaskPanics::default());
         let mut accepts = Vec::with_capacity(listeners.len());
         for listener in listeners {
             let (seen, asked, closed) = (commands.clone(), app_commands.clone(), gone.clone());
             let audyssey = audyssey_reads.clone();
             let pages = pages.clone();
-            let task = tokio::spawn(async move {
+            let tasks = panics.clone();
+            let task = panics.spawn(async move {
                 while let Ok((socket, _)) = listener.accept().await {
                     if closed.load(Ordering::SeqCst) {
                         continue;
                     }
-                    tokio::spawn(serve(
+                    tasks.spawn(serve(
                         socket,
                         power_on,
                         seen.clone(),
@@ -573,7 +621,7 @@ impl Fake {
                     ));
                 }
             });
-            accepts.push(task.abort_handle());
+            accepts.push(task);
         }
         Self {
             port,
@@ -583,6 +631,7 @@ impl Fake {
             pages,
             gone,
             accepts,
+            panics,
         }
     }
 
@@ -935,6 +984,15 @@ async fn read_head(
 pub struct FakeWeb {
     port: u16,
     paths: Arc<Mutex<Vec<String>>>,
+    /// The panics of the tasks of the fake.
+    panics: Arc<TaskPanics>,
+}
+
+/// A [`FakeWeb`] checks the task panics when it is dropped.
+impl Drop for FakeWeb {
+    fn drop(&mut self) {
+        self.panics.check();
+    }
 }
 
 impl FakeWeb {
@@ -947,6 +1005,7 @@ impl FakeWeb {
         Self {
             port: refused_port().await,
             paths: Arc::default(),
+            panics: Arc::default(),
         }
     }
 
@@ -985,12 +1044,14 @@ impl FakeWeb {
         let paths = Arc::new(Mutex::new(Vec::new()));
         let seen = paths.clone();
         let page_requests = Arc::new(AtomicUsize::new(0));
-        tokio::spawn(async move {
+        let panics = Arc::new(TaskPanics::default());
+        let tasks = panics.clone();
+        panics.spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let seen = seen.clone();
                 let page_requests = page_requests.clone();
                 let slow_wait = slow_wait.clone();
-                tokio::spawn(async move {
+                tasks.spawn(async move {
                     let mut buffer = Vec::new();
                     while let Some((_, path, _)) = read_head(&mut socket, &mut buffer).await {
                         let slow = match slow_after {
@@ -1018,7 +1079,11 @@ impl FakeWeb {
                 });
             }
         });
-        Self { port, paths }
+        Self {
+            port,
+            paths,
+            panics,
+        }
     }
 
     pub const fn port(&self) -> u16 {
@@ -1126,6 +1191,15 @@ pub struct FakeTelnet {
     gone: Arc<AtomicBool>,
     /// The tasks that accept connections. They end when the receiver leaves.
     accepts: Vec<AbortHandle>,
+    /// The panics of the tasks of the fake.
+    panics: Arc<TaskPanics>,
+}
+
+/// A [`FakeTelnet`] checks the task panics when it is dropped.
+impl Drop for FakeTelnet {
+    fn drop(&mut self) {
+        self.panics.check();
+    }
 }
 
 impl FakeTelnet {
@@ -1148,12 +1222,14 @@ impl FakeTelnet {
         let gone = Arc::new(AtomicBool::new(false));
         let holds: Holds = Arc::default();
         let answers: Answers = Arc::new(answers);
+        let panics = Arc::new(TaskPanics::default());
         let mut accepts = Vec::with_capacity(listeners.len());
         for listener in listeners {
             let (seen, slot, counts) = (received.clone(), control.clone(), closes.clone());
             let (kept, open, held) = (older.clone(), open.clone(), holds.clone());
             let (left, answers) = (gone.clone(), answers.clone());
-            let task = tokio::spawn(async move {
+            let tasks = panics.clone();
+            let task = panics.spawn(async move {
                 while let Ok((socket, _)) = listener.accept().await {
                     if left.load(Ordering::SeqCst) {
                         counts.refused.fetch_add(1, Ordering::SeqCst);
@@ -1173,16 +1249,17 @@ impl FakeTelnet {
                         holds: held.clone(),
                         own,
                         closes: counts.clone(),
+                        panics: tasks.clone(),
                     };
                     let serve = serve_telnet(socket, link, rx);
                     let open = open.clone();
-                    tokio::spawn(async move {
+                    tasks.spawn(async move {
                         serve.await;
                         open.fetch_sub(1, Ordering::SeqCst);
                     });
                 }
             });
-            accepts.push(task.abort_handle());
+            accepts.push(task);
         }
         Self {
             port,
@@ -1194,6 +1271,7 @@ impl FakeTelnet {
             holds,
             gone,
             accepts,
+            panics,
         }
     }
 
@@ -1300,6 +1378,8 @@ struct Link {
     /// The control of this connection: held answers go out through it.
     own: mpsc::UnboundedSender<Control>,
     closes: Arc<Closes>,
+    /// The panics of the tasks of the fake: a held answer goes out in its own task.
+    panics: Arc<TaskPanics>,
 }
 
 async fn serve_telnet(
@@ -1313,6 +1393,7 @@ async fn serve_telnet(
         holds,
         own,
         closes,
+        panics,
     } = fake;
     let (mut reader, mut writer) = socket.into_split();
     let mut buffer = Vec::new();
@@ -1344,7 +1425,7 @@ async fn serve_telnet(
                         .filter(Hold::is_held);
                     if let Some(hold) = hold {
                         let (lines, own) = (answers(&line), own.clone());
-                        tokio::spawn(async move {
+                        panics.spawn(async move {
                             hold.pass().await;
                             for answer in lines {
                                 let _ = own.send(Control::Send(format!("{answer}\r")));
@@ -1538,6 +1619,15 @@ pub struct FakeHeos {
     closes: Arc<Closes>,
     /// The error ids of the commands that still fail, in order, see [`FakeHeos::fail_commands`].
     fails: Arc<Mutex<VecDeque<i32>>>,
+    /// The panics of the tasks of the fake.
+    panics: Arc<TaskPanics>,
+}
+
+/// A [`FakeHeos`] checks the task panics when it is dropped.
+impl Drop for FakeHeos {
+    fn drop(&mut self) {
+        self.panics.check();
+    }
 }
 
 /// How the client opened and closed the connections of a [`FakeTelnet`] or a [`FakeHeos`].
@@ -1568,7 +1658,9 @@ impl FakeHeos {
         let counts = closes.clone();
         let fails = Arc::new(Mutex::new(VecDeque::new()));
         let failing = fails.clone();
-        tokio::spawn(async move {
+        let panics = Arc::new(TaskPanics::default());
+        let tasks = panics.clone();
+        panics.spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 counts.accepted.fetch_add(1, Ordering::SeqCst);
                 let fake = HeosLink {
@@ -1581,7 +1673,7 @@ impl FakeHeos {
                     closes: counts.clone(),
                     fails: failing.clone(),
                 };
-                tokio::spawn(serve_heos(socket, fake));
+                tasks.spawn(serve_heos(socket, fake));
             }
         });
         Self {
@@ -1594,6 +1686,7 @@ impl FakeHeos {
             players,
             closes,
             fails,
+            panics,
         }
     }
 
@@ -1860,6 +1953,23 @@ mod tests {
             [refused, receiver.port(), telnet.port].map(must_stay_closed),
             "the refused port, the receiver, telnet"
         );
+    }
+
+    /// A panic in a task of a fake fails the test when the fake is dropped.
+    #[tokio::test]
+    #[should_panic(expected = "1 task(s) of the fake panicked")]
+    async fn a_panic_in_a_task_of_the_fake_fails_its_drop() {
+        let telnet = FakeTelnet::start(|_| panic!("the answers fail")).await;
+        let mut socket = TcpStream::connect(("127.0.0.1", telnet.port))
+            .await
+            .expect("connect to the fake");
+        socket.write_all(b"PW?\r").await.expect("send the line");
+        // The panic closes the connection without an answer.
+        let mut answer = Vec::new();
+        let _ = tokio::time::timeout(WAIT_LIMIT, socket.read_to_end(&mut answer))
+            .await
+            .expect("the fake closes the connection");
+        assert!(answer.is_empty(), "{answer:?}");
     }
 
     /// The driver starts with the metadata of `driver.json`, answers a Remote and stops cleanly.

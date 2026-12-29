@@ -885,6 +885,8 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
     `DIMMER_TOGGLE`, repeat 20 and 2 s between the steps. After 1.5 s the driver is stopped and the standby
     event is sent. After 8 s the wake-up event and the command of the case are sent, with no wait for an
     answer, and the driver runs again (SIGCONT).
+  - Each of these actions gets a line with the ms since the start of the check, written when the tool sends
+    it, for example `1620 ms: wake-up alone: SIGSTOP is sent to the driver`.
   - The command must be answered with code 200. The driver log must have the line "stopped, steps sent" for
     the run within 3 s. The second step of the run is due while the driver is stopped, so the driver can
     send it right when it runs again, before the stop: the check waits until the dimmer on the second

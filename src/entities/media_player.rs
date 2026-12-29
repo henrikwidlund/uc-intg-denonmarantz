@@ -671,13 +671,19 @@ pub fn entity(cfg: &DeviceConfig, press_and_hold: bool) -> lib::Entity<lib::Medi
     }
 }
 
+/// The command ids of the Integration API that need a parameter and that the receiver has no
+/// command for. The library refuses them as names, because a name has no parameter.
+const NO_COMMAND_WITH_PARAMETER: [&str; 5] =
+    ["join", "set_group", "group_volume", "seek", "play_media"];
+
 /// Map the name of a media player command without parameters to an action, as the remote entity
 /// sends its commands: a command id of the Integration API, a command of the table or text for
 /// the receiver. The library reads the name, then [`parse`] maps it, and other text goes through
 /// [`simple_text`] as a simple command of the media player does, so both entities share one
-/// mapping. The names `send_cmd`, `send_cmd_sequence` and `stop_send` are `Blocked`. A command
-/// that needs a parameter is a bad request with the text of the library: also `seek` and
-/// `play_media`, which need a parameter.
+/// mapping. The names `send_cmd`, `send_cmd_sequence` and `stop_send` are `Blocked`, and so are
+/// the names of `NO_COMMAND_WITH_PARAMETER`. Another command that needs a parameter (`volume`,
+/// `repeat`, `shuffle`, `select_source`, `select_sound_mode`) is a bad request with the text of
+/// the library.
 pub fn named(name: &str) -> Result<Action, ServiceError> {
     // Not a command id of the API, or `stop_send`, which is also a command name of the remote
     // entity: the text is read here, so it is copied only for the receiver.
@@ -688,6 +694,10 @@ pub fn named(name: &str) -> Result<Action, ServiceError> {
             SimpleText::RemoteCommand(name) => Err(no_command(name)),
             SimpleText::Bad => Err(unknown_command(name)),
         };
+    }
+    // The library refuses these names for their missing parameter.
+    if let Some(&id) = NO_COMMAND_WITH_PARAMETER.iter().find(|&&id| id == name) {
+        return Err(no_command(id));
     }
     // A command without its parameter. The library gives no other error here.
     lib::MediaPlayerCommand::from_name(name, Map::new())
