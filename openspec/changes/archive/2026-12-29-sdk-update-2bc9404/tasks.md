@@ -19,4 +19,4 @@
 
 - [x] 4.1 `cargo clippy --all-targets` and the touched tests.
 - [x] 4.2 The checks of the project context.
-- [ ] 4.3 `tools/remote-sim` with a real receiver: the regression run. Ask first.
+- [x] 4.3 `tools/remote-sim` with a real receiver: the `hold` check (`--only hold`, `UC_PRESS_AND_HOLD=1`). Ask first.

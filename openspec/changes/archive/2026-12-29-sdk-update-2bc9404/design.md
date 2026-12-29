@@ -74,9 +74,11 @@ ends as if released.
 ## Migration Plan
 
 No stored data or setting changes. Verification target: unit tests and the end-to-end tests with
-the test Remote of the library, default features. Press-and-hold is off by default and the owner
-dropped its real Remote test (it waits for the switch to go on), so no device run is needed for
-the hold timeout. The regression run of `tools/remote-sim` with a real receiver checks the pin.
+the test Remote of the library, default features. The `hold` check of `tools/remote-sim` with a
+real receiver and `UC_PRESS_AND_HOLD=1` checks the hold with the new timeout. The range changes no
+other path to the receiver, so no full run of `tools/remote-sim` is needed. The cap of the
+WebSocket crates has its unit test in the library; a receiver run cannot show it. Press-and-hold
+is off by default and the owner dropped its real Remote test (it waits for the switch to go on).
 
 ## Open Questions
 
