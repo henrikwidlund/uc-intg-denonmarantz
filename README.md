@@ -488,7 +488,7 @@ A level in `RUST_LOG` replaces the level of `UC_LOG_LEVEL`. A `RUST_LOG` with a 
 with a warning in the log. A `UC_LOG_LEVEL` that is not a level gives `info`, with no warning. A log level that was
 chosen in the setup replaces the level of both variables, see [Debug log](#debug-log). mDNS lines below info level
 are logged only when `RUST_LOG` has a level for `mdns_sd`. At the level warn or error, the mDNS lines follow that
-level.
+level. The same holds for the WebSocket crates `tungstenite` and `tokio_tungstenite`.
 
 The messages of `UC_API_MSG_TRACING` are debug lines with the target `ucr_integration::msg`. Backup data is not in
 them. They are logged when the log level has them: with a debug level from the setup or from `UC_LOG_LEVEL`, or
@@ -559,9 +559,10 @@ The driver, the `denon-marantz` library and `ucr-integration` then write more li
 once and stays on after a restart. When you are done, choose the first item, _Default (info)_, the same way. Debug
 and trace levels make the driver slower.
 
-At the level _trace_ for the whole log, the WebSocket library (`tungstenite`) logs every message between the
-Remote and the driver in full. Such a log holds the values of a setup and the data of a backup: do not share it.
-_Trace for this driver only_ does not log these messages.
+The WebSocket library (`tungstenite`) logs every message between the Remote and the driver in full at trace
+level. It does so only when `RUST_LOG` has `tungstenite=trace`, for example `RUST_LOG=info,tungstenite=trace`: no
+level that you choose in the setup turns it on. Such a log holds the values of a setup and the data of a backup: do
+not share it.
 
 The list also has the levels _error_, _warn_, _info_, _debug_ and _trace_ for the whole log, and _Trace for this
 driver only_. A chosen level replaces the level of `UC_LOG_LEVEL` and `RUST_LOG`. The levels per target in

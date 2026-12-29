@@ -19,9 +19,14 @@ A section without text stops the release.
   `unjoin`, `set_group`, `group_volume`, `group_volume_up`, `group_volume_down`,
   `group_mute_toggle`, `group_mute`, `group_unmute`, `transfer_playback`) are not sent to the
   receiver as text.
+- A held button (`UC_PRESS_AND_HOLD`) whose release got lost stops repeating 500 ms after the
+  last request of the Remote. It was 300 ms.
 
 ### Fixed
 
+- A log at the level trace no longer holds the full WebSocket messages between the Remote and
+  the driver, with the setup values and the backup data in them. `RUST_LOG` with
+  `tungstenite=trace`, for example `RUST_LOG=info,tungstenite=trace`, still logs them.
 - A remote sequence, a repeat or a held button (`UC_PRESS_AND_HOLD`) that ran when the Remote
   went to standby ends also when the standby is over before the driver sees it, for example
   because the driver was suspended with the Remote. It went on after the wake. The press that

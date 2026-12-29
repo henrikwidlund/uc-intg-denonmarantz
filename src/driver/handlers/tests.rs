@@ -302,9 +302,9 @@ fn held(command: &str) -> Value {
 /// The commands that reach the actor until it is quiet for a short time.
 async fn drain(actor: &mut mpsc::UnboundedReceiver<DeviceMsg>) -> Vec<Command> {
     let mut got = Vec::new();
-    // Own limit: the quiet time that ends the list. Longer than the 300 ms after which the
-    // library ends a hold itself.
-    while let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(500), actor.recv()).await {
+    // Own limit: the quiet time that ends the list. Longer than the 500 ms after which the
+    // library ends a hold itself (its default hold timeout).
+    while let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(700), actor.recv()).await {
         match msg {
             DeviceMsg::Command(cmd, None) => got.push(cmd),
             _ => panic!("not a command without an answer channel"),
@@ -356,7 +356,7 @@ async fn without_press_and_hold_a_held_button_is_a_tap() {
 /// the hold as an end of the runs. A `stop_send` while nothing is held ends the runs too. A
 /// button that does not repeat is a tap at the hold. A tap is a command.
 ///
-/// The library ends a hold itself 300 ms after the last request of the button: the `stop_send`
+/// The library ends a hold itself 500 ms after the last request of the button: the `stop_send`
 /// is then a stop, which also ends the runs.
 #[tokio::test]
 async fn press_and_hold_commands_go_to_the_actor() {
@@ -392,7 +392,7 @@ async fn press_and_hold_commands_go_to_the_actor() {
         assert_eq!(200, answer["code"], "{answer}");
         let got = drain(&mut actor).await;
         assert!(got.len() >= 2, "{cmd_id}: {got:?}");
-        // On a busy machine the gap between two requests can pass the 300 ms of the library: the
+        // On a busy machine the gap between two requests can pass the 500 ms of the library: the
         // hold then ends, and the next request is a new hold. Each hold is the run of the button
         // and has one end of the runs after it.
         let run = run(action, pace);
@@ -479,7 +479,7 @@ fn hold_run(action: Action, hold_pace: Option<remote::HoldPace>) -> String {
 /// hold. A `stop_send` while nothing is held is answered OK and does not reach the actor. `on`
 /// with `press`, a command with `press` and one more parameter, and a tap are commands.
 ///
-/// Each hold has one request: the library ends a hold itself 300 ms after the last request, so
+/// Each hold has one request: the library ends a hold itself 500 ms after the last request, so
 /// the release can come before the `stop_send`.
 #[tokio::test]
 async fn media_player_press_and_hold_commands_go_to_the_actor() {
