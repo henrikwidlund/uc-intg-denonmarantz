@@ -4,7 +4,7 @@ The Denon and Marantz integration driver contains third-party software under the
 This file is generated from the dependencies of the release builds (`cargo about`, see
 `about.toml`); do not edit it. Run `tools/third-party-licenses.sh` to write it again.
 
-- MIT License (158)
+- MIT License (159)
 - Unicode License v3 (45)
 - ISC License (18)
 - Apache License 2.0 (7)
@@ -3286,7 +3286,7 @@ DEALINGS IN THE SOFTWARE.
 ## MIT License
 
 Used by:
-- [hyper-util 0.1.22](https://github.com/hyperium/hyper-util)
+- [hyper-util 0.1.23](https://github.com/hyperium/hyper-util)
 
 ```
 Copyright (c) 2023-2025 Sean McArthur
@@ -3743,8 +3743,9 @@ SOFTWARE.
 ## MIT License
 
 Used by:
-- [formatjs_icu_messageformat_parser 2.0.2](https://github.com/formatjs/formatjs)
+- [formatjs_icu_messageformat_parser 2.0.3](https://github.com/formatjs/formatjs)
 - [formatjs_icu_skeleton_parser 0.1.3](https://github.com/formatjs/formatjs)
+- [formatjs_icu_skeleton_parser 0.2.0](https://github.com/formatjs/formatjs)
 
 ```
 MIT License
@@ -4176,13 +4177,13 @@ SOFTWARE.
 ## MIT License
 
 Used by:
-- [data-encoding 2.11.1](https://github.com/ia0/data-encoding)
+- [data-encoding 2.12.0](https://github.com/ia0/data-encoding)
 
 ```
 The MIT License (MIT)
 
-Copyright (c) 2015-2020 Julien Cretin
-Copyright (c) 2017-2020 Google Inc.
+Copyright (c) 2015 Julien Cretin
+Copyright (c) 2017 Google Inc.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
