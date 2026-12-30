@@ -584,7 +584,7 @@ version is not used: choose the level again. `settings.json` can be deleted.
   `answered_queries`. The driver writes them to `config.json` again, see
   [Values in config.json](#values-in-configjson).
 - The log level is not in the backup.
-- A backup of an earlier version cannot be restored: make a new backup after the update.
+- A backup made with a version before 0.0.9-pre11 cannot be restored: make a new backup after the update.
 - A restore refuses a backup with a receiver that is not an object, or with an id that is missing, not a
   text, empty, twice, over 100 characters or with control characters. Other values that cannot be used are read as in `config.json`, see
   [Values in config.json](#values-in-configjson).

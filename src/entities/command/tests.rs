@@ -334,9 +334,11 @@ fn group_and_transfer_commands_send_nothing() {
 /// A command name of the remote entity that is a command id of the API with a parameter: a name
 /// that the receiver has no command for is `Blocked` and answers OK, with its static name. A name
 /// that the receiver has a command for is a bad request (400), because a name has no parameter.
-/// This holds for the name alone, in `send_cmd`, in a sequence and in a hold.
+/// This holds for the name alone, in `send_cmd`, in a sequence and in a hold. No other command id
+/// of the API is a bad request as a name.
 #[test]
 fn a_command_name_that_needs_a_parameter_is_blocked_or_a_bad_request() {
+    use strum::VariantNames;
     const NO_COMMAND: [&str; 5] = ["join", "set_group", "group_volume", "seek", "play_media"];
     const BAD_REQUEST: [&str; 5] = [
         "volume",
@@ -374,6 +376,14 @@ fn a_command_name_that_needs_a_parameter_is_blocked_or_a_bad_request() {
                 "{name}: {result:?}"
             );
         }
+    }
+    for name in uc_api::MediaPlayerCommand::VARIANTS {
+        let result = media_player::named(name);
+        assert_eq!(
+            BAD_REQUEST.contains(name),
+            matches!(result, Err(ServiceError::BadRequest(_))),
+            "{name}: {result:?}"
+        );
     }
 }
 
@@ -1223,6 +1233,9 @@ mod props {
         "shuffle",
         "repeat",
         "play_media",
+        "join",
+        "set_group",
+        "group_volume",
         "digit_3",
         "send_cmd",
         "send_cmd_sequence",
@@ -1254,6 +1267,7 @@ mod props {
         "option",
         "cycle",
         "media_id",
+        "group_members",
         "value",
         "step",
     ];

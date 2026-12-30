@@ -1303,8 +1303,10 @@ mod tests {
             let http = cfg(false, true);
             let telnet = device();
             let select = first(&http, |k| matches!(k, EntityKind::Select(_)));
-            // The numbers need telnet: the sync adds them.
-            let number = first(&telnet, |k| matches!(k, EntityKind::Number(_)));
+            // A number that the HTTP configuration does not have: the sync adds it.
+            let number = first(&telnet, |k| {
+                matches!(k, EntityKind::Number(_)) && !k.has(&http)
+            });
             let late = first(&telnet, |k| {
                 matches!(k, EntityKind::Switch(_)) && !k.has(&http)
             });
