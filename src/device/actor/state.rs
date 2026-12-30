@@ -862,46 +862,7 @@ impl DenonActor {
                     self.schedule_names_save(discovery::Names::NetworkFavorites, ctx);
                 }
                 Setting::Source | Setting::Power if is_main(change.zone) => {
-                    if change.setting == Setting::Power {
-                        self.on_probe(ProbeEvent::Power, ctx);
-                    }
-                    // The library sends a change only when the value changed, or for the
-                    // source, when its kind changed.
-                    if let Some(avr) = &self.avr {
-                        let main = denon_marantz::Zone::Main;
-                        if change.setting == Setting::Power {
-                            debug!(
-                                "[{}] power: {:?}",
-                                self.cfg.name,
-                                avr.with_state(|state| state.zone(main).power)
-                            );
-                        } else {
-                            debug!(
-                                "[{}] source: {}",
-                                self.cfg.name,
-                                avr.with_state(|state| format!("{:?}", state.zone(main).source))
-                            );
-                        }
-                    }
-                    self.ask_names();
-                    // A receiver in standby can leave the query for the Dirac Live filter
-                    // without an answer, and `speakers::check` holds commands back while the
-                    // filter is not known. During the start, the read asks the filter only if
-                    // it is not known or its mark is set at that time, see `Self::reload_now`.
-                    // After the start, the filter of the state is from before the standby: its
-                    // mark is set, and the read always asks it. The answer to this read takes
-                    // the mark away. A command of the driver that can turn the main zone on has
-                    // set the mark before this report, see `Expected::mark_around` and
-                    // `Expected::mark_main_on`.
-                    if change.setting == Setting::Power && self.has_dirac() && self.main_on() {
-                        if self.start_wait {
-                            self.power_filter_read = true;
-                            self.schedule_reload(ctx, &[]);
-                        } else {
-                            self.expected.filter.set();
-                            self.schedule_reload(ctx, &[Query::DiracFilter]);
-                        }
-                    }
+                    self.main_source_or_power_changed(change.setting, ctx);
                 }
                 // A new name can change what the main source plays.
                 Setting::Sources => self.ask_names(),
@@ -916,20 +877,68 @@ impl DenonActor {
                 self.check_heos_wait(ctx);
             }
         } else {
-            // Changes were lost.
-            self.save_reported_quick_selects();
-            self.save_sound_values();
-            self.schedule_emit(ctx);
-            // A lost change can be the main-zone power or source.
-            self.check_heos_wait(ctx);
-            // It can also be the speaker preset, which has its own Dirac Live filter.
-            self.preset_seen = self
-                .avr
-                .as_ref()
-                .is_some_and(|avr| avr.with_state(|state| state.device().speaker_preset.is_some()));
-            self.expected.filter.set();
-            self.read_old_filter(ctx);
+            self.changes_lost(ctx);
         }
+    }
+
+    /// The source or the power of the main zone changed. `setting` is `Setting::Source` or
+    /// `Setting::Power`.
+    fn main_source_or_power_changed(&mut self, setting: Setting, ctx: &mut Ctx<Self>) {
+        if setting == Setting::Power {
+            self.on_probe(ProbeEvent::Power, ctx);
+        }
+        // The library sends a change only when the value changed, or for the source, when its
+        // kind changed.
+        if let Some(avr) = &self.avr {
+            let main = denon_marantz::Zone::Main;
+            if setting == Setting::Power {
+                debug!(
+                    "[{}] power: {:?}",
+                    self.cfg.name,
+                    avr.with_state(|state| state.zone(main).power)
+                );
+            } else {
+                debug!(
+                    "[{}] source: {}",
+                    self.cfg.name,
+                    avr.with_state(|state| format!("{:?}", state.zone(main).source))
+                );
+            }
+        }
+        self.ask_names();
+        // A receiver in standby can leave the query for the Dirac Live filter without an answer,
+        // and `speakers::check` holds commands back while the filter is not known. During the
+        // start, the read asks the filter only if it is not known or its mark is set at that
+        // time, see `Self::reload_now`. After the start, the filter of the state is from before
+        // the standby: its mark is set, and the read always asks it. The answer to this read
+        // takes the mark away. A command of the driver that can turn the main zone on has set
+        // the mark before this report, see `Expected::mark_around` and
+        // `Expected::mark_main_on`.
+        if setting == Setting::Power && self.has_dirac() && self.main_on() {
+            if self.start_wait {
+                self.power_filter_read = true;
+                self.schedule_reload(ctx, &[]);
+            } else {
+                self.expected.filter.set();
+                self.schedule_reload(ctx, &[Query::DiracFilter]);
+            }
+        }
+    }
+
+    /// Changes were lost.
+    fn changes_lost(&mut self, ctx: &mut Ctx<Self>) {
+        self.save_reported_quick_selects();
+        self.save_sound_values();
+        self.schedule_emit(ctx);
+        // A lost change can be the main-zone power or source.
+        self.check_heos_wait(ctx);
+        // It can also be the speaker preset, which has its own Dirac Live filter.
+        self.preset_seen = self
+            .avr
+            .as_ref()
+            .is_some_and(|avr| avr.with_state(|state| state.device().speaker_preset.is_some()));
+        self.expected.filter.set();
+        self.read_old_filter(ctx);
     }
 }
 

@@ -389,30 +389,7 @@ fn build(v: &View<'_>, dirty: Dirty) -> PlayerAttrs {
     };
     let heos = if off { None } else { heos_media(v) };
     if v.cfg.has_heos() {
-        // See `View::keep_position`. A new item without a position gets 0. While HEOS is in use
-        // with an item without text, only a known position goes out. Without HEOS, the
-        // position is 0.
-        let position = match heos {
-            Some(media) if media.has_text() => v
-                .position
-                .or_else(|| (!v.keep_position).then(ShownPosition::default)),
-            _ if !off && heos_player(v).is_some() => v.position,
-            _ => Some(ShownPosition::default()),
-        };
-        if let Some(position) = position {
-            out.position = Some(Position {
-                seconds: whole_seconds(position.position),
-                at: position.updated_at,
-            });
-            out.duration = Some(whole_seconds(position.duration));
-        }
-        let mode = if off {
-            None
-        } else {
-            heos_player(v).and_then(PlayerState::play_mode)
-        };
-        out.repeat = Some(mode.map_or(lib::RepeatMode::Off, |m| remote_repeat(m.repeat)));
-        out.shuffle = Some(mode.is_some_and(|m| m.shuffle));
+        heos_play_attributes(v, off, heos, &mut out);
     }
     if let Some(media) = heos {
         let station = media.station.as_deref().filter(|t| !is_blank(t));
@@ -460,6 +437,38 @@ fn build(v: &View<'_>, dirty: Dirty) -> PlayerAttrs {
     out.image_url = Some(artwork.unwrap_or("").to_owned());
     out.media_type = Some(if off { "" } else { media_type(v) });
     out
+}
+
+/// The position, the duration, repeat and shuffle of a receiver with HEOS.
+fn heos_play_attributes(
+    v: &View<'_>,
+    off: bool,
+    heos: Option<&NowPlaying<'_>>,
+    out: &mut PlayerAttrs,
+) {
+    // See `View::keep_position`. A new item without a position gets 0. While HEOS is in use with an
+    // item without text, only a known position goes out. Without HEOS, the position is 0.
+    let position = match heos {
+        Some(media) if media.has_text() => v
+            .position
+            .or_else(|| (!v.keep_position).then(ShownPosition::default)),
+        _ if !off && heos_player(v).is_some() => v.position,
+        _ => Some(ShownPosition::default()),
+    };
+    if let Some(position) = position {
+        out.position = Some(Position {
+            seconds: whole_seconds(position.position),
+            at: position.updated_at,
+        });
+        out.duration = Some(whole_seconds(position.duration));
+    }
+    let mode = if off {
+        None
+    } else {
+        heos_player(v).and_then(PlayerState::play_mode)
+    };
+    out.repeat = Some(mode.map_or(lib::RepeatMode::Off, |m| remote_repeat(m.repeat)));
+    out.shuffle = Some(mode.is_some_and(|m| m.shuffle));
 }
 
 /// Whole seconds for the Remote. A value above `u32::MAX` is `u32::MAX`.

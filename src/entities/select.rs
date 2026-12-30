@@ -719,7 +719,7 @@ fn dirac_filter(labels: &[String], option: &str) -> Option<DiracFilter> {
     };
     shown(|label, option| label == option)
         .or_else(|| filters().find(|filter| filter.label() == option))
-        .or_else(|| shown(|label, option| label.eq_ignore_ascii_case(option)))
+        .or_else(|| shown(str::eq_ignore_ascii_case))
 }
 
 /// Sources to show: the source and the shown name. A name that two shown sources share gets the

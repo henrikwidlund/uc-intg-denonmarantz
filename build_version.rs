@@ -174,45 +174,49 @@ mod tests {
     /// takes all room that is left. Tags with and without `-` take both separators.
     #[test]
     fn every_fitted_version_has_at_most_20_bytes() {
-        const HASH: &str = "0123456789abcdef";
         for tag_len in 1..=MAX_VERSION_LEN + 1 {
             for tag in ["1".repeat(tag_len), format!("1-{}", "1".repeat(tag_len))] {
-                let sep = usize::from(!tag.contains('-'));
                 for count in [0, 1, 1234] {
                     for dirty in [false, true] {
-                        let describe = format!("{tag}-{count}-g{HASH}");
-                        let result = fit_version(&describe, dirty);
-                        if count == 0 {
-                            assert_eq!(tag.len() <= MAX_VERSION_LEN, result.is_ok(), "{describe}");
-                        } else {
-                            let fits = tag.len() + sep + 1 + MIN_HASH_LEN <= MAX_VERSION_LEN;
-                            assert_eq!(fits, result.is_ok(), "{describe}");
-                        }
-                        let Ok(version) = result else { continue };
-                        assert!(version.len() <= MAX_VERSION_LEN, "{describe}: {version}");
-                        let fixed = if count == 0 {
-                            tag.len()
-                        } else {
-                            tag.len() + sep + 1
-                        };
-                        let need = if count == 0 { 0 } else { MIN_HASH_LEN };
-                        let marked = dirty && fixed + need + DIRTY_MARK.len() <= MAX_VERSION_LEN;
-                        assert_eq!(
-                            marked,
-                            version.ends_with(DIRTY_MARK),
-                            "{describe}: {version}"
-                        );
-                        if count != 0 {
-                            let rest = version.strip_suffix(DIRTY_MARK).unwrap_or(&version);
-                            let hash = &rest[fixed..];
-                            let room =
-                                MAX_VERSION_LEN - fixed - if marked { DIRTY_MARK.len() } else { 0 };
-                            assert_eq!(HASH.len().min(room), hash.len(), "{describe}: {version}");
-                            assert!(HASH.starts_with(hash), "{describe}: {version}");
-                        }
+                        check_fitted(&tag, count, dirty);
                     }
                 }
             }
+        }
+    }
+
+    /// Checks the fitted version of one tag, commit count and dirty state.
+    fn check_fitted(tag: &str, count: u32, dirty: bool) {
+        const HASH: &str = "0123456789abcdef";
+        let sep = usize::from(!tag.contains('-'));
+        let describe = format!("{tag}-{count}-g{HASH}");
+        let result = fit_version(&describe, dirty);
+        if count == 0 {
+            assert_eq!(tag.len() <= MAX_VERSION_LEN, result.is_ok(), "{describe}");
+        } else {
+            let fits = tag.len() + sep + 1 + MIN_HASH_LEN <= MAX_VERSION_LEN;
+            assert_eq!(fits, result.is_ok(), "{describe}");
+        }
+        let Ok(version) = result else { return };
+        assert!(version.len() <= MAX_VERSION_LEN, "{describe}: {version}");
+        let fixed = if count == 0 {
+            tag.len()
+        } else {
+            tag.len() + sep + 1
+        };
+        let need = if count == 0 { 0 } else { MIN_HASH_LEN };
+        let marked = dirty && fixed + need + DIRTY_MARK.len() <= MAX_VERSION_LEN;
+        assert_eq!(
+            marked,
+            version.ends_with(DIRTY_MARK),
+            "{describe}: {version}"
+        );
+        if count != 0 {
+            let rest = version.strip_suffix(DIRTY_MARK).unwrap_or(&version);
+            let hash = &rest[fixed..];
+            let room = MAX_VERSION_LEN - fixed - if marked { DIRTY_MARK.len() } else { 0 };
+            assert_eq!(HASH.len().min(room), hash.len(), "{describe}: {version}");
+            assert!(HASH.starts_with(hash), "{describe}: {version}");
         }
     }
 }
