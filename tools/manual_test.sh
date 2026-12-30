@@ -592,8 +592,9 @@ at the start, after the change of the option with the screen left open, after th
 and opened again, and after the option is set back. Do not remove or add the entity." \
 "The step finds out if the Remote takes a changed feature of an entity that is not added again.
 Each answer is a result, so there is no wrong answer. At the end, answer y if you did all parts, else n.
-If the buttons follow the option, the Remote takes the new feature list. If they show only after the
-entity is added again, it keeps the list from the time when the entity was added. If the buttons never
+Expected: the buttons follow the option after the screen is closed and opened again, so the Remote takes
+the new feature list. If they show only after the entity is added again, the Remote keeps the list from
+the time when the entity was added: write that in the note. If the buttons never
 show, also with the option on, the step proves nothing: the Remote may not show channel buttons on this
 screen. Write that in the note." \
 "feature_check"
