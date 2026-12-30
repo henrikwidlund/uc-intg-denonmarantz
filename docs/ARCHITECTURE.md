@@ -130,9 +130,9 @@ connections to the receivers are not closed: they end with the process.
   the gate as seen at a `Disconnect` and at a wake while it has no open `Connect`, which is also
   its start
   ([ADR 0073](adr/0073-the-command-that-finds-the-end-of-a-standby-first-sends-standbyended-before-itself.md)).
-- If the receiver can have other entities, the manager syncs them. The Remote keeps the
-  definitions of the media player and the remote entity that it got when they were added: they
-  must be added again.
+- If the receiver can have other entities, the manager syncs them. The sync gives the media
+  player and the remote entity their new definitions. The Remote takes the new features of the
+  media player. Both must be added again for new UI pages and simple commands.
 
 ### Panics
 

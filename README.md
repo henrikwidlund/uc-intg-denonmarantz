@@ -340,15 +340,17 @@ Install the new version the same way: _Install custom_ with the new file. Or use
 [Integration Manager](https://github.com/JackJPowell/uc-intg-manager) by JackJPowell.
 
 After an update, add the media player and remote entities again to get new features, UI pages and simple
-commands. The Remote keeps the lists that it got when the entity was added.
+commands. After an update, the Remote keeps the lists that it got when the entity was added.
 
-The same applies when the driver finds other values on the receiver, for example after a new probe (a firmware
-update or _Check again which settings the receiver has_). The driver log then says that the receiver values
-changed.
+When the driver finds other values on the receiver, for example after a new probe (a firmware update or _Check
+again which settings the receiver has_), the driver log says that the receiver values changed. The Remote takes
+the new features of the media player: an open media player screen shows them after it is opened again. Add the
+media player and remote entities again to get new UI pages and simple commands.
 
 ## Setup options
 
-After a change of the options, add the media player and remote entities again to get the new features, UI pages
+After a change of the options, the Remote takes the new features of the media player: an open media player
+screen shows them after it is opened again. Add the media player and remote entities again to get new UI pages
 and simple commands.
 
 For each receiver, when you add it or choose _Configure a receiver_:

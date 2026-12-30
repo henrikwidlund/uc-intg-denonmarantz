@@ -642,8 +642,7 @@ const FEATURES: &[lib::MediaPlayerFeature] = {
     ]
 };
 
-/// The features of HEOS. The Remote keeps the features of an entity: a receiver that may have
-/// HEOS gets them before HEOS answers.
+/// The features of HEOS. A receiver that may have HEOS gets them before HEOS answers.
 const HEOS_FEATURES: [lib::MediaPlayerFeature; 4] = [
     lib::MediaPlayerFeature::MediaPosition,
     lib::MediaPlayerFeature::MediaDuration,

@@ -29,7 +29,9 @@ this kind. The owner decided to do the same here for all five names.
 
 The compare also gave tests, doc fixes and lint rules that change no behavior. They are listed
 in tasks.md. One of them has a spec delta: the guided test with a real Remote gets a step that
-finds out if the Remote takes a changed feature of an entity that is not added again.
+finds out if the Remote takes a changed feature of an entity that is not added again. The answer
+(tasks.md, 4.1) changes the text of two requirements: the Remote takes the new features of the
+media player, and the entities are still added again for new UI pages and simple commands.
 
 Integration API messages: `entity_command` (`send_cmd`, `send_cmd_sequence` and the hold of the
 remote entity). No new message and no new entity feature.
@@ -48,11 +50,16 @@ None.
 
 - `remote-entity`: the command names `join`, `set_group`, `group_volume`, `seek` and `play_media`
   are answered OK.
+- `manual-remote-test`: the step for a changed feature without adding the entity again.
+- `receiver-lifecycle`: after a change of the receiver values, the Remote takes the new features
+  of the media player; the entities are added again only for new UI pages and simple commands.
+- `media-player`: the requirement for the HEOS features does not say that the Remote keeps the
+  features of an entity.
 
 ## Impact
 
 - Driver: `src/entities/media_player.rs` (`named`, `NO_COMMAND_WITH_PARAMETER`).
 - Tests: `src/entities/command/tests.rs`.
-- Docs: `CHANGELOG.md`. No new ADR (see adr.md).
+- Docs: `CHANGELOG.md`, `README.md`, `docs/ARCHITECTURE.md`. No new ADR (see adr.md).
 - Users: a button with one of the five names shows no error on the Remote. The log has the
   reason at debug level.

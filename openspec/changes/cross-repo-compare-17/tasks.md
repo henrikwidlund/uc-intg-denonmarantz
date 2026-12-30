@@ -29,4 +29,5 @@ receiver before or after it (design.md, Migration Plan).
 
 ## 4. Remote test
 
-- [ ] 4.1 Run the step "Changed feature without adding the entity again" of `tools/manual_test.sh` with a real Remote and record the result.
+- [x] 4.1 Run the step "Changed feature without adding the entity again" of `tools/manual_test.sh` with a real Remote and record the result. Result (2026-12-30): the step was not run with this driver. The maintainer tested the same question with the Apple TV driver on a real Remote: the Remote takes changed features of a media player (repeat, shuffle, the volume slider) without adding the entity again. Both drivers give the entity its new definition with the same library call (`redefine`, `src/driver/entity_set.rs`). Not tested: the UI pages of the remote entity and the simple commands of both entities.
+- [x] 4.2 Texts that follow the result of 4.1: `README.md` (a change of the receiver values, "Setup options"), `docs/ARCHITECTURE.md`, the requirements "The log names a change of the receiver values" (receiver-lifecycle) and "The media player has the HEOS features when the receiver may have HEOS" (media-player), and the doc of `HEOS_FEATURES` in `src/entities/media_player.rs`. The texts for UI pages and simple commands stay.
