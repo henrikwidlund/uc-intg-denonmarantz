@@ -278,7 +278,8 @@ player button as a hold. If it does not, the button works as a tap, as without `
 ## Compared to the Python integration
 
 - The driver has its own driver id (`denonavr_rs`), because the Python integration cannot be stopped or
-  uninstalled.
+  uninstalled. After a switch from the Python integration, add the entities of this driver on the Remote and
+  set up the activities and macros again.
 - The `config.json` of the Python integration loads, and the entity names and the command names are the same, so
   receivers that are set up with the Python integration work without a new setup.
   - The driver adds more values to `config.json`, which the Python integration ignores. See
@@ -324,8 +325,8 @@ player button as a hold. If it does not, the button works as a tap, as without `
 3. Set up the receiver in one of these ways:
    - To keep the old setup, copy the `config.json` of the Python integration to the configuration folder of
      the driver. The driver then reads `CommApiVers` at the first connect. Add the entities of this driver
-     on the Remote: entities that were added with the Python integration belong to that integration.
-     Repeat and shuffle are shown while HEOS plays.
+     on the Remote and set up the activities and macros again: entities that were added with the Python
+     integration belong to that integration. Repeat and shuffle are shown while HEOS plays.
    - Otherwise start the setup. On the first page, leave _Advanced setup_ off. The setup searches the
      network. When it finds nothing, a page says so: check the [requirements](#requirements) and choose _Next_
      to search again. If the setup fails, run it again. The receiver must send its description.
