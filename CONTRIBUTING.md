@@ -52,6 +52,7 @@ Describe breaking changes in the PR and explain why they are needed. A breaking 
 5. Add tests for your change, if applicable.
     - A test that waits uses `until`, `until_with` or `until_async` and `WAIT_LIMIT` from `src/test_support.rs`. `src/wait_limit_tests.rs` checks this.
     - Add a line under `## [Unreleased]` in `CHANGELOG.md` for a change that users can see.
+    - Update the docs in the same commit when a change makes them wrong or adds something that belongs in them: rustdoc, `README.md`, `docs/ARCHITECTURE.md`, `tools/remote-sim/README.md` and each other doc that the change makes wrong (for example this file when a check changes). ADRs and `openspec/specs/` have their own rules, see [docs/workflow.md](docs/workflow.md).
     - When a property test fails, commit the new file in `proptest-regressions/`, so the failure runs again in CI.
 6. Run the checks in [Development](README.md#development).
     - All checks must pass.
@@ -59,6 +60,7 @@ Describe breaking changes in the PR and explain why they are needed. A breaking 
     - Follow [Commit Messages](#commit-messages).
 8. Create a PR against the **main** branch.
     - Describe the issue or improvement, the type of change and linked issues.
+    - State in the description whether AI was used for the change (for example a coding agent).
     - Check that all CI checks pass.
 9. Wait for feedback from the maintainers.
 10. When the maintainers approve and all checks pass, the PR is merged.
@@ -90,6 +92,8 @@ Some changes need a real receiver. [`tools/remote-sim`](tools/remote-sim/README.
 
 A device test script sends each action itself when a command can do it, and logs each command with its time. A person acts only where no command can do it, and only on a cue from the script, because a person cannot time an action to the second. Rule 2 of [ADR 0035](docs/adr/0035-device-tests-protect-the-receiver-and-the-room.md) leaves one step to a person even though a command could do it: setting the source back after a blocked unmute.
 
+Before a manual test run or a device test run, the script or the person who asks for the run says what to watch for.
+
 ## Commit Messages
 
 Format commit messages like this (based on [A Note About Git Commit Messages](https://tbaggery.com/2008/04/19/a-note-about-git-commit-messages.html)):
@@ -119,3 +123,11 @@ If CI fails, fix your changes or ask for help.
 Maintainers and community members review PRs. Community feedback is valued. At least one maintainer reviews every PR before merge.
 
 Be clear and explicit in your feedback. Be patient with people who do not understand your approach at first.
+
+A review of Rust code reads the full diff, tests included. It reports on each of these points, also on a point with no finding:
+
+- bugs
+- inconsistencies (docs and comments vs code, parallel code paths)
+- edge cases
+- APIs that are hard to use
+- performance and allocations

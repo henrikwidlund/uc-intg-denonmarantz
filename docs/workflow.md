@@ -104,6 +104,12 @@ field names the old one; the schema's `adr` step follows those links to know wha
 force. When the field names only some parts of the old ADR, the rest of it stays in force
 ([docs/adr/README.md](adr/README.md)).
 
+## Reviews of prose
+
+ADRs, docs and the artifacts of a change are reviewed in rounds, like code. Once two rounds in a row
+find only wording points, a review blocks only on real errors, on text that is easy to misread, and
+on gaps that could cause problems later. Pure wording points are listed and start no new round.
+
 ## Tooling
 
 **Reading needs nothing** — it is all Markdown. **Authoring** needs Node 22.20+ and the OpenSpec

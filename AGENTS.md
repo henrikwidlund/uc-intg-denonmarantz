@@ -17,6 +17,23 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 - Flag real risks. When the user has decided, follow the decision.
 - Report results as they are, including failed or skipped checks.
 
+### Reviews
+
+- Review before you offer a commit. After each fix round, do a full review, until one finds nothing
+  new. Each review is done by a new reviewer, not by the author. The reviewer reads the change and
+  runs no build or test; it checks each finding against the specs and the code before it reports
+  it. When the same kind of finding repeats, find and fix the cause.
+- A review of Rust code follows the [review checklist](CONTRIBUTING.md#pr-feedback). A review of
+  prose (ADRs, docs, specs) follows the [stop rule](docs/workflow.md#reviews-of-prose).
+
+### Checks
+
+- Run no cargo command while code is still being edited. A fix round runs only the checks for what
+  it changed. The full check set runs once, after a review that finds nothing new.
+- Build in the dev profile by default. Run the touched tests in one call per crate. A worktree uses
+  the target folder of the main checkout.
+- A change that only touches comments or docs needs no build or test run.
+
 ### Always
 
 - Keep changes small, focused, and traceable to a single feature, bug, or explicit request.
@@ -36,6 +53,15 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
   say that code work is ready.
 - Add a line under `## [Unreleased]` in `CHANGELOG.md` for a change that users of the driver
   notice.
+- Update the docs in the same commit when a change makes them wrong or adds something that belongs
+  in them: rustdoc, `README.md`, `docs/ARCHITECTURE.md`, `tools/remote-sim/README.md` and each
+  other doc that the change makes wrong (for example `CONTRIBUTING.md` when a check changes). ADRs
+  and `openspec/specs/` have their own rules ([docs/workflow.md](docs/workflow.md)).
+- A commit holds one logical change ([commit messages](CONTRIBUTING.md#commit-messages)). State
+  the use of AI in the description of each pull request.
+- Use modern language features.
+- When the work is done, delete the temporary things that it made: scratch clones, probe files,
+  helper scripts, temporary target folders, finished worktrees.
 - Treat `tools/remote-sim` ([ADR 0034](docs/adr/0034-device-tests-run-in-remote-sim-first.md)),
   `tools/manual_test.sh` and other device test scripts as test tools, not production code: they get
   no edge-case hardening and no review of their own. Code in them that enforces the safety rules of
@@ -46,8 +72,10 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 - A new or changed device test script sends each action itself when a command can do it, and logs
   each command with its time. A person acts only where no command can do it, and only on a cue from
   the script, because a person cannot time an action to the second.
-- Write code, comments and docs in short, simple American English. Comments describe the code as
-  it is; they never refer to chats or to earlier versions of the code.
+- Write code, comments, docs, issues, pull request texts and reviews in short, simple American
+  English. Comments describe the code as it is; they never refer to chats or to earlier versions of
+  the code. An issue, a pull request text or a review starts with what goes wrong and why, then the
+  ask. On GitHub, each paragraph of such a text is one line.
 
 ### Ask First
 
@@ -109,6 +137,8 @@ artifact.
 ### Think Before Coding
 
 - State your assumptions. If uncertain, ask.
+- Never assume. Check a claim before you state it or act on it. Until then, mark it as "not
+  checked" and name its source.
 - If there are several readings of a request, present them; do not pick one silently.
 - If a simpler approach exists, say so and propose it.
 
@@ -122,6 +152,7 @@ artifact.
 
 - Touch only what the request needs. Do not change nearby code, comments, or formatting.
 - Do not refactor code that works.
+- Report a problem that you find outside the request; do not fix it unless asked.
 - Never remove a comment unless what it says is resolved.
 - Remove imports, variables, or functions that **your** changes made unused. Mention other unused
   code in the pull request; do not delete it unless asked.
