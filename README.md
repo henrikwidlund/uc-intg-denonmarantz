@@ -323,9 +323,9 @@ player button as a hold. If it does not, the button works as a tap, as without `
    Python integration, so that only one integration is connected to it.
 3. Set up the receiver in one of these ways:
    - To keep the old setup, copy the `config.json` of the Python integration to the configuration folder of
-     the driver. The driver then reads `CommApiVers` at the first connect. If the media player entity was
-     added with the Python integration, add it again to get the position and length. Repeat and shuffle are
-     shown while HEOS plays.
+     the driver. The driver then reads `CommApiVers` at the first connect. Add the entities of this driver
+     on the Remote: entities that were added with the Python integration belong to that integration.
+     Repeat and shuffle are shown while HEOS plays.
    - Otherwise start the setup. On the first page, leave _Advanced setup_ off. The setup searches the
      network. When it finds nothing, a page says so: check the [requirements](#requirements) and choose _Next_
      to search again. If the setup fails, run it again. The receiver must send its description.
@@ -343,8 +343,9 @@ receivers are listed in the order in which they were added.
 Install the new version the same way: _Install custom_ with the new file. Or use the
 [Integration Manager](https://github.com/JackJPowell/uc-intg-manager) by JackJPowell.
 
-After an update, add the media player and remote entities again to get new features, UI pages and simple
-commands. After an update, the Remote keeps the lists that it got when the entity was added.
+After an update, the Remote takes the new features of the media player: an open media player screen shows them
+after it is opened again. Add the media player and remote entities again to get new UI pages and simple
+commands.
 
 When the driver finds other values on the receiver, for example after a new probe (a firmware update or _Check
 again which settings the receiver has_), the driver log says that the receiver values changed. The Remote takes
