@@ -4,7 +4,7 @@ The Denon and Marantz integration driver contains third-party software under the
 This file is generated from the dependencies of the release builds (`cargo about`, see
 `about.toml`); do not edit it. Run `tools/third-party-licenses.sh` to write it again.
 
-- MIT License (159)
+- MIT License (158)
 - Unicode License v3 (45)
 - ISC License (18)
 - Apache License 2.0 (7)
@@ -3743,9 +3743,8 @@ SOFTWARE.
 ## MIT License
 
 Used by:
-- [formatjs_icu_messageformat_parser 2.0.3](https://github.com/formatjs/formatjs)
+- [formatjs_icu_messageformat_parser 2.0.2](https://github.com/formatjs/formatjs)
 - [formatjs_icu_skeleton_parser 0.1.3](https://github.com/formatjs/formatjs)
-- [formatjs_icu_skeleton_parser 0.2.0](https://github.com/formatjs/formatjs)
 
 ```
 MIT License
