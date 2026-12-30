@@ -16,7 +16,7 @@ use crate::logging::RemoteText;
 use denon_marantz::heos::{MediaType, NowPlaying, PlayState, PlayerState, RepeatMode};
 use denon_marantz::proto::PlayingKind;
 use denon_marantz::proto::Power;
-use denon_marantz::{ValueRange, Volume, Zone};
+use denon_marantz::{State, ValueRange, Volume, Zone};
 use serde_json::Map;
 use std::borrow::Cow;
 use std::str::FromStr;
@@ -642,17 +642,57 @@ const FEATURES: &[lib::MediaPlayerFeature] = {
     ]
 };
 
-/// The features of HEOS. A receiver that may have HEOS gets them before HEOS answers.
-const HEOS_FEATURES: [lib::MediaPlayerFeature; 4] = [
+/// The position features of HEOS. A receiver that may have HEOS gets them before HEOS answers.
+const HEOS_POSITION_FEATURES: [lib::MediaPlayerFeature; 2] = [
     lib::MediaPlayerFeature::MediaPosition,
     lib::MediaPlayerFeature::MediaDuration,
+];
+
+/// The mode features of HEOS. The media player lists them while HEOS is in use, see
+/// [`lists_repeat_shuffle`].
+const HEOS_MODE_FEATURES: [lib::MediaPlayerFeature; 2] = [
     lib::MediaPlayerFeature::Repeat,
     lib::MediaPlayerFeature::Shuffle,
 ];
 
+/// Whether the media player lists the `repeat` and `shuffle` features: `Some(true)` while HEOS is
+/// in use ([`denon_marantz::heos_in_use`], the test of the HEOS commands), `Some(false)` while it
+/// is known that HEOS is not in use, and `None` while that is not known: the features then stay
+/// as they are.
+///
+/// `has_heos`: the connected receiver has HEOS. `heos`: the state of the HEOS player, if the HEOS
+/// connection has one. A player without a play mode has not given all its values yet.
+pub fn lists_repeat_shuffle(
+    state: &State,
+    has_heos: bool,
+    heos: Option<&PlayerState>,
+) -> Option<bool> {
+    if !has_heos {
+        return Some(false);
+    }
+    let main = state.zone(Zone::Main);
+    if main.power? != Power::On {
+        return Some(false);
+    }
+    // Not `main_playing_kind`: it is `None` also for a known source without a playing kind.
+    main.source.as_ref()?;
+    if state.main_playing_kind() != Some(PlayingKind::NetAudio) {
+        return Some(false);
+    }
+    let player = heos?;
+    player.play_mode()?;
+    Some(denon_marantz::heos_in_use(state, player))
+}
+
 /// The media player entity of a receiver. With `press_and_hold`, it has the press-and-hold
 /// feature of the library: a held button comes as one hold and one release, see [`parse_held`].
-pub fn entity(cfg: &DeviceConfig, press_and_hold: bool) -> lib::Entity<lib::MediaPlayer> {
+/// With `repeat_shuffle`, it lists the `repeat` and `shuffle` features: the caller passes `true`
+/// only for a receiver with HEOS, see [`lists_repeat_shuffle`].
+pub fn entity(
+    cfg: &DeviceConfig,
+    press_and_hold: bool,
+    repeat_shuffle: bool,
+) -> lib::Entity<lib::MediaPlayer> {
     use lib::MediaPlayerFeature as T;
     let kind = EntityKind::MediaPlayer;
     let features = FEATURES
@@ -663,7 +703,13 @@ pub fn entity(cfg: &DeviceConfig, press_and_hold: bool) -> lib::Entity<lib::Medi
         .chain(cfg.offers(Feature::Tuner).then_some(T::ChannelSwitcher))
         .chain(
             cfg.may_have_heos()
-                .then_some(HEOS_FEATURES)
+                .then_some(HEOS_POSITION_FEATURES)
+                .into_iter()
+                .flatten(),
+        )
+        .chain(
+            repeat_shuffle
+                .then_some(HEOS_MODE_FEATURES)
                 .into_iter()
                 .flatten(),
         );
@@ -912,8 +958,8 @@ mod tests {
             ..crate::entities::tests::cfg(false, false)
         };
         for cfg in [telnet, no_sound_mode] {
-            let mut off = entity(&cfg, false).definition();
-            let mut on = entity(&cfg, true).definition();
+            let mut off = entity(&cfg, false, false).definition();
+            let mut on = entity(&cfg, true, false).definition();
             let without = off["features"].take();
             let with = on["features"].take();
             let (without, with) = (

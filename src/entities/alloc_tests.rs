@@ -8,11 +8,12 @@
 //! Run `cargo test --locked alloc_ -- --nocapture` to see the measured values.
 //! The limits are a little above the measured counts, and about 5 % above the measured bytes. The
 //! margin covers changes in std or in the libraries, other targets and Rust versions.
-//! Two tests with the exact count 0 cover a refused command: the parse and the Dirac Live check.
+//! Three tests have the exact count 0. Two cover a refused command: the parse and the Dirac Live
+//! check. One covers the rule of the `repeat` and `shuffle` features.
 
 use super::command::EntityCommand;
 use super::speakers::{self, Rule};
-use super::{EntityKind, View, change, shows};
+use super::{EntityKind, View, change, media_player, shows};
 use crate::config_store::DeviceConfig;
 use crate::device::state::Dirty;
 use crate::device::{Command, send_capacity};
@@ -229,5 +230,19 @@ fn alloc_dirac_check_under_an_active_filter() {
         Err(ServiceError::Blocked(BlockReason::FilterActive)),
         result
     );
+    assert_eq!(0, allocs.blocks);
+}
+
+/// The rule of the `repeat` and `shuffle` features, as the actor runs it for a send that reads the
+/// media groups, while HEOS plays on network audio: it reads borrowed state, so nothing is
+/// allocated.
+#[tokio::test]
+async fn alloc_repeat_shuffle_rule() {
+    // The player state is made before the count.
+    let player = super::output_tests::heos_player(crate::test_support::HeosItem::song()).await;
+    let state = state();
+    let (result, allocs) =
+        measure(|| media_player::lists_repeat_shuffle(&state, true, Some(&player)));
+    assert_eq!(Some(true), result);
     assert_eq!(0, allocs.blocks);
 }

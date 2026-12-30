@@ -371,7 +371,9 @@ fn network_audio_without_text_shows_the_source_name() {
 }
 
 /// The state of the fake HEOS player.
-async fn heos_player(item: crate::test_support::HeosItem) -> denon_marantz::heos::PlayerState {
+pub(super) async fn heos_player(
+    item: crate::test_support::HeosItem,
+) -> denon_marantz::heos::PlayerState {
     use crate::test_support::FakeHeos;
     let fake = FakeHeos::start("127.0.0.1", item).await;
     let heos = denon_marantz::heos::Heos::connect_with("127.0.0.1", fake.config())
@@ -597,12 +599,16 @@ fn the_media_player_has_the_python_features() {
     let marantz = features(&c);
     assert!(!has(&marantz, "select_sound_mode") && has(&marantz, "stop"));
     assert_eq!(22, marantz.len());
-    // HEOS gives the position, length, repeat and shuffle.
+    // HEOS gives the position and the length at the start.
     c.comm_api_version = CommApiVersion::parse("0301");
     let heos = features(&c);
     assert!(has(&heos, "stop") && has(&heos, "media_position") && has(&heos, "media_duration"));
-    assert!(has(&heos, "repeat") && has(&heos, "shuffle"));
-    assert_eq!(26, heos.len());
+    assert!(!has(&heos, "repeat") && !has(&heos, "shuffle"));
+    assert_eq!(24, heos.len());
+    // Repeat and shuffle come on request.
+    let listed = feature_names(&media_player::entity(&c, false, true).definition());
+    assert!(has(&listed, "repeat") && has(&listed, "shuffle"));
+    assert_eq!(26, listed.len());
     // Not known yet: the position is there, so that the Remote has it once HEOS answers.
     c.comm_api_version = None;
     let unknown = features(&c);
@@ -610,6 +616,172 @@ fn the_media_player_has_the_python_features() {
     assert!(has(&unknown, "media_duration"));
     c.receiver_type = Some(ReceiverGeneration::Avr);
     assert_eq!(marantz, features(&c));
+}
+
+/// The media player lists `repeat` and `shuffle` only when the caller asks for them. They come
+/// right after `media_duration`, and the rest of the definition is the same.
+#[test]
+fn the_definition_lists_repeat_and_shuffle_only_on_request() {
+    let heos = DeviceConfig {
+        comm_api_version: CommApiVersion::parse("0301"),
+        ..cfg()
+    };
+    let mut without = media_player::entity(&heos, false, false).definition();
+    let mut with = media_player::entity(&heos, false, true).definition();
+    let start = feature_names(&without);
+    let has = |f: &[String], name: &str| f.iter().any(|x| x == name);
+    assert!(
+        matches!(&start[..], [.., position, duration]
+            if position == "media_position" && duration == "media_duration"),
+        "{start:?}"
+    );
+    assert!(!has(&start, "repeat") && !has(&start, "shuffle"));
+    let mut expected = start;
+    expected.extend(["repeat".to_owned(), "shuffle".to_owned()]);
+    assert_eq!(expected, feature_names(&with));
+    // Only the features differ.
+    without["features"].take();
+    with["features"].take();
+    assert_eq!(without, with);
+
+    // Press-and-hold stays the last feature.
+    expected.push("press_and_hold".to_owned());
+    let held = media_player::entity(&heos, true, true).definition();
+    assert_eq!(expected, feature_names(&held));
+
+    // A receiver without HEOS has none of the four.
+    let no_heos = DeviceConfig {
+        comm_api_version: CommApiVersion::parse("0300"),
+        ..cfg()
+    };
+    let features = feature_names(&definition(&no_heos, EntityKind::MediaPlayer));
+    for name in ["media_position", "media_duration", "repeat", "shuffle"] {
+        assert!(!has(&features, name), "{name}");
+    }
+}
+
+/// A receiver with HEOS whose main zone is on and plays network audio.
+const NET: &[&str] = &["PWON", "SINET"];
+
+/// States of a receiver whose main zone does not play network audio, with what each one is.
+/// HEOS is not in use in any of them.
+fn states_without_network_audio() -> [(&'static str, State); 3] {
+    use denon_marantz::proto::PlayingKind;
+    let no_kind = state(&["PWON", "SIBD"]);
+    assert_eq!(None, no_kind.main_playing_kind());
+    assert!(no_kind.zone(Zone::Main).source.is_some());
+    let tuner = state(&["PWON", "SITUNER"]);
+    assert_eq!(Some(PlayingKind::Tuner), tuner.main_playing_kind());
+    // Network audio is still the source of a main zone that is off.
+    let off = state(&["PWSTANDBY", "SINET"]);
+    assert_eq!(Some(PlayingKind::NetAudio), off.main_playing_kind());
+    [
+        ("a source without a playing kind", no_kind),
+        ("the tuner", tuner),
+        ("the main zone off", off),
+    ]
+}
+
+/// The fake HEOS player in the play state `state` (`play`, `pause` or `stop`), with a song.
+async fn heos_player_in(state: &'static str) -> denon_marantz::heos::PlayerState {
+    heos_player(crate::test_support::HeosItem {
+        state,
+        ..crate::test_support::HeosItem::song()
+    })
+    .await
+}
+
+/// The `repeat` and `shuffle` features are listed while HEOS plays or is paused in the main
+/// zone. A stopped player, another source, a main zone that is off and a receiver without HEOS
+/// are known states without them.
+#[tokio::test]
+async fn repeat_and_shuffle_follow_heos_in_use() {
+    use media_player::lists_repeat_shuffle;
+    let net = state(NET);
+    let playing = heos_player_in("play").await;
+    let paused = heos_player_in("pause").await;
+    // A stopped player keeps its last item.
+    let stopped = heos_player_in("stop").await;
+    assert!(stopped.now_playing.is_some());
+    assert_eq!(Some(true), lists_repeat_shuffle(&net, true, Some(&playing)));
+    assert_eq!(Some(true), lists_repeat_shuffle(&net, true, Some(&paused)));
+    assert_eq!(
+        Some(false),
+        lists_repeat_shuffle(&net, true, Some(&stopped))
+    );
+    // Not network audio: the player does not count, also while it plays or is not known.
+    for (name, state) in states_without_network_audio() {
+        for player in [Some(&playing), None] {
+            assert_eq!(
+                Some(false),
+                lists_repeat_shuffle(&state, true, player),
+                "{name}, player {}",
+                player.is_some()
+            );
+        }
+    }
+    // A receiver without HEOS: the driver has no player for it.
+    assert_eq!(Some(false), lists_repeat_shuffle(&net, false, None));
+}
+
+/// While the power, the source or the HEOS player is not known, the rule gives no answer, so
+/// the features stay as they are.
+#[tokio::test]
+async fn an_unknown_heos_state_keeps_repeat_and_shuffle() {
+    use media_player::lists_repeat_shuffle;
+    let playing = heos_player_in("play").await;
+    let no_power = state(&["SINET"]);
+    assert_eq!(None, no_power.zone(Zone::Main).power);
+    assert_eq!(None, lists_repeat_shuffle(&no_power, true, Some(&playing)));
+    let no_source = state(&["PWON"]);
+    assert!(no_source.zone(Zone::Main).source.is_none());
+    assert_eq!(None, lists_repeat_shuffle(&no_source, true, Some(&playing)));
+    // Network audio without a player state: the HEOS link is not ready.
+    let net = state(NET);
+    assert_eq!(None, lists_repeat_shuffle(&net, true, None));
+    // A player without a play mode has not given all its values yet. Each part alone is no
+    // play mode.
+    let missing: [fn(&mut denon_marantz::heos::PlayerState); 3] = [
+        |player| player.repeat = None,
+        |player| player.shuffle = None,
+        |player| (player.repeat, player.shuffle) = (None, None),
+    ];
+    for (index, clear) in missing.into_iter().enumerate() {
+        let mut player = playing.clone();
+        clear(&mut player);
+        assert_eq!(None, player.play_mode(), "{index}");
+        assert_eq!(
+            None,
+            lists_repeat_shuffle(&net, true, Some(&player)),
+            "{index}"
+        );
+    }
+}
+
+/// Each known answer of the rule for a receiver with HEOS and a player state is the answer of
+/// `denon_marantz::heos_in_use`, the test of the HEOS commands.
+#[tokio::test]
+async fn the_rule_agrees_with_heos_in_use() {
+    use media_player::lists_repeat_shuffle;
+    let mut states = vec![("network audio", state(NET))];
+    states.extend(states_without_network_audio());
+    let mut known = 0;
+    for play_state in ["play", "pause", "stop"] {
+        let player = heos_player_in(play_state).await;
+        for (name, state) in &states {
+            let Some(listed) = lists_repeat_shuffle(state, true, Some(&player)) else {
+                continue;
+            };
+            known += 1;
+            assert_eq!(
+                denon_marantz::heos_in_use(state, &player),
+                listed,
+                "{name}, {play_state}"
+            );
+        }
+    }
+    // Each case has a known answer.
+    assert_eq!(12, known);
 }
 
 /// The entities of `cfg` whose definition differs from the one in `golden`, and the entity ids

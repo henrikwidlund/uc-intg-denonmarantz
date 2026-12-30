@@ -24,6 +24,9 @@ A section without text stops the release.
   receiver has no command for. They answered with an error (400).
 - A held button (`UC_PRESS_AND_HOLD`) whose release got lost stops repeating 500 ms after the
   last request of the Remote. It was 300 ms.
+- The media player shows the repeat and shuffle buttons only while HEOS plays in the main zone.
+  They were always shown on a receiver that may have HEOS. An open media player screen shows the
+  change after it is opened again. The commands are still accepted.
 
 ### Fixed
 

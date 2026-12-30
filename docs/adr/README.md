@@ -67,7 +67,7 @@ what is currently in force. See [docs/workflow.md](../workflow.md) and
 | [0035](0035-device-tests-protect-the-receiver-and-the-room.md) | Device tests protect the receiver and the room | Accepted |
 | [0036](0036-test-waits-use-one-shared-limit.md) | Test waits use one shared limit | Accepted; that only `TestDriver::remote` builds a simulated Remote superseded by 0069 |
 | [0037](0037-allocation-tests-guard-hot-paths.md) | Allocation tests guard hot paths | Accepted |
-| [0038](0038-golden-files-pin-the-entity-definitions.md) | Golden files pin the entity definitions | Accepted |
+| [0038](0038-golden-files-pin-the-entity-definitions.md) | Golden files pin the entity definitions | Accepted; for the features of the media player, the reason "the Remote keeps the definition it got when the user added the entity ..." superseded by 0074 |
 | [0039](0039-strict-lints-and-no-unsafe-code.md) | Strict lints and no unsafe code | Accepted |
 | [0040](0040-the-probe-never-turns-the-receiver-on.md) | The probe never turns the receiver on | Accepted |
 | [0041](0041-release-builds-use-one-pinned-rust-version.md) | Release builds use one pinned Rust version | Accepted; "and checks" for the comment wrap check superseded by 0057 |
@@ -103,3 +103,4 @@ what is currently in force. See [docs/workflow.md](../workflow.md) and
 | [0071](0071-a-standby-that-ended-before-the-link-saw-it-ends-the-runs-that-send.md) | A standby that ended before the link saw it ends the runs that send and keeps the commands that wait | Accepted; the cost "A run that woke the Remote and whose steps started before the actor got `StandbyEnded` ends after the steps it has sent." superseded by 0073 |
 | [0072](0072-the-close-of-a-failed-connect-that-is-retried-at-once-keeps-what-waits.md) | The close of a failed connect that is retried at once keeps what waits | Accepted |
 | [0073](0073-the-command-that-finds-the-end-of-a-standby-first-sends-standbyended-before-itself.md) | The command that finds the end of a standby first sends `StandbyEnded` before itself | Accepted, supersedes part of 0071 |
+| [0074](0074-the-repeat-and-shuffle-features-follow-heos.md) | The repeat and shuffle features follow HEOS | Accepted, supersedes part of 0038 |

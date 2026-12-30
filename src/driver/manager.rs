@@ -18,6 +18,13 @@
 //! entities change to match it: `entity_set::sync` adds or removes entity kinds and gives the
 //! other entities their definition, which the library sends only when it changed.
 //!
+//! The manager is the only sender of entity definitions. The media player lists the `repeat` and
+//! `shuffle` features while HEOS is in use: the actor reports each change of that value
+//! ([`ActorReport::RepeatShuffle`]), and the manager keeps it for the receiver and gives the
+//! media player its definition, see [`Manager::repeat_shuffle_changed`]. `entity_set::sync`
+//! builds the media player with the kept value, and a new actor after a panic starts with it. A
+//! receiver that is added starts without the two features.
+//!
 //! For a panic of the actor, the link or the manager, see [`crate::panics`].
 //!
 //! Found values that the actor sent before its newest configuration count only in part, see
@@ -32,10 +39,10 @@
 
 use crate::config_store::DeviceConfig;
 use crate::device::{
-    ConfigChanged, DenonActor, DeviceAddr, DeviceMsg, DeviceStatus, DeviceStopped, EventSink,
-    ProbeAnswer, ProbeNow,
+    ActorReport, ConfigChanged, DenonActor, DeviceAddr, DeviceMsg, DeviceStatus, DeviceStopped,
+    EventSink, ProbeAnswer, ProbeNow,
 };
-use crate::driver::entity_set::{Entities, add_entities, sync};
+use crate::driver::entity_set::{Entities, add_entities, redefine_media_player, sync};
 use crate::driver::link::{DeviceLink, connection};
 use crate::panics::{
     PanicReport, Panicked, Part, RESTART_WINDOW, RESTARTS, Restarts, abort_on_panic,
@@ -61,6 +68,9 @@ pub struct ActorStart {
     pub sink: EventSink,
     /// The address of the actor for its own futures, see [`DenonActor::into_task`].
     pub me: mpsc::WeakUnboundedSender<DeviceMsg>,
+    /// The media player lists the `repeat` and `shuffle` features, see
+    /// [`DenonActor::with_repeat_shuffle`].
+    pub repeat_shuffle: bool,
 }
 
 /// Makes a device actor that reads its messages from the channel of the given
@@ -74,7 +84,9 @@ pub fn make_denon(
     start: ActorStart,
     rx: mpsc::UnboundedReceiver<DeviceMsg>,
 ) -> LocalBoxFuture<'static, ()> {
-    Box::pin(DenonActor::new(start.key, start.cfg, start.sink).into_task(start.me, rx))
+    let actor =
+        DenonActor::new(start.key, start.cfg, start.sink).with_repeat_shuffle(start.repeat_shuffle);
+    Box::pin(actor.into_task(start.me, rx))
 }
 
 /// Put the values that the actor found into `stored`, the stored receiver, as
@@ -120,6 +132,9 @@ struct Device {
     run: Option<Run>,
     /// The restarts after a panic, see [`Manager::panicked`].
     restarts: Restarts,
+    /// The media player lists the `repeat` and `shuffle` features, see
+    /// [`Manager::repeat_shuffle_changed`]. A new actor of the receiver starts with this value.
+    repeat_shuffle: bool,
 }
 
 impl Device {
@@ -141,6 +156,7 @@ impl Device {
             &self.cfg,
             &self.actor,
             press_and_hold,
+            self.repeat_shuffle,
         )
         .await;
         // On an error, `entities` has the entities that the library has.
@@ -163,8 +179,8 @@ pub struct Manager {
     devices: HashMap<Arc<str>, Device>,
     changes: DeviceChanges<DeviceConfig>,
     make_actor: MakeActor,
-    configs: mpsc::UnboundedSender<ConfigChanged>,
-    configs_rx: mpsc::UnboundedReceiver<ConfigChanged>,
+    reports: mpsc::UnboundedSender<ActorReport>,
+    reports_rx: mpsc::UnboundedReceiver<ActorReport>,
     /// The panics of the actors and links.
     panics: mpsc::UnboundedSender<Panicked>,
     panics_rx: mpsc::UnboundedReceiver<Panicked>,
@@ -187,7 +203,7 @@ impl Manager {
         make_actor: MakeActor,
         press_and_hold: bool,
     ) -> Result<Self, Error> {
-        let (configs, configs_rx) = mpsc::unbounded_channel();
+        let (reports, reports_rx) = mpsc::unbounded_channel();
         let (panics, panics_rx) = mpsc::unbounded_channel();
         // The first changes are the stored receivers. Later changes, also those while the
         // receivers are added below, come as changes of this list.
@@ -202,8 +218,8 @@ impl Manager {
             devices: HashMap::with_capacity(devices.len()),
             changes,
             make_actor,
-            configs,
-            configs_rx,
+            reports,
+            reports_rx,
             panics,
             panics_rx,
             store,
@@ -247,7 +263,12 @@ impl Manager {
                 // before a later change.
                 biased;
                 Some(panicked) = self.panics_rx.recv() => self.panicked(panicked).await,
-                Some(changed) = self.configs_rx.recv() => self.config_changed(changed).await,
+                Some(report) = self.reports_rx.recv() => match report {
+                    ActorReport::Config(changed) => self.config_changed(changed).await,
+                    ActorReport::RepeatShuffle { key, listed } => {
+                        self.repeat_shuffle_changed(&key, listed).await
+                    }
+                },
                 Some(change) = self.changes.next() => self.store_changed(change).await,
                 request = requests.next(), if setup => {
                     match request {
@@ -411,6 +432,7 @@ impl Manager {
             entities,
             run: None,
             restarts: Restarts::default(),
+            repeat_shuffle: false,
         };
         let run = self.run_device(&device, wanted, channel);
         let key = run.key.clone();
@@ -446,12 +468,13 @@ impl Manager {
         let me = tx.downgrade();
         device.actor.repoint(tx);
         let key: Arc<str> = device.cfg.id.as_str().into();
-        let (sink, events) = EventSink::channel(self.configs.clone());
+        let (sink, events) = EventSink::channel(self.reports.clone());
         let start = ActorStart {
             key: key.clone(),
             cfg: device.cfg.clone(),
             sink,
             me,
+            repeat_shuffle: device.repeat_shuffle,
         };
         let actor = (self.make_actor)(start, rx);
         self.panic_report(&key).spawn_local(Part::Actor, actor);
@@ -577,6 +600,24 @@ impl Manager {
             warn!("Saving the configuration failed: {e}");
         }
         result
+    }
+
+    /// The running actor of a receiver reports that its media player must list the `repeat` and
+    /// `shuffle` features (`listed`), or must not list them: keep the value and give the media
+    /// player its definition. The entity keeps its attributes and its subscriptions. A report of
+    /// another key instance is dropped, as in [`Self::config_changed`].
+    async fn repeat_shuffle_changed(&mut self, key: &Arc<str>, listed: bool) -> Result<(), Error> {
+        let Some(device) = self
+            .devices
+            .get_mut(&**key)
+            .filter(|d| d.run.as_ref().is_some_and(|r| Arc::ptr_eq(&r.key, key)))
+        else {
+            return Ok(());
+        };
+        device.repeat_shuffle = listed;
+        // A copy: the borrow of the watch value does not last over the call of the library.
+        let entities = device.entities.borrow().clone();
+        redefine_media_player(&entities, &device.cfg, self.press_and_hold, listed).await
     }
 
     /// Probe the receiver with `key` through its actor, on a local task: the manager does not

@@ -369,6 +369,9 @@ pub struct DenonActor {
     reload_queries: Vec<Query>,
     /// Network audio was paused with the pause command. See `View::paused`.
     paused: bool,
+    /// The media player lists the `repeat` and `shuffle` features: the value that the device
+    /// manager has. It changes only on a known value, see `DenonActor::check_repeat_shuffle`.
+    repeat_shuffle: bool,
     /// Time before a page or a telnet query that failed is tried again.
     page_retry_delay: Duration,
     /// Time between reads over HTTP while telnet is down.
@@ -469,6 +472,7 @@ impl DenonActor {
             preset_seen: false,
             reload_queries: Vec::new(),
             paused: false,
+            repeat_shuffle: false,
             page_retry_delay: discovery::PAGE_RETRY_DELAY,
             poll_interval: HTTP_POLL_INTERVAL,
             signal_interval: None,
@@ -484,6 +488,14 @@ impl DenonActor {
             probe_limit: discovery::PROBE_LIMIT,
             probe_link_wait: PROBE_LINK_WAIT,
         }
+    }
+
+    /// The actor of a media player that lists the `repeat` and `shuffle` features (`listed`) or
+    /// does not list them: the value that the device manager has for the receiver.
+    #[must_use]
+    pub const fn with_repeat_shuffle(mut self, listed: bool) -> Self {
+        self.repeat_shuffle = listed;
+        self
     }
 
     /// The receiver answers: telnet is connected, or the last read over HTTP worked.

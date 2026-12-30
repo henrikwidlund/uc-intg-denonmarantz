@@ -33,8 +33,8 @@ use super::{DenonActor, MAX_MESSAGES_IN_A_ROW, OwnAddr};
 use crate::config_store::{self, DeviceConfig};
 use crate::device::discovery::{TEST_BUILDER, TEST_DISCOVERY, TestBuilder};
 use crate::device::{
-    Command, ConfigChanged, DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus, DeviceStopped,
-    EventSink,
+    ActorReport, Command, ConfigChanged, DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus,
+    DeviceStopped, EventSink,
 };
 use crate::entities::EntityKind;
 use crate::entities::tests::json;
@@ -72,6 +72,8 @@ pub(super) enum Event {
         cfg: Box<DeviceConfig>,
         version: u64,
     },
+    /// An [`ActorReport::RepeatShuffle`] for the device manager.
+    RepeatShuffle(bool),
 }
 
 #[expect(
@@ -100,22 +102,25 @@ impl From<DeviceEvent> for Event {
     }
 }
 
-/// A sink whose events go to `events`. Changes and statuses keep their order. A configuration
-/// for the device manager can come before events that the actor sent before it, but never after
-/// an event that the actor sent after it. The task that fills `events` needs a
+/// A sink whose events go to `events`. Changes and statuses keep their order, and so do the
+/// reports for the device manager. A report can come before events that the actor sent before
+/// it, but never after an event that the actor sent after it. The task that fills `events` needs a
 /// [`tokio::task::LocalSet`], as the actor does. It ends when the actor drops the sink.
 pub(super) fn collector(events: &Arc<Mutex<Vec<Event>>>) -> EventSink {
-    let (configs_tx, mut configs) = mpsc::unbounded_channel();
-    let (sink, mut others) = EventSink::channel(configs_tx);
+    let (reports_tx, mut reports) = mpsc::unbounded_channel();
+    let (sink, mut others) = EventSink::channel(reports_tx);
     let events = Arc::clone(events);
     tokio::task::spawn_local(async move {
         loop {
-            // A configuration first: it is queued before each event that was sent after it.
+            // A report first: it is queued before each event that was sent after it.
             let event = tokio::select! {
                 biased;
-                Some(ConfigChanged { cfg, version, .. }) = configs.recv() => {
-                    Event::Config { cfg, version }
-                }
+                Some(report) = reports.recv() => match report {
+                    ActorReport::Config(ConfigChanged { cfg, version, .. }) => {
+                        Event::Config { cfg, version }
+                    }
+                    ActorReport::RepeatShuffle { listed, .. } => Event::RepeatShuffle(listed),
+                },
                 Some(event) = others.recv() => Event::from(event),
                 else => break,
             };
@@ -473,9 +478,9 @@ pub(super) fn first_states(events: &Mutex<Vec<Event>>) -> Map<String, Value> {
         .expect("states")
 }
 
-/// The entities of the first event that the actor sent after its first status `end`, a stored
-/// configuration not counted. `None` until that event came. `Err` with the event if it is not a
-/// change with the state of each of its entities.
+/// The entities of the first event that the actor sent after its first status `end`, a report for
+/// the device manager not counted. `None` until that event came. `Err` with the event if it is
+/// not a change with the state of each of its entities.
 pub(super) fn states_after(
     events: &Mutex<Vec<Event>>,
     end: DeviceStatus,
@@ -486,7 +491,7 @@ pub(super) fn states_after(
         .position(|event| matches!(event, Event::Status { status, .. } if *status == end))?;
     let next = events[at + 1..]
         .iter()
-        .find(|event| !matches!(event, Event::Config { .. }))?;
+        .find(|event| !matches!(event, Event::Config { .. } | Event::RepeatShuffle(_)))?;
     Some(match next {
         Event::Changes { changes, .. }
             if changes.iter().all(|(_, attrs)| attrs.contains_key("state")) =>

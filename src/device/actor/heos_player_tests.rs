@@ -3,6 +3,7 @@
 
 //! Tests of the HEOS link against a fake receiver and a fake HEOS port.
 
+use super::DenonActor;
 use super::command::MAX_WAITING_CMDS;
 use super::tests::Event;
 use super::tests::test_hooks::{
@@ -10,9 +11,9 @@ use super::tests::test_hooks::{
 };
 use super::tests::{
     QUICK, Rig, answers_all, assert_all_entities, attrs_of, cfg, changes_of_connection,
-    closed_port, configs, disconnect, entity_state, first_states, held_start_rig, kinds_of, local,
-    marked_changes_of_connection, media_state, older_receiver, open, rig, rig_of, rig_on,
-    states_after, status_count, until_probe_idle, until_quiet, wants,
+    closed_port, configs, disconnect, entity_state, first_states, forward, held_start_rig,
+    kinds_of, local, marked_changes_of_connection, media_state, older_receiver, open, rig, rig_of,
+    rig_on, states_after, status_count, until_probe_idle, until_quiet, wants,
 };
 use crate::config_store::DeviceConfig;
 use crate::device::heos::{TEST_HEOS, TEST_HEOS_WAIT, TEST_HEOS_WAITS};
@@ -20,11 +21,14 @@ use crate::device::{Command, DeviceMsg, DeviceStatus};
 use crate::entities::EntityKind;
 use crate::errors::ServiceError;
 use crate::test_support::{
-    Fake, FakeHeos, HeosItem, Hold, quick_http, until, until_async, until_with,
+    Fake, FakeHeos, HeosItem, Hold, plain_listener, quick_http, until, until_async, until_with,
 };
+use denon_marantz::heos::HeosConfig;
 use serde_json::Value;
+use std::net::Ipv4Addr;
 use std::sync::Mutex;
 use std::time::Duration;
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 #[tokio::test]
@@ -1835,6 +1839,603 @@ async fn after_the_first_state_of_a_connection_each_send_during_the_start_has_th
         let (pending, state) = player_states(&rig, 2).pop().expect("send");
         assert!(pending);
         assert!(state.is_some(), "{state:?}");
+    })
+    .await;
+}
+
+/// The reports of the `repeat` and `shuffle` features that the actor sent to the device manager,
+/// in order: `true` if the media player lists them.
+fn reports(events: &Mutex<Vec<Event>>) -> Vec<bool> {
+    let events = events.lock().expect("lock");
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::RepeatShuffle(listed) => Some(*listed),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Waits until the actor has sent exactly these reports of the `repeat` and `shuffle` features.
+async fn until_reports(events: &Mutex<Vec<Event>>, wanted: &[bool]) {
+    until_with(
+        "the reports of the features",
+        || reports(events) == wanted,
+        || format!("{:?}", reports(events)),
+    )
+    .await;
+}
+
+/// Change the mute on the receiver and wait until the actor has sent it. Each send that the actor
+/// planned before is then out, and a report of such a send is in the events.
+async fn until_later_send(rig: &Rig) {
+    let muted = || entity_state(&rig.events, EntityKind::MediaPlayer, "muted");
+    let next = muted() != Some(true.into());
+    rig.telnet.send(if next { "MUON" } else { "MUOFF" });
+    until("the mute", || muted() == Some(next.into())).await;
+}
+
+/// Waits until the connection `nth` has sent the song that HEOS plays, its start has ended and
+/// the actor sends nothing more.
+async fn until_heos_shown(rig: &Rig, nth: usize) {
+    until("the song and the end of the start", || {
+        let sends = marked_changes_of_connection(&rig.events, nth);
+        let song = |changes| {
+            attrs_of(changes, EntityKind::MediaPlayer).and_then(|attrs| attrs.get("media_title"))
+                == Some(&Value::from("A Song"))
+        };
+        sends.iter().any(|(pending, _)| !pending) && sends.iter().any(|(_, changes)| song(changes))
+    })
+    .await;
+    until_quiet(&rig.events).await;
+}
+
+/// A rig that connects on network audio while HEOS plays a song, with these settings of the HEOS
+/// client and the actor that `actor` makes of the new one. Returns when the song is sent, the
+/// start has ended and the actor sends nothing more.
+async fn rig_while_heos_plays(
+    config: HeosConfig,
+    actor: impl FnOnce(DenonActor) -> DenonActor,
+) -> Rig {
+    TEST_HEOS.with(|slot| slot.set(Some(config)));
+    // The first read over HTTP gives the network source.
+    let http = Fake::start(true).await;
+    http.set_main_source("NET");
+    let timeout = quick_http().request_timeout;
+    let rig = rig_of(
+        http,
+        |_| cfg(),
+        answers_all,
+        timeout,
+        |new| actor(new.with_retry_delay(QUICK)),
+    )
+    .await;
+    until_heos_shown(&rig, 1).await;
+    until_probe_idle(&rig).await;
+    rig
+}
+
+/// A `repeat` command of the media player.
+fn repeat_all() -> Command {
+    let params = serde_json::json!({"repeat": "ALL"});
+    Command::api(
+        EntityKind::MediaPlayer,
+        "repeat",
+        params.as_object().cloned(),
+    )
+}
+
+/// A switch to network audio while HEOS is stopped reports nothing. When HEOS then plays, the
+/// actor reports once that the media player lists `repeat` and `shuffle`.
+#[tokio::test]
+async fn heos_that_starts_to_play_lists_repeat_and_shuffle() {
+    local(async {
+        let stopped = HeosItem {
+            state: "stop",
+            ..HeosItem::song()
+        };
+        let heos = FakeHeos::start("127.0.0.1", stopped).await;
+        TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
+        let rig = rig(answers_all, QUICK).await;
+        // HEOS has given all values of its player, and it sends its events.
+        until("HEOS ready", || {
+            heos.count("player/get_play_mode") >= 1
+                && heos.count("system/register_for_change_events") >= 1
+        })
+        .await;
+        until_probe_idle(&rig).await;
+        let source = || entity_state(&rig.events, EntityKind::MediaPlayer, "source");
+        let usual = source();
+        rig.telnet.send("PWON");
+        rig.telnet.send("SINET");
+        until("the network source", || source() != usual).await;
+        until_later_send(&rig).await;
+        assert_eq!(Vec::<bool>::new(), reports(&rig.events));
+
+        heos.play(HeosItem::song());
+        until_reports(&rig.events, &[true]).await;
+        until("playing", || {
+            media_state(&rig.events) == Some("PLAYING".into())
+        })
+        .await;
+        until_later_send(&rig).await;
+        assert_eq!(vec![true], reports(&rig.events));
+    })
+    .await;
+}
+
+/// A connect on network audio while HEOS plays reports once that the media player lists `repeat`
+/// and `shuffle`. The report does not come in a later send than the first states of the
+/// connection.
+#[tokio::test]
+async fn a_connect_while_heos_plays_reports_once() {
+    local(async {
+        let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+        let rig = rig_while_heos_plays(heos.config(), |actor| actor).await;
+        until_later_send(&rig).await;
+        assert_eq!(vec![true], reports(&rig.events));
+        let events = rig.events.lock().expect("lock");
+        let connected = events
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    Event::Status {
+                        status: DeviceStatus::Connected,
+                        ..
+                    }
+                )
+            })
+            .expect("status");
+        // The first report and the first states of the connection.
+        let first = events[connected..]
+            .iter()
+            .find(|event| matches!(event, Event::RepeatShuffle(_) | Event::Changes { .. }));
+        assert!(
+            matches!(first, Some(Event::RepeatShuffle(true))),
+            "{first:?}"
+        );
+    })
+    .await;
+}
+
+/// A connect on a source that is not network audio reports nothing, also when HEOS is ready.
+#[tokio::test]
+async fn a_connect_on_a_usual_source_reports_nothing() {
+    local(async {
+        let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+        TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
+        let rig = rig(answers_all, QUICK).await;
+        until("HEOS ready", || heos.count("player/get_play_mode") >= 1).await;
+        until_probe_idle(&rig).await;
+        until_quiet(&rig.events).await;
+        assert_eq!(Some(Value::from("ON")), media_state(&rig.events));
+        until_later_send(&rig).await;
+        assert_eq!(Vec::<bool>::new(), reports(&rig.events));
+    })
+    .await;
+}
+
+/// A pause of HEOS sends no report: the media player keeps `repeat` and `shuffle`. A stop of HEOS
+/// on network audio reports that the media player does not list them.
+#[tokio::test]
+async fn a_heos_pause_keeps_and_a_heos_stop_ends_repeat_and_shuffle() {
+    local(async {
+        let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+        let rig = rig_while_heos_plays(heos.config(), |actor| actor).await;
+        assert_eq!(vec![true], reports(&rig.events));
+
+        heos.play(HeosItem {
+            state: "pause",
+            ..HeosItem::song()
+        });
+        until("paused", || {
+            media_state(&rig.events) == Some("PAUSED".into())
+        })
+        .await;
+        until_later_send(&rig).await;
+        assert_eq!(vec![true], reports(&rig.events));
+
+        heos.play(HeosItem {
+            state: "stop",
+            ..HeosItem::song()
+        });
+        until_reports(&rig.events, &[true, false]).await;
+        until("stopped", || media_state(&rig.events) == Some("ON".into())).await;
+        until_later_send(&rig).await;
+        assert_eq!(vec![true, false], reports(&rig.events));
+    })
+    .await;
+}
+
+/// A switch of the main zone to another source while HEOS plays reports that the media player
+/// does not list `repeat` and `shuffle`. HEOS sends no event for it.
+#[tokio::test]
+async fn a_source_switch_ends_repeat_and_shuffle() {
+    local(async {
+        let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+        let rig = rig_while_heos_plays(heos.config(), |actor| actor).await;
+        assert_eq!(vec![true], reports(&rig.events));
+
+        rig.telnet.send("SIDVD");
+        let title = || entity_state(&rig.events, EntityKind::MediaPlayer, "media_title");
+        until("the source name", || title() == Some("DVD".into())).await;
+        until_later_send(&rig).await;
+        assert_eq!(vec![true, false], reports(&rig.events));
+    })
+    .await;
+}
+
+/// A main zone that goes off while HEOS plays reports that the media player does not list
+/// `repeat` and `shuffle`.
+#[tokio::test]
+async fn a_power_off_ends_repeat_and_shuffle() {
+    local(async {
+        let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+        let rig = rig_while_heos_plays(heos.config(), |actor| actor).await;
+        assert_eq!(vec![true], reports(&rig.events));
+
+        rig.telnet.send("ZMOFF");
+        until("off", || media_state(&rig.events) == Some("OFF".into())).await;
+        until_later_send(&rig).await;
+        assert_eq!(vec![true, false], reports(&rig.events));
+    })
+    .await;
+}
+
+/// A receiver without HEOS (`CommApiVers` 0300) that plays network audio reports nothing.
+#[tokio::test]
+async fn a_receiver_without_heos_reports_nothing() {
+    local(async {
+        let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+        TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
+        let rig = rig_on(older_receiver().await, |_| cfg(), answers_all, QUICK).await;
+        until_probe_idle(&rig).await;
+        rig.telnet.send("PWON");
+        rig.telnet.send("SINET");
+        // The actor asks the favorites when network audio plays.
+        until("the favorites", || rig.telnet.count("NSH") >= 1).await;
+        until_quiet(&rig.events).await;
+        until_later_send(&rig).await;
+        assert_eq!(Vec::<bool>::new(), reports(&rig.events));
+        assert_eq!(Vec::<String>::new(), heos.received());
+    })
+    .await;
+}
+
+/// An actor that starts with the features listed and connects on network audio to a receiver
+/// without HEOS (`CommApiVers` 0300) reports once that the media player does not list `repeat`
+/// and `shuffle`. A receiver with HEOS reports nothing there while it has no HEOS player.
+#[tokio::test]
+async fn a_receiver_without_heos_ends_repeat_and_shuffle() {
+    local(async {
+        // The first read over HTTP gives the network source.
+        let http = older_receiver().await;
+        http.set_main_source("NET");
+        let timeout = quick_http().request_timeout;
+        let rig = rig_of(
+            http,
+            |_| cfg(),
+            answers_all,
+            timeout,
+            |actor| actor.with_retry_delay(QUICK).with_repeat_shuffle(true),
+        )
+        .await;
+        until_reports(&rig.events, &[false]).await;
+        until_probe_idle(&rig).await;
+        until_quiet(&rig.events).await;
+        until_later_send(&rig).await;
+        assert_eq!(vec![false], reports(&rig.events));
+    })
+    .await;
+}
+
+/// While HEOS plays, a new title, a new position and a new volume are sent without a report.
+#[tokio::test]
+async fn a_send_without_a_change_reports_nothing() {
+    local(async {
+        let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+        let rig = rig_while_heos_plays(heos.config(), |actor| actor).await;
+        assert_eq!(vec![true], reports(&rig.events));
+
+        heos.play(HeosItem {
+            song: "Another Song",
+            ..HeosItem::song()
+        });
+        until("the new title", || {
+            !sends_with_title(&rig, "Another Song").is_empty()
+        })
+        .await;
+        heos.progress(100_000, 200_000);
+        until("the position", || {
+            sends_with_title(&rig, "Another Song")
+                .iter()
+                .any(|attrs| attrs.get("media_position").and_then(Value::as_u64) >= Some(100))
+        })
+        .await;
+        let volume = || entity_state(&rig.events, EntityKind::MediaPlayer, "volume");
+        let before = volume();
+        rig.telnet.send("MV50");
+        until("the volume", || volume() != before).await;
+        until_later_send(&rig).await;
+        assert_eq!(vec![true], reports(&rig.events));
+    })
+    .await;
+}
+
+/// The media player lists `repeat` and `shuffle`, and the Remote goes to standby and wakes up
+/// while HEOS still plays: the disconnect and the new connection report nothing.
+#[tokio::test]
+async fn a_wake_up_while_heos_still_plays_reports_nothing() {
+    local(async {
+        let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+        let rig = rig_while_heos_plays(heos.config(), |actor| actor).await;
+        assert_eq!(vec![true], reports(&rig.events));
+
+        wake_up(&rig).await;
+        until_heos_shown(&rig, 2).await;
+        until_probe_idle(&rig).await;
+        until_later_send(&rig).await;
+        assert_eq!(vec![true], reports(&rig.events));
+    })
+    .await;
+}
+
+/// A lost connection while the media player lists `repeat` and `shuffle` reports nothing: the
+/// entities are unavailable and keep the features. The next connection reports nothing either
+/// while HEOS still plays.
+#[tokio::test]
+async fn a_lost_connection_keeps_repeat_and_shuffle() {
+    local(async {
+        let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+        let rig = rig_while_heos_plays(heos.config(), |actor| actor).await;
+        assert_eq!(vec![true], reports(&rig.events));
+
+        rig.actor.send(LoseConnection).await.expect("lose");
+        until("unavailable", || {
+            media_state(&rig.events) == Some("UNAVAILABLE".into())
+        })
+        .await;
+        assert_eq!(vec![true], reports(&rig.events));
+
+        rig.actor.send(DeviceMsg::Connect).await.expect("connect");
+        until_heos_shown(&rig, 2).await;
+        until_probe_idle(&rig).await;
+        until_later_send(&rig).await;
+        assert_eq!(vec![true], reports(&rig.events));
+    })
+    .await;
+}
+
+/// On network audio with a HEOS port that does not open, the actor reports nothing: the media
+/// player keeps the features that it has, listed or not.
+#[tokio::test]
+async fn a_heos_link_that_does_not_open_reports_nothing() {
+    local(async {
+        for listed in [false, true] {
+            let (_socket, port) = closed_port();
+            let mut config = FakeHeos::start("127.0.0.1", HeosItem::song())
+                .await
+                .config();
+            config.port = port;
+            TEST_HEOS.with(|slot| slot.set(Some(config)));
+            // The first read over HTTP gives the network source.
+            let http = Fake::start(true).await;
+            http.set_main_source("NET");
+            let timeout = quick_http().request_timeout;
+            let rig = rig_of(
+                http,
+                |_| cfg(),
+                answers_all,
+                timeout,
+                |actor| {
+                    actor
+                        .with_retry_delay(QUICK)
+                        // Own limit: the wait for HEOS that the test lets end.
+                        .with_first_emit_limit(Duration::from_millis(300))
+                        .with_repeat_shuffle(listed)
+                },
+            )
+            .await;
+            until("the states of the connection", || {
+                states_after(&rig.events, DeviceStatus::Connected).is_some()
+            })
+            .await;
+            until_probe_idle(&rig).await;
+            until_quiet(&rig.events).await;
+            assert_eq!(Some(Value::from("ON")), media_state(&rig.events));
+            until_later_send(&rig).await;
+            assert_eq!(Vec::<bool>::new(), reports(&rig.events), "{listed}");
+        }
+    })
+    .await;
+}
+
+/// A port in front of the HEOS port `target`. It passes each connection on until `true` is sent
+/// to the returned sender. Then it ends the open connections, and no connect to the port
+/// succeeds, as with [`closed_port`]. Returns its port and the sender.
+async fn heos_gate(target: u16) -> (u16, watch::Sender<bool>) {
+    let (listener, port) = plain_listener("127.0.0.1").await;
+    let (close, mut closed) = watch::channel(false);
+    tokio::spawn(async move {
+        let mut links = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((socket, _)) = accepted else { return };
+                    links.spawn(forward(socket, target));
+                }
+                _ = closed.changed() => break,
+            }
+        }
+        links.shutdown().await;
+        drop(listener);
+        // A socket that is bound and does not listen keeps the port: no other test gets it.
+        let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+        #[cfg(not(windows))]
+        socket.set_reuseaddr(true).expect("reuse the address");
+        let bound = socket.bind((Ipv4Addr::LOCALHOST, port).into());
+        // Until the test drops the sender.
+        let _ = closed.changed().await;
+        drop((socket, bound));
+    });
+    (port, close)
+}
+
+/// The HEOS connection closes while HEOS plays and does not open again. The main zone stays on
+/// network audio. The actor reports nothing: the media player keeps `repeat` and `shuffle`.
+#[tokio::test]
+async fn a_closed_heos_link_keeps_repeat_and_shuffle() {
+    local(async {
+        let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+        let (port, close) = heos_gate(heos.port).await;
+        let mut config = heos.config();
+        config.port = port;
+        let rig = rig_while_heos_plays(config, |actor| actor).await;
+        assert_eq!(vec![true], reports(&rig.events));
+
+        close.send(true).expect("the gate runs");
+        // Without the HEOS player, the media player shows the receiver.
+        until("the state without HEOS", || {
+            media_state(&rig.events) == Some("ON".into())
+        })
+        .await;
+        until_quiet(&rig.events).await;
+        until_later_send(&rig).await;
+        assert_eq!(vec![true], reports(&rig.events));
+    })
+    .await;
+}
+
+/// An actor that starts with the features listed, as after a restart, sends no report when it
+/// connects while HEOS plays, and one report that they are not listed when it connects on a
+/// source that is not network audio.
+#[tokio::test]
+async fn a_new_actor_starts_with_the_value_of_the_manager() {
+    local(async {
+        let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+        {
+            let rig =
+                rig_while_heos_plays(heos.config(), |actor| actor.with_repeat_shuffle(true)).await;
+            until_later_send(&rig).await;
+            assert_eq!(Vec::<bool>::new(), reports(&rig.events));
+        }
+
+        TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
+        let timeout = quick_http().request_timeout;
+        let rig = rig_of(
+            Fake::start(true).await,
+            |_| cfg(),
+            answers_all,
+            timeout,
+            |actor| actor.with_retry_delay(QUICK).with_repeat_shuffle(true),
+        )
+        .await;
+        until_reports(&rig.events, &[false]).await;
+        until_probe_idle(&rig).await;
+        until_quiet(&rig.events).await;
+        until_later_send(&rig).await;
+        assert_eq!(vec![false], reports(&rig.events));
+    })
+    .await;
+}
+
+/// The features and the HEOS commands use one test: after the report that the media player lists
+/// `repeat` and `shuffle`, a `repeat` command goes to HEOS. After the report that it does not
+/// list them, the command sends nothing and ends as `Blocked`.
+#[tokio::test]
+async fn the_listed_features_and_the_heos_commands_agree() {
+    local(async {
+        let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+        TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
+        let rig = rig(answers_all, QUICK).await;
+        until("HEOS asked", || heos.count("player/get_players") > 0).await;
+        rig.telnet.send("PWON");
+        rig.telnet.send("SINET");
+        until_reports(&rig.events, &[true]).await;
+        let answer = rig.actor.send(repeat_all()).await.expect("send");
+        assert_eq!(Ok(()), answer);
+        assert_eq!(
+            vec!["player/set_play_mode?pid=7&repeat=on_all&shuffle=off"],
+            heos.received()
+                .into_iter()
+                .filter(|line| line.starts_with("player/set_play_mode"))
+                .collect::<Vec<_>>()
+        );
+
+        rig.telnet.send("SIDVD");
+        until_reports(&rig.events, &[true, false]).await;
+        let answer = rig.actor.send(repeat_all()).await.expect("send");
+        assert!(
+            matches!(answer, Err(ServiceError::Blocked(_))),
+            "{answer:?}"
+        );
+        assert_eq!(1, heos.count("player/set_play_mode"));
+    })
+    .await;
+}
+
+/// The name that the user gave the network source of the receiver.
+const NET_NAME: &str = "Music";
+/// The network source in the list of the source names that the receiver gives over HTTP.
+const NET_LIST_NAME: &str = "NET";
+
+/// The reports of an actor that starts with the features listed and connects, with telnet if
+/// `telnet`, while HEOS plays on a receiver whose network source has the name [`NET_NAME`]: the
+/// reads over HTTP give the main source with this name, and the name in the list of the source
+/// names.
+async fn reports_of_a_connect_on_a_renamed_network_source(telnet: bool) -> Vec<bool> {
+    let heos = FakeHeos::start("127.0.0.1", HeosItem::song()).await;
+    TEST_HEOS.with(|slot| slot.set(Some(heos.config())));
+    let http = Fake::start(true).await;
+    http.set_main_source(NET_NAME);
+    http.rename_source(NET_LIST_NAME, NET_NAME);
+    let timeout = quick_http().request_timeout;
+    let rig = rig_of(
+        http,
+        |_| DeviceConfig {
+            use_telnet: telnet,
+            ..cfg()
+        },
+        answers_all,
+        timeout,
+        |actor| {
+            actor
+                .with_retry_delay(QUICK)
+                .with_poll_interval(QUICK)
+                .with_repeat_shuffle(true)
+        },
+    )
+    .await;
+    // The media player shows HEOS: the actor knows that the source is network audio.
+    until_heos_shown(&rig, 1).await;
+    let source = entity_state(&rig.events, EntityKind::MediaPlayer, "source");
+    assert_eq!(Some(Value::from(NET_NAME)), source, "telnet: {telnet}");
+    if telnet {
+        until_probe_idle(&rig).await;
+        until_later_send(&rig).await;
+    } else {
+        // The next read over HTTP has another sound mode: the media player is sent.
+        let before = player_sends(&rig).len();
+        rig.http.set_surround("STEREO");
+        until("the send of the sound mode", || {
+            player_sends(&rig).len() > before
+        })
+        .await;
+    }
+    reports(&rig.events)
+}
+
+/// An actor that starts with the features listed connects while HEOS plays, to a receiver whose
+/// network source has a name of the user. It sends no report, with telnet and without it: the
+/// names of the sources are read before the first send of the connection.
+#[tokio::test]
+async fn a_renamed_network_source_keeps_repeat_and_shuffle_at_a_connect() {
+    local(async {
+        for telnet in [true, false] {
+            let reports = reports_of_a_connect_on_a_renamed_network_source(telnet).await;
+            assert_eq!(Vec::<bool>::new(), reports, "telnet: {telnet}");
+        }
     })
     .await;
 }

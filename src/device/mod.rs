@@ -87,20 +87,35 @@ pub struct ConfigChanged {
     pub cfg: Box<DeviceConfig>,
 }
 
+/// A message of a device actor for the device manager, see [`EventSink`]. The manager reads the
+/// messages of one actor in the order they were sent.
+#[derive(Debug)]
+pub enum ActorReport {
+    /// See [`EventSink::send_config`].
+    Config(ConfigChanged),
+    /// See [`EventSink::send_repeat_shuffle`].
+    RepeatShuffle {
+        /// The key of the actor that sent it.
+        key: Arc<str>,
+        /// The media player lists the `repeat` and `shuffle` features.
+        listed: bool,
+    },
+}
+
 /// Where a device actor sends its events: each [`DeviceEvent`] goes to the link of the device, each
-/// [`ConfigChanged`] to the device manager.
+/// [`ActorReport`] to the device manager.
 pub struct EventSink {
     events: mpsc::UnboundedSender<DeviceEvent>,
-    configs: mpsc::UnboundedSender<ConfigChanged>,
+    reports: mpsc::UnboundedSender<ActorReport>,
 }
 
 impl EventSink {
-    /// A sink that sends configurations to `configs`, and the receiver of its [`DeviceEvent`]s.
+    /// A sink that sends its reports to `reports`, and the receiver of its [`DeviceEvent`]s.
     pub fn channel(
-        configs: mpsc::UnboundedSender<ConfigChanged>,
+        reports: mpsc::UnboundedSender<ActorReport>,
     ) -> (Self, mpsc::UnboundedReceiver<DeviceEvent>) {
         let (events, rx) = mpsc::unbounded_channel();
-        (Self { events, configs }, rx)
+        (Self { events, reports }, rx)
     }
 
     /// Queue `event` for the link. It is dropped if the link is gone.
@@ -110,7 +125,16 @@ impl EventSink {
 
     /// Queue `changed` for the device manager. It is dropped if the device manager is gone.
     pub fn send_config(&self, changed: ConfigChanged) {
-        let _ = self.configs.send(changed);
+        let _ = self.reports.send(ActorReport::Config(changed));
+    }
+
+    /// Tell the device manager that the media player of the actor with `key` must list the
+    /// `repeat` and `shuffle` features (`listed`) or must not list them. The manager gives the
+    /// media player its definition. The report is dropped if the device manager is gone.
+    pub fn send_repeat_shuffle(&self, key: Arc<str>, listed: bool) {
+        let _ = self
+            .reports
+            .send(ActorReport::RepeatShuffle { key, listed });
     }
 }
 
@@ -321,12 +345,13 @@ mod tests {
     use super::*;
     use crate::test_support::test_cfg;
 
-    /// The sink sends each configuration to the device manager, and each status and change
-    /// to the link.
+    /// The sink sends each configuration and each report of the `repeat` and `shuffle` features
+    /// to the device manager, in the order they were sent, and each status and change to the
+    /// link.
     #[test]
-    fn the_sink_sends_configs_to_the_manager_and_the_rest_to_the_link() {
-        let (configs, mut configs_rx) = mpsc::unbounded_channel();
-        let (sink, mut events) = EventSink::channel(configs);
+    fn the_sink_sends_reports_to_the_manager_and_events_to_the_link() {
+        let (reports, mut reports_rx) = mpsc::unbounded_channel();
+        let (sink, mut events) = EventSink::channel(reports);
         let key: Arc<str> = "A".into();
         sink.send_event(DeviceEvent::Status {
             status: DeviceStatus::Connected,
@@ -342,11 +367,19 @@ mod tests {
             start_pending: false,
             keep_late: false,
         });
+        sink.send_repeat_shuffle(key.clone(), true);
 
-        let changed = configs_rx.try_recv().expect("a configuration");
+        let Ok(ActorReport::Config(changed)) = reports_rx.try_recv() else {
+            panic!("a configuration comes first");
+        };
         assert!(Arc::ptr_eq(&key, &changed.key));
         assert_eq!((3, test_cfg().id), (changed.version, changed.cfg.id));
-        assert!(configs_rx.try_recv().is_err());
+        let Ok(ActorReport::RepeatShuffle { key: from, listed }) = reports_rx.try_recv() else {
+            panic!("the report comes after the configuration");
+        };
+        assert!(Arc::ptr_eq(&key, &from));
+        assert!(listed);
+        assert!(reports_rx.try_recv().is_err());
         assert!(matches!(
             events.try_recv(),
             Ok(DeviceEvent::Status {
@@ -358,12 +391,13 @@ mod tests {
         assert!(events.try_recv().is_err());
 
         // A sink whose receivers are gone drops the events.
-        drop((configs_rx, events));
+        drop((reports_rx, events));
         sink.send_config(ConfigChanged {
-            key,
+            key: key.clone(),
             version: 4,
             cfg: Box::new(test_cfg()),
         });
+        sink.send_repeat_shuffle(key, false);
         sink.send_event(DeviceEvent::Status {
             status: DeviceStatus::Disconnected,
             wanted: false,

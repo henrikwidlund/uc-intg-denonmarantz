@@ -6,6 +6,10 @@
 //! Which entities a receiver has depends on its configuration, see [`EntityKind::all`]. When the
 //! configuration changes, [`sync`] removes the entities that the receiver does not have anymore,
 //! adds the new ones, and gives each other entity its new definition, for example a new name.
+//!
+//! The `repeat` and `shuffle` features of the media player do not come from the configuration:
+//! the media player lists them while HEOS is in use. The device manager has that value and
+//! passes it to [`sync`] and [`redefine_media_player`]. A new media player does not list them.
 
 use super::handlers::{
     MediaPlayerHandler, NumberHandler, RemoteHandler, SelectHandler, SwitchHandler,
@@ -73,7 +77,9 @@ pub struct Synced {
 
 /// Add the entities of the receiver of `cfg` to `device`, with the command handlers that send to
 /// `actor`. `press_and_hold`: the media player and the remote entity have the press-and-hold
-/// feature. The handlers share a new [`ReleaseGate`], which [`Entities::gate`] keeps.
+/// feature. The media player does not list the `repeat` and `shuffle` features, see
+/// [`redefine_media_player`]. The handlers share a new [`ReleaseGate`], which [`Entities::gate`]
+/// keeps.
 pub async fn add_entities(
     device: &DeviceHandle,
     cfg: &DeviceConfig,
@@ -84,7 +90,7 @@ pub async fn add_entities(
     let gate = ReleaseGate::new(device.wanted());
     let media_player = device
         .add_entity(
-            media_player::entity(cfg, press_and_hold),
+            media_player::entity(cfg, press_and_hold, false),
             MediaPlayerHandler {
                 actor: actor.clone(),
                 gate: gate.clone(),
@@ -123,13 +129,15 @@ pub async fn add_entities(
 /// already, and keeps the attributes and subscriptions of a redefined entity. An error does not
 /// stop the other kinds: the first error is returned at the end, and `entities` has the entities
 /// that the library has. `press_and_hold`: the media player and the remote entity have the
-/// press-and-hold feature, as in [`add_entities`].
+/// press-and-hold feature, as in [`add_entities`]. `repeat_shuffle`: the media player lists the
+/// `repeat` and `shuffle` features, see [`redefine_media_player`].
 pub async fn sync(
     device: &DeviceHandle,
     entities: &mut Entities,
     new: &DeviceConfig,
     actor: &DeviceAddr,
     press_and_hold: bool,
+    repeat_shuffle: bool,
 ) -> Result<Synced, Error> {
     let mut synced = Synced::default();
     let mut first_error = None;
@@ -150,7 +158,7 @@ pub async fn sync(
             }
             continue;
         }
-        if let Err(e) = redefine_kind(entities, kind, new, press_and_hold).await {
+        if let Err(e) = redefine_kind(entities, kind, new, press_and_hold, repeat_shuffle).await {
             keep_first(&mut first_error, e);
         }
     }
@@ -233,18 +241,18 @@ async fn remove_one<K: LibKind>(slot: &mut Option<EntityHandle<K>>) -> Result<bo
 
 /// Give the entity `kind` the definition of `new`. The library sends nothing for a definition
 /// that the entity has already. `press_and_hold`: the media player and the remote entity have the
-/// press-and-hold feature.
+/// press-and-hold feature. `repeat_shuffle`: see [`redefine_media_player`].
 async fn redefine_kind(
     entities: &Entities,
     kind: EntityKind,
     new: &DeviceConfig,
     press_and_hold: bool,
+    repeat_shuffle: bool,
 ) -> Result<(), Error> {
     let e = entities;
     match kind {
         EntityKind::MediaPlayer => {
-            let new = media_player::entity(new, press_and_hold);
-            redefine(Some(&e.media_player), new).await
+            redefine_media_player(e, new, press_and_hold, repeat_shuffle).await
         }
         EntityKind::Remote => redefine(Some(&e.remote), remote::entity(new, press_and_hold)).await,
         EntityKind::Select(k) => {
@@ -264,6 +272,20 @@ async fn redefine_kind(
             redefine(slot, number::entity(new, k)).await
         }
     }
+}
+
+/// Give the media player the definition of `cfg`. The library sends nothing for a definition
+/// that the entity has already. `press_and_hold`: it has the press-and-hold feature.
+/// `repeat_shuffle`: it lists the `repeat` and `shuffle` features. The device manager has this
+/// value for each receiver, from the reports of the device actor.
+pub async fn redefine_media_player(
+    entities: &Entities,
+    cfg: &DeviceConfig,
+    press_and_hold: bool,
+    repeat_shuffle: bool,
+) -> Result<(), Error> {
+    let new = media_player::entity(cfg, press_and_hold, repeat_shuffle);
+    redefine(Some(&entities.media_player), new).await
 }
 
 /// Give `entity` the definition `new`. Without an entity, nothing is done.
@@ -417,7 +439,7 @@ mod tests {
             };
             assert_eq!([press_and_hold; 2], has_press_and_hold(&mut remote).await);
 
-            sync(&device, &mut entities, &new, &actor, press_and_hold)
+            sync(&device, &mut entities, &new, &actor, press_and_hold, false)
                 .await
                 .expect("sync");
             assert_eq!([press_and_hold; 2], has_press_and_hold(&mut remote).await);
@@ -440,14 +462,14 @@ mod tests {
         let telnet_only: Vec<_> = EntityKind::all(&telnet).filter(|k| !k.has(&http)).collect();
         assert!(!telnet_only.is_empty(), "the test needs a telnet kind");
 
-        let synced = sync(&device, &mut entities, &http, &actor, false)
+        let synced = sync(&device, &mut entities, &http, &actor, false, false)
             .await
             .expect("sync to HTTP");
         assert_eq!(telnet_only, synced.removed);
         assert!(synced.added.is_empty(), "{synced:?}");
         assert_kinds(&mut remote, &entities, &http).await;
 
-        let synced = sync(&device, &mut entities, &telnet, &actor, false)
+        let synced = sync(&device, &mut entities, &telnet, &actor, false, false)
             .await
             .expect("sync to telnet");
         assert_eq!(telnet_only, synced.added);
@@ -474,7 +496,7 @@ mod tests {
         // Each call of the library fails after the stop.
         stop(driver, remote).await;
 
-        let result = sync(&device, &mut entities, &http, &actor, false).await;
+        let result = sync(&device, &mut entities, &http, &actor, false, false).await;
         assert!(matches!(result, Err(Error::Stopped)), "{result:?}");
         for kind in telnet_only {
             assert!(!entities.has(kind), "{kind:?}");
@@ -497,7 +519,7 @@ mod tests {
             name: "Den".into(),
             ..telnet.clone()
         };
-        let result = sync(&device, &mut entities, &new, &actor, false).await;
+        let result = sync(&device, &mut entities, &new, &actor, false, false).await;
         assert!(matches!(result, Err(Error::UnknownEntity(_))), "{result:?}");
         let available = available(&mut remote).await;
         assert_eq!(EntityKind::all(&new).count() - 1, available.len());
@@ -508,10 +530,14 @@ mod tests {
     }
 
     /// A new name redefines every entity: the Remote gets an `entity_available` event for each,
-    /// and the new names.
+    /// and the new names. The new definition of the media player lists the `repeat` and `shuffle`
+    /// features only with `repeat_shuffle`.
     #[tokio::test]
     async fn a_new_name_redefines_every_entity() {
-        for old in configs() {
+        for (old, repeat_shuffle) in configs()
+            .into_iter()
+            .flat_map(|old| [(old.clone(), false), (old, true)])
+        {
             let new = DeviceConfig {
                 name: "Den".into(),
                 ..old.clone()
@@ -525,7 +551,7 @@ mod tests {
             // The events of the added entities.
             announced(&mut remote).await;
 
-            let synced = sync(&device, &mut entities, &new, &actor, false)
+            let synced = sync(&device, &mut entities, &new, &actor, false, repeat_shuffle)
                 .await
                 .expect("sync");
 
@@ -534,8 +560,16 @@ mod tests {
                 .map(|kind| kind.entity_id(new.key()))
                 .collect();
             assert_eq!(ids, announced(&mut remote).await);
+            let player = EntityKind::MediaPlayer.entity_id(new.key());
             for entity in available(&mut remote).await {
                 assert!(entity["name"].to_string().contains("Den"), "{entity}");
+                if entity["entity_id"] == player.as_str() {
+                    let features = entity["features"].as_array().expect("features");
+                    for feature in ["repeat", "shuffle"] {
+                        let listed = features.iter().any(|f| f == feature);
+                        assert_eq!(repeat_shuffle, listed, "{feature}: {entity}");
+                    }
+                }
             }
             stop(driver, remote).await;
         }
@@ -554,7 +588,7 @@ mod tests {
             // The events of the added entities.
             announced(&mut remote).await;
 
-            let synced = sync(&device, &mut entities, &cfg.clone(), &actor, false)
+            let synced = sync(&device, &mut entities, &cfg.clone(), &actor, false, false)
                 .await
                 .expect("sync");
 

@@ -1317,9 +1317,16 @@ mod tests {
             subscribe(&mut remote, &[&player]).await;
             assert_eq!("Connect", link.actor.next().await);
             let mut entities = link.entities.borrow().clone();
-            entity_set::sync(&link.device, &mut entities, &telnet, &link.addr, false)
-                .await
-                .expect("sync to telnet");
+            entity_set::sync(
+                &link.device,
+                &mut entities,
+                &telnet,
+                &link.addr,
+                false,
+                false,
+            )
+            .await
+            .expect("sync to telnet");
             assert!(entities.has(late), "the sync added the switch");
             link.entities.send(entities).expect("the link watches");
             assert_eq!("SendAll", link.actor.next().await);
@@ -1804,9 +1811,16 @@ mod tests {
             );
 
             let mut entities = link.entities.borrow().clone();
-            entity_set::sync(&link.device, &mut entities, &telnet, &link.addr, false)
-                .await
-                .expect("sync to telnet");
+            entity_set::sync(
+                &link.device,
+                &mut entities,
+                &telnet,
+                &link.addr,
+                false,
+                false,
+            )
+            .await
+            .expect("sync to telnet");
             link.entities.send(entities).expect("the link watches");
             assert_eq!("Cached", change(&mut remote, &id).await["value"]);
             stop(driver, [remote]).await;
@@ -1838,7 +1852,7 @@ mod tests {
             // Each sync is handled before the title of the player that follows it.
             let mut synced = async |to: &DeviceConfig, title: &str| {
                 let mut entities = link.entities.borrow().clone();
-                entity_set::sync(&link.device, &mut entities, to, &link.addr, false)
+                entity_set::sync(&link.device, &mut entities, to, &link.addr, false, false)
                     .await
                     .expect("sync");
                 link.entities.send(entities).expect("the link watches");

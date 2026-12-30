@@ -28,9 +28,7 @@
       "select_sound_mode",
       "channel_switcher",
       "media_position",
-      "media_duration",
-      "repeat",
-      "shuffle"
+      "media_duration"
     ],
     "name": {
       "en": "AVR"

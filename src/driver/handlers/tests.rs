@@ -14,6 +14,7 @@ use crate::entities::switch::SwitchOp;
 use crate::entities::tests::cfg;
 use crate::entities::{SensorKind, remote};
 use crate::test_support::{TestDriver, WAIT_LIMIT, subscribe};
+use denon_marantz::heos::RepeatMode;
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -206,6 +207,49 @@ async fn a_refused_command_is_not_sent() {
     ] {
         let answer = command(&mut remote, kind, cmd_id, params).await;
         assert_eq!(code, answer["code"], "{cmd_id}: {answer}");
+    }
+    assert!(actor.try_recv().is_err());
+    stop(driver, remote).await;
+}
+
+/// A `repeat` or `shuffle` command for a media player that does not list the feature is answered
+/// OK and reaches the actor: the library does not refuse it, and the actor decides what it does.
+#[tokio::test]
+async fn a_repeat_command_while_not_listed_is_answered_ok() {
+    let (tx, mut actor) = mpsc::unbounded_channel();
+    let (driver, mut remote) = driver(DeviceAddr::new(tx)).await;
+    let player = EntityKind::MediaPlayer;
+    let answer = remote
+        .request("get_available_entities", None)
+        .await
+        .expect("an answer");
+    assert_eq!(200, answer["code"], "{answer}");
+    let entities = &answer["msg_data"]["available_entities"];
+    let entity = entities
+        .as_array()
+        .expect("list")
+        .iter()
+        .find(|e| e["entity_id"] == id(player).as_str())
+        .expect("the media player");
+    let features = entity["features"].as_array().expect("features");
+    for feature in ["repeat", "shuffle"] {
+        assert!(!features.iter().any(|f| f == feature), "{entity}");
+    }
+
+    for (cmd_id, params, action) in [
+        (
+            "repeat",
+            json!({ "repeat": "ALL" }),
+            Action::Repeat(RepeatMode::OnAll),
+        ),
+        ("shuffle", json!({ "shuffle": true }), Action::Shuffle(true)),
+    ] {
+        let answer = command(&mut remote, player, cmd_id, params).await;
+        assert_eq!(200, answer["code"], "{cmd_id}: {answer}");
+        let cmd = next(&mut actor).await;
+        assert_eq!((player, cmd_id), (cmd.kind, cmd.name.as_ref()));
+        let op = DeviceOp::Run(RemoteRun::once(action));
+        assert_eq!(format!("{op:?}"), format!("{:?}", cmd.op), "{cmd_id}");
     }
     assert!(actor.try_recv().is_err());
     stop(driver, remote).await;

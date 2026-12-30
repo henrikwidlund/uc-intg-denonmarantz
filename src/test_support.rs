@@ -396,8 +396,15 @@ const UPDATE_NAMES: [&str; 13] = [
 
 /// The answer to an `AppCommand` request: the items for the queries that the request has, in the
 /// order of the request.
-fn answer_for(request: &[u8], power_on: bool, main_source: &str, surround: &str) -> Vec<u8> {
-    let whole = String::from_utf8(update_answer(power_on, main_source, surround)).expect("text");
+fn answer_for(
+    request: &[u8],
+    power_on: bool,
+    main_source: &str,
+    surround: &str,
+    renamed: Option<(&str, &str)>,
+) -> Vec<u8> {
+    let whole =
+        String::from_utf8(update_answer(power_on, main_source, surround, renamed)).expect("text");
     let request = String::from_utf8_lossy(request);
     let mut asked: Vec<(usize, usize)> = UPDATE_NAMES
         .iter()
@@ -422,8 +429,18 @@ fn answer_for(request: &[u8], power_on: bool, main_source: &str, surround: &str)
 /// `SOURCE`, which makes zone 2 and 3 play the source of the main zone, as on an AVC-A10H. The
 /// library leaves it out. They also have a source not in use with a tab in its name: the library
 /// refuses to select it.
-fn update_answer(power_on: bool, main_source: &str, surround: &str) -> Vec<u8> {
+/// With `renamed`, the list of the source names also has this source (its name in the list)
+/// with the name that the user gave it.
+fn update_answer(
+    power_on: bool,
+    main_source: &str,
+    surround: &str,
+    renamed: Option<(&str, &str)>,
+) -> Vec<u8> {
     let power = if power_on { "ON" } else { "OFF" };
+    let renamed = renamed.map_or_else(String::new, |(name, rename)| {
+        format!("<list><name>{name}</name><rename>{rename}</rename></list>")
+    });
     format!(
         "<rx>\
         <cmd><zone1>{power}</zone1><zone2>OFF</zone2></cmd>\
@@ -440,7 +457,8 @@ fn update_answer(power_on: bool, main_source: &str, surround: &str) -> Vec<u8> {
             <list><name>SOURCE</name><rename>Source</rename></list>\
             <list><name>Media Player</name><rename>Apple TV </rename></list>\
             <list><name>CD</name><rename></rename></list>\
-            <list><name>Game&#9;Box</name><rename>Game Box</rename></list></functionrename></cmd>\
+            <list><name>Game&#9;Box</name><rename>Game Box</rename></list>\
+            {renamed}</functionrename></cmd>\
         <cmd><functiondelete>\
             <list><name>SOURCE</name><FuncName>SOURCE</FuncName><use>0</use></list>\
             <list><name>Media Player</name><FuncName>Media Player</FuncName><use>1</use></list>\
@@ -591,6 +609,7 @@ impl Fake {
             reads: Hold::default(),
             audyssey: Hold::default(),
             main_source: Mutex::new("MPLAY"),
+            renamed: Mutex::new(None),
             surround: Mutex::new("DOLBY  ATMOS"),
         });
         let (port, listeners) = bind_loopback(0, "bind the fake receiver").await;
@@ -684,6 +703,13 @@ impl Fake {
     /// start.
     pub fn set_main_source(&self, source: &'static str) {
         *self.pages.main_source.lock().expect("lock") = source;
+    }
+
+    /// The receiver answers reads of the state with one more source in the list of the source
+    /// names: the source `name`, as the list names it, with the name `rename` of the user. Valid
+    /// XML text: it is not escaped.
+    pub fn rename_source(&self, name: &'static str, rename: &'static str) {
+        *self.pages.renamed.lock().expect("lock") = Some((name, rename));
     }
 
     /// The receiver answers reads of the state with this main-zone sound mode. It is
@@ -853,6 +879,9 @@ struct Pages {
     audyssey: Hold,
     /// The main-zone source in the answer to a read of the state.
     main_source: Mutex<&'static str>,
+    /// A source and the name that the user gave it, in the answer to a read of the state, see
+    /// [`Fake::rename_source`].
+    renamed: Mutex<Option<(&'static str, &'static str)>>,
     /// The main-zone sound mode in the answer to a read of the state.
     surround: Mutex<&'static str>,
 }
@@ -913,7 +942,8 @@ async fn serve(
                 }
                 let source = *pages.main_source.lock().expect("lock");
                 let surround = *pages.surround.lock().expect("lock");
-                Some(answer_for(&body, power_on, source, surround))
+                let renamed = *pages.renamed.lock().expect("lock");
+                Some(answer_for(&body, power_on, source, surround, renamed))
             }
             // Every receiver that is read with `AppCommand` is asked. A receiver with Dirac Live
             // answers the Audyssey values blank.

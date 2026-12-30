@@ -230,10 +230,12 @@ impl DenonActor {
         // volume and the mute do not read it.
         let built = self.heos.as_ref().filter(|_| media).and_then(|link| {
             link.with_player(|heos| {
+                let listed = self.lists_repeat_shuffle(Some(heos));
                 self.build(Some(heos), dirty, true, &mut changes);
                 // No copy of the item if it is the same one. An item without text (no item,
                 // or an item with only a picture) is not taken: the item before it stays.
-                heos.now_playing
+                let item = heos
+                    .now_playing
                     .as_ref()
                     .filter(|now| {
                         now.has_text()
@@ -242,16 +244,23 @@ impl DenonActor {
                                 .as_ref()
                                 .is_none_or(|sent| !Arc::ptr_eq(sent, now))
                     })
-                    .cloned()
+                    .cloned();
+                (listed, item)
             })
         });
-        match built {
-            Some(Some(item)) => self.sent_item = Some(item),
-            None if entities::shows(EntityKind::MediaPlayer, dirty) => {
+        let listed = if let Some((listed, item)) = built {
+            if let Some(item) = item {
+                self.sent_item = Some(item);
+            }
+            listed
+        } else {
+            if entities::shows(EntityKind::MediaPlayer, dirty) {
                 self.build(None, dirty, true, &mut changes);
             }
-            Some(None) | None => {}
-        }
+            // A media send without a HEOS player state.
+            media.then(|| self.lists_repeat_shuffle(None)).flatten()
+        };
+        self.check_repeat_shuffle(listed);
         self.build(None, dirty, false, &mut changes);
         if let Some(entities::Change::MediaPlayer(attrs)) = changes.first()
             && let Some(state) = attrs.state
@@ -268,6 +277,32 @@ impl DenonActor {
             start_pending: self.start_pending(),
             keep_late: dirty.any(Dirty::SOUND_SETTINGS) && self.available(),
         });
+    }
+
+    /// What [`media_player::lists_repeat_shuffle`] says for the connected receiver and the HEOS
+    /// player state `heos`, if there is one. `None` without a connection. A caller with a
+    /// player state has locked the HEOS player: the state of the receiver is locked after it.
+    fn lists_repeat_shuffle(&self, heos: Option<&PlayerState>) -> Option<bool> {
+        let avr = self.avr.as_ref()?;
+        let has_heos = avr.info().has_heos();
+        avr.with_state(|state| media_player::lists_repeat_shuffle(state, has_heos, heos))
+    }
+
+    /// Take the answer of [`Self::lists_repeat_shuffle`] of a media send. A known value that
+    /// differs from the one of the media player is logged and reported to the device manager,
+    /// which gives the media player its definition. `None` (not known) keeps the value.
+    fn check_repeat_shuffle(&mut self, listed: Option<bool>) {
+        let Some(listed) = listed.filter(|&listed| listed != self.repeat_shuffle) else {
+            return;
+        };
+        self.repeat_shuffle = listed;
+        info!(
+            "[{}] media player features: repeat and shuffle {}",
+            self.cfg.name,
+            if listed { "on" } else { "off" }
+        );
+        self.events
+            .send_repeat_shuffle(Arc::clone(&self.key), listed);
     }
 
     /// The entities show the values of the receiver: it is connected, or the state is kept.

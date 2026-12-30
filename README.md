@@ -59,6 +59,8 @@ Audyssey. Please report problems as [issues](https://github.com/henrikwidlund/uc
   - Receivers with `CommApiVers` 0301 or higher have HEOS. On receivers with HEOS:
     - Network audio shows what HEOS plays, with position, length, repeat and shuffle.
     - While HEOS plays, play, pause, stop, next, previous, repeat and shuffle go to HEOS.
+    - The repeat and shuffle buttons are shown only while HEOS plays in the main zone. An open media player
+      screen shows the change after it is opened again.
     - Volume and mute stay on the receiver: HEOS shares one volume for all zones.
     - HEOS and covers need open ports, see [Requirements](#requirements).
   - Volume up and down change the volume by 0.5 dB or 1 dB, see the volume step in
@@ -169,6 +171,7 @@ answers OK and writes the reason to the log:
   - a number step above one step of the number while its value is not known (for example a bass step of 2,
     or a subwoofer level step of 1 dB);
   - a number value outside the range that the receiver lists;
+  - repeat and shuffle while HEOS does not play in the main zone;
   - a command that changes a speaker setting while a Dirac Live filter is active, see
     [Speaker settings and Dirac Live](#speaker-settings-and-dirac-live).
 - A HEOS command that HEOS refuses because it is busy is sent once more after 0.25 seconds. If HEOS is still
@@ -321,7 +324,8 @@ player button as a hold. If it does not, the button works as a tap, as without `
 3. Set up the receiver in one of these ways:
    - To keep the old setup, copy the `config.json` of the Python integration to the configuration folder of
      the driver. The driver then reads `CommApiVers` at the first connect. If the media player entity was
-     added with the Python integration, add it again to get the position, length, repeat and shuffle.
+     added with the Python integration, add it again to get the position and length. Repeat and shuffle are
+     shown while HEOS plays.
    - Otherwise start the setup. On the first page, leave _Advanced setup_ off. The setup searches the
      network. When it finds nothing, a page says so: check the [requirements](#requirements) and choose _Next_
      to search again. If the setup fails, run it again. The receiver must send its description.

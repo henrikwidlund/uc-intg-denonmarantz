@@ -2003,7 +2003,9 @@ fn take_seen(events: &mut mpsc::UnboundedReceiver<DeviceEvent>) -> Vec<Seen> {
             Event::Changes { changes, .. } => Seen::Changes {
                 unavailable: unavailable(&changes),
             },
-            other @ Event::Config { .. } => panic!("not a link event: {other:?}"),
+            other @ (Event::Config { .. } | Event::RepeatShuffle(_)) => {
+                panic!("not a link event: {other:?}")
+            }
         })
         .collect()
 }

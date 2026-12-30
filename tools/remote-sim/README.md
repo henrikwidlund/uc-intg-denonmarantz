@@ -657,6 +657,12 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
   - Once HEOS plays, a volume above -40 dB is lowered to -40 dB and the check fails; if that lowering or the
     volume read fails, it asks you to set the source back if it changed.
   - Repeat and shuffle are compared with the HEOS state read just before.
+  - The `repeat` and `shuffle` features of the media player are read from the available entities of the driver
+    at three points. These reads send nothing to the receiver. At the start of the check, the media player must
+    list neither; this is compared only if the second connection shows a main zone source that is not network
+    audio. While HEOS plays, it must list both. After the end steps, when the main zone is on a source that is
+    not network audio again, it must list neither. The last two reads are asked again every 200 ms for up to
+    5 s. The check fails if a list does not fit. The result has a line with the time for each read.
   - Then it listens 10 s with no action: at most 2 position sends and none with nothing new, as in
     `position_sends`.
   - At the end of the compare, it sends the standby event and the wake-up event while HEOS plays. After the

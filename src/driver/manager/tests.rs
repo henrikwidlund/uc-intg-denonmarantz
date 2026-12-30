@@ -73,6 +73,15 @@ impl Reader {
         .flatten()
     }
 
+    /// Whether the manager has the `repeat` and `shuffle` features as listed for receiver `key`.
+    /// `None` when the manager has stopped or has no such receiver.
+    async fn repeat_shuffle(&self, key: &str) -> Option<bool> {
+        let key = key.to_owned();
+        let read =
+            self.read(move |manager| manager.devices.get(key.as_str()).map(|d| d.repeat_shuffle));
+        read.await.flatten()
+    }
+
     /// The address of the actor of receiver `key`, as its handlers have it.
     async fn actor(&self, key: &str) -> Option<DeviceAddr> {
         let key = key.to_owned();
@@ -91,6 +100,8 @@ struct Started {
     me: mpsc::WeakUnboundedSender<DeviceMsg>,
     rx: mpsc::UnboundedReceiver<DeviceMsg>,
     sink: EventSink,
+    /// The `repeat_shuffle` value that the actor got at its start.
+    repeat_shuffle: bool,
     /// Makes the task of the fake actor panic, see [`fake_panic`].
     trigger: Option<oneshot::Sender<()>>,
     /// Ends when the task of the fake actor has ended.
@@ -140,6 +151,12 @@ impl Started {
         });
     }
 
+    /// Report that the media player must list the `repeat` and `shuffle` features (`listed`) or
+    /// must not list them, as the actor does when that value changes.
+    fn report_repeat_shuffle(&self, listed: bool) {
+        self.sink.send_repeat_shuffle(self.key.clone(), listed);
+    }
+
     /// The receiver of the messages. The list keeps an empty one.
     fn take_rx(&mut self) -> mpsc::UnboundedReceiver<DeviceMsg> {
         std::mem::replace(&mut self.rx, mpsc::unbounded_channel().1)
@@ -161,6 +178,7 @@ fn fake_actors() -> (Actors, MakeActor) {
             me: start.me,
             rx,
             sink: start.sink,
+            repeat_shuffle: start.repeat_shuffle,
             trigger: Some(trigger),
             ended: Some(ended),
         });
@@ -2161,6 +2179,492 @@ async fn an_unreachable_receiver_can_be_removed() {
         .await;
         let mut remote = running.driver.remote().await;
         assert_eq!(Vec::<(String, String)>::new(), available(&mut remote).await);
+        running.stop([remote]).await;
+    })
+    .await;
+}
+
+/// Wait until the driver knows the entity types of the Remote: it sends `entity_available`
+/// events only then. The driver asks for the types when the Remote connects, and the test
+/// Remote answers while it reads the answer to its first request. The driver reads that
+/// answer before the second request.
+async fn hears_about_entities(remote: &mut TestRemote) {
+    for _ in 0..2 {
+        available(remote).await;
+    }
+}
+
+/// Send the request `msg` and read the Remote up to its answer. Returns the messages before the
+/// answer, and the data of the answer. Fails the test when a message has an error code.
+async fn read_until_answer(remote: &mut TestRemote, msg: &str) -> (Vec<Value>, Value) {
+    let request = remote
+        .send_request(msg, None)
+        .await
+        .expect("send the request");
+    let mut before = Vec::new();
+    loop {
+        let mut message = remote.next_message().await.expect("a message");
+        let code = &message["code"];
+        assert!(code.is_null() || *code == 200, "an error: {message}");
+        if message["kind"] == "resp" && message["req_id"] == request {
+            return (before, message["msg_data"].take());
+        }
+        before.push(message);
+    }
+}
+
+/// The data of each `entity_available` event that the Remote got up to now, and the available
+/// entities. The answer to a request marks the end: the driver sends it after the events.
+async fn offered(remote: &mut TestRemote) -> (Vec<Value>, Vec<Value>) {
+    let (before, mut data) = read_until_answer(remote, "get_available_entities").await;
+    let events = before
+        .into_iter()
+        .filter(|message| message["msg"] == "entity_available")
+        .map(|mut message| message["msg_data"].take())
+        .collect();
+    match data["available_entities"].take() {
+        Value::Array(entities) => (events, entities),
+        other => panic!("no available entities: {other}"),
+    }
+}
+
+/// Read [`offered`] again until `done` is true for the media player of `key` in the available
+/// entities, which is `None` while the media player is not offered. Returns the events of all
+/// reads, and that media player.
+async fn offered_until(
+    remote: &mut TestRemote,
+    key: &str,
+    what: &str,
+    done: impl Fn(Option<&Value>) -> bool,
+) -> (Vec<Value>, Option<Value>) {
+    let id = EntityKind::MediaPlayer.entity_id(key);
+    let mut events = Vec::new();
+    let player = until_async(
+        what,
+        async || {
+            let (seen, entities) = offered(remote).await;
+            events.extend(seen);
+            entity(&entities, &id).cloned()
+        },
+        |player| done(player.as_ref()),
+    )
+    .await;
+    (events, player)
+}
+
+/// The entity `id` of `entities`, which are available entities or `entity_available` events.
+fn entity<'a>(entities: &'a [Value], id: &str) -> Option<&'a Value> {
+    entities.iter().find(|e| e["entity_id"] == id)
+}
+
+/// The entities `id` of `entities`.
+fn entities_with<'a>(entities: &'a [Value], id: &str) -> Vec<&'a Value> {
+    entities.iter().filter(|e| e["entity_id"] == id).collect()
+}
+
+/// The features of `entity`, in the order of its definition.
+fn features(entity: &Value) -> Vec<String> {
+    let features = entity["features"].as_array().expect("features");
+    features
+        .iter()
+        .map(|f| f.as_str().expect("a feature").to_owned())
+        .collect()
+}
+
+/// `features` with `repeat` and `shuffle` right after `media_duration`.
+fn with_repeat_shuffle(features: &[String]) -> Vec<String> {
+    let duration = features.iter().position(|f| f == "media_duration");
+    let at = duration.expect("the test needs media_duration") + 1;
+    let mut all = features.to_vec();
+    all.splice(at..at, ["repeat".to_owned(), "shuffle".to_owned()]);
+    all
+}
+
+/// Whether `entity` lists the `repeat` feature, and whether it lists the `shuffle` feature.
+fn lists_repeat_shuffle(entity: &Value) -> [bool; 2] {
+    let features = features(entity);
+    ["repeat", "shuffle"].map(|feature| features.iter().any(|f| f == feature))
+}
+
+/// Fake actor `index` of `actors` reports that the media player of `key` lists `repeat` and
+/// `shuffle`. Returns after the manager took the report and the Remote read the one
+/// `entity_available` event of it, which is for the media player and lists both features.
+async fn report_listed(
+    running: &Running,
+    actors: &Actors,
+    index: usize,
+    remote: &mut TestRemote,
+    key: &str,
+) {
+    actors.borrow()[index].report_repeat_shuffle(true);
+    // The manager handles the report before this read.
+    assert_eq!(Some(true), running.reader.repeat_shuffle(key).await);
+    let (events, entities) = offered(remote).await;
+    let id = EntityKind::MediaPlayer.entity_id(key);
+    assert_eq!(1, events.len(), "{events:?}");
+    assert_eq!(id.as_str(), events[0]["entity_id"]);
+    assert_eq!([true; 2], lists_repeat_shuffle(&events[0]));
+    let player = entity(&entities, &id).expect("the media player");
+    assert_eq!([true; 2], lists_repeat_shuffle(player));
+}
+
+/// The attributes of the media player of `key` in the entity states that the Remote reads, after
+/// the messages that the Remote got before that answer.
+async fn player_attributes(remote: &mut TestRemote, key: &str) -> (Vec<Value>, Value) {
+    let player = EntityKind::MediaPlayer.entity_id(key);
+    let (before, data) = read_until_answer(remote, "get_entity_states").await;
+    let attributes = data
+        .as_array()
+        .expect("list")
+        .iter()
+        .find(|e| e["entity_id"] == player.as_str())
+        .map_or_default(|e| e["attributes"].clone());
+    (before, attributes)
+}
+
+/// The media player of a stored receiver, and of a receiver that is added later, as a setup
+/// adds it, has the position features and does not list `repeat` and `shuffle`. The actors
+/// start with that value.
+#[tokio::test]
+async fn the_media_player_starts_without_repeat_and_shuffle() {
+    local(async {
+        let (actors, start) = fake_actors();
+        let (a, b) = (receiver(), other());
+        let running = Running::start("features-start", &[&a], start).await;
+        let mut remote = running.driver.remote().await;
+        hears_about_entities(&mut remote).await;
+        let check = |entity: &Value| {
+            let features = features(entity);
+            for feature in ["media_position", "media_duration"] {
+                assert!(features.iter().any(|f| f == feature), "{entity}");
+            }
+            assert_eq!([false; 2], lists_repeat_shuffle(entity), "{entity}");
+        };
+        let (_, entities) = offered(&mut remote).await;
+        let id = EntityKind::MediaPlayer.entity_id(&a.id);
+        check(entity(&entities, &id).expect("the media player"));
+        assert!(!actors.borrow()[0].repeat_shuffle);
+        assert_eq!(Some(false), running.reader.repeat_shuffle(&a.id).await);
+
+        running
+            .devices
+            .add_or_update(b.clone())
+            .await
+            .expect("stored");
+        tokio::time::timeout(WAIT_LIMIT, running.devices.settled())
+            .await
+            .expect("the manager applies the change");
+        let (events, entities) = offered(&mut remote).await;
+        let id = EntityKind::MediaPlayer.entity_id(&b.id);
+        let announced = entities_with(&events, &id);
+        assert_eq!(1, announced.len(), "{events:?}");
+        check(announced[0]);
+        check(entity(&entities, &id).expect("the media player"));
+        assert_eq!(2, actors.borrow().len());
+        assert!(!actors.borrow()[1].repeat_shuffle);
+        assert_eq!(Some(false), running.reader.repeat_shuffle(&b.id).await);
+        running.stop([remote]).await;
+    })
+    .await;
+}
+
+/// A report of the actor gives the media player a definition with `repeat` and `shuffle` right
+/// after `media_duration`, or without them, with the same id, name and other features. The
+/// Remote gets one `entity_available` event for each report, and none for the other entities.
+/// The Remote reads the `repeat` and `shuffle` values of the entity state while the features
+/// are not listed and after they are listed, and no message is an error.
+#[tokio::test]
+async fn a_report_of_the_actor_changes_the_features_of_the_media_player() {
+    use crate::entities::media_player::PlayerAttrs;
+    use ucr_integration::entity::{MediaPlayerState, RepeatMode};
+
+    local(async {
+        let (actors, start) = fake_actors();
+        let a = receiver();
+        let running = Running::start("features-report", &[&a], start).await;
+        let mut remote = running.driver.remote().await;
+        hears_about_entities(&mut remote).await;
+        let id = EntityKind::MediaPlayer.entity_id(&a.id);
+        let (_, entities) = offered(&mut remote).await;
+        let before = entity(&entities, &id).expect("the media player").clone();
+        let without = features(&before);
+        assert_eq!([false; 2], lists_repeat_shuffle(&before), "{before}");
+        let with = with_repeat_shuffle(&without);
+
+        // The library sends the states of subscribed entities only.
+        subscribe(&mut remote, &a.id).await;
+        {
+            let actors = actors.borrow();
+            let sink = &actors[0].sink;
+            sink.send_event(DeviceEvent::Status {
+                status: DeviceStatus::Connected,
+                wanted: true,
+            });
+            let playing = PlayerAttrs {
+                state: Some(MediaPlayerState::On),
+                repeat: Some(RepeatMode::All),
+                shuffle: Some(true),
+                ..Default::default()
+            };
+            sink.send_event(DeviceEvent::Changes {
+                changes: vec![crate::entities::Change::MediaPlayer(Box::new(playing))],
+                start_pending: false,
+                keep_late: false,
+            });
+        }
+        // The attributes in the entity states, and the attributes of all `entity_change` events
+        // of the media player.
+        let mut changed = serde_json::Map::new();
+        let (state, changed) = until_async(
+            "the state on in the entity states and in an event",
+            async || {
+                let (messages, state) = player_attributes(&mut remote, &a.id).await;
+                for message in messages {
+                    let data = &message["msg_data"];
+                    if message["msg"] == "entity_change"
+                        && data["entity_id"] == id.as_str()
+                        && let Some(attributes) = data["attributes"].as_object()
+                    {
+                        changed.extend(attributes.clone());
+                    }
+                }
+                (state, Value::Object(changed.clone()))
+            },
+            |(state, changed)| state["state"] == "ON" && changed["state"] == "ON",
+        )
+        .await;
+        // The features are not listed here.
+        for attributes in [&state, &changed] {
+            assert_eq!("ALL", attributes["repeat"], "{attributes}");
+            assert_eq!(true, attributes["shuffle"], "{attributes}");
+        }
+
+        for (listed, expected) in [(true, &with), (false, &without)] {
+            actors.borrow()[0].report_repeat_shuffle(listed);
+            // The manager handles the report before this read.
+            assert_eq!(Some(listed), running.reader.repeat_shuffle(&a.id).await);
+            let (events, entities) = offered(&mut remote).await;
+            assert_eq!(1, events.len(), "{events:?}");
+            let event = &events[0];
+            assert_eq!(before["entity_id"], event["entity_id"], "{event}");
+            assert_eq!(before["name"], event["name"], "{event}");
+            assert_eq!(*expected, features(event), "{event}");
+            let player = entity(&entities, &id).expect("the media player");
+            assert_eq!(*expected, features(player), "{player}");
+
+            let (_, state) = player_attributes(&mut remote, &a.id).await;
+            assert_eq!("ON", state["state"], "{state}");
+            assert_eq!("ALL", state["repeat"], "{state}");
+            assert_eq!(true, state["shuffle"], "{state}");
+        }
+        running.stop([remote]).await;
+    })
+    .await;
+}
+
+/// A new name of the receiver keeps the `repeat` and `shuffle` features: the definition of the
+/// media player with the new name lists both.
+#[tokio::test]
+async fn a_new_name_keeps_repeat_and_shuffle() {
+    local(async {
+        let (actors, start) = fake_actors();
+        let a = receiver();
+        let running = Running::start("features-name", &[&a], start).await;
+        let mut remote = running.driver.remote().await;
+        hears_about_entities(&mut remote).await;
+        report_listed(&running, &actors, 0, &mut remote, &a.id).await;
+
+        let renamed = DeviceConfig {
+            name: "Bedroom".into(),
+            ..a.clone()
+        };
+        running
+            .devices
+            .add_or_update(renamed.clone())
+            .await
+            .expect("stored");
+        let name = entity_name(&renamed.name, EntityKind::MediaPlayer);
+        let (events, player) = offered_until(&mut remote, &a.id, "the new name", |player| {
+            player.is_some_and(|p| p["name"]["en"] == name.as_str())
+        })
+        .await;
+        let player = player.expect("the media player");
+        assert_eq!([true; 2], lists_repeat_shuffle(&player), "{player}");
+        let id = EntityKind::MediaPlayer.entity_id(&a.id);
+        let announced = entities_with(&events, &id);
+        assert_eq!(1, announced.len(), "{events:?}");
+        assert_eq!(name.as_str(), announced[0]["name"]["en"]);
+        assert_eq!([true; 2], lists_repeat_shuffle(announced[0]));
+        assert_eq!(Some(true), running.reader.repeat_shuffle(&a.id).await);
+        running.stop([remote]).await;
+    })
+    .await;
+}
+
+/// Found values that change the entities keep the `repeat` and `shuffle` features of the media
+/// player.
+#[tokio::test]
+async fn found_values_keep_repeat_and_shuffle() {
+    local(async {
+        let (actors, start) = fake_actors();
+        let a = receiver();
+        let running = Running::start("features-found", &[&a], start).await;
+        let mut remote = running.driver.remote().await;
+        hears_about_entities(&mut remote).await;
+        report_listed(&running, &actors, 0, &mut remote, &a.id).await;
+
+        let found = DeviceConfig {
+            address: "192.0.2.9".into(),
+            has_tuner: Some(false),
+            ..a.clone()
+        };
+        assert_ne!(
+            entities_of(&a),
+            entities_of(&found),
+            "the test needs a change"
+        );
+        actors.borrow()[0].found(found.clone());
+        // The manager changes the entities before it stores the values.
+        until("the stored values", || running.stored(&a.id) == found).await;
+        let (events, entities) = offered(&mut remote).await;
+        assert_eq!(
+            Some(vec![]),
+            running.reader.wrong_entities(&a.id, &found).await
+        );
+        assert_eq!(entities_of(&found).len(), entities.len());
+        let id = EntityKind::MediaPlayer.entity_id(&a.id);
+        let player = entity(&entities, &id).expect("the media player");
+        assert_eq!([true; 2], lists_repeat_shuffle(player), "{player}");
+        for event in entities_with(&events, &id) {
+            assert_eq!([true; 2], lists_repeat_shuffle(event), "{event}");
+        }
+        assert_eq!(Some(true), running.reader.repeat_shuffle(&a.id).await);
+        running.stop([remote]).await;
+    })
+    .await;
+}
+
+/// With press-and-hold, the definition with `repeat` and `shuffle` still has the
+/// `press_and_hold` feature as its last feature.
+#[tokio::test]
+async fn the_features_change_keeps_press_and_hold() {
+    local(async {
+        let (actors, start) = fake_actors();
+        let a = receiver();
+        let running = Running::start_with("features-hold", &[&a], start, true, async |_| {}).await;
+        let mut remote = running.driver.remote().await;
+        hears_about_entities(&mut remote).await;
+        let id = EntityKind::MediaPlayer.entity_id(&a.id);
+        let (_, entities) = offered(&mut remote).await;
+        let without = features(entity(&entities, &id).expect("the media player"));
+        assert_eq!(Some("press_and_hold"), without.last().map(String::as_str));
+        assert!(!without.iter().any(|f| f == "repeat" || f == "shuffle"));
+
+        actors.borrow()[0].report_repeat_shuffle(true);
+        // The manager handles the report before this read.
+        assert_eq!(Some(true), running.reader.repeat_shuffle(&a.id).await);
+        let (events, entities) = offered(&mut remote).await;
+        let with = with_repeat_shuffle(&without);
+        assert_eq!(Some("press_and_hold"), with.last().map(String::as_str));
+        assert_eq!(1, events.len(), "{events:?}");
+        assert_eq!(id.as_str(), events[0]["entity_id"]);
+        assert_eq!(with, features(&events[0]));
+        let player = entity(&entities, &id).expect("the media player");
+        assert_eq!(with, features(player));
+        running.stop([remote]).await;
+    })
+    .await;
+}
+
+/// A restart after a panic of the actor keeps the `repeat` and `shuffle` features: the new
+/// actor starts with the value of the manager, the available media player still lists both, and
+/// the Remote gets no `entity_available` event for the media player.
+#[tokio::test]
+async fn a_restart_after_a_panic_keeps_repeat_and_shuffle() {
+    local(async {
+        let (actors, start) = fake_actors();
+        let a = receiver();
+        let running = Running::start("features-panic", &[&a], start).await;
+        let mut remote = running.driver.remote().await;
+        hears_about_entities(&mut remote).await;
+        report_listed(&running, &actors, 0, &mut remote, &a.id).await;
+
+        fake_panic(&actors, 0).await;
+        // The manager handles the panic before this read.
+        assert_eq!(Some(true), running.reader.repeat_shuffle(&a.id).await);
+        assert_eq!(2, actors.borrow().len(), "a restart");
+        assert!(!actors.borrow()[0].repeat_shuffle);
+        assert!(actors.borrow()[1].repeat_shuffle);
+        let (events, entities) = offered(&mut remote).await;
+        let id = EntityKind::MediaPlayer.entity_id(&a.id);
+        assert!(entities_with(&events, &id).is_empty(), "{events:?}");
+        let player = entity(&entities, &id).expect("the media player");
+        assert_eq!([true; 2], lists_repeat_shuffle(player), "{player}");
+        running.stop([remote]).await;
+    })
+    .await;
+}
+
+/// A report of the actor from before a restart is dropped: the manager keeps its value, and the
+/// Remote gets no `entity_available` event. A report of the running actor is taken.
+#[tokio::test]
+async fn a_report_of_an_old_actor_is_dropped() {
+    local(async {
+        let (actors, start) = fake_actors();
+        let a = receiver();
+        let running = Running::start("features-old-actor", &[&a], start).await;
+        let mut remote = running.driver.remote().await;
+        hears_about_entities(&mut remote).await;
+        fake_panic(&actors, 0).await;
+        // The manager handles the panic before this read.
+        running.reader.devices().await;
+        assert_eq!(2, actors.borrow().len(), "a restart");
+
+        actors.borrow()[0].report_repeat_shuffle(true);
+        // The manager handles the report before this read.
+        assert_eq!(Some(false), running.reader.repeat_shuffle(&a.id).await);
+        let (events, entities) = offered(&mut remote).await;
+        assert_eq!(Vec::<Value>::new(), events);
+        let id = EntityKind::MediaPlayer.entity_id(&a.id);
+        let player = entity(&entities, &id).expect("the media player");
+        assert_eq!([false; 2], lists_repeat_shuffle(player), "{player}");
+
+        report_listed(&running, &actors, 1, &mut remote, &a.id).await;
+        running.stop([remote]).await;
+    })
+    .await;
+}
+
+/// A receiver that is removed and added again starts without the `repeat` and `shuffle`
+/// features: its new media player lists neither, and its new actor starts with that value.
+#[tokio::test]
+async fn a_receiver_added_again_starts_without_repeat_and_shuffle() {
+    local(async {
+        let (actors, start) = fake_actors();
+        let a = receiver();
+        let running = Running::start("features-added-again", &[&a], start).await;
+        let mut remote = running.driver.remote().await;
+        hears_about_entities(&mut remote).await;
+        report_listed(&running, &actors, 0, &mut remote, &a.id).await;
+
+        running.devices.remove(&a.id).await.expect("removed");
+        offered_until(&mut remote, &a.id, "the removal", |player| player.is_none()).await;
+        running
+            .devices
+            .add_or_update(a.clone())
+            .await
+            .expect("added");
+        // Wait for the actor: the manager starts it after it adds the entities.
+        until("the new actor", || actors.borrow().len() == 2).await;
+        assert!(!actors.borrow()[1].repeat_shuffle);
+        assert_eq!(Some(false), running.reader.repeat_shuffle(&a.id).await);
+        let (events, entities) = offered(&mut remote).await;
+        let id = EntityKind::MediaPlayer.entity_id(&a.id);
+        let announced = entities_with(&events, &id);
+        assert_eq!(1, announced.len(), "{events:?}");
+        assert_eq!([false; 2], lists_repeat_shuffle(announced[0]));
+        let player = entity(&entities, &id).expect("the media player");
+        assert_eq!([false; 2], lists_repeat_shuffle(player), "{player}");
         running.stop([remote]).await;
     })
     .await;

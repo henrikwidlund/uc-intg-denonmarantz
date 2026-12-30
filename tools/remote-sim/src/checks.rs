@@ -12,7 +12,7 @@ use crate::speaker_text::table_text_changes_speakers;
 use crate::subwoofer;
 use crate::ws::{Client, field_ids, field_value};
 use crate::{Check, Ctx, Fail};
-use denon_marantz::proto::{DiracFilter, Power, SourceInfo};
+use denon_marantz::proto::{DiracFilter, PlayingKind, Power, SourceInfo};
 use denon_marantz::{Brand, Command, Query, Source, Volume, Zone};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -9763,15 +9763,15 @@ const HEOS_POSITION_SLACK: i64 = 4;
 /// steps of [`heos_end`] run, also after a failure: HEOS is paused or stopped, a volume above the
 /// start volume is lowered and the start source is set back. If the check switched the receiver on
 /// and the owner did not start HEOS, a skip puts the receiver back to standby with
-/// [`standby_again`].
+/// [`standby_again`]. The `repeat` and `shuffle` features of the media player are read at the
+/// start ([`modes_at_start`]), while HEOS plays (in [`heos_playing_checks`]) and after the end
+/// steps ([`modes_after_set_back`]); the result has a line with the time for each read.
 pub async fn heos(ctx: &mut Ctx) -> Check {
     use denon_marantz_heos::Heos;
     let mp = ctx.mp();
-    let entities = entity_list(ctx).await?;
-    let features = entities
-        .iter()
-        .find(|e| e["entity_id"] == json!(mp))
-        .map_or_default(|e| strings(&e["features"]));
+    let features = player_features(ctx, &mp).await?;
+    let mut reads = Vec::with_capacity(3);
+    modes_at_start(ctx, &features, &mut reads)?;
     let heos = match Heos::connect(ctx.opt.address.as_str()).await {
         Ok(heos) => heos,
         Err(e) => {
@@ -9785,7 +9785,8 @@ pub async fn heos(ctx: &mut Ctx) -> Check {
         }
     };
     let mut started = None;
-    let result = heos_compare(ctx, &heos, &features, &mut started).await;
+    let result = heos_compare(ctx, &heos, &features, &mut started, &mut reads).await;
+    let ended = started.is_some();
     let result = match started {
         Some(start) => {
             let result = heos_end(ctx, &heos, &start, result).await;
@@ -9799,8 +9800,142 @@ pub async fn heos(ctx: &mut Ctx) -> Check {
         }
         None => result,
     };
+    let result = if ended {
+        let back = modes_after_set_back(ctx, &mp, &mut reads).await;
+        add_failure(result, back)
+    } else {
+        result
+    };
     heos.close().await;
-    result
+    add_back_note(
+        result,
+        Ok::<_, Fail>(format!("feature reads:\n  {}", reads.join("\n  "))),
+    )
+}
+
+/// The longest time [`wait_modes`] asks again.
+const MODES_WAIT: Duration = Duration::from_secs(5);
+
+/// The features of the media player `mp` in the available entities of the driver. The read sends
+/// nothing to the receiver.
+async fn player_features(ctx: &mut Ctx, mp: &str) -> Result<Vec<String>, Fail> {
+    let entities = entity_list(ctx).await?;
+    Ok(entities
+        .iter()
+        .find(|e| e["entity_id"] == json!(mp))
+        .map_or_default(|e| strings(&e["features"])))
+}
+
+/// `features` lists `repeat`, and it lists `shuffle`.
+fn modes(features: &[String]) -> (bool, bool) {
+    let lists = |name| features.iter().any(|f| f == name);
+    (lists("repeat"), lists("shuffle"))
+}
+
+/// A line of [`heos`] for a read of the features of the media player, with the time of day:
+/// `when` says when it was read, `found` is the answer of [`modes`], `rest` is added as it is.
+/// It is also shown.
+fn modes_line(when: &str, found: (bool, bool), rest: impl std::fmt::Display) -> String {
+    let listed = |is: bool| if is { "listed" } else { "not listed" };
+    let line = format!(
+        "{} {when}: repeat {}, shuffle {}{rest}",
+        jiff::Timestamp::now(),
+        listed(found.0),
+        listed(found.1)
+    );
+    crate::say(&line);
+    line
+}
+
+/// The main zone source of the second connection is not network audio. `None` without that
+/// connection or if the source is not known.
+fn main_not_net_audio(ctx: &Ctx) -> Option<bool> {
+    let state = ctx.oracle.as_ref()?.state();
+    state.zone(Zone::Main).source.as_ref()?;
+    Some(state.main_playing_kind() != Some(PlayingKind::NetAudio))
+}
+
+/// The first feature read of [`heos`]: `features` of the media player must list no `repeat` and
+/// no `shuffle` if [`main_not_net_audio`] says that the source is not network audio. On a network
+/// source or without a known source they are not compared: the driver can keep the two features
+/// while the HEOS state is not known. Adds the line of [`modes_line`] to `reads`.
+fn modes_at_start(ctx: &Ctx, features: &[String], reads: &mut Vec<String>) -> Result<(), Fail> {
+    let found = modes(features);
+    let when = "at the start";
+    match main_not_net_audio(ctx) {
+        Some(true) => {
+            let line = modes_line(when, found, "");
+            ensure!(
+                found == (false, false),
+                "the media player lists repeat or shuffle on a source that is not network \
+                 audio: {line}"
+            );
+            reads.push(line);
+        }
+        Some(false) => reads.push(modes_line(
+            when,
+            found,
+            ", not compared: the source is network audio",
+        )),
+        None => reads.push(modes_line(
+            when,
+            found,
+            ", not compared: the source is not known",
+        )),
+    }
+    Ok(())
+}
+
+/// Read the features of the media player `mp` until `repeat` and `shuffle` are both listed
+/// (`want`) or both not listed, every 200 ms for at most [`MODES_WAIT`]: the sim gets no
+/// `entity_available` events. Adds the line of [`modes_line`] for the last read to `reads`.
+/// Fails if the last read does not fit.
+async fn wait_modes(
+    ctx: &mut Ctx,
+    mp: &str,
+    want: bool,
+    when: &str,
+    reads: &mut Vec<String>,
+) -> Result<(), Fail> {
+    let start = Instant::now();
+    loop {
+        let found = modes(&player_features(ctx, mp).await?);
+        let fits = found == (want, want);
+        if fits || start.elapsed() >= MODES_WAIT {
+            let after = format!(" after {} ms", start.elapsed().as_millis());
+            reads.push(modes_line(when, found, after));
+            ensure!(
+                fits,
+                "{when}: the media player must list {} repeat and shuffle, it has repeat {}, \
+                 shuffle {}",
+                if want { "both" } else { "no" },
+                found.0,
+                found.1
+            );
+            return Ok(());
+        }
+        ctx.client.listen_ms(200).await?;
+    }
+}
+
+/// The third feature read of [`heos`], after the end steps of [`heos_end`]: with a main zone
+/// source that is not network audio (see [`main_not_net_audio`]), the media player must list no
+/// `repeat` and no `shuffle`, see [`wait_modes`]. Else the features are not read: the source was
+/// not set back.
+async fn modes_after_set_back(
+    ctx: &mut Ctx,
+    mp: &str,
+    reads: &mut Vec<String>,
+) -> Result<(), Fail> {
+    if main_not_net_audio(ctx) == Some(true) {
+        wait_modes(ctx, mp, false, "after the source was set back", reads).await
+    } else {
+        reads.push(format!(
+            "{} after the end steps: not read, the source is network audio or not known",
+            jiff::Timestamp::now()
+        ));
+        Ok(())
+    }
 }
 
 /// What [`start_heos`] read before it asked the owner to start HEOS, and if the owner said that
@@ -9972,14 +10107,15 @@ fn heos_album<'a>(media: &'a denon_marantz_heos::NowPlaying<'_>) -> &'a str {
 
 /// The part of [`heos`] after the connect to HEOS: the HEOS connection `heos` and the features
 /// `features` of the media player. `started` gets the start values if the owner is asked to start
-/// HEOS. Then the compare of [`heos_playing_checks`] is watched with [`watched`] and the start
-/// volume: a rise ends it and fails. If HEOS played at the start, [`heos_played_watched`] watches
-/// the compare.
+/// HEOS. `reads` gets the line of the feature read while HEOS plays. Then the compare of
+/// [`heos_playing_checks`] is watched with [`watched`] and the start volume: a rise ends it and
+/// fails. If HEOS played at the start, [`heos_played_watched`] watches the compare.
 async fn heos_compare(
     ctx: &mut Ctx,
     heos: &denon_marantz_heos::Heos,
     features: &[String],
     started: &mut Option<HeosStart>,
+    reads: &mut Vec<String>,
 ) -> Check {
     ensure!(
         features.iter().any(|f| f == "media_position"),
@@ -10002,7 +10138,7 @@ async fn heos_compare(
     };
     let Some(start) = started.as_mut() else {
         return heos_played_watched(ctx, "", async |ctx: &mut Ctx| {
-            heos_playing_checks(ctx, heos, pid, &player, &media).await
+            heos_playing_checks(ctx, heos, pid, &player, &media, reads).await
         })
         .await;
     };
@@ -10010,7 +10146,7 @@ async fn heos_compare(
         ctx,
         start.volume,
         "while HEOS played",
-        async |ctx: &mut Ctx| heos_playing_checks(ctx, heos, pid, &player, &media).await,
+        async |ctx: &mut Ctx| heos_playing_checks(ctx, heos, pid, &player, &media, reads).await,
     )
     .await;
     match waited {
@@ -10050,13 +10186,15 @@ async fn heos_played_watched(
 }
 
 /// The compare of [`heos_compare`] while HEOS plays `media` on the player `pid`: what plays, the
-/// position, the number of events, and play and pause.
+/// position, the number of events, and play and pause. The media player must list the `repeat`
+/// and `shuffle` features, see [`wait_modes`]; `reads` gets the line of that read.
 async fn heos_playing_checks(
     ctx: &mut Ctx,
     heos: &denon_marantz_heos::Heos,
     pid: denon_marantz_heos::PlayerId,
     player: &denon_marantz_heos::PlayerState,
     media: &denon_marantz_heos::NowPlaying<'static>,
+    reads: &mut Vec<String>,
 ) -> Check {
     use denon_marantz_heos::{PlayState, RepeatMode};
     let mp = ctx.mp();
@@ -10077,6 +10215,7 @@ async fn heos_playing_checks(
         "album {:?}, HEOS has {album:?}",
         ctx.client.text(&mp, "media_album")
     );
+    wait_modes(ctx, &mp, true, "while HEOS plays", reads).await?;
     // The owner can change shuffle and repeat while HEOS plays.
     let fresh = heos
         .player(pid)

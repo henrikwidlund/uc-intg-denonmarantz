@@ -86,6 +86,16 @@ connections to the receivers are not closed: they end with the process.
   handler rarely meets a stopped actor; it answers 503.
 - The actor sends found values (`ConfigChanged`) to the manager. The manager takes them, syncs
   the entities when the receiver can have other entities, and stores them.
+- The media player lists the `repeat` and `shuffle` features only while HEOS is in use, so the
+  Remote shows the two buttons only while they work
+  ([ADR 0074](adr/0074-the-repeat-and-shuffle-features-follow-heos.md)). The actor reports each
+  change of this value to the manager (`ActorReport::RepeatShuffle`), on the channel of the
+  found values, see [State changes](#state-changes). The manager keeps the value for the
+  receiver (`Device::repeat_shuffle`) and gives the media player its new definition
+  (`entity_set::redefine_media_player`). The manager drops a report of an actor that is not the
+  running one. A receiver that is added starts without the two features. A new actor after a
+  panic starts with the value of the manager (`ActorStart::repeat_shuffle`). Only the manager
+  sends entity definitions.
 - Found values that the actor sent before its newest `UpdateConfig` (an older version) count
   only in part: the names of the tuner presets and favorites, the form of the tuner presets, a
   newer probe, a higher reported quick select, a higher reported subwoofer and more answered
@@ -131,8 +141,10 @@ connections to the receivers are not closed: they end with the process.
   its start
   ([ADR 0073](adr/0073-the-command-that-finds-the-end-of-a-standby-first-sends-standbyended-before-itself.md)).
 - If the receiver can have other entities, the manager syncs them. The sync gives the media
-  player and the remote entity their new definitions. The Remote takes the new features of the
-  media player. Both must be added again for new UI pages and simple commands.
+  player and the remote entity their new definitions. It builds the media player with the
+  `repeat` and `shuffle` value of the manager, so a sync does not change these two features. The
+  Remote takes the new features of the media player. Both must be added again for new UI pages
+  and simple commands.
 
 ### Panics
 
@@ -401,7 +413,8 @@ sequenceDiagram
   is kept with its repeat. A hold whose first send went to the receiver of the failed connect
   starts no repeat (`HeldRepeat::ended`).
 - Play, pause, stop, next, previous, repeat and shuffle go to HEOS while the media player shows
-  HEOS.
+  HEOS. The `repeat` and `shuffle` features of the media player use the same test
+  (`denon_marantz::heos_in_use`), see [State changes](#state-changes).
 
 ## State changes
 
@@ -454,6 +467,21 @@ sequenceDiagram
   `src/device/actor/heos_player.rs`).
   A change to network audio in this time makes the next sends wait too, unless a wait has
   ended before. The end of the wait sends all entities.
+- Each send that reads the media groups of the media player (`send_groups`,
+  `media_player::reads_media`) checks whether the media player must list the `repeat` and
+  `shuffle` features. A send of only the volume or the mute does not check. The rule
+  (`media_player::lists_repeat_shuffle`) has three answers:
+  - List them: HEOS is in use (`denon_marantz::heos_in_use`).
+  - Do not list them: the receiver has no HEOS, the main zone is not on, its source is not
+    network audio, or HEOS is not in use.
+  - Not known: the actor has no connection to the receiver, the power or the source of the main
+    zone is not known, there is no HEOS player state, or HEOS has not given the play mode yet.
+
+  A known answer that differs from the value of the actor changes that value. The actor then
+  writes the info line `media player features: repeat and shuffle on` (or `off`) and sends the
+  report to the manager, see [Device manager and link](#device-manager-and-link). An answer
+  that is not known changes nothing: the media player keeps the two features as they are, for
+  example over a standby of the Remote.
 - The actor sends typed attributes (`entities::Change`). The link keeps the last value of each
   attribute (`Known`), without the position pair of the media player, and gives the library only
   the changed ones. A volume or mute that is not known is left out. The library sends an
