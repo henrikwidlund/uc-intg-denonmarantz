@@ -32,7 +32,8 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
   it changed. The full check set runs once, after a review that finds nothing new.
 - Build in the dev profile by default. Run the touched tests in one call per crate. A worktree uses
   the target folder of the main checkout.
-- A change that only touches comments or docs needs no build or test run.
+- A change that only touches comments or docs needs no build or test run. Exception: a change of
+  the Dirac Live reason texts in `README.md` runs the test `each_reason_writes_its_text`.
 
 ### Always
 
