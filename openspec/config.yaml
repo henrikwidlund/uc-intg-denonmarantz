@@ -120,8 +120,9 @@ rules:
 operations:
   apply:
     guidance:
-      - Run the verification lines of the project context before marking a task done; report
-        failures verbatim rather than summarizing them.
+      - Run the checks for what a task changed before marking it done, and the verification lines
+        of the project context once before the pull request (AGENTS.md, "Checks"); report failures
+        verbatim rather than summarizing them.
       - Ask before any run against a real receiver or Remote.
   archive:
     guidance:
