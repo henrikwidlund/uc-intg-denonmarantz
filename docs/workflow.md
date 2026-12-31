@@ -52,9 +52,9 @@ change.
 ## The living specs
 
 [`openspec/specs/`](../openspec/specs) describes what the driver _does_, one capability per
-folder. You do not hand-edit it; it grows and changes when a change is archived. A change that
-alters released behavior carries a `MODIFIED` delta for the affected capability, which makes the
-behavior change reviewable next to the code.
+folder. You do not hand-edit it, except its `## Purpose` (see the schema); it grows and changes when
+a change is archived. A change that alters released behavior carries a `MODIFIED` delta for the
+affected capability, which makes the behavior change reviewable next to the code.
 
 ## Applying a change
 
@@ -100,11 +100,11 @@ between the driver and its libraries, a "we are deliberately _not_ doing X".
 
 In short: a **change** describes _work to build_; an **ADR** records _a decision and its
 rationale_. ADRs are **immutable** once accepted — a changed decision is a _new_ ADR whose `Supersedes:`
-field names the old one; the schema's `adr` step follows those links to know what is currently in
-force. When the field names only some parts of the old ADR, the rest of it stays in force
-([docs/adr/README.md](adr/README.md)).
+field names the old one; the schema's `design` and `adr` steps follow those links to know what is
+currently in force. When the field names only some parts of the old ADR, the rest of it stays in
+force ([docs/adr/README.md](adr/README.md)).
 
-## Reviews of prose
+## Reviews of ADRs, docs and specs
 
 ADRs, docs and the artifacts of a change are reviewed in rounds, like code. Once two rounds in a row
 find only wording points, a review blocks only on real errors, on text that is easy to misread, and

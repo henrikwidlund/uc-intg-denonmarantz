@@ -15,6 +15,7 @@ Contents:
 - [Run](#run)
 - [What it does](#what-it-does)
 - [Safety rules for the volume](#safety-rules-for-the-volume)
+- [Safety rules for Dirac Live](#safety-rules-for-dirac-live)
 - [Volume watch](#volume-watch)
 - [Restore file](#restore-file)
 - [Checks](#checks)
@@ -577,6 +578,74 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
 `select_sweep`, `extra_entities`, `sound_number_steps`, `settings_restore`, `simple_commands`, `receiver_restart`,
 `restore_power`, `log`.
 
+The column "Runs" says when a step runs:
+
+- default: in a run without `--only`, or when `--only` names it.
+- base: in every run, also with `--only`, because the other checks need it. `--skip` refuses it.
+- end: at the end of every run, also with `--only` and `--skip`, and after a stop with a signal.
+- `--only`: only when `--only` names it.
+
+`--skip` leaves out a default step and an `--only` step, see `--only` and `--skip` in [Options](#options).
+
+The column "Person" says if the step asks on the terminal, see
+[Questions on the terminal](#questions-on-the-terminal):
+
+- asks: the step asks a question, unless it is skipped before.
+- asks when needed: the step asks only in some cases, see its entry below.
+- no: the step asks nothing.
+
+| Step | Runs | Person | What it checks |
+| --- | --- | --- | --- |
+| `metadata` | default | no | The driver gives its version and its metadata, with the driver id and a setup schema. |
+| `setup` | base | asks when needed | A new setup adds the receiver, and the probe of the setup is saved. |
+| `entities` | base | no | The driver has the expected entities, each with a valid id and an English name. |
+| `states` | base | no | The receiver gets available, and the start of the second connection does not make the driver lose it. |
+| `position_sends` | default | no | The number of position sends at the start and with no action. |
+| `values` | default | no | The values of the driver match the second connection. |
+| `signal` | default | asks | The signal sensors with an HDR source and with an SDR source. |
+| `heos` | default | asks when needed | The media player matches a second HEOS connection, with pause and play, the `repeat` and `shuffle` features and a wake-up. |
+| `media_keys` | default | asks when needed | The navigation and playback keys of the media player. |
+| `media_info` | default | asks | The media info of the tuner and of Bluetooth. |
+| `remote_ui` | default | no | The remote entity has its simple commands, pages, button mapping and the `send_cmd` feature. |
+| `standby` | default | no | A standby and a wake-up of the Remote: the driver connects again and shows no unknown value. |
+| `remote_wake` | default | no | A new Remote connection gets a known state of the media player at once. |
+| `quick_wake` | default | no | Standby and wake-up events with short gaps end in one connect. |
+| `unused_receiver` | default | no | A receiver without subscribed entities is not connected. |
+| `selects` | default | no | The dimmer and the ECO mode select change, and the sensor of each follows. |
+| `remote_commands` | default | no | `send_cmd` with repeat, `send_cmd_sequence` and the stop of a run, with the dimmer. |
+| `standby_run` | `--only` | no | A standby of the Remote stops a long run of the remote entity. |
+| `suspended_wake` | default; macOS and Linux only | no | A standby and a wake-up that the driver reads at the same time after it was stopped. |
+| `dirac_power_probe` | `--only`; not with `--no-power` | no | The answers to `PSDIRAC ?` around a power off and on. No pass rule. |
+| `mute` | default | no | Mute and unmute. |
+| `source` | default | asks when needed | Another source is selected and set back, and a source without media shows its name as the title. |
+| `sound_mode` | default | no | Another sound mode is selected and set back. |
+| `volume` | default | no | One volume up step below the start volume, and the set back. |
+| `power` | default; not with `--no-power` | no | The receiver switches off and on. |
+| `abort_setup` | default | no | A command works while a setup is open, and all stays after its abort. |
+| `setup_off` | `--only`; not with `--http` | no | New setups while the main zone is off. |
+| `http_mode` | default; not with `--http` | asks when needed | The driver in HTTP mode, and the switch back to telnet. |
+| `configure_options` | default | no | "Show all sources" changes the source list without a restart of the driver. |
+| `volume_step` | default | no | The setup option for the volume step: 1 dB and 0.5 dB. |
+| `hold` | `--only`; needs `UC_PRESS_AND_HOLD=1` | no | Press-and-hold of `volume_down` on the remote entity and on the media player. |
+| `probe_again` | default; with telnet only | asks when needed | A new probe from the configure page is saved. |
+| `backup_restore` | default | no | A backup can be restored, and the entities stay the same. |
+| `unreachable` | default | no | An address where nothing answers: the receiver gets unavailable, and a command is answered. |
+| `config_file` | default | no | `config.json` has the fields of the Python integration and a valid id. |
+| `address_lookup` | default | no | The driver finds the receiver again when the stored address is wrong. |
+| `driver_restart` | default | no | The driver ends by itself after SIGTERM and has the same entities after the start. |
+| `start_commands` | `--only` | no | The time of commands right after the start of the driver. No pass rule. |
+| `debug_log` | default | no | The log level page of the advanced setup. |
+| `python_config` | default; with telnet only | no | The driver takes a `config.json` of the Python integration. |
+| `broken_config` | default | no | With a `config.json` that is not valid JSON, the driver runs and moves the file away. |
+| `select_sweep` | default | no | Every option of the selects, and the set back. |
+| `extra_entities` | default | no | The tone control switch and the bass level change and are set back. |
+| `sound_number_steps` | default | no | One step of the LFE level number and of the audio delay number, and the step back. |
+| `settings_restore` | default | no | The save and the set back of the settings that `simple_commands` uses. |
+| `simple_commands` | default | asks when needed | The simple commands of the remote entity, and the set back of the settings. |
+| `receiver_restart` | `--only` | no | The driver connects again after a restart of the network of the receiver. |
+| `restore_power` | end | no | Sets the power, the mute state and the volume back. |
+| `log` | end | asks when needed | The driver log has no panic and no ERROR line, and the WARN lines are of a known kind. |
+
 - `metadata` asks the driver for its version and metadata. The driver id must be `denonavr_rs` and the metadata
   must have a setup schema.
 - `setup` adds the receiver with a new setup. It waits up to 330 s for the end of the setup.
@@ -1009,7 +1078,7 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
 - `setup_off` switches the receiver off (never on) and adds it again with new setups: HTTP with an answer at
   once, HTTP with an answer after 6 minutes on the options page, then telnet, which must show the turn-on page
   (the check skips the probe). Then it answers with no open setup and notes the result code. It takes about
-  8 minutes. Not with `--http`.
+  8 minutes. Not with `--http`. It runs only with `--only setup_off`.
 - `backup_restore` makes a backup with the menu of the advanced setup and restores it. The backup must have the
   receiver of the checks. After the restore, the entities must be the same and the receiver must be available.
   The backup is the same as the stored receivers, so the restore changes nothing.
@@ -1236,6 +1305,7 @@ a receiver. CI sets `RUSTFLAGS="-D warnings"` for all of them. Run the same chec
 
 ```shell
 cargo fmt --all --check --manifest-path tools/remote-sim/Cargo.toml
+tools/fmt-comments.sh --check
 cargo clippy --locked --all-targets --manifest-path tools/remote-sim/Cargo.toml -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items --manifest-path tools/remote-sim/Cargo.toml
 cargo test --locked --manifest-path tools/remote-sim/Cargo.toml --no-fail-fast

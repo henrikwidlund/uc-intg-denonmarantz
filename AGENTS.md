@@ -20,20 +20,32 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 ### Reviews
 
 - Review before you offer a commit. After each fix round, do a full review, until one finds nothing
-  new. Each review is done by a new reviewer, not by the author. The reviewer reads the change and
-  runs no build or test; it checks each finding against the specs and the code before it reports
-  it. When the same kind of finding repeats, find and fix the cause.
+  new. Each review is done by a new reviewer, not by the author. The reviewer reads the change,
+  changes no file and runs no build or test; it checks each finding against the specs and the code
+  before it reports it. When the same kind of finding repeats, find and fix the cause.
 - A review of Rust code follows the [review checklist](CONTRIBUTING.md#pr-feedback). A review of
-  prose (ADRs, docs, specs) follows the [stop rule](docs/workflow.md#reviews-of-prose).
+  ADRs, docs and specs follows the [stop rule](docs/workflow.md#reviews-of-adrs-docs-and-specs).
 
 ### Checks
 
 - Run no cargo command while code is still being edited. A fix round runs only the checks for what
-  it changed. The full check set runs once, after a review that finds nothing new.
+  it changed. The full check set runs once, after a review that finds nothing new. A failure there
+  starts one more fix round.
 - Build in the dev profile by default. Run the touched tests in one call per crate. A worktree uses
   the target folder of the main checkout.
-- A change that only touches comments or docs needs no build or test run. Exception: a change of
-  the Dirac Live reason texts in `README.md` runs the test `each_reason_writes_its_text`.
+- A change that only touches `.md` files needs no build or test run. It still needs
+  `python3 tools/openspec-version.py`, a change to `CHANGELOG.md` also
+  `tools/release.sh --check-notes`, and a change under `openspec/` the OpenSpec validate commands
+  ([README.md](README.md#development)). A change of the Dirac Live reason texts in `README.md`
+  runs the test `each_reason_writes_its_text`.
+- A change that only touches comments in a `.rs` file still needs `tools/fmt-comments.sh --check`
+  (the wrap), `cargo clippy` and `cargo doc` (the lints and the links of doc comments), and
+  `cargo test` when the comment is in test code: `waits_use_the_wait_limit` checks the labels of
+  waits. A change to the header comment of a file also needs `tools/spdx-check.sh`.
+- A change that only touches comments or text in another file (a script, a workflow, a template)
+  needs no build or test run. It still needs `python3 tools/openspec-version.py`. A file under
+  `resources/` or `locales/` is compiled into the driver and counts as code. A change under
+  `openspec/` needs the OpenSpec validate commands, also in a `.yaml` file.
 
 ### Always
 
@@ -53,19 +65,22 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 - Run the check commands in [README.md](README.md#development) (not its install lines) before you
   say that code work is ready.
 - Add a line under `## [Unreleased]` in `CHANGELOG.md` for a change that users of the driver
-  notice.
+  notice, in the same commit.
 - Update the docs in the same commit when a change makes them wrong or adds something that belongs
   in them: rustdoc, `README.md`, `docs/ARCHITECTURE.md`, `tools/remote-sim/README.md` and each
   other doc that the change makes wrong (for example `CONTRIBUTING.md` when a check changes). ADRs
   and `openspec/specs/` have their own rules ([docs/workflow.md](docs/workflow.md)).
-- A commit holds one logical change ([commit messages](CONTRIBUTING.md#commit-messages)). State
-  the use of AI in the description of each pull request.
-- Use modern language features.
+- A commit holds one logical change ([commit messages](CONTRIBUTING.md#commit-messages)).
+- A pull request says so when AI was used to write the change. Whether a commit message says so
+  is the choice of the developer.
+- Use modern language features that `rust-version` in `Cargo.toml` allows.
 - When the work is done, delete the temporary things that it made: scratch clones, probe files,
-  helper scripts, temporary target folders, finished worktrees.
+  helper scripts, temporary target folders, finished worktrees. Delete only what you made.
 - Treat `tools/remote-sim` ([ADR 0034](docs/adr/0034-device-tests-run-in-remote-sim-first.md)),
   `tools/manual_test.sh` and other device test scripts as test tools, not production code: they get
-  no edge-case hardening and no review of their own. Code in them that enforces the safety rules of
+  no edge-case hardening and no review rounds of their own. A change that only touches a test tool
+  gets one review and no more rounds: it checks that the tool still tests the driver behavior and
+  that its safety guards still hold. Code in them that enforces the safety rules of
   [ADR 0035](docs/adr/0035-device-tests-protect-the-receiver-and-the-room.md) or the Dirac Live
   rules of
   [ADR 0061](docs/adr/0061-speaker-settings-are-not-changed-while-a-dirac-live-filter-is-active.md)
@@ -138,8 +153,8 @@ artifact.
 ### Think Before Coding
 
 - State your assumptions. If uncertain, ask.
-- Never assume. Check a claim before you state it or act on it. Until then, mark it as "not
-  checked" and name its source.
+- Never assume. Check a claim before you state it or act on it, also a claim from another agent, a
+  README or a doc. Until then, mark it as "not checked" and name its source.
 - If there are several readings of a request, present them; do not pick one silently.
 - If a simpler approach exists, say so and propose it.
 

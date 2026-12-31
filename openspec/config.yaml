@@ -65,9 +65,9 @@ context: |
   or `Cargo.lock`, also `cargo deny --locked check` and `cargo audit`, for both lock files.
 
   Tests: unit tests, and end-to-end tests that drive the driver as a Remote with `TestDriver` in
-  `src/test_support.rs`; waits use `WAIT_LIMIT` (README.md, "Development"). Behavior that needs a
-  receiver is checked with `tools/remote-sim` (a simulated Remote against a real receiver) first.
-  `tools/manual_test.sh` runs the checks that need a real Remote, as the last step.
+  `src/test_support.rs`; waits use `WAIT_LIMIT` (CONTRIBUTING.md, "Writing tests"). Behavior that
+  needs a receiver is checked with `tools/remote-sim` (a simulated Remote against a real receiver)
+  first. `tools/manual_test.sh` runs the checks that need a real Remote, as the last step.
 
   Where things live: durable architecture decisions in docs/adr/ (immutable — supersede, never
   edit; a `Supersedes:` field that names only some parts of an ADR leaves the rest in force); how
@@ -112,6 +112,8 @@ rules:
     - Every phase that adds or changes Rust code lists its unit tests; a bug fix lists a test
       that fails without the fix.
     - Include the `CHANGELOG.md` entry as an explicit checkbox when users notice the change.
+    - Include the updates of the rustdoc, `README.md`, `docs/ARCHITECTURE.md` and
+      `tools/remote-sim/README.md` as explicit checkboxes, where the change touches them.
     - Device tests come last. First `tools/remote-sim` with a real receiver, then
       `tools/manual_test.sh` with a real Remote, only for what needs a real Remote.
 

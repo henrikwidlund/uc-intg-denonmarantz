@@ -91,8 +91,8 @@ body:
       label: Additional context and logs
       description: |
         Add any other context about the problem. Attach logs from when the issue happens.
-        Turn on the debug log in the setup first, see the README:
-        Advanced setup, Change the log level, Debug for this driver only.
+        First turn on the debug log in the setup of the integration (Advanced setup, Change the log level, Debug for this driver only), then make the issue happen again.
+        See https://github.com/henrikwidlund/uc-intg-denonmarantz#debug-log.
         Logs are in the Remote UI under Settings/Development/Logs.
         Download the logs for Core and for the integration with Debug level.
 

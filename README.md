@@ -21,6 +21,8 @@ Contents:
   - [Update](#update)
 - [Setup options](#setup-options)
   - [The probe](#the-probe)
+- [Simple commands](#simple-commands)
+  - [Buttons of the remote entity](#buttons-of-the-remote-entity)
 - [Run on a computer](#run-on-a-computer)
   - [Docker](#docker)
 - [Troubleshooting](#troubleshooting)
@@ -37,6 +39,8 @@ Contents:
   - [Log format](#log-format)
   - [systemd journal](#systemd-journal)
 - [Build](#build)
+  - [Release](#release)
+  - [Version string](#version-string)
   - [Development](#development)
   - [Device tests](#device-tests)
 - [Links](#links)
@@ -60,7 +64,8 @@ Audyssey. Please report problems as [issues](https://github.com/henrikwidlund/uc
     - Network audio shows what HEOS plays, with position, length, repeat and shuffle.
     - While HEOS plays, play, pause, stop, next, previous, repeat and shuffle go to HEOS.
     - The repeat and shuffle buttons are shown only while HEOS plays in the main zone. An open media player
-      screen shows the change after it is opened again.
+      screen shows the change after it is opened again. While the receiver is not connected, the media player
+      keeps the buttons it had last.
     - Volume and mute stay on the receiver: HEOS shares one volume for all zones.
     - HEOS and covers need open ports, see [Requirements](#requirements).
   - Volume up and down change the volume by 0.5 dB or 1 dB, see the volume step in
@@ -448,6 +453,59 @@ Which connection the probe uses:
   - If the receiver refuses the connection, the receiver is saved without the probe, and the driver makes
     the check later if one is due.
 
+## Simple commands
+
+An activity or a macro sends a simple command by its name. The media player and the remote entity have the
+simple commands of this table. `resources/commands.tsv` is the full list: 462 commands, with the name in the first
+column. A receiver gets only the commands that it has, see
+[Which entities a receiver gets](#which-entities-a-receiver-gets) and [Older receivers](#older-receivers).
+
+| Group | Names | Examples | What the commands do |
+|---|---|---|---|
+| Input source | `INPUT_*`, but not `INPUT_MODE_*` | `INPUT_BD`, `INPUT_TV` | Select an input source. |
+| Input mode | `INPUT_MODE_*`, `DIGITAL_INPUT_*` | `INPUT_MODE_HDMI`, `DIGITAL_INPUT_PCM` | Set the input mode or the digital input of the source. |
+| Quick select | `QUICK_SELECT_*` (Denon), `SMART_SELECT_*` (Marantz) | `QUICK_SELECT_1`, `SMART_SELECT_MEMORY_1` | Call a quick select or a smart select. A name with `MEMORY` stores it. |
+| Zone favorite | `ZONE_FAVORITE_*` | `ZONE_FAVORITE_1`, `ZONE_FAVORITE_MEMORY_1` | Call a zone favorite. A name with `MEMORY` stores it. |
+| Sound mode | `SURROUND_MODE_*` | `SURROUND_MODE_STEREO`, `SURROUND_MODE_NEXT` | Select a sound mode, or go to the next or the previous one. |
+| Sound mode settings | `SOUND_MODE_NEURAL_X_*`, `CINEMA_EQ_*`, `CENTER_SPREAD_*`, `LOUDNESS_MANAGEMENT_*`, `SPEAKER_VIRTUALIZER_*`, `EFFECT_SPEAKER_SELECTION_*`, `DRC_*`, `PANORAMA_*`, `DIMENSION_*`, `CENTER_WIDTH_*`, `SURROUND_LEVEL_COMP_*`, `ROOM_SIZE_*`, `DOLBY_ATMOS_TOGGLE`, `PRO_LOGIC_MODE_*`, `SURROUND_BACK_MODE_*`, `FRONT_HEIGHT_ON`/`OFF`/`TOGGLE`, `DYNAMIC_COMPRESSION_*`, `AUTO_FLAG_DETECT_*`, `STAGE_*`, `HEIGHT_GAIN_*` | `CINEMA_EQ_ON`, `DRC_AUTO` | Change a setting of the sound mode. |
+| IMAX | `SOUND_MODE_IMAX_*`, `IMAX_*` | `SOUND_MODE_IMAX_AUTO`, `IMAX_HPF_80HZ` | Turn IMAX on (auto) or off and change the IMAX audio settings. |
+| Auro-3D | `AUROMATIC_3D_*`, `AURO_3D_MODE_*` | `AUROMATIC_3D_PRESET_MOVIE`, `AURO_3D_MODE_DIRECT` | Change the Auro-Matic 3D preset and strength and the Auro-3D mode. |
+| MultEQ, Dynamic EQ and Dynamic Volume | `MULTIEQ_*`, `DYNAMIC_EQ_*`, `DYNAMIC_VOLUME_*`, `AUDYSSEY_*`, `REFERENCE_LEVEL_OFFSET_*`, `CONTAINMENT_AMOUNT_*` | `MULTIEQ_FLAT`, `DYNAMIC_VOLUME_LIGHT` | Change the MultEQ mode, Dynamic EQ, the reference level offset, Dynamic Volume, Audyssey LFC with its containment amount, and Audyssey DSX. |
+| Dirac Live | `DIRAC_LIVE_FILTER_*` | `DIRAC_LIVE_FILTER_SLOT1`, `DIRAC_LIVE_FILTER_OFF` | Select a Dirac Live filter slot or turn the filter off. For a receiver with Dirac. |
+| Tone and audio | `ENABLE_TONE_CONTROL`, `DISABLE_TONE_CONTROL`, `BASS_UP`/`DOWN`, `TREBLE_UP`/`DOWN`, `GRAPHIC_EQ_*`, `HEADPHONE_EQ_*`, `AUDIO_RESTORER_*`, `MDAX_*` (Marantz), `DAC_FILTER_MODE_*` (Marantz), `DELAY_*` | `BASS_UP`, `GRAPHIC_EQ_TOGGLE` | Change the tone control, bass, treble, the graphic EQ, the headphone EQ, the audio restorer, `MDAX`, the DAC filter and the delay. |
+| Channel levels | `<channel>_UP`, `<channel>_DOWN`, `CHANNEL_VOLUMES_RESET` | `FRONT_LEFT_UP`, `SUB1_DOWN` | Step the level of one channel up or down, or reset the channel levels. Another name that ends with `_UP` or `_DOWN` is in the group of its first words. There are 33 channels, for example `CENTER`, `SURROUND_LEFT` and `TOP_FRONT_RIGHT`. |
+| Subwoofer and LFE | `SUBWOOFER*`, `LFE_*`, `BASS_SYNC_*` | `SUBWOOFER_TOGGLE`, `LFE_UP` | Turn the subwoofer or subwoofer level adjust on or off, step the subwoofer levels, the LFE level and bass sync, and set the LFE level of the 7.1 input. |
+| Dialog | `DIALOG_*` | `DIALOG_ENHANCER_LOW`, `DIALOG_LEVEL_UP` | Change the dialog enhancer, dialog control, dialog level adjust and the dialog level. |
+| Video and HDMI | `OUTPUT_*`, `VIDEO_PROCESSING_MODE_*`, `PICTURE_MODE_*`, `HDMI_*`, `INSTA_PREVUE_*`, `AUTO_LIP_SYNC_*` (Marantz) | `OUTPUT_AUTO`, `PICTURE_MODE_MOVIE` | Select the monitor output, the video processing mode and the picture mode, and change HDMI audio decode, HDMI CEC, InstaPrevue and auto lip sync. |
+| Display and menus | `DIMMER_*`, `ILLUMINATION_*` (Marantz), `INFO_MENU`, `CHANNEL_LEVEL_ADJUST_MENU`, `STATUS` (Denon), `PAGE_UP`/`DOWN`, `SOURCE_MENU_*` | `DIMMER_TOGGLE`, `INFO_MENU` | Change the dimmer or the illumination, open a menu, show the status, or page up or down. |
+| Power and system | `ECO_*`, `AUTO_STANDBY_*`, `SLEEP_TIMER_*`, `TRIGGER1_*` to `TRIGGER3_*`, `NETWORK_RESTART`, `REMOTE_CONTROL_LOCK_*`, `PANEL_LOCK_*`, `ALL_ZONE_STEREO_*` | `ECO_AUTO`, `SLEEP_TIMER_30MIN` | Set the eco mode, auto standby, the sleep timer, a trigger output, the remote control lock, the panel lock and all zone stereo, or restart the network. |
+| Speaker preset | `SPEAKER_PRESET_*` | `SPEAKER_PRESET_1`, `SPEAKER_PRESET_TOGGLE` | Select speaker preset 1 or 2, or switch between them. |
+| Bluetooth | `BT_*` | `BT_TRANSMITTER_ON`, `BT_LEVEL_UP` | Turn the Bluetooth transmitter on or off, set its output mode and step the Bluetooth level. |
+| Tactile transducer | `TACTILE_*` | `TACTILE_TRANSDUCER_ON`, `TACTILE_CHANNEL_LEVEL_UP` | Turn the tactile transducer or its channel on or off, step their levels and set the low-pass filter. |
+| Tuner | `TUNER_*` | `TUNER_PRESET_UP`, `TUNER_BAND_FM` | Step the frequency or the preset, and set the band and the tuning mode. For a receiver with a tuner. |
+| Network audio | `NETWORK_*`, but not `NETWORK_RESTART` | `NETWORK_NEXT`, `NETWORK_REPEAT_ALL` | Repeat, random, next, previous and page for network audio on receivers without HEOS. |
+
+- 19 of the commands with `TOGGLE` in the name need telnet. They have `telnet` in the second column of the file.
+- Text that is not a command name is sent to the receiver as it is, see [Features](#features).
+
+The remote entity also has these simple commands: `play_pause`, `stop`, `next`, `previous`, `volume_up`,
+`volume_down`, `mute_toggle`, `mute`, `unmute`, `cursor_up`, `cursor_down`, `cursor_left`, `cursor_right`,
+`cursor_enter`, `back`, `menu`, `context_menu`, `info`, `channel_up` and `channel_down`.
+
+### Buttons of the remote entity
+
+The remote entity maps the buttons of the Remote to these commands by default. No button has a command for a
+long press.
+
+| Button | Command |
+|---|---|
+| Back | `back` |
+| D-pad up, down, left, right, middle | `cursor_up`, `cursor_down`, `cursor_left`, `cursor_right`, `cursor_enter` |
+| Volume up, volume down, Mute | `volume_up`, `volume_down`, `mute_toggle` |
+| Power | The `toggle` command of the entity. |
+| Prev, Play, Next | `previous`, `play_pause`, `next` |
+| Channel up, channel down | `channel_up`, `channel_down` |
+
 ## Run on a computer
 
 The driver can also run on a computer as an external integration. The Remote finds it with mDNS.
@@ -485,8 +543,8 @@ After the driver starts, add it on the Remote:
 An empty variable counts as not set. The driver does not start when `UC_INTEGRATION_INTERFACE` or
 `UC_INTEGRATION_HTTP_PORT` has a value that cannot be used. A `UC_SETUP_TIMEOUT` that is not a whole number of
 seconds, such as `5m`, counts as not set, with an error in the log. A `UC_PRESS_AND_HOLD` other than
-`1`, `true`, `0` or `false` leaves press-and-hold off, with a warning in the log. Ctrl-C or SIGTERM stops the
-driver.
+`1`, `true`, `0` or `false` leaves press-and-hold off, with a warning in the log. Ctrl-C stops the driver. On
+Linux and macOS, SIGTERM stops it too.
 
 With `UC_INTEGRATION_WEBSOCKET_TOKEN`, a Remote must send this token before it can use the driver, and the mDNS
 announcement says that a token is needed. The token is not logged. The variable is for a driver that runs on a
@@ -531,6 +589,8 @@ docker run -d --network host -v uc-intg-denonmarantz:/data henrikwidlund/uc-intg
   `-e UC_DISABLE_MDNS_PUBLISH=true`. Add the driver to the Remote with the IP address of the computer. Enter the
   address of the receiver in the setup, because the search needs multicast.
 - The port is 9090. Set `UC_INTEGRATION_HTTP_PORT` to change it.
+- `UC_INTEGRATION_WEBSOCKET_TOKEN` sets a token that a Remote must send to connect. Without the variable, the
+  driver does not check who connects. See the note about the token in [Run on a computer](#run-on-a-computer).
 - The image runs as user `65532`. A named volume works as it is. For a folder on the host, give that user
   write access.
 - The image has no shell. Set the variables in the table above with `-e`.
@@ -555,6 +615,11 @@ docker run -d --network host -v uc-intg-denonmarantz:/data henrikwidlund/uc-intg
   some models.
 - **A setting does not change**: the receiver does not accept it in its current state. The log has a line that
   says why.
+- **The receiver stays unavailable after an error in the driver**: after such an error, the driver starts the
+  receiver again, at most 3 times in 10 minutes. After the next error it stays unavailable. To start it again,
+  run the setup again and finish _Configure a receiver_ for the receiver, or restart the driver. Then add the
+  log to a [bug report](https://github.com/henrikwidlund/uc-intg-denonmarantz/issues/new/choose): it has the
+  error lines.
 - **Other errors**: turn on the [debug log](#debug-log) and add the log to a
   [bug report](https://github.com/henrikwidlund/uc-intg-denonmarantz/issues/new/choose).
 
@@ -904,6 +969,8 @@ Linux host with `RUSTFLAGS="-C target-cpu=cortex-a55"`, the CPU of the Remote Tw
 off for a driver that it runs. The search for receivers with mDNS is not part of that feature and stays. See
 `.github/workflows/build.yml`.
 
+### Release
+
 - A version tag, for example `v1.2.0`, creates a GitHub release with the archive for the Remote and binaries for
   Linux and Windows, for amd64 and arm64.
 - A tag with `-`, for example `v1.2.0-beta.1`, creates a pre-release.
@@ -928,6 +995,8 @@ off for a driver that it runs. The search for receivers with mDNS is not part of
   release page: with immutable releases a published release takes no new files, so the workflow cannot add them.
 - The release is a draft until all files are uploaded, then it is published. This works with immutable
   releases. If the job fails before the release is published, run it again: it uses the same draft.
+
+### Version string
 
 Version and release date:
 
@@ -962,6 +1031,8 @@ Comments wrap at 100 columns. Stable rustfmt cannot do this, so `tools/fmt-comme
 wraps the comments with nightly rustfmt of a fixed date. CI checks it. The pre-commit hook in `.githooks` checks
 it before each commit, once it is turned on with `git config core.hooksPath .githooks`.
 
+Install once:
+
 ```shell
 rustup toolchain install
 rustup component add rustfmt clippy llvm-tools-preview
@@ -969,6 +1040,11 @@ rustup toolchain install "$(tools/fmt-comments.sh --toolchain)" --profile minima
 cargo install cargo-llvm-cov cargo-audit cargo-deny
 cargo install --locked --features cli "cargo-about@$(tools/third-party-licenses.sh --version)"
 git config core.hooksPath .githooks # optional: turns the pre-commit hook on
+```
+
+Checks:
+
+```shell
 test "$(sed -nE 's/^FROM rust:([0-9.]+)-.*/\1/p' Dockerfile)" = "$(sed -nE 's/^channel = "(.*)"/\1/p' rust-toolchain.toml)"
 tools/spdx-check.sh
 tools/release.sh --check-notes "v$(awk -F'[][]' '/^## \[[0-9]/ { print $2; exit }' CHANGELOG.md)" # newest release
@@ -1006,61 +1082,8 @@ command, and the HEOS debug logs show the text of JSON errors. Set
 `RUST_LOG=info,denon_marantz=trace,denon_marantz_heos=trace` to see them. These lines can hold titles and
 account names: use the feature only for tests, never in a release.
 
-Entity definitions: `src/entities/golden/*.json` hold the definitions that the Remote gets. Run
-`UPDATE_GOLDEN=1 cargo test --locked definitions_match_the_golden_definitions` to write them again after
-a change. This run always fails; check the diff and run the test again without `UPDATE_GOLDEN`.
-
-Allocation tests:
-
-- The tests are in `src/entities/alloc_tests.rs`.
-- They count the allocations of the test thread, so they run with the other tests. Each test fails when the
-  allocations or the bytes of one run are above its limits.
-- Run `cargo test --locked alloc_ -- --nocapture` to see the measured allocations and bytes.
-- A new test is named `alloc_…` and runs the measured code on the test thread: allocations of other threads
-  are not counted.
-- Set the allocations limit to the measured value or a little above, and the bytes limit about 5 % above the
-  measured value, because other targets and Rust versions can allocate a little more.
-- Each run of the measured code must do the work of one real event: when it changes state that later runs
-  read, change its input in each run.
-
-Waits in tests:
-
-- A test that waits until something happens uses `until`, `until_with` or `until_async` in
-  `src/test_support.rs`. These helpers use `WAIT_LIMIT` as the time limit, because a loaded CI machine with
-  coverage can be many times slower than a local run.
-- `WAIT_LIMIT` is also used in `timeout(WAIT_LIMIT, ..)`, in `set_read_timeout(Some(WAIT_LIMIT))`, and as a
-  limit given to the code under test that the test does not expect it to reach.
-- Any other limit in a `timeout`, a `timeout_at`, a deadline, a read timeout or an `elapsed() >` check outside
-  an `assert` has its own value and a `// Own limit: <reason>` comment on its line or on the 3 lines above it.
-  Such a limit is one that the test checks, a time given to the code under test, or a limit of a fake.
-- Each fixed `sleep`, and each call of a `pause()` helper that sleeps, has a comment on its line or on the 3
-  lines above it. The comment starts with the label of its class, and a reason follows:
-
-| Class | Use of the sleep | Label |
-|---|---|---|
-| (a) | Orders steps where nothing depends on an async result | `// Only orders the steps:` |
-| (b) | Time for a check that nothing more happens, after the positive part | `// Time for ... that must not come` |
-| (c) | A time that the test checks or gives to the code | `// Part of the time check:` |
-| (d) | No state shows the end of a step: the test checks less if it is late | `// No state shows this end:` |
-| (e) | The poll step of a wait-until loop | `// Poll step:` |
-| | A delay of a fake or of the code under test, not a test step | `// Fake delay:` |
-| | A sleep in a loop with its own limit | `// Own limit:` |
-
-Tests that talk to the driver on `ucr-integration` as a Remote use `TestDriver` in `src/test_support.rs` and run
-in real time.
-
-- Only `TestDriver::remote` builds a Remote simulator. It gives the simulator `WAIT_LIMIT` for each wait for a
-  message.
-- `expect_silence` of the simulator waits a fixed time. It needs the label `// Time for ... that must not come`,
-  as a sleep of that class.
-
-The test `waits_use_the_wait_limit` in `src/wait_limit_tests.rs` checks the forms that it can find, the labels of
-the sleeps (not whether the class is right), and where a Remote simulator is built. It reads the files in `src`.
-
-The process test in `tests/process.rs` starts the built driver binary with an empty configuration folder, asks for
-the driver version as a Remote, sends SIGTERM and expects the exit code 0. It runs on Unix only, needs no receiver
-and does not announce the driver with mDNS. It cannot use `src/test_support.rs`, so it builds its own Remote
-simulator and has its own `WAIT_LIMIT` with the same value.
+The rules for writing tests are in [CONTRIBUTING.md](CONTRIBUTING.md#writing-tests): the entity definitions,
+the allocation tests, the waits in tests and the process test.
 
 ### Device tests
 
@@ -1081,6 +1104,7 @@ first: it tests everything else.
 - [SECURITY.md](SECURITY.md): how to report a security problem.
 - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md): rules for the community.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): parts, states and data flow.
+- [docs/workflow.md](docs/workflow.md): how changes are planned and decisions are recorded.
 - [tools/remote-sim/README.md](tools/remote-sim/README.md): device tests without a Remote.
 
 ## Credits

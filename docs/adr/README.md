@@ -5,8 +5,8 @@ so that a later reader can find why the driver is built the way it is.
 
 These are the project's **durable** decisions. They sit outside `openspec/` on purpose: a change is
 transient (it archives), a decision is not. The OpenSpec `spec-driven-with-adr` schema writes and
-reviews them here — its `adr` step follows the `Supersedes:` links before each change's design to know
-what is currently in force. See [docs/workflow.md](../workflow.md) and
+reviews them here — its `design` and `adr` steps follow the `Supersedes:` links to know what is
+currently in force. See [docs/workflow.md](../workflow.md) and
 [openspec/README.md](../../openspec/README.md).
 
 ## Conventions

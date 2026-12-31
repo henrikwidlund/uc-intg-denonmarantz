@@ -1,5 +1,8 @@
 # Spec-Driven With ADR OpenSpec Schema
 
+> This file is the README of the upstream schema, as part of the project's copy.
+> [openspec/README.md](../../README.md) describes the use in this project.
+
 `spec-driven-with-adr` is for changes that need the standard proposal-to-tasks
 OpenSpec flow plus durable Architecture Decision Records.
 
