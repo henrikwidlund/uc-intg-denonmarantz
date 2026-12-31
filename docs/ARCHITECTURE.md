@@ -2,7 +2,98 @@
 
 How the driver works. The diagrams show the main paths only. The code is the reference.
 
+File paths in this document are relative to `src/`, unless they start with another folder of the
+repository (`resources/`, `locales/`, `tools/`) or name a file in its root (`Cargo.toml`,
+`build.rs`, `README.md`). A table or a list that names its folder gives the file names in that
+folder. Each part names the file and the main type or function of its rule. The doc comments there
+have the details.
+
+## Source layout
+
+Use this table to find the code of a part of the driver.
+
+| Module                   | What it holds                                                         |
+|--------------------------|-----------------------------------------------------------------------|
+| `main.rs`                | The start and the stop of the driver                                  |
+| `startup.rs`             | The version and the build information of the build, from `build.rs`   |
+| `configuration.rs`       | The driver metadata, the builder, the switch `UC_PRESS_AND_HOLD`      |
+| `config_store.rs`        | `DeviceConfig`, the check of a stored receiver, `config.json`         |
+| `errors.rs`              | `ServiceError` and `BlockReason`, to the library `CommandError`       |
+| `logging.rs`             | Helpers that keep texts from the Remote short and on one line         |
+| `panics.rs`              | What follows a panic in a task of the driver                          |
+| `speaker_text.rs`        | Which texts of the command table change a speaker setting             |
+| `setup/mod.rs`           | The receiver steps of the setup flow (`DenonSetup`, `denon_flow`)     |
+| `setup/pages.rs`         | The own pages of the setup flow and the options of a receiver         |
+| `setup/network.rs`       | What the setup asks the receivers on the network (`Network`)          |
+| `setup/host.rs`          | The requests of the setup flow to the device manager (`ManagerHost`)  |
+| `driver/manager.rs`      | The device manager                                                    |
+| `driver/link.rs`         | The link of one device actor to its device in the library             |
+| `driver/release_gate.rs` | Who tells the actor that a standby ended before it was seen           |
+| `driver/handlers.rs`     | The command handlers of the entities                                  |
+| `driver/entity_set.rs`   | The entities of one receiver in the library: add, remove, redefine    |
+| `driver/position.rs`     | The position pre-filter of the media player                           |
+| `device/mod.rs`          | `DeviceMsg`, `DeviceAddr`, `DeviceStatus`, `DeviceEvent`              |
+| `device/actor/`          | `DenonActor`, see below                                               |
+| `device/state.rs`        | `Dirty`, the groups of changed receiver state                         |
+| `device/commands.rs`     | The run of an entity command on a receiver                            |
+| `device/discovery.rs`    | The search for receivers on the network, and the connect to them      |
+| `device/heos.rs`         | The HEOS player of a receiver                                         |
+| `entities/`              | The entities: ids, definitions, attributes and command mapping        |
+| `test_support.rs`        | Tests only: the fake receiver, the wait helpers and `TestDriver`      |
+| `wait_limit_tests.rs`    | Tests only: checks that the waits of the tests use `WAIT_LIMIT`       |
+
+The files of `device/actor/`:
+
+| File             | What it holds                                                         |
+|------------------|-----------------------------------------------------------------------|
+| `mod.rs`         | The actor for one receiver (`DenonActor`) and its loop                |
+| `ctx.rs`         | The context of the actor: its futures, timers and streams             |
+| `connect.rs`     | Connect, reconnect, look up and close of the receiver connection      |
+| `command.rs`     | Commands and remote runs: wait, send and send again                   |
+| `config.rs`      | The values of the receiver that are saved in the configuration        |
+| `heos_player.rs` | The HEOS link of the receiver: player state, position and commands    |
+| `probe.rs`       | The probe of the values that the receiver has, for actor and setup    |
+| `state.rs`       | State changes of the receiver, entity updates, HTTP poll, signal reads |
+
+### Build features
+
+The cargo features of the driver are in `Cargo.toml`.
+
+- `mdns` (default) turns on the mDNS announcement of the library (`ucr-integration/mdns`). A
+  Remote finds a driver on a computer with it. The build for the Remote is made without it.
+- `sensitive-logs` turns on `denon-marantz/sensitive-logs`: trace logs with the full telnet and
+  HEOS lines. They can hold titles and account names. It is only for tests and never part of a
+  release.
+- `Cargo.toml` turns on the features `mdns`, `serde`, `heos` and `https` of `denon-marantz`. It
+  uses `ucr-integration` without its default features, with `logging`.
+
+### Files on disk
+
+`config.json` is in the configuration folder (`ucr_integration::config::config_dir`, read in
+`main.rs`). `README.md` ("Run on a computer") lists the files for a user.
+
+- `config.json` holds the receivers. `open_devices` in `config_store.rs` opens it in a
+  `DeviceStore` of the library. A missing file gives an empty list. `ucr-integration` writes the
+  file.
+- `config_store` checks each stored receiver. Only a receiver without a valid `id` refuses the
+  file or a backup. Another value that cannot be used takes its default or is dropped, with a
+  warning in the log. Fields that the driver does not know are kept.
+- A `config.json` that cannot be read, or that has a receiver that the driver refuses, is moved
+  to `config.json.bad-<UTC time>` (`bad_path`). So the next save does not overwrite it. The list
+  then starts empty. A name that is taken gets `-1`, `-2` and so on. Only the newest 3 moved files
+  are kept (`BAD_KEEP`).
+- `log_level.json` holds a log level that was chosen in the setup. The library reads and writes
+  it.
+- Four files are compiled into the driver and are not read from disk: `resources/driver.json`
+  (the driver metadata, `configuration.rs`), `resources/commands.tsv` and
+  `resources/remote_ui.json` (see [Entities](#entities)), and `locales/en_US.json`
+  (`setup/mod.rs`).
+
 ## Components
+
+The driver stands between two libraries: `ucr-integration` talks to the Remote, and
+`denon-marantz` talks to the receiver. Each receiver has one actor, and the other parts talk to
+it with messages.
 
 ```mermaid
 flowchart LR
@@ -28,7 +119,7 @@ flowchart LR
     setup -- "probe of a configured receiver,<br/>StartAgain" --> mgr
     store -- "changes" --> mgr
     mgr -- "UpdateConfig, Stop, ProbeNow" --> dev
-    dev -- "ConfigChanged, Panicked" --> mgr
+    dev -- "ConfigChanged, RepeatShuffle, Panicked" --> mgr
     link -- "Panicked" --> mgr
     lib_intg -- "entity command" --> handlers
     handlers -- "Command, StandbyEnded" --> dev
@@ -50,17 +141,18 @@ flowchart LR
   `mdns`, on by default; the build for the Remote is made without it), the sessions, the standby
   of each Remote, the subscriptions, the entity states and the setup pages. It sends an entity
   change only when a value changed.
-- `EntityKind` in `src/entities/mod.rs` lists the entities of a receiver: media player, remote,
-  selects, sensors, switches and numbers. The entity id holds the device key.
-- `ucr-integration` tells each link whether a Remote uses its receiver (`Wanted`): a Remote that
-  is connected, not in standby, did not send `disconnect`, and subscribed at least one entity of
-  the receiver. The link connects the receiver then, and disconnects it when no Remote uses it.
+- `EntityKind` in `entities/mod.rs` lists the entities of a receiver: media player, remote,
+  selects, sensors, switches and numbers. The entity id holds the device key. See
+  [Entities](#entities).
+- The device manager (`driver/manager.rs`) follows the `DeviceStore`, see
+  [Device manager](#device-manager).
+- The link (`driver/link.rs`) connects one actor to its device in the library, see
+  [Connection in the library](#connection-in-the-library) and [State changes](#state-changes).
+- The command handlers (`driver/handlers.rs`) parse each command of the library and send it to
+  the actor, see [Entity command](#entity-command).
 - A command for a receiver that is not connected starts a connect, except during the reconnect
   tries after a failed connect (see [Device connection](#device-connection)).
-- `config_store` checks each stored receiver. `ucr-integration` writes `config.json`. Only a
-  receiver without a valid `id` refuses the file or a backup. Another value that cannot be used
-  takes its default or is dropped, with a warning in the log. Fields that the driver does not
-  know are kept.
+- `config.json` holds the receivers, see [Files on disk](#files-on-disk).
 - The library writes the log (`ucr_integration::logging`). `main` starts it and names the log
   targets of the driver: the driver itself, `denon_marantz` and `ucr_integration`. The log level
   page of the library setup flow sets the level, and the library keeps it in `log_level.json`.
@@ -68,13 +160,12 @@ flowchart LR
   `logging` has only helpers that keep texts from the Remote short and on one line.
 - `tools/remote-sim` runs the driver against a simulated Remote for tests.
 
-Stop: at SIGTERM or SIGINT (Ctrl-C), `ucr-integration` closes each Remote connection with the
-WebSocket close code 1001 and stops the server. A second signal ends the driver at once. The
-connections to the receivers are not closed: they end with the process.
+### Device manager
 
-## Device manager and link
+The device manager (`Manager` in `driver/manager.rs`) keeps the library and the actors in step
+with the `DeviceStore` (`config.json`), and stores what an actor finds on its receiver.
 
-- `Manager` (`driver/manager.rs`) follows the `DeviceStore`. Each receiver gets one device in
+- `Manager` follows the `DeviceStore`. Each receiver gets one device in
   the library with its entities, and at most one running `DenonActor` and one `DeviceLink` at a
   time, from when it is added until it is removed. After a panic of the link, the old actor can
   still be stopping. See [Panics](#panics). A receiver with an empty id is skipped.
@@ -82,20 +173,31 @@ connections to the receivers are not closed: they end with the process.
   `entity_set::sync` adds, removes and redefines entities to match the new configuration. A
   receiver without an actor (see [Panics](#panics)) starts again with the new configuration
   first, then its entities change.
+- If the receiver can have other entities, the manager syncs them. The sync gives the media
+  player and the remote entity their new definitions. The sync does not change the `repeat` and
+  `shuffle` features of the media player, see [Media player features](#media-player-features).
+  The Remote takes the new features of the media player. Both must be added again for new UI
+  pages and simple commands.
 - A removed receiver leaves the library first, then its link and its actor stop. So a command
   handler rarely meets a stopped actor; it answers 503.
+- The manager answers the probes of the setup flow (`setup/host.rs`) through the actor, on a
+  local task, so the manager does not wait. A receiver without an actor answers `NoLink`.
+- Before the library stores a receiver of a setup or a restore, the setup sends `StartAgain`. The
+  manager starts a receiver without an actor again (see [Panics](#panics)); it ignores the
+  request for a running receiver. The start also happens when the library then stores nothing:
+  an aborted setup, a failed write, or a paired receiver that the library refuses as
+  configured already.
+- The actor reports each change of the `repeat` and `shuffle` features of the media player to
+  the manager (`ActorReport::RepeatShuffle`), and only the manager sends entity definitions, see
+  [Media player features](#media-player-features).
+
+#### Found values
+
+The manager stores what an actor learns from its receiver.
+
 - The actor sends found values (`ConfigChanged`) to the manager. The manager takes them, syncs
-  the entities when the receiver can have other entities, and stores them.
-- The media player lists the `repeat` and `shuffle` features only while HEOS is in use, so the
-  Remote shows the two buttons only while they work
-  ([ADR 0074](adr/0074-the-repeat-and-shuffle-features-follow-heos.md)). The actor reports each
-  change of this value to the manager (`ActorReport::RepeatShuffle`), on the channel of the
-  found values, see [State changes](#state-changes). The manager keeps the value for the
-  receiver (`Device::repeat_shuffle`) and gives the media player its new definition
-  (`entity_set::redefine_media_player`). The manager drops a report of an actor that is not the
-  running one. A receiver that is added starts without the two features. A new actor after a
-  panic starts with the value of the manager (`ActorStart::repeat_shuffle`). Only the manager
-  sends entity definitions.
+  the entities when the receiver can have other entities, and stores them. What the values are
+  is in [Values for the configuration](#values-for-the-configuration).
 - Found values that the actor sent before its newest `UpdateConfig` (an older version) count
   only in part: the names of the tuner presets and favorites, the form of the tuner presets, a
   newer probe, a higher reported quick select, a higher reported subwoofer and more answered
@@ -110,51 +212,25 @@ connections to the receivers are not closed: they end with the process.
   keeps it: the manager takes the value before it changes the entities, so no entity is removed,
   and writes it to the store. A receiver that was removed and added again is new in memory and
   gets no old value.
-- The manager answers the probes of the setup flow (`setup/host.rs`) through the actor, on a
-  local task, so the manager does not wait. A receiver without an actor answers `NoLink`.
-- Before the library stores a receiver of a setup or a restore, the setup sends `StartAgain`. The
-  manager starts a receiver without an actor again (see [Panics](#panics)); it ignores the
-  request for a running receiver. The start also happens when the library then stores nothing:
-  an aborted setup, a failed write, or a paired receiver that the library refuses as
-  configured already.
-- `DeviceLink` (`driver/link.rs`) connects the actor when a Remote starts to use the receiver,
-  and disconnects it when no Remote uses it. It sends the changes of the actor to the entities
-  and the status of the actor as the connection of the device.
-- The link counts each time the receiver stops being used (`Wanted::released`), also when a
-  Remote uses it again before the link looks. This happens when the driver is suspended with
-  the Remote: after the resume, the link finds the standby and its end together. The link then
-  sends one `StandbyEnded` in place of `Disconnect` and `Connect`, and `RefreshPosition` when
-  the actor is connected. The actor ends the remote runs that send and the repeat of a held
-  button (`stop_sends`), keeps the commands and remote runs that wait for the connect or for the
-  command before them, closes nothing, counts no disconnect, and then does what `Connect` does
-  ([ADR 0071](adr/0071-a-standby-that-ended-before-the-link-saw-it-ends-the-runs-that-send.md)).
-  A release before the `Connect` of the link disconnects nothing.
-- The command handlers run on another task than the link, so the press that woke the Remote can
-  reach the actor before the link looks. A `StandbyEnded` after that press would end its run
-  after the first step. The link and the handlers of a receiver share a release gate
-  (`ReleaseGate` in `driver/release_gate.rs`, kept in `Entities`): the first of them that finds
-  a release with the receiver wanted takes it and sends `StandbyEnded`, a handler before its
-  command and while it holds the gate. The link then sends no second `StandbyEnded`; it still
-  sends `RefreshPosition` when the actor is connected. A handler takes no release while the
-  receiver is not wanted: the link sends `Disconnect` for it. The link takes the releases of
-  the gate as seen at a `Disconnect` and at a wake while it has no open `Connect`, which is also
-  its start
-  ([ADR 0073](adr/0073-the-command-that-finds-the-end-of-a-standby-first-sends-standbyended-before-itself.md)).
-- If the receiver can have other entities, the manager syncs them. The sync gives the media
-  player and the remote entity their new definitions. It builds the media player with the
-  `repeat` and `shuffle` value of the manager, so a sync does not change these two features. The
-  Remote takes the new features of the media player. Both must be added again for new UI pages
-  and simple commands.
+
+### Stop
+
+At SIGTERM or SIGINT (Ctrl-C), `ucr-integration` closes each Remote connection with the
+WebSocket close code 1001 and stops the server. A second signal ends the driver at once. The
+connections to the receivers are not closed: they end with the process.
 
 ### Panics
 
 A panic in a handler, in the actor or link of a receiver, or in the device manager has its own
 rules: what is restarted, how often, and when the driver stops. They are in the module docs of
-`src/panics.rs`.
+`panics.rs`.
 
 ## Setup
 
-The setup runs on `DeviceSetupFlow` of `ucr-integration` (`denon_flow` in `src/setup/mod.rs`).
+The setup adds and changes the receivers. It runs on `DeviceSetupFlow` of `ucr-integration`, so
+the driver has only the receiver steps.
+
+The flow is `denon_flow` in `setup/mod.rs`.
 The library shows the menu, the advanced setup, the address page, the "not found" pages, the
 choice of the found receivers and of a configured receiver, the backup, the restore and the
 log level (`log_level`, in the advanced setup), and writes the receivers to the
@@ -166,9 +242,17 @@ log level (`log_level`, in the advanced setup), and writes the receivers to the
 - The own menu action _Configure a receiver_ (`configure_device`) shows the options of a
   configured receiver. In the advanced setup it also has the address. It first asks the receiver
   for Dirac, and for the tuner when it was never set (`Receivers::detect` in
-  `src/setup/network.rs`).
-- A new host name is resolved before the save. A new IP address is checked before the save: if
-  another receiver answers there, the page shows again with an error.
+  `setup/network.rs`).
+
+### Address
+
+A new host name is resolved before the save. A new IP address is checked before the save: if
+another receiver answers there, the page shows again with an error.
+
+### Probe
+
+A probe asks a receiver which values it has.
+
 - With telnet, a new receiver is probed before the save. The probe finds the values that the
   receiver does not have. _Configure a receiver_ probes again when telnet is on and _Check again
   which settings the receiver has_ is on.
@@ -180,13 +264,20 @@ log level (`log_level`, in the advanced setup), and writes the receivers to the
 - With the main zone off, a page asks to turn the receiver on. Then the setup probes again, or
   saves without a probe when the user skips it.
 - Another probe error saves without a probe: the actor probes later.
+
+### What a setup stores
+
+A setup must not undo what the actor stored while the setup ran.
+
 - `merge` keeps the values that the actor stored while the setup ran.
 - A first setup and a reset replace all receivers, but only when the setup ends with a
   receiver. A restore always replaces all receivers.
+- What the manager does after the store changed is in [Device manager](#device-manager).
 
 ## Device connection
 
-`DeviceStatus` in `src/device/mod.rs`, changed by `DenonActor` in `src/device/actor/`.
+A receiver connects while a Remote uses it or a command needs it. The state is `DeviceStatus`
+in `device/mod.rs`, changed by `DenonActor` in `device/actor/`.
 
 ```mermaid
 stateDiagram-v2
@@ -204,14 +295,21 @@ stateDiagram-v2
     Connected --> Connecting: start cannot connect to the web interface on the stored port
 ```
 
-- Each change from `Connected` to `Connecting` closes the connection and connects again at once
-  (`reconnect_now`). The status goes to `Connecting`, so the link keeps the shown connection. If
-  the receiver answered, the entities keep their state through this connect. Only if it fails do
-  they become unavailable. The next connect then waits for the reconnect timer, unless a
-  `Connect` came during this one (see below). After failed HTTP reads, the entities are
-  unavailable already.
+### Connect at once
+
+Each change from `Connected` to `Connecting` closes the connection and connects again at once
+(`reconnect_now`). The status goes to `Connecting`, so the link keeps the shown connection. If
+the receiver answered, the entities keep their state through this connect. Only if it fails do
+they become unavailable. The next connect then waits for the reconnect timer, unless a
+`Connect` came during this one (see [Reconnect](#reconnect)). After failed HTTP reads, the
+entities are unavailable already.
+
+### Reconnect
+
+After a failed connect the actor tries again, fast at first.
+
 - Reconnect timer: the `RetryPolicy` of `ucr-integration` with a longest wait of 5 s
-  (`retry_policy` in `src/device/actor/connect.rs`). 0.5 s after the first failed try,
+  (`retry_policy` in `device/actor/connect.rs`). 0.5 s after the first failed try,
   doubled for each further one, at most 5 s, shortened at random by up to a fifth. The wait
   counts from the start of the connect that failed, and is at least 50 ms. The timer runs only
   while the receiver is wanted.
@@ -237,6 +335,11 @@ stateDiagram-v2
   reconnect tries too. They end only at a `Disconnect`.
 - A `Connect` during the reconnect wait connects at once. Commands wait for this connect.
 - A setup change also restarts a running connect or a reconnect wait.
+
+### Look-up
+
+A connect that fails with the stored values looks the receiver up.
+
 - A connect with a stored address and stored receiver values uses them. If that fails, the
   receiver is looked up: first at the stored address, then at the addresses of its host name,
   then on the network by its ids.
@@ -244,9 +347,14 @@ stateDiagram-v2
   show values of that receiver. The connects look the receiver up until one works.
 - When missing sources are stored, new receiver values with a proven receiver type clear them,
   and the actor connects again.
-- In HTTP mode the actor reads the state over HTTP every 10 s.
 - A start that cannot connect to the web interface on the stored port removes the port and
   connects again, so that the library looks for the port.
+
+### HTTP mode and telnet
+
+The actor reads the state over HTTP when it has no telnet link.
+
+- In HTTP mode the actor reads the state over HTTP every 10 s.
 - A lost telnet link does not change the status. The actor then reads the state over HTTP at
   once and every 10 s, until telnet is back.
 - The library opens a lost telnet link again, with the waits of its defaults
@@ -264,6 +372,11 @@ stateDiagram-v2
   the wake does nothing, and the keep-alive finds the loss. In HTTP mode the wake does nothing.
   The wake matters when the actor stayed connected, for example for a second Remote that was
   awake.
+
+### Disconnect and close
+
+What the entities show after a connection ends depends on why it ended.
+
 - Dropping the last `Arc<Avr>` closes telnet and HEOS gracefully in the background, up to 1 s
   each, while the runtime runs. The library does this. It is the same for the connection of the
   actor and for the own connection of the setup probe.
@@ -274,7 +387,88 @@ stateDiagram-v2
 - Otherwise the entities become unavailable when the receiver does not answer on telnet or
   HTTP, or the connection is lost.
 
+### Connection in the library
+
+The link (`DeviceLink` in `driver/link.rs`) connects the actor while a Remote uses the receiver,
+and shows the status of the actor as the connection of the device.
+
+- `ucr-integration` tells each link whether a Remote uses its receiver (`Wanted`): a Remote that
+  is connected, not in standby, did not send `disconnect`, and subscribed at least one entity of
+  the receiver. The link connects the receiver then, and disconnects it when no Remote uses it.
+- `DeviceLink` connects the actor when a Remote starts to use the receiver,
+  and disconnects it when no Remote uses it. It sends the changes of the actor to the entities
+  and the status of the actor as the connection of the device.
+
+### Release gate
+
+A standby of the Remote that ended before the link saw it gets its own message, `StandbyEnded`.
+It must reach the actor before the command of the press that woke the Remote, and the release
+gate makes sure of this.
+
+- The link counts each time the receiver stops being used (`Wanted::released`), also when a
+  Remote uses it again before the link looks. This happens when the driver is suspended with
+  the Remote: after the resume, the link finds the standby and its end together. The link then
+  sends one `StandbyEnded` in place of `Disconnect` and `Connect`, and `RefreshPosition` when
+  the actor is connected. The actor ends the remote runs that send and the repeat of a held
+  button (`stop_sends`), keeps the commands and remote runs that wait for the connect or for the
+  command before them, closes nothing, counts no disconnect, and then does what `Connect` does
+  ([ADR 0071](adr/0071-a-standby-that-ended-before-the-link-saw-it-ends-the-runs-that-send.md)).
+  A release before the `Connect` of the link disconnects nothing.
+- The command handlers run on another task than the link, so the press that woke the Remote can
+  reach the actor before the link looks. A `StandbyEnded` after that press would end its run
+  after the first step. The link and the handlers of a receiver share a release gate
+  (`ReleaseGate` in `driver/release_gate.rs`, kept in `Entities`): the first of them that finds
+  a release with the receiver wanted takes it and sends `StandbyEnded`, a handler before its
+  command and while it holds the gate. The link then sends no second `StandbyEnded`; it still
+  sends `RefreshPosition` when the actor is connected. A handler takes no release while the
+  receiver is not wanted: the link sends `Disconnect` for it. The link takes the releases of
+  the gate as seen at a `Disconnect` and at a wake while it has no open `Connect`, which is also
+  its start
+  ([ADR 0073](adr/0073-the-command-that-finds-the-end-of-a-standby-first-sends-standbyended-before-itself.md)).
+
+## Entities
+
+`entities/` builds the entities of one receiver. Each receiver has a media player and a remote,
+and the selects (`SelectKind`), sensors (`SensorKind`), switches (`SwitchKind`) and numbers
+(`NumberKind`) that a receiver with its configuration has (`EntityKind::all`).
+
+Each kind module has `entity`, which builds the entity for the library. `driver/entity_set.rs`
+calls it when it adds or redefines an entity.
+
+The files of `entities/`:
+
+- `mod.rs`: the entity kinds and ids (`media_player.<key>`, `remote.<key>` and
+  `<type>.<kind>.<key>` for the other kinds), `View`, and `change`, which builds the attributes
+  of an entity that shows a marked group, see [State changes](#state-changes).
+- `media_player.rs`: the entity with its features and simple commands, `attributes`, and
+  `parse`, which maps a command to an `Action`. `parse_held` maps a held button.
+- `remote.rs`: the entity with its simple commands, button mapping and UI pages, and `parse`,
+  which gives a `RemoteRun`. `parse_held` maps a held button. The button mapping and the UI
+  pages come from `resources/remote_ui.json`, which is compiled in. The file has the pages for
+  Denon and for Marantz. `pages_for` leaves out the buttons of commands that the receiver does
+  not have, and a page without buttons.
+- `select.rs`: the entity, `attributes`, `parse`, which gives a `SelectOp`, and
+  `select_option`.
+- `sensor.rs`: the entity and `attributes`. A sensor has no commands.
+- `switch.rs`: the entity, `parse`, which gives a `SwitchOp`, and `command`.
+- `number.rs`: the entity, `attributes`, `parse`, which gives a `NumberOp`, and `command`.
+- `simple_commands.rs`: the simple commands of the media player and the remote entity. The
+  table is `resources/commands.tsv`, which is compiled in: name, protocol, brand, the text for
+  telnet and, if only some receivers have the command, the feature. `supported` gives the names
+  of the commands that a receiver has, and both entities list them. `simple_commands/typed.rs`
+  has the simple commands that use the typed calls of the library.
+- `speakers.rs`: the rule for speaker settings on a receiver with Dirac Live, see
+  [Dirac Live](#dirac-live).
+- `command/mod.rs`: `EntityCommand::parse`, which the command handlers call. It gives a
+  `DeviceOp` for the device actor. What the actor does with it is in
+  [Entity command](#entity-command).
+- `tools/remote-sim` also reads `resources/commands.tsv` and `resources/remote_ui.json` for its
+  checks.
+
 ## Entity command
+
+The handler answers a command right after the parse, and the actor runs it in the background:
+all entities of a receiver share one command lane in the library.
 
 ```mermaid
 sequenceDiagram
@@ -301,14 +495,24 @@ sequenceDiagram
     I->>R: entity_change
 ```
 
+### Answers
+
+A command that the user can send again is answered OK, and the log has the reason.
+
 - The command handler (`driver/handlers.rs`) parses the command first. A refused command is
   answered at once (OK when the user can send it again, see below), reaches no actor and starts
   no connect. A command for an actor that has stopped answers 503.
 - The handler answers right after the parse and does not wait for the result: all entities of a
   receiver share one command lane in the library. The actor logs each error.
+- An error that the user can send again (`ServiceError::answers_ok`) answers OK: blocked, not
+  connected, service unavailable, timeout or too many commands waiting. The log has the reason.
 - When a handler finds the end of a standby before the link does, it sends `StandbyEnded` to
-  the actor before its command (the release gate, see
-  [Device manager and link](#device-manager-and-link)).
+  the actor before its command (the release gate, see [Release gate](#release-gate)).
+
+### Queue
+
+A command waits in the actor for the connect and for the commands before it, but not for long.
+
 - The wait for the connect and the commands before it ends 1 s before the deadline. Then
   nothing is sent, and the log has a line.
 - The library does not hold a command while the receiver connects: `configuration::builder`
@@ -320,10 +524,18 @@ sequenceDiagram
   release or stop of a hold are not counted and never dropped.
 - A command that does not read the receiver state does not wait for the end of the connect. It
   is sent when the running connect has a receiver that takes commands.
-- A command that was surely not sent (no receiver yet, or the library answers `NotConnected`)
-  is sent once more (`send_again`).
-- An error that the user can send again (`ServiceError::answers_ok`) answers OK: blocked, not
-  connected, service unavailable, timeout or too many commands waiting. The log has the reason.
+
+### Send again
+
+A command that was surely not sent (no receiver yet, or the library answers `NotConnected`)
+is sent once more (`send_again`).
+
+### Dirac Live
+
+A command that changes a speaker setting is not sent while a Dirac Live filter is active or not
+known
+([ADR 0061](adr/0061-speaker-settings-are-not-changed-while-a-dirac-live-filter-is-active.md)).
+
 - A command that changes a speaker setting is blocked for a receiver with Dirac Live while the
   state has a selected Dirac Live filter, has no filter yet, telnet is not open, or the filter
   of the state can be old (`speakers::FilterMark`: after a speaker preset change, a filter slot
@@ -337,22 +549,30 @@ sequenceDiagram
   the full list)
   (`speakers::check`,
   [ADR 0061](adr/0061-speaker-settings-are-not-changed-while-a-dirac-live-filter-is-active.md)).
-  The library decides which command changes a speaker setting (`changes_speaker_setting` of
+- The library decides which command changes a speaker setting (`changes_speaker_setting` of
   `denon_marantz::proto::telnet` for a text and of `Command` for a typed command), and which
   text selects a speaker preset or a filter slot (`selects_speaker_preset`,
   `selects_dirac_slot`), turns the main zone on or selects its source (`turns_main_zone_on`,
-  `selects_main_source`). `src/speaker_text.rs`, which `tools/remote-sim` also builds, splits a
-  text of the command table into its commands for it. The paths are the switches
+  `selects_main_source`). `speaker_text.rs`, which `tools/remote-sim` also builds, splits a
+  text of the command table into its commands for it.
+- The paths are the switches
   (`switch::command`), the numbers (`number::command`), the simple commands
   (`commands::simple_run`), their toggles (`commands::checked_toggle`) and text of the user
-  (`commands::action_run`). The log line of this refusal is at info level: the reason of a command
-  that is not possible is a `BlockReason` (`src/errors.rs`), and its variant gives the level
+  (`commands::action_run`).
+- The log line of this refusal is at info level: the reason of a command
+  that is not possible is a `BlockReason` (`errors.rs`), and its variant gives the level
   (`BlockReason::level`,
-  [ADR 0065](adr/0065-a-command-that-is-not-possible-carries-a-typed-reason.md)). The filter is
+  [ADR 0065](adr/0065-a-command-that-is-not-possible-carries-a-typed-reason.md)).
+- The filter is
   asked again when the main zone goes on, and after a command while the filter of the state can be
   old (`DenonActor::read_old_filter`). A power on
   during the start of a connection asks only while the state has no filter or the filter of the
   state can be old, and it does not mark the filter as old.
+
+### Long runs
+
+A remote command with more than one step runs in the background, and other events can end it.
+
 - A remote command with more than one step runs in the background. Any new command that can be
   sent, a `Disconnect` (standby of the Remote) or a closed connection ends it. A `StandbyEnded`
   (a standby that ended before the link saw it) ends it only when it sends already: a run that
@@ -363,6 +583,12 @@ sequenceDiagram
   end a run that waits for the connect: the run waits for the next connect, until the deadline
   of its command. A command past its deadline does not end it. Without press-and-hold,
   `stop_send` is not supported.
+
+### Press-and-hold
+
+A held button of the Remote comes as one hold and one release. The actor repeats a command that
+has a pace until the release.
+
 - Press-and-hold is off by default. `UC_PRESS_AND_HOLD` (`1` or `true`), read once at the start,
   turns it on: the remote entity and the media player then have the feature `press_and_hold`,
   and the library sends a held button as one hold and, when the hold ends, one release. A
@@ -412,33 +638,57 @@ sequenceDiagram
   at once. A hold whose first send still waits (for the connect or for the command before it)
   is kept with its repeat. A hold whose first send went to the receiver of the failed connect
   starts no repeat (`HeldRepeat::ended`).
-- Play, pause, stop, next, previous, repeat and shuffle go to HEOS while the media player shows
-  HEOS. The `repeat` and `shuffle` features of the media player use the same test
-  (`denon_marantz::heos_in_use`), see [State changes](#state-changes).
+
+### HEOS commands
+
+Play, pause, stop, next, previous, repeat and shuffle go to HEOS while the media player shows
+HEOS. The `repeat` and `shuffle` features of the media player use the same test
+(`denon_marantz::heos_in_use`), see [Media player features](#media-player-features).
 
 ## State changes
 
+This part follows a change from the receiver to the Remote.
+
 - The library sends a `Change` for each changed receiver value. HEOS sends its own changes.
-- Each change marks its state groups in a set (`Dirty` in `src/device/state.rs`). A setting
+- Each change marks its state groups in a set (`Dirty` in `device/state.rs`). A setting
   that no entity shows marks nothing. The power of the main zone, a new connection status, lost
   changes and a configuration change that can change the entities mark all groups
   ([ADR 0058](adr/0058-entities-are-built-from-dirty-groups.md)).
 - The actor collects changes for 50 ms (`EMIT_DELAY`). Then it builds the attributes of the
   entities that show a marked group, from the library `State` (`View`, `entities::change`). The
   media player and the selects build their lists only when a group of the list is marked.
+- The actor sends typed attributes (`entities::Change`). The link keeps the last value of each
+  attribute (`Known`), without the position pair of the media player, and gives the library only
+  the changed ones. A volume or mute that is not known is left out. The library sends an
+  `entity_change` to the Remotes. What goes out for the position of the media player is in
+  [Position](#position).
+- `ucr-integration` keeps the entity states, answers `get_entity_states`, and sends the
+  changes that a Remote in standby missed when it wakes up.
+- A select, sensor or number has a `state` besides its value. As with its value, the link
+  sends the state only when it changes: `apply` in `driver/link.rs` leaves out each value
+  that is the same as the known one (`drop_same`). The state shows only if the receiver answers.
+  A switch has only its state.
+- If the receiver can have other entities, the link forgets the known attributes of the kinds
+  that are gone. Then the link asks the actor for all entities (`DeviceMsg::SendAll`).
+
+### Start of a connection
+
+The answers of the start take some seconds. Until they are in, the link keeps a known value
+where a send has none.
+
 - After a connect, the actor sends all entities at once. The answers of the start take some
   seconds (`StartSynced`, or the end of the page reads without telnet). Until they are in, the
   actor marks its sends (`start_pending`) while the entities are available and the main zone
   is on.
-  - For a marked send, the link keeps a known value (`Known` in `src/driver/link.rs`) when the
-    send has none for it (`Attributes::keep_known` in `src/entities`): an empty select option or
+  - For a marked send, the link keeps a known value (`Known` in `driver/link.rs`) when the
+    send has none for it (`Attributes::keep_known` in `entities/`): an empty select option or
     option list, an empty sensor value with its unit, the switch state `UNKNOWN`, a number
     without a value, an empty sound mode or sound mode list, and an empty title, artist, album
     or image of the media player, or a title equal to the source, while the source is the same.
     So after a standby of the Remote, an entity keeps its value until the receiver gives the
     new one.
   - While the main zone is on and plays network audio, and HEOS has given no play state yet,
-    the media player send has no `state` (`View::play_state_pending` in `src/entities/mod.rs`):
+    the media player send has no `state` (`View::play_state_pending` in `entities/mod.rs`):
     the link keeps its state. This needs the state of a main zone that is on in the link: the
     last media player state that the actor sent is `ON`, `PLAYING`, `PAUSED`
     or `BUFFERING` (`DenonActor::player_state_sent`). So the first send of a new actor has the
@@ -450,7 +700,7 @@ sequenceDiagram
   - While the main zone is not on, no send is marked: most values are empty by rule then, and
     a switch or number without a value loses its value too.
   - The center level, dialog control, LFE level and bass sync are asked once after the start
-    (`LATE_QUERIES`, `read_late_values` in `src/device/discovery.rs`), and the actor does not
+    (`LATE_QUERIES`, `read_late_values` in `device/discovery.rs`), and the actor does not
     wait for the answers: a receiver may never answer one of them. So a new connection has no
     value for them when the start ends. A send with the sound settings has the mark `keep_late`
     while the entities are available, also after the start and while the main zone is in
@@ -464,9 +714,16 @@ sequenceDiagram
   (`Avr::heos_next_try`) comes before this limit. Right after wake-up, the network can be not
   ready: the library tries a receiver that is unreachable or whose host name is not resolved again
   every 50 ms for 3 s after the start, so the wait goes on (`heos_retry_in_time` in
-  `src/device/actor/heos_player.rs`).
+  `device/actor/heos_player.rs`).
   A change to network audio in this time makes the next sends wait too, unless a wait has
   ended before. The end of the wait sends all entities.
+
+### Media player features
+
+The media player lists the `repeat` and `shuffle` features only while HEOS is in use, so the
+Remote shows the two buttons only while they work
+([ADR 0074](adr/0074-the-repeat-and-shuffle-features-follow-heos.md)).
+
 - Each send that reads the media groups of the media player (`send_groups`,
   `media_player::reads_media`) checks whether the media player must list the `repeat` and
   `shuffle` features. A send of only the volume or the mute does not check. The rule
@@ -479,24 +736,39 @@ sequenceDiagram
 
   A known answer that differs from the value of the actor changes that value. The actor then
   writes the info line `media player features: repeat and shuffle on` (or `off`) and sends the
-  report to the manager, see [Device manager and link](#device-manager-and-link). An answer
+  report to the manager. An answer
   that is not known changes nothing: the media player keeps the two features as they are, for
   example over a standby of the Remote.
-- The actor sends typed attributes (`entities::Change`). The link keeps the last value of each
-  attribute (`Known`), without the position pair of the media player, and gives the library only
-  the changed ones. A volume or mute that is not known is left out. The library sends an
-  `entity_change` to the Remotes. A `media_position` of the media player goes out with its
+- The actor reports each
+  change of this value to the manager (`ActorReport::RepeatShuffle`), on the channel of the
+  found values. The manager keeps the value for the
+  receiver (`Device::repeat_shuffle`) and gives the media player its new definition
+  (`entity_set::redefine_media_player`). The manager drops a report of an actor that is not the
+  running one. A receiver that is added starts without the two features. A new actor after a
+  panic starts with the value of the manager (`ActorStart::repeat_shuffle`). Only the manager
+  sends entity definitions.
+- A sync of the entities (see [Device manager](#device-manager)) builds the media player with
+  the `repeat` and `shuffle` value of the manager, so a sync does not change these two features.
+- The commands repeat and shuffle go to HEOS with the same test, see
+  [HEOS commands](#heos-commands).
+
+### Position
+
+The Remote counts the position itself while playing, so the driver sends a position pair only
+when it gives the Remote something new.
+
+- A `media_position` of the media player goes out with its
   `media_position_updated_at`: the Remote counts on from this pair while playing, so it can show
   another position than the actor sent last. Without a position, no time is sent, and the
   Remote keeps its pair, unless the state becomes `PLAYING` (see `restamp` below). Each send of
   the media player has the position at the time of the send, in whole seconds rounded down: while
   HEOS plays, it counts on from the last position that HEOS reported (`position_now` in
-  `src/device/actor/heos_player.rs`). The actor gives the time of this pair: while HEOS plays,
+  `device/actor/heos_player.rs`). The actor gives the time of this pair: while HEOS plays,
   the moment at which HEOS was at that whole second (always in the last second, or the moment at
   which HEOS reached the length in whole seconds); while HEOS is paused, the time of the HEOS
   position. The actor keeps the wall-clock time of each HEOS position for this. So all sends in
   the same second have the same pair.
-- The position pre-filter of the link (`PositionFilter` in `src/driver/position.rs`) drops a
+- The position pre-filter of the link (`PositionFilter` in `driver/position.rs`) drops a
   pair that gives the Remotes nothing new (`same_position`): a pair equal to the sent one, or,
   with a known state and the same state and length: while `PLAYING` with a length, a pair that
   starts at the same time as the sent pair (time minus position is the same); while not counted
@@ -514,7 +786,7 @@ sequenceDiagram
   `Attributes::keep_known` can take the position out with an unknown title: then the Remote keeps
   its pair, unless the state becomes `PLAYING`.
 - When HEOS gives no position, the media player send has this position (`attributes` in
-  `src/entities/media_player.rs`):
+  `entities/media_player.rs`):
   - A new HEOS item gets the position 0 and the length 0: the Remote shows no progress bar
     until HEOS reports the position. This is also the case for a new item at a connect. An item
     with the same text as the last item with text that a media player send read from HEOS
@@ -530,20 +802,15 @@ sequenceDiagram
   - After a send with the position 0 (another source, power off, HEOS stopped), the same item
     shows 0, with the time of the change to `PLAYING` (`restamp`), until HEOS gives the
     position (about 1 s).
-- `ucr-integration` keeps the entity states, answers `get_entity_states`, and sends the
-  changes that a Remote in standby missed when it wakes up.
 - When a Remote starts to use the receiver (`Wanted::woken`: a wake-up, a `connect`, or a first
   subscribe), the link makes the pre-filter send the next pair (`forget_pair`) and asks a
   connected actor for the position of now (`RefreshPosition`). The Remote does not count on from
   an old time. The actor sends only while the main zone plays HEOS and HEOS gave a position
   (`heos_position`). Each new connection also makes the pre-filter send the next pair.
-- A select, sensor or number has a `state` besides its value. As with its value, the link
-  sends the state only when it changes: `apply` in `src/driver/link.rs` leaves out each value
-  that is the same as the known one (`drop_same`). The state shows only if the receiver answers.
-  A switch has only its state.
-- What the actor learns from the receiver goes to the device manager as `ConfigChanged`: the
-  address, the receiver kind and ids, receiver values, probe results, missing sources, the form
-  of the tuner presets and the names of tuner presets and network favorites. The manager stores
-  it in `config.json` (see [Device manager and link](#device-manager-and-link)).
-- If the receiver can have other entities, the link forgets the known attributes of the kinds
-  that are gone. Then the link asks the actor for all entities (`DeviceMsg::SendAll`).
+
+### Values for the configuration
+
+What the actor learns from the receiver goes to the device manager as `ConfigChanged`: the
+address, the receiver kind and ids, receiver values, probe results, missing sources, the form
+of the tuner presets and the names of tuner presets and network favorites. The manager stores
+it in `config.json` (see [Device manager](#device-manager)).
