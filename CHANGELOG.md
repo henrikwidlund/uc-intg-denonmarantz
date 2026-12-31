@@ -10,6 +10,8 @@ A section without text stops the release.
 
 ## [Unreleased]
 
+## [0.0.9-pre14] - 2026-12-31
+
 ### Changed
 
 - While the receiver sends no audio information, the Audio Output sensor shows the name of the
@@ -463,7 +465,8 @@ First public release. The notes of the previews `0.0.1-pre01` to `0.0.1-pre14` a
   closed.
 - Debug log on the Remote, and release files for the Remote and for Linux, macOS and Windows.
 
-[Unreleased]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.9-pre13...HEAD
+[Unreleased]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.9-pre14...HEAD
+[0.0.9-pre14]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre14
 [0.0.9-pre13]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre13
 [0.0.9-pre12]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre12
 [0.0.9-pre11]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.9-pre11
