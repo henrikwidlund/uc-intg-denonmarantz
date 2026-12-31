@@ -658,11 +658,15 @@ The steps run in this order: `metadata`, `setup`, `entities`, `states`, `positio
     volume read fails, it asks you to set the source back if it changed.
   - Repeat and shuffle are compared with the HEOS state read just before.
   - The `repeat` and `shuffle` features of the media player are read from the available entities of the driver
-    at three points. These reads send nothing to the receiver. At the start of the check, the media player must
-    list neither; this is compared only if the second connection shows a main zone source that is not network
-    audio. While HEOS plays, it must list both. After the end steps, when the main zone is on a source that is
-    not network audio again, it must list neither. The last two reads are asked again every 200 ms for up to
-    5 s. The check fails if a list does not fit. The result has a line with the time for each read.
+    at up to four points. These reads send nothing to the receiver. At the start of the check, the media
+    player must list neither; this is compared only if the second connection shows a main zone source that is
+    not network audio. While HEOS plays, it must list both, and again after the wake-up event at the end of
+    the compare. After the end steps, if they ran, when the main zone is on a source that is not network audio
+    again, it must list neither. The reads after the start are asked again every 200 ms for up to 5 s. The
+    check fails if a list does not fit. The result has a line with the time for each read. It also has the
+    number of driver log lines with `media player features:` that the driver wrote from the start to the end
+    of the check. The driver writes such a line each time it changes the two features. The number fails
+    nothing.
   - Then it listens 10 s with no action: at most 2 position sends and none with nothing new, as in
     `position_sends`.
   - At the end of the compare, it sends the standby event and the wake-up event while HEOS plays. After the

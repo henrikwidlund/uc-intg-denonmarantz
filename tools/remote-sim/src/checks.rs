@@ -9764,13 +9764,16 @@ const HEOS_POSITION_SLACK: i64 = 4;
 /// start volume is lowered and the start source is set back. If the check switched the receiver on
 /// and the owner did not start HEOS, a skip puts the receiver back to standby with
 /// [`standby_again`]. The `repeat` and `shuffle` features of the media player are read at the
-/// start ([`modes_at_start`]), while HEOS plays (in [`heos_playing_checks`]) and after the end
-/// steps ([`modes_after_set_back`]); the result has a line with the time for each read.
+/// start ([`modes_at_start`]), while HEOS plays and after the wake-up at the end of the compare
+/// (both in [`heos_playing_checks`]), and after the end steps ([`modes_after_set_back`]); the
+/// result has a line with the time for each read. It also has the number of driver lines with
+/// [`FEATURES_LINE`] that were logged in the check; the number fails nothing.
 pub async fn heos(ctx: &mut Ctx) -> Check {
     use denon_marantz_heos::Heos;
     let mp = ctx.mp();
+    let log_start = ctx.driver.line_end().await;
     let features = player_features(ctx, &mp).await?;
-    let mut reads = Vec::with_capacity(3);
+    let mut reads = Vec::with_capacity(4);
     modes_at_start(ctx, &features, &mut reads)?;
     let heos = match Heos::connect(ctx.opt.address.as_str()).await {
         Ok(heos) => heos,
@@ -9807,11 +9810,22 @@ pub async fn heos(ctx: &mut Ctx) -> Check {
         result
     };
     heos.close().await;
+    let lines = ctx
+        .driver
+        .log_from(log_start)
+        .await
+        .driver_count(FEATURES_LINE);
     add_back_note(
         result,
-        Ok::<_, Fail>(format!("feature reads:\n  {}", reads.join("\n  "))),
+        Ok::<_, Fail>(format!(
+            "feature reads:\n  {}\nmedia player features lines of the driver: {lines}",
+            reads.join("\n  ")
+        )),
     )
 }
+
+/// Part of the driver line that says that the features of the media player changed.
+const FEATURES_LINE: &str = "] media player features: ";
 
 /// The longest time [`wait_modes`] asks again.
 const MODES_WAIT: Duration = Duration::from_secs(5);
@@ -9918,7 +9932,7 @@ async fn wait_modes(
     }
 }
 
-/// The third feature read of [`heos`], after the end steps of [`heos_end`]: with a main zone
+/// The last feature read of [`heos`], after the end steps of [`heos_end`]: with a main zone
 /// source that is not network audio (see [`main_not_net_audio`]), the media player must list no
 /// `repeat` and no `shuffle`, see [`wait_modes`]. Else the features are not read: the source was
 /// not set back.
@@ -10107,7 +10121,7 @@ fn heos_album<'a>(media: &'a denon_marantz_heos::NowPlaying<'_>) -> &'a str {
 
 /// The part of [`heos`] after the connect to HEOS: the HEOS connection `heos` and the features
 /// `features` of the media player. `started` gets the start values if the owner is asked to start
-/// HEOS. `reads` gets the line of the feature read while HEOS plays. Then the compare of
+/// HEOS. `reads` gets the lines of the feature reads while HEOS plays. Then the compare of
 /// [`heos_playing_checks`] is watched with [`watched`] and the start volume: a rise ends it and
 /// fails. If HEOS played at the start, [`heos_played_watched`] watches the compare.
 async fn heos_compare(
@@ -10187,7 +10201,8 @@ async fn heos_played_watched(
 
 /// The compare of [`heos_compare`] while HEOS plays `media` on the player `pid`: what plays, the
 /// position, the number of events, and play and pause. The media player must list the `repeat`
-/// and `shuffle` features, see [`wait_modes`]; `reads` gets the line of that read.
+/// and `shuffle` features, and again after the wake-up of [`heos_wake`], see [`wait_modes`];
+/// `reads` gets the line of each of the two reads.
 async fn heos_playing_checks(
     ctx: &mut Ctx,
     heos: &denon_marantz_heos::Heos,
@@ -10326,6 +10341,7 @@ async fn heos_playing_checks(
         "the item cannot pause: not paused".to_owned()
     };
     let note_wake = heos_wake(ctx, &mp, title).await?;
+    wait_modes(ctx, &mp, true, "after the wake-up while HEOS plays", reads).await?;
     Ok(format!(
         "{title:?}, {note_position}, in {} s: {note_sends}, {note_pause}, {note_wake}",
         sends::QUIET_SECS
@@ -10830,6 +10846,11 @@ mod tests {
                 actor,
             ),
             ("CANCEL_LINE", CANCEL_LINE.to_owned(), actor),
+            (
+                "FEATURES_LINE",
+                format!("\"[{{}}{FEATURES_LINE}repeat and shuffle {{}}\","),
+                actor,
+            ),
             (
                 "FIRST_VALUES",
                 format!("{FIRST_VALUES}{{}} ms after the connect"),
