@@ -1199,8 +1199,8 @@ fn the_sound_mode_list_has_the_groups_without_a_receiver_list() {
 }
 
 /// The audio output sensor shows the name that the library gives for the `MS` text, with and
-/// without a sound mode list, and the text of the receiver for a mode without a name. The audio
-/// information comes first.
+/// without a sound mode list, and the text of the receiver for a mode without a name or with
+/// other known words in the list. The audio information comes first.
 #[test]
 fn the_audio_output_sensor_shows_the_list_name_of_the_reported_mode() {
     let cfg = cfg();
@@ -1236,6 +1236,17 @@ fn the_audio_output_sensor_shows_the_list_name_of_the_reported_mode() {
             "{reported}, without a list"
         );
     }
+    // The list has the mode under other known words.
+    let other_words = state(&[
+        "PWON",
+        "OPSMLALL MOV001Multi Channel Stereo",
+        "OPSMLALL END",
+        "MSMCH STEREO",
+    ]);
+    assert_eq!(
+        json!("MCH STEREO"),
+        sensor(&view(&other_words, &cfg), SensorKind::SoundMode)["value"]
+    );
 }
 
 /// The sound mode list of a receiver with a multichannel input.
