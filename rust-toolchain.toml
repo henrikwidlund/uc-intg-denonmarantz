@@ -6,4 +6,4 @@
 # `rust-version` in Cargo.toml. The comment wrap check uses its own nightly, see
 # tools/fmt-comments.sh.
 [toolchain]
-channel = "1.100.1"
+channel = "1.101.0"

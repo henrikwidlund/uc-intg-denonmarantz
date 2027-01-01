@@ -1,5 +1,5 @@
 # The Rust version must match rust-toolchain.toml. See the reason there.
-FROM rust:1.100.1-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS build
+FROM rust:1.101.0-alpine3.24@sha256:35e1d77c3d3b5ba76e45a220f399bb331f6fdec5542b902bbbf76f4cd5c925ac AS build
 RUN apk add --no-cache musl-dev
 WORKDIR /src
 # Thin LTO and more codegen units build much faster. The binary is a bit larger. Size matters
