@@ -29,8 +29,8 @@ Outside this folder:
 
 `specs/` has one folder per capability, 28 in all. Each `spec.md` starts with a `## Purpose` and
 then lists the requirements with their scenarios. The terms that the specs use are explained in
-[docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md#terms). A change that adds a capability adds its
-row to the tables here and updates the count.
+[docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md#terms). When a change that adds a
+capability is archived, add its row to the tables here and update the count.
 
 ### Entities
 
@@ -94,26 +94,26 @@ row to the tables here and updates the count.
 
 Some topics are spread over several specs:
 
-- **Volume**: the 0 to 100 scale and the volume step in [media-player](specs/media-player/spec.md),
+- **Volume:** the 0 to 100 scale and the volume step in [media-player](specs/media-player/spec.md),
   the stored volume step in [configuration-store](specs/configuration-store/spec.md), the volume
   sensors in [sensor-entities](specs/sensor-entities/spec.md), a held volume button in
   [press-and-hold](specs/press-and-hold/spec.md), the -40 dB limit of the test tool in
   [remote-simulator](specs/remote-simulator/spec.md).
-- **Standby of the Remote**: connect, disconnect and wake-up in
+- **Standby of the Remote:** connect, disconnect and wake-up in
   [receiver-connection](specs/receiver-connection/spec.md), a command that wakes the Remote in
   [command-execution](specs/command-execution/spec.md), the end of a run in
   [remote-entity](specs/remote-entity/spec.md), the end of a hold in
   [press-and-hold](specs/press-and-hold/spec.md), the values after a wake-up in
   [entity-state](specs/entity-state/spec.md) and [media-position](specs/media-position/spec.md),
   the standby checks in [remote-simulator](specs/remote-simulator/spec.md).
-- **Standby of the receiver**: the entity state in [media-player](specs/media-player/spec.md) and
+- **Standby of the receiver:** the entity state in [media-player](specs/media-player/spec.md) and
   [remote-entity](specs/remote-entity/spec.md), commands while the receiver is off in
   [number-entities](specs/number-entities/spec.md), [select-entities](specs/select-entities/spec.md)
   and [switch-entities](specs/switch-entities/spec.md), values while the receiver is off in
   [sensor-entities](specs/sensor-entities/spec.md), the probe in
   [receiver-probe](specs/receiver-probe/spec.md), the read after the main zone goes on in
   [receiver-reads](specs/receiver-reads/spec.md).
-- **Dirac Live**: the rules for speaker settings in
+- **Dirac Live:** the rules for speaker settings in
   [command-execution](specs/command-execution/spec.md), the entities that follow them in
   [number-entities](specs/number-entities/spec.md) and
   [switch-entities](specs/switch-entities/spec.md), the Dirac filter select in
@@ -121,14 +121,14 @@ Some topics are spread over several specs:
   [receiver-reads](specs/receiver-reads/spec.md), the Dirac option in
   [entity-set](specs/entity-set/spec.md) and [setup-flow](specs/setup-flow/spec.md), the rules of
   the test tool in [remote-simulator](specs/remote-simulator/spec.md).
-- **Setup**: the pages in [setup-flow](specs/setup-flow/spec.md), the search in
+- **Setup:** the pages in [setup-flow](specs/setup-flow/spec.md), the search in
   [receiver-discovery](specs/receiver-discovery/spec.md), the probe in
   [receiver-probe](specs/receiver-probe/spec.md), the save in
   [configuration-store](specs/configuration-store/spec.md), the entities of a saved receiver in
   [receiver-lifecycle](specs/receiver-lifecycle/spec.md), the log level in
   [logging](specs/logging/spec.md), the setup time limit in
   [driver-runtime](specs/driver-runtime/spec.md).
-- **HEOS**: the main rules in [heos](specs/heos/spec.md), the HEOS features and repeat and shuffle
+- **HEOS:** the main rules in [heos](specs/heos/spec.md), the HEOS features and repeat and shuffle
   in [media-player](specs/media-player/spec.md), the position in
   [media-position](specs/media-position/spec.md), the limits of HEOS commands in
   [command-execution](specs/command-execution/spec.md), the first states in
@@ -136,7 +136,7 @@ Some topics are spread over several specs:
   [receiver-connection](specs/receiver-connection/spec.md), the HEOS version in
   [receiver-probe](specs/receiver-probe/spec.md), the heos check in
   [remote-simulator](specs/remote-simulator/spec.md).
-- **Press-and-hold**: the main rules in [press-and-hold](specs/press-and-hold/spec.md), the switch
+- **Press-and-hold:** the main rules in [press-and-hold](specs/press-and-hold/spec.md), the switch
   `UC_PRESS_AND_HOLD` in [driver-runtime](specs/driver-runtime/spec.md), a hold and `stop_send`
   without press-and-hold in [media-player](specs/media-player/spec.md) and
   [remote-entity](specs/remote-entity/spec.md), the limit of waiting commands in

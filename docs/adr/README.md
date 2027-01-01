@@ -178,8 +178,8 @@ The `Status` column uses these forms:
 
 - "Accepted": the whole ADR is in force.
 - "Superseded by": the named ADR replaced the whole ADR.
-- "Part superseded by": the named ADR replaced a part. Its `Supersedes` field says which part. The
-  rest is in force.
+- "Part superseded by": the named ADR replaced a part. The `Supersedes` field of the named ADR
+  says which part. The rest is in force.
 - "Supersedes" and "supersedes part of": the ADR replaced the named ADR, or a part of it.
 - "See also": the named ADR makes an exception to the ADR or adds a rule to it. The ADR itself is
   not changed.
