@@ -16,6 +16,9 @@ A section without text stops the release.
   while the receiver has not sent its sound mode list, for example for about 9 s after the Remote
   wakes up. It showed the text of the receiver in capitals (`STEREO`). `MCH STEREO` shows
   `Multi Ch Stereo`, the name of the sound mode list.
+- While the receiver reports the sound mode `DOLBY ATMOS` and its sound mode list has other
+  modes but no `Dolby Atmos`, the sound mode select keeps its last option. It showed the first
+  Dolby mode of the list, for example `Dolby Surround`, which is another mode.
 
 ### Fixed
 

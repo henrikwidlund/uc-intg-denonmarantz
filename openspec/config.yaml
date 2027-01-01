@@ -82,6 +82,8 @@ rules:
     - Name every new dependency with its license and the feature flag it sits behind, if any.
     - Say whether the change alters `config.json` and how a file written by an older driver or by
       the Python integration still loads.
+    - Say whether the change needs work in `denon-marantz` or in `ucr-integration`, and link the
+      issue or pull request there.
   design:
     - Open with a Current State Analysis (CSA) measured against a named commit — concrete
       counts and `file:line` references for what exists today, not estimates.
@@ -111,6 +113,7 @@ rules:
       explicitly.
     - Every phase that adds or changes Rust code lists its unit tests; a bug fix lists a test
       that fails without the fix.
+    - A change to code that runs for each receiver event lists its allocation test.
     - Include the `CHANGELOG.md` entry as an explicit checkbox when users notice the change.
     - Include the updates of the rustdoc, `README.md`, `docs/ARCHITECTURE.md` and
       `tools/remote-sim/README.md` as explicit checkboxes, where the change touches them.
@@ -123,7 +126,9 @@ operations:
       - Run the checks for what a task changed before marking it done, and the verification lines
         of the project context once before the pull request (AGENTS.md, "Checks"); report failures
         verbatim rather than summarizing them.
-      - Ask before any run against a real receiver or Remote.
+      - Ask before each contact with a real receiver or a real Remote (AGENTS.md, "Ask First").
+        Then keep to the rules of AGENTS.md ("Never") and check the results before you mark the
+        task done.
   archive:
     guidance:
       - Archive only after the implementing pull request has merged to `main`, and name the

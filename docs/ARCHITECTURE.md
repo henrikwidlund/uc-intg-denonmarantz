@@ -814,3 +814,54 @@ What the actor learns from the receiver goes to the device manager as `ConfigCha
 address, the receiver kind and ids, receiver values, probe results, missing sources, the form
 of the tuner presets and the names of tuner presets and network favorites. The manager stores
 it in `config.json` (see [Device manager](#device-manager)).
+
+## Limits
+
+This table has the counts, sizes and times that limit what the Remote, `config.json` or a fault
+can make the driver do. The time limits of the connection are in
+[Device connection](#device-connection). The limits of the connections to the
+receiver are in the `denon-marantz` library, and the limits of the connection to the Remote are in
+`ucr-integration`.
+
+| Limit | Constant | Value | File |
+|---|---|---|---|
+| Entity commands of one receiver that wait for the connect or for the command before them | `MAX_WAITING_CMDS` | 8 | `device/actor/command.rs` |
+| Deadline of an entity command, counted from its arrival | `COMMAND_LIMIT` | 9 s | `device/mod.rs` |
+| Messages that the actor handles in a row before it polls its futures | `MAX_MESSAGES_IN_A_ROW` | 256 | `device/actor/mod.rs` |
+| Commands in one sequence of the remote entity | `MAX_SEQUENCE` | 100 | `entities/remote.rs` |
+| Presses of one sequence run (commands times repeat count) | `MAX_PRESSES` | 200 | `entities/remote.rs` |
+| Repeat count of a remote command | `MAX_REPEAT` | 20 | `entities/remote.rs` |
+| Pause between the commands of a remote command or sequence | `MAX_DELAY_MS` | 5000 ms | `entities/remote.rs` |
+| Text that is sent to the receiver as it is | `MAX_RAW_LEN` | 28 characters | `entities/media_player.rs` |
+| Address or host name of a receiver | `MAX_ADDRESS_LEN` | 253 bytes | `config_store.rs` |
+| Name, id and serial number of a receiver | `MAX_TEXT_CHARS` | 100 characters | `config_store.rs` |
+| Moved `config.json` files that are kept | `BAD_KEEP` | 3 | `config_store.rs` |
+| Restarts of a receiver after a panic | `RESTARTS` in `RESTART_WINDOW` | 3 in 10 min | `panics.rs` |
+| Text from the Remote in a log line or in an error answer | `REMOTE_TEXT_CHARS` | 100 characters | `logging.rs` |
+| Error text in a log line or in an error answer | `ERROR_TEXT_CHARS` | 300 characters | `logging.rs` |
+
+- A command beyond `MAX_WAITING_CMDS` is dropped and answers OK, see [Queue](#queue).
+- A command that cannot be sent 1 s before its deadline is not sent, see [Queue](#queue).
+- A sequence above `MAX_SEQUENCE` or `MAX_PRESSES` is refused. Nothing is sent.
+- A repeat count or a pause above its limit is lowered to the limit.
+- A text above `MAX_RAW_LEN` is not sent. The command is not supported (501).
+- When `config.json` or a backup is read, a longer id refuses the receiver, a longer address is
+  emptied, a longer host name is dropped and a longer name is cut, see `config_store.rs`.
+- The oldest moved `config.json` file beyond `BAD_KEEP` is deleted.
+- A panic after `RESTARTS` restarts leaves the receiver unreachable, see [Panics](#panics).
+- A longer text in a log line or in an error answer is cut.
+
+These channels have no size limit:
+
+| Channel | Filled by | File |
+|---|---|---|
+| Events of an actor for its link (`DeviceEvent`) | The receiver: one event for the changes of a short time (`EMIT_DELAY`, 50 ms), and one for each change of the connection status | `device/mod.rs` |
+| Reports of the actors for the device manager (`ActorReport`) | The receiver: a change of a stored value or of the `repeat` and `shuffle` features | `device/mod.rs` |
+| Messages for an actor (`DeviceMsg`) | The Remote: commands and connection changes. The device manager, the setup, the link and the actor itself: a few for each connect, command or configuration change | `device/mod.rs` |
+| Requests of the setup flow for the device manager (`HostRequest`) | The Remote: the steps of a setup | `setup/host.rs` |
+| Panics of tasks for the device manager | The driver: one for each panic | `panics.rs` |
+
+- The link passes the changes on to the library, which does not wait for a Remote: it closes the
+  connection of a Remote that does not read its messages.
+- The actor handles a message without a wait. A command that cannot be sent yet counts toward
+  `MAX_WAITING_CMDS`.
