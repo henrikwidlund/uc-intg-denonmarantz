@@ -3,7 +3,10 @@
 ## Purpose
 
 Defines what happens to an entity command between the Remote and the receiver: the parse, the
-answer, the wait for a connection, the time limit, the second send and the refusals.
+answer, the wait for a connection, the time limit, the second send and the refusals. It also
+holds the Dirac Live rules, because a Dirac Live filter is measured for one speaker setup: no
+command changes a speaker setting while a filter is active or not known. The rules also say
+which events make the filter not known.
 
 ## Requirements
 

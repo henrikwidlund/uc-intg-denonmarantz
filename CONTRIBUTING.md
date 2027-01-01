@@ -1,6 +1,3 @@
-**Copyright notice**
-This template is based on https://github.com/dotnet/runtime/blob/main/CONTRIBUTING.md
-
 # Contributing to `uc-intg-denonmarantz`
 
 You can contribute with issues and PRs. File an issue for a problem you find. Code contributions are welcome.
@@ -20,7 +17,7 @@ Contributions must also follow the other rules in this document.
 Please do:
 
 - **DO** follow the style of the file you change, even if it differs from the general guidelines.
-- **DO** run `tools/fmt-comments.sh` (needs nightly rustfmt, see the README) and `cargo clippy` before you push.
+- **DO** run the checks in [Development](docs/development.md#development) before you push. All checks must pass. They include `tools/fmt-comments.sh`, which needs nightly rustfmt, and `cargo clippy`. That section also has the install commands.
 - **DO** keep discussions focused. For a new topic, open a new issue.
 
 Please do not:
@@ -46,24 +43,24 @@ Describe breaking changes in the PR and explain why they are needed. A breaking 
 3. In your fork, create a branch from `main` (`git checkout -b mybranch`).
     - Use a name that shows the purpose, for example `githubhandle/bug-description` or `githubhandle/feat-issue_id`.
 4. Make your changes on the branch.
-    - See [Build](README.md#build) for how to build.
+    - See [Build](docs/development.md#build) for how to build.
     - Plan a change that is not trivial as an OpenSpec change first. See [docs/workflow.md](docs/workflow.md).
     - Read the "Always" and "Never" lists in [AGENTS.md](AGENTS.md). They hold for every contributor, for example the volume limit and the Dirac Live rules on a real receiver, and no device addresses in a committed file. The "Ask First" rule on device tests is for coding agents: you may test with your own receiver without asking. A coding agent follows the whole file.
 5. Add tests for your change, if applicable.
     - A test that waits uses `until`, `until_with` or `until_async` and `WAIT_LIMIT` from `src/test_support.rs`. `src/wait_limit_tests.rs` checks this. See [Waits in tests](#waits-in-tests).
-    - Add a line under `## [Unreleased]` in `CHANGELOG.md` for a change that users can see.
-    - Update the docs in the same commit when a change makes them wrong or adds something that belongs in them: rustdoc, `README.md`, `docs/ARCHITECTURE.md`, `tools/remote-sim/README.md` and each other doc that the change makes wrong (for example this file when a check changes). ADRs and `openspec/specs/` have their own rules, see [docs/workflow.md](docs/workflow.md).
     - When a property test fails, commit the new file in `proptest-regressions/`, so the failure runs again in CI.
-6. Run the checks in [Development](README.md#development).
-    - All checks must pass.
-7. Commit your changes to the branch.
+6. Update the changelog and the docs.
+    - Add a line under `## [Unreleased]` in `CHANGELOG.md` for a change that users can see.
+    - Update the docs in the same commit when a change makes them wrong or adds something that belongs in them: rustdoc, `README.md`, `docs/ARCHITECTURE.md`, `docs/development.md`, `tools/remote-sim/README.md` and each other doc that the change makes wrong (for example this file when a check changes). ADRs and `openspec/specs/` have their own rules, see [docs/workflow.md](docs/workflow.md).
+7. Run the checks in [Development](docs/development.md#development) before you push. All checks must pass.
+8. Commit your changes to the branch.
     - Follow [Commit Messages](#commit-messages).
-8. Create a PR against the **main** branch.
+9. Create a PR against the **main** branch.
     - Describe the issue or improvement, the type of change and linked issues.
     - If AI was used to write the change, say so in the PR. Whether a commit message says so is your choice.
     - Check that all CI checks pass.
-9. Wait for feedback from the maintainers.
-10. When the maintainers approve and all checks pass, the PR is merged.
+10. Wait for feedback from the maintainers.
+11. When the maintainers approve and all checks pass, the PR is merged.
     - You can delete your branch after the merge.
 
 ## Writing tests
@@ -123,6 +120,8 @@ crate must be in at least one lock file, else the script fails. The script
 accepts only a few `cargo update` options; the comment at the top of the
 script lists them.
 
+### Third-party licenses
+
 `THIRD-PARTY-LICENSES.md` lists the licenses of the crates in the driver. The
 release archives and the Docker image contain it, and CI fails when it is not
 up to date. `tools/third-party-licenses.sh` writes it. The comment at the top
@@ -167,6 +166,8 @@ Maintainers and community members review PRs. Community feedback is valued. At l
 
 Be clear and explicit in your feedback. Be patient with people who do not understand your approach at first.
 
+### Review checklist for Rust code
+
 A review of Rust code reads the full diff, tests included. It reports on each of these points, also on a point with no finding:
 
 - bugs
@@ -175,3 +176,7 @@ A review of Rust code reads the full diff, tests included. It reports on each of
 - whether fuzzing is needed or a fuzz target needs an update
 - APIs that are hard to use
 - performance and allocations
+
+## Copyright notice
+
+This template is based on https://github.com/dotnet/runtime/blob/main/CONTRIBUTING.md

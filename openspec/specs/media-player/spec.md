@@ -2,8 +2,10 @@
 
 ## Purpose
 
-Defines the media player entity of a receiver: its features, the commands it accepts, the volume
-scale, the source and sound mode lists and the media information it shows.
+Defines the media player entity of a receiver: its features, its state, the commands it accepts,
+the volume scale, the source and sound mode lists and the media information it shows. It also
+says how the media player answers a hold and `stop_send` with and without press-and-hold, and
+when it lists the repeat and shuffle features.
 
 ## Requirements
 

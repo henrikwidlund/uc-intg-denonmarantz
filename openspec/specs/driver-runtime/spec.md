@@ -3,7 +3,8 @@
 ## Purpose
 
 Defines how the driver starts, how it identifies itself to the Remote, which environment variables
-it reads, how it is announced on the network, and how it stops.
+it reads, how it is announced on the network, and how it stops. It also defines the token that a
+WebSocket client must send when one is set, and the limit of 10 open WebSocket connections.
 
 ## Requirements
 

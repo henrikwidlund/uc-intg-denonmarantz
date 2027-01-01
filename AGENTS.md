@@ -2,6 +2,8 @@
 
 This document gives project rules to AI agents and human developers who work on the Denon and
 Marantz integration driver for the Unfolded Circle Remote Two/3.
+For a human developer, the "Always" and "Never" lists hold; the "Ask First" rule on device tests is
+for coding agents ([CONTRIBUTING.md](CONTRIBUTING.md#suggested-workflow)).
 CLAUDE.md links to AGENTS.md; edit AGENTS.md only.
 Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
@@ -36,8 +38,8 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 - A change that only touches `.md` files needs no build or test run. It still needs
   `python3 tools/openspec-version.py`, a change to `CHANGELOG.md` also
   `tools/release.sh --check-notes`, and a change under `openspec/` the OpenSpec validate commands
-  ([README.md](README.md#development)). A change of the Dirac Live reason texts in `README.md`
-  runs the test `each_reason_writes_its_text`.
+  ([docs/development.md](docs/development.md#development)). A change of the Dirac Live reason
+  texts in `README.md` runs the test `each_reason_writes_its_text`.
 - A change that only touches comments in a `.rs` file still needs `tools/fmt-comments.sh --check`
   (the wrap), `cargo clippy` and `cargo doc` (the lints and the links of doc comments), and
   `cargo test` when the comment is in test code: `waits_use_the_wait_limit` checks the labels of
@@ -62,14 +64,15 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 - Follow
   [ADR 0055](docs/adr/0055-receiver-quirks-wait-for-device-evidence-except-a-small-safe-fix.md)
   for a fix of a receiver quirk.
-- Run the check commands in [README.md](README.md#development) (not its install lines) before you
-  say that code work is ready.
+- Run the check commands in [docs/development.md](docs/development.md#development) (not its
+  install lines) before you say that code work is ready.
 - Add a line under `## [Unreleased]` in `CHANGELOG.md` for a change that users of the driver
   notice, in the same commit.
 - Update the docs in the same commit when a change makes them wrong or adds something that belongs
-  in them: rustdoc, `README.md`, `docs/ARCHITECTURE.md`, `tools/remote-sim/README.md` and each
-  other doc that the change makes wrong (for example `CONTRIBUTING.md` when a check changes). ADRs
-  and `openspec/specs/` have their own rules ([docs/workflow.md](docs/workflow.md)).
+  in them: rustdoc, `README.md`, `docs/ARCHITECTURE.md`, `docs/development.md`,
+  `tools/remote-sim/README.md` and each other doc that the change makes wrong (for example
+  `CONTRIBUTING.md` when a check changes). ADRs and `openspec/specs/` have their own rules
+  ([docs/workflow.md](docs/workflow.md)).
 - A commit holds one logical change ([commit messages](CONTRIBUTING.md#commit-messages)).
 - A pull request says so when AI was used to write the change. Whether a commit message says so
   is the choice of the developer.

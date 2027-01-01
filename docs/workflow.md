@@ -2,26 +2,36 @@
 
 This project runs a **spec-driven** workflow on [OpenSpec](https://openspec.dev): no non-trivial
 change is implemented before it is written down as a _change_ that agents (and humans) build
-_against_, and the durable decisions made along the way are captured as [Architecture Decision Records (ADRs)](adr/README.md).
-This page is the high-level flow; the details are in [openspec/README.md](../openspec/README.md)
-and the forked workflow schema at `openspec/schemas/spec-driven-with-adr/`. The decision to adopt
-it is [ADR 0001](adr/0001-adopt-openspec.md). How the driver works is in
-[ARCHITECTURE.md](ARCHITECTURE.md); contribution rules are in [CONTRIBUTING.md](../CONTRIBUTING.md).
+_against_. The durable decisions made along the way are captured as Architecture Decision Records
+(ADRs).
+
+This page is the high-level flow. See also:
+
+- [openspec/README.md](../openspec/README.md) — the details, and the list of the specs.
+- `openspec/schemas/spec-driven-with-adr/` — the project's own copy of the workflow schema.
+- [docs/adr/](adr/README.md) — the ADRs.
+- [ADR 0001](adr/0001-adopt-openspec.md) — the decision to adopt this workflow.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — how the driver works.
+- [CONTRIBUTING.md](../CONTRIBUTING.md) — the contribution rules.
 
 ## The flow
 
 ```mermaid
 flowchart TD
     T(["Trigger: GitHub issue, feature request, review finding"]) --> SMALL{"Trivial?"}
-    SMALL -->|"Yes: typo, simple fix"| PR["Fix, CHANGELOG entry, PR"]
+    SMALL -->|"Yes: typo, simple fix"| PR["Fix, CHANGELOG entry if users notice it, PR"]
     SMALL -->|"No"| PROP["Propose a change (/openspec-propose)"]
     PROP --> ART["Fill artifacts<br/>proposal → specs → design → adr → tasks"]
     ART --> IMPL["Apply in phases<br/>checks pass"]
     IMPL --> DEV["Device tests<br/>remote-sim, then a real Remote"]
-    DEV --> ARCH["Archive after the merge (/openspec-archive-change)<br/>deltas merge into openspec/specs/"]
+    DEV --> MERGE["Pull request<br/>review, then merge to main"]
+    MERGE --> ARCH["Archive after the merge (/openspec-archive-change)<br/>deltas merge into openspec/specs/"]
     ART -. "durable decisions" .-> ADR["Record as ADRs<br/>docs/adr/NNNN"]
     IMPL -. "durable decisions" .-> ADR
 ```
+
+The `/openspec-...` names are skills of a coding agent, see [Tooling](#tooling). Without an agent,
+use the CLI commands in [openspec/README.md](../openspec/README.md#working-on-it).
 
 ## What is a change
 
@@ -60,9 +70,9 @@ affected capability, which makes the behavior change reviewable next to the code
 
 - Complete the artifacts, then **apply** — work the `tasks.md` checklist. Every pull request passes
   the checks CI runs. The checks and the commands to run them are in
-  [README.md, Development](../README.md#development).
+  [development.md, Development](development.md#development).
 - Behavior that needs a receiver is tested with `tools/remote-sim` first, then with
-  `tools/manual_test.sh` for what needs a real Remote ([README.md](../README.md#device-tests)).
+  `tools/manual_test.sh` for what needs a real Remote ([development.md](development.md#device-tests)).
   These runs change the receiver state: they follow the volume rules in
   [tools/remote-sim/README.md](../tools/remote-sim/README.md#safety-rules-for-the-volume).
 - Deviations found while implementing are fed **back into the change's artifacts** in the same PR,
@@ -112,16 +122,18 @@ on gaps that could cause problems later. Pure wording points are listed and star
 
 ## Tooling
 
-**Reading needs nothing** — it is all Markdown. **Authoring** needs Node 22.20+ and the OpenSpec
-CLI (`npx @fission-ai/openspec@2.4.1`). OpenSpec works with many AI coding tools — Claude Code,
-Cursor, GitHub Copilot, Codex, Gemini CLI and others — and without any:
-`npx @fission-ai/openspec@2.4.1 init --tools <tool> --scope project` installs the skills for the
-tool you use (`npx @fission-ai/openspec@2.4.1 init --help` lists them): `/openspec-propose`,
-`/openspec-apply-change`,
-`/openspec-archive-change` and the `/openspec` router, which picks the skill for a request in plain words.
-The generated files are not tracked. See [openspec/README.md](../openspec/README.md), which also
-describes the [validation](../openspec/README.md#validation) a change has to pass and how the
-[workflow schema is kept in sync](../openspec/README.md#keeping-the-workflow-schema-in-sync-with-openspec)
-with OpenSpec: the schema is a copy, and updating the CLI does not update it.
-Every coding agent reads [AGENTS.md](../AGENTS.md) in the repository root (`CLAUDE.md` links to
-it).
+- **Reading needs nothing** — it is all Markdown.
+- **Authoring** needs Node 22.20+ and the OpenSpec CLI (`npx @fission-ai/openspec@2.4.1`).
+- OpenSpec works with many AI coding tools — Claude Code, Cursor, GitHub Copilot, Codex, Gemini
+  CLI and others — and without any.
+- `npx @fission-ai/openspec@2.4.1 init --tools <tool> --scope project` installs the skills for the
+  tool you use (`npx @fission-ai/openspec@2.4.1 init --help` lists them).
+- The skills are `/openspec-propose`, `/openspec-apply-change`, `/openspec-archive-change` and the
+  `/openspec` router, which picks the skill for a request in plain words.
+- The generated files are not tracked.
+- [openspec/README.md](../openspec/README.md) has the CLI commands. It also describes the
+  [validation](../openspec/README.md#validation) a change has to pass, and how the
+  [workflow schema is kept in sync](../openspec/README.md#keeping-the-workflow-schema-in-sync-with-openspec)
+  with OpenSpec: the schema is a copy, and updating the CLI does not update it.
+- Every coding agent reads [AGENTS.md](../AGENTS.md) in the repository root (`CLAUDE.md` links to
+  it).

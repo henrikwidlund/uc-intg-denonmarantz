@@ -3,14 +3,20 @@
 Integration driver for the [Unfolded Circle](https://www.unfoldedcircle.com/) Remote Two and Remote 3.
 It controls Denon and Marantz network receivers with the `denon-marantz` library.
 
-The driver is an alternative to the Python integration that is part of the Remote software. Receivers that are set
-up with the Python integration work without a new setup. See
-[Compared to the Python integration](#compared-to-the-python-integration).
+The driver is an alternative to the Python integration that is part of the Remote software. The driver reads the
+`config.json` of the Python integration, so the receiver settings can be used again. The entities, activities and
+macros must be set up again. See [Compared to the Python integration](#compared-to-the-python-integration).
 
 Contents:
 
+- [Terms](#terms)
 - [Status](#status)
 - [Features](#features)
+  - [HEOS](#heos)
+  - [Volume](#volume)
+  - [Repeats and sequences](#repeats-and-sequences)
+  - [Command names and text](#command-names-and-text)
+  - [Subwoofer, levels and quick select](#subwoofer-levels-and-quick-select)
   - [Which entities a receiver gets](#which-entities-a-receiver-gets)
   - [Commands that are not done](#commands-that-are-not-done)
   - [Speaker settings and Dirac Live](#speaker-settings-and-dirac-live)
@@ -19,11 +25,15 @@ Contents:
 - [Requirements](#requirements)
 - [Install on the Remote](#install-on-the-remote)
   - [Update](#update)
+  - [When to add the entities again](#when-to-add-the-entities-again)
 - [Setup options](#setup-options)
   - [The probe](#the-probe)
 - [Simple commands](#simple-commands)
   - [Buttons of the remote entity](#buttons-of-the-remote-entity)
 - [Run on a computer](#run-on-a-computer)
+  - [Environment variables](#environment-variables)
+  - [Files in the configuration folder](#files-in-the-configuration-folder)
+  - [Security](#security)
   - [Docker](#docker)
 - [Troubleshooting](#troubleshooting)
 - [Debug log](#debug-log)
@@ -38,7 +48,7 @@ Contents:
   - [Commands while the driver connects](#commands-while-the-driver-connects)
   - [Log format](#log-format)
   - [systemd journal](#systemd-journal)
-- [Build](#build)
+- [Build](#build): for developers, the text is in [docs/development.md](docs/development.md)
   - [Release](#release)
   - [Version string](#version-string)
   - [Development](#development)
@@ -46,6 +56,24 @@ Contents:
 - [Links](#links)
 - [Credits](#credits)
 - [License](#license)
+
+## Terms
+
+- **Telnet mode**: the connection mode _Use Telnet connection_ of the setup. The receiver sends its values to the
+  driver as events. The text also says "with telnet".
+- **HTTP mode**: the connection mode _Use HTTP connection_ of the setup. The driver reads the receiver every 10
+  seconds and after each command. See [HTTP connection mode](#http-connection-mode).
+- **Simple command**: a command that an activity or a macro sends by its name, for example `INPUT_TV`. See
+  [Simple commands](#simple-commands).
+- **Probe**: a check of the values that the receiver has. With telnet, adding a receiver ends with it. See
+  [The probe](#the-probe).
+- **`Deviceinfo.xml`**: a page of the receiver that lists the features of the receiver. See
+  [Which entities a receiver gets](#which-entities-a-receiver-gets).
+- **`CommApiVers`**: a value in `Deviceinfo.xml` that gives the protocol generation of the receiver, for example
+  0301. See [Older receivers](#older-receivers).
+- **The start** (of a connection to a receiver): the first part of the connection. In it the driver checks the
+  address and the stored values of the receiver and reads the first values. See [Connections](#connections) and
+  [Commands while the driver connects](#commands-while-the-driver-connects).
 
 ## Status
 
@@ -55,89 +83,118 @@ Audyssey. Please report problems as [issues](https://github.com/henrikwidlund/uc
 
 ## Features
 
+The list shows what each entity type offers. The sections after the list have the rules for special cases.
+[Which entities a receiver gets](#which-entities-a-receiver-gets) says which of them a receiver has.
+
 - **Media player**:
   - Power, volume and mute, input source, sound mode, navigation, menu, options, info, play and pause, stop,
     next and previous.
   - Channel up and down select the tuner presets, on receivers with a tuner.
   - Title, artist, album and cover for network audio (also USB and iPod) and HD radio.
-  - Receivers with `CommApiVers` 0301 or higher have HEOS. On receivers with HEOS:
-    - Network audio shows what HEOS plays, with position, length, repeat and shuffle.
-    - While HEOS plays, play, pause, stop, next, previous, repeat and shuffle go to HEOS.
-    - The repeat and shuffle buttons are shown only while HEOS plays in the main zone. An open media player
-      screen shows the change after it is opened again. While the receiver is not connected, the media player
-      keeps the buttons it had last.
-    - Volume and mute stay on the receiver: HEOS shares one volume for all zones.
-    - HEOS and covers need open ports, see [Requirements](#requirements).
-  - Volume up and down change the volume by 0.5 dB or 1 dB, see the volume step in
-    [Setup options](#setup-options).
-  - A volume above the top of the scale that the receiver lists is set to the highest 0.5 dB step at or below
-    the top.
-- **Remote**:
+  - On receivers with HEOS: what HEOS plays, with position, length, repeat and shuffle. See [HEOS](#heos).
+  - Volume up and down change the volume by 0.5 dB or 1 dB. See [Volume](#volume).
+- **Remote entity**:
   - The simple commands of the Python integration (about 370). The media player offers them too.
   - More simple commands: `BT_LEVEL_UP`/`DOWN`, `TACTILE_CHANNEL_*` (the channel of the tactile transducer,
     `CVTTR`), `SUBWOOFER_LEVEL_ADJUST_*` (`PSSWL ON` and `OFF`), and the commands of older receivers (see
     [Older receivers](#older-receivers)).
-  - Up to 15 UI pages, button mapping, repeat and button sequences.
-  - A command repeats up to 20 times, a sequence has up to 100 commands, and the delay between commands is
-    up to 5 seconds. A repeat of 4 counts as 1: the Remote sends 4 for a held button. A sequence with more
-    than 200 presses (commands times repeat) is refused.
-  - A repeat of a sequence sends the whole sequence again. A new command or standby of the Remote ends a
-    sequence or a repeat that still runs.
+  - Up to 15 UI pages, button mapping, repeat and button sequences. See
+    [Repeats and sequences](#repeats-and-sequences).
+  - Text that is not a command name is sent to the receiver as it is. See
+    [Command names and text](#command-names-and-text).
   - Press-and-hold is off by default. `UC_PRESS_AND_HOLD` (`1` or `true`) turns it on, see
     [Press-and-hold](#press-and-hold).
-  - `channel_up` and `channel_down` are simple commands too, so that the buttons of the Remote can use them.
-  - `SUBWOOFER_ON`, `SUBWOOFER_OFF`, `SUBWOOFER_TOGGLE` and `MDAX_MEDIUM` send the form that the receiver
-    reports on telnet: `CVSW` on some stereo receivers, `PSMDAX MED` on some Marantz receivers. Until the
-    receiver has reported its form, they send `PSSWR` and `PSMDAX MID`. `SUBWOOFER_TOGGLE` sends nothing
-    until the receiver has reported if the subwoofer is on.
-  - A command or a text that changes a speaker setting is not sent while a Dirac Live filter is active, see
-    [Speaker settings and Dirac Live](#speaker-settings-and-dirac-live).
-  - Text of up to 28 printable ASCII characters that is not a command name is sent to the receiver as it is.
-  - A command name of the Remote that the receiver has no command for, for example `fast_forward`, is not
-    sent: the driver answers OK and writes a line to the log. A sequence with such a name sends none of its
-    commands.
-  - `volume`, `select_source` and `select_sound_mode` are not simple commands: they need a parameter.
 - **Selects**:
   - Sound mode, input source, reference level, dynamic volume, dimmer, eco mode.
   - With telnet also monitor output, speaker preset, picture mode, digital codec and, if the receiver has
-    Dirac, the Dirac filter (only the slots that have a filter).
+    Dirac Live, the Dirac Live filter (only the slots that have a filter).
   - With telnet, the sound mode select offers the modes that the receiver lists for the current input.
 - **Sensors**:
   - Volume (in dB and absolute), sound mode, input, mute, dimmer and eco mode.
   - With telnet also sleep timer, audio delay, audio signal and sampling rate, video signal, channels,
     resolution and bandwidth, video output port, HDR, pixel depth, FRL, color space (with BT.2020, for example
     `4:2:2/BT.2020`), picture mode, tuner frequency, all zone stereo and digital codec.
-  - Some signal sensors also exist with HTTP only.
-- **More entities** (with telnet, some also with HTTP only, see
+  - Some signal sensors also exist in HTTP mode.
+- **More entities** (with telnet, some also in HTTP mode, see
   [HTTP connection mode](#http-connection-mode)):
   - Switches: tone control, Dynamic EQ, the three trigger outputs and the Bluetooth transmitter.
   - Switches with telnet only: subwoofer (one switch for all subwoofers), subwoofer level adjust, Cinema EQ,
     loudness management, speaker virtualizer, Neural:X, center spread, Audyssey LFC, graphic EQ, headphone EQ,
     dialog level adjust, front height, auto flag detect, tactile transducer and IMAX subwoofer mode.
-  - The subwoofer switch (off), subwoofer level adjust, dialog level adjust and front height are not changed
-    while a Dirac Live filter is active, and neither are the subwoofer level, center level, dialog level and
-    bass sync numbers, see
-    [Speaker settings and Dirac Live](#speaker-settings-and-dirac-live).
   - Numbers: bass and treble.
   - Numbers with telnet only: the levels of subwoofer 1 to 4 and the center level (-12 to 12 dB in steps of
     0.5), dialog level (-12 to 12 dB), dialog control (0 to 6 dB), LFE level (-10 to 0 dB), bass sync (0 to 16)
     and audio delay (0 to 500 ms; receivers from before about 2016 take 0 to 200 ms).
-  - The level of subwoofer 2, 3 or 4 is offered after the receiver reported a level for that subwoofer or a
-    higher one. The driver stores the highest one, see [Values in config.json](#values-in-configjson).
-  - The center level, dialog control, LFE level and bass sync numbers are each offered after the receiver has
-    answered the query of the value once. Some receivers never answer one of them, for example a Denon AVC-A10H
-    the center level: such a receiver does not get that number. The driver stores the answered queries, see
-    [Values in config.json](#values-in-configjson).
-  - A subwoofer level change turns subwoofer level adjust on first when the receiver has reported it off, and
-    a dialog level change does the same with dialog level adjust: the receiver uses the levels only while it
-    is on. A receiver that does not report the setting gets only the level change.
   - Selects: the Audyssey MultEQ mode, the quick select (smart select on Marantz), the tuner band, the tuner
     preset and the Bluetooth output.
-  - Sensors: the active Dirac filter, the Bluetooth level and the sound mode category (movie, music, game or
-    pure; only if the receiver lists it).
-  - A quick select can change the volume. The quick select, its simple commands and its UI page offer only
-    the slots that the receiver has.
+  - Sensors: the active Dirac Live filter, the Bluetooth level and the sound mode category (movie, music, game
+    or pure; only if the receiver lists it).
   - [Older receivers](#older-receivers) lists the selects and sensors of older receivers.
+  - The rules for these entities are in
+    [Subwoofer, levels and quick select](#subwoofer-levels-and-quick-select).
+
+### HEOS
+
+Receivers with `CommApiVers` 0301 or higher have HEOS. On receivers with HEOS:
+
+- Network audio shows what HEOS plays, with position, length, repeat and shuffle.
+- While HEOS plays, play, pause, stop, next, previous, repeat and shuffle go to HEOS.
+- The repeat and shuffle buttons are shown only while HEOS plays in the main zone. An open media player
+  screen shows the change after it is opened again. While the receiver is not connected, the media player
+  keeps the buttons it had last.
+- Volume and mute stay on the receiver: HEOS shares one volume for all zones.
+- HEOS and covers need open ports, see [Requirements](#requirements).
+
+### Volume
+
+- Volume up and down change the volume by 0.5 dB or 1 dB, see the volume step in
+  [Setup options](#setup-options).
+- A volume above the top of the scale that the receiver lists is set to the highest 0.5 dB step at or below
+  the top.
+
+### Repeats and sequences
+
+These rules are for the commands of the remote entity:
+
+- A command repeats up to 20 times, a sequence has up to 100 commands, and the delay between commands is
+  up to 5 seconds. A repeat of 4 counts as 1: the Remote sends 4 for a held button. A sequence with more
+  than 200 presses (commands times repeat) is refused.
+- A repeat of a sequence sends the whole sequence again. A new command or standby of the Remote ends a
+  sequence or a repeat that still runs.
+
+### Command names and text
+
+These rules are for the commands of the remote entity:
+
+- `channel_up` and `channel_down` are simple commands too, so that the buttons of the Remote can use them.
+- `volume`, `select_source` and `select_sound_mode` are not simple commands: they need a parameter.
+- Text of up to 28 printable ASCII characters that is not a command name is sent to the receiver as it is.
+- A command name of the Remote that the receiver has no command for, for example `fast_forward`, is not
+  sent: the driver answers OK and writes a line to the log. A sequence with such a name sends none of its
+  commands.
+- A command or a text that changes a speaker setting is not sent while a Dirac Live filter is active, see
+  [Speaker settings and Dirac Live](#speaker-settings-and-dirac-live).
+
+### Subwoofer, levels and quick select
+
+- `SUBWOOFER_ON`, `SUBWOOFER_OFF`, `SUBWOOFER_TOGGLE` and `MDAX_MEDIUM` send the form that the receiver
+  reports on telnet: `CVSW` on some stereo receivers, `PSMDAX MED` on some Marantz receivers. Until the
+  receiver has reported its form, they send `PSSWR` and `PSMDAX MID`. `SUBWOOFER_TOGGLE` sends nothing
+  until the receiver has reported if the subwoofer is on.
+- The subwoofer switch (off), subwoofer level adjust, dialog level adjust and front height are not changed
+  while a Dirac Live filter is active, and neither are the subwoofer level, center level, dialog level and
+  bass sync numbers, see [Speaker settings and Dirac Live](#speaker-settings-and-dirac-live).
+- The level of subwoofer 2, 3 or 4 is offered after the receiver reported a level for that subwoofer or a
+  higher one. The driver stores the highest one, see [Values in config.json](#values-in-configjson).
+- The center level, dialog control, LFE level and bass sync numbers are each offered after the receiver has
+  answered the query of the value once. Some receivers never answer one of them, for example a Denon AVC-A10H
+  the center level: such a receiver does not get that number. The driver stores the answered queries, see
+  [Values in config.json](#values-in-configjson).
+- A subwoofer level change turns subwoofer level adjust on first when the receiver has reported it off, and
+  a dialog level change does the same with dialog level adjust: the receiver uses the levels only while it
+  is on. A receiver that does not report the setting gets only the level change.
+- A quick select can change the volume. The quick select, its simple commands and its UI page offer only
+  the slots that the receiver has.
 
 ### Which entities a receiver gets
 
@@ -145,7 +202,8 @@ Audyssey. Please report problems as [issues](https://github.com/henrikwidlund/uc
   example the reference level, dimmer, eco mode, picture mode or Audyssey entities. Receivers from before about
   2016 list no features and get all of them.
 - With telnet, all other entities exist on every receiver, except:
-  - the Dirac select, sensor, commands (`DIRAC_LIVE_FILTER_*`) and buttons, which need a receiver with Dirac;
+  - the Dirac Live select, sensor, commands (`DIRAC_LIVE_FILTER_*`) and buttons, which need a receiver with
+    Dirac Live;
   - the entities of [older receivers](#older-receivers);
   - the tuner parts (see the next point).
 - A receiver without an AM/FM tuner gets no tuner band and tuner preset selects, no tuner frequency sensor, no
@@ -168,7 +226,8 @@ For each answer that is not OK, the Remote shows an error that you must close. S
 answers OK and writes the reason to the log:
 
 - A setting that the receiver does not accept in its current state is ignored. Examples: the reference level
-  without Dynamic EQ, the tone control with a Dirac filter, or the Auro settings outside the Auro sound modes.
+  without Dynamic EQ, the tone control with a Dirac Live filter, or the Auro settings outside the Auro sound
+  modes.
 - These commands are not sent:
   - a select option that is not in the list;
   - a select step past the end of the list with `cycle` set to false;
@@ -188,7 +247,7 @@ answers OK and writes the reason to the log:
 The driver answers a command at once, before it is sent to the receiver. An error that comes after the answer is
 only written to the log. A command that the driver cannot read, for example an unknown command or a bad
 parameter, gets an error answer. Without press-and-hold, `stop_send` of the remote entity and of the media player
-is not supported: a repeat of a remote command ends by itself.
+is not supported: a repeat of a command of the remote entity ends by itself.
 
 
 ### Speaker settings and Dirac Live
@@ -227,9 +286,9 @@ example `PSSWR OFF?`, `CVFL 50?` or `PSBSC 8?`, is not sent.
 
 Each speaker preset has its own filter. So the commands of the list are also refused for a short time after a
 speaker preset change, after the telnet connection was down, and after the main zone goes on, until the receiver
-has answered a new filter query of the driver. The same holds after the driver selects a filter slot (the Dirac
-filter select, `DIRAC_LIVE_FILTER_SLOT1` to `3` and text like `PSDIRAC 1`), and after the driver sends power on,
-the power toggle or a source select (of the media player, of the input source select, the source commands
+has answered a new filter query of the driver. The same holds after the driver selects a filter slot (the
+Dirac Live filter select, `DIRAC_LIVE_FILTER_SLOT1` to `3` and text like `PSDIRAC 1`), and after the driver sends
+power on, the power toggle or a source select (of the media player, of the input source select, the source commands
 `INPUT_PHONO` to `INPUT_HD_RADIO` or text like `SITV`), also when the main zone is on already. The driver asks
 again after each command while there is no answer. In a sequence, a command of the list that comes after one of
 these commands needs a delay of about 2 seconds between the commands. After a power on from standby the time
@@ -247,10 +306,25 @@ commands. A receiver with Dirac Live that never reports its filter never gets th
 
 ### Press-and-hold
 
-With `UC_PRESS_AND_HOLD` set to `1` or `true`, the remote entity and the media player have the feature
-`press_and_hold`. The Remote needs firmware newer than 2.15.0 (Integration API 0.22): an older Remote sends a
-held button as repeats. A held button then repeats its command until you release it, on both entities by the
-same rules:
+With press-and-hold, a held button repeats its command until you release it.
+
+Press-and-hold is off by default. The reason: the Remote firmware sends a tap at the press of a physical button
+before the hold (remote-ui#127), so a held button gives one extra step. A held command that is sent once, for
+example `mute_toggle`, `play_pause` or `next`, can then run twice.
+
+To turn it on, set the environment variable `UC_PRESS_AND_HOLD` to `1` or `true`, see
+[Environment variables](#environment-variables). A driver that is installed on the Remote cannot get the
+variable.
+
+With press-and-hold on:
+
+- The remote entity and the media player have the feature `press_and_hold`.
+- The Remote needs firmware newer than 2.15.0 (Integration API 0.22): an older Remote sends a held button as
+  repeats.
+- It is not checked yet that a Remote sends a held media player button as a hold. If it does not, the button
+  works as a tap, as without `UC_PRESS_AND_HOLD`.
+
+The rules are the same for both entities:
 
 - These commands repeat: volume up and down, the cursor keys, and each simple command whose receiver command
   ends with ` UP` or ` DOWN` (108 commands). These are the level steps: the channel levels (for example
@@ -263,30 +337,27 @@ same rules:
 - Each other command is sent once when the hold starts, for example the tuner frequency and preset, page up
   and down, the network and surround mode steps, and channel up and down.
 - The release, a `stop_send`, a new command, standby of the Remote and a lost connection end the repeat.
-- A `stop_send` for the remote entity while no button is held ends a remote sequence or repeat that still runs.
-  A `stop_send` for the media player while no button of the media player is held does nothing and is answered
-  OK, also while a button of the remote entity is held.
+- A `stop_send` for the remote entity while no button is held ends a sequence or repeat of the remote entity that
+  still runs. A `stop_send` for the media player while no button of the media player is held does nothing and is
+  answered OK, also while a button of the remote entity is held.
 - A held button of one entity ends the hold of the other entity of the same receiver.
 - A held media player command that the driver does not send as a tap is not sent as a hold, with the same answer.
   The library holds a media player command only if it is a simple command or has no parameters, and not `on`,
   `off` and `toggle`: these are sent as taps.
 - While a held button repeats, the driver reads no other values from the receiver: these reads wait while a
-  command is sent and for 250 ms after it. With HTTP only, the driver reads the values that a command changed at
+  command is sent and for 250 ms after it. In HTTP mode, the driver reads the values that a command changed at
   the latest 2 seconds after the first command, so the shown volume can change during a long hold. A start after
   a wake-up of the Remote ends after the release.
-
-It is off by default: the Remote firmware sends a tap at the press of a physical button before the hold
-(remote-ui#127), so a held button gives one extra step. A held command that is sent once, for example
-`mute_toggle`, `play_pause` or `next`, can then run twice. It is not checked yet that a Remote sends a held media
-player button as a hold. If it does not, the button works as a tap, as without `UC_PRESS_AND_HOLD`.
 
 ## Compared to the Python integration
 
 - The driver has its own driver id (`denonavr_rs`), because the Python integration cannot be stopped or
   uninstalled. After a switch from the Python integration, add the entities of this driver on the Remote and
   set up the activities and macros again.
-- The `config.json` of the Python integration loads, and the entity names and the command names are the same, so
-  receivers that are set up with the Python integration work without a new setup.
+- The driver reads the `config.json` of the Python integration, so the receiver settings can be used again. The
+  entity names and the command names are the same. The entities, activities and macros must be set up again.
+  - For a receiver from the `config.json` of the Python integration, the driver reads `CommApiVers` at the first
+    connect. Repeat and shuffle are shown while HEOS plays.
   - The driver adds more values to `config.json`, which the Python integration ignores. See
     [Values in config.json](#values-in-configjson).
   - The driver does not use or write the values `update_audyssey`, `zone2`, `zone3` and `timeout`, which
@@ -298,7 +369,7 @@ player button as a hold. If it does not, the button works as a tap, as without `
   - A `volume_step` other than 0.5 or 1 that was set in the Python integration is lost when the driver saves
     the file: the Python integration then uses 0.5 for a value below 1 and 1.0 for a value above 1.
 - The receiver is read in less than one second after the Remote wakes up. The values of telnet and the web
-  pages follow in the background.
+  interface follow in the background.
 - With telnet, values come from the receiver as events. Receivers from about 2016 and later are also asked
   for the signal info, see the signal check in [Setup options](#setup-options).
 - Entities keep their state while the Remote sleeps.
@@ -325,23 +396,32 @@ player button as a hold. If it does not, the button works as a tap, as without `
 
 1. Download `uc-intg-denonmarantz-rs-<version>-aarch64.tar.gz` from the
    [releases](https://github.com/henrikwidlund/uc-intg-denonmarantz/releases).
-2. Web configurator: Integrations > Add new > Install custom. Choose the file. Remove the receiver from the
-   Python integration, so that only one integration is connected to it.
-3. Set up the receiver in one of these ways:
-   - To keep the old setup, copy the `config.json` of the Python integration to the configuration folder of
-     the driver. The driver then reads `CommApiVers` at the first connect. Add the entities of this driver
-     on the Remote and set up the activities and macros again: entities that were added with the Python
-     integration belong to that integration. Repeat and shuffle are shown while HEOS plays.
-   - Otherwise start the setup. On the first page, leave _Advanced setup_ off. The setup searches the
-     network. When it finds nothing, a page says so: check the [requirements](#requirements) and choose _Next_
-     to search again. If the setup fails, run it again. The receiver must send its description.
+2. In the web configurator of the Remote, choose Integrations > Add new > Install custom.
+3. Choose the file.
+4. Remove the receiver from the Python integration, so that only one integration is connected to it.
+5. Set up the receiver in one of the two ways below.
+
+To use the receiver settings of the Python integration:
+
+1. Copy the `config.json` of the Python integration to the configuration folder of the driver.
+2. Add the entities of this driver on the Remote. Entities that were added with the Python integration belong
+   to that integration.
+3. Set up the activities and macros again.
+
+Otherwise, to add the receiver with the setup:
+
+1. Start the setup.
+2. On the first page, leave _Advanced setup_ off. The setup searches the network.
+3. When the setup finds nothing, a page says so. Check the [requirements](#requirements) and choose _Next_ to
+   search again.
+4. If the setup fails, run it again. The receiver must send its description.
 
 Run the setup again to add, remove or configure a receiver. Tick _Advanced setup_ on the first page for more:
 enter the address of a receiver, back up, restore, or change the log level. _Reset the configuration and set up
 again_ starts a new setup.
 
 A first setup replaces the configured receivers when it adds a receiver or restores a backup, for example
-after the integration was removed from the Remote and added again. A setup that is canceled keeps them. The
+after the driver was removed from the Remote and added again. A setup that is canceled keeps them. The
 receivers are listed in the order in which they were added.
 
 ### Update
@@ -349,22 +429,28 @@ receivers are listed in the order in which they were added.
 Install the new version the same way: _Install custom_ with the new file. Or use the
 [Integration Manager](https://github.com/JackJPowell/uc-intg-manager) by JackJPowell.
 
-After an update, the Remote takes the new features of the media player: an open media player screen shows them
-after it is opened again. Add the media player and remote entities again to get new UI pages and simple
-commands.
+After an update, see [When to add the entities again](#when-to-add-the-entities-again).
 
-When the driver finds other values on the receiver, for example after a new probe (a firmware update or _Check
-again which settings the receiver has_), the driver log says that the receiver values changed. The Remote takes
-the new features of the media player: an open media player screen shows them after it is opened again. Add the
-media player and remote entities again to get new UI pages and simple commands.
+### When to add the entities again
+
+This section applies in three cases:
+
+- After an update of the driver.
+- After a change of the [setup options](#setup-options).
+- When the driver finds other values on the receiver, for example after a new probe (a firmware update or
+  _Check again which settings the receiver has_). The driver log then says that the receiver values changed.
+
+In each case:
+
+- The Remote takes the new features of the media player. An open media player screen shows them after it is
+  opened again.
+- Add the media player and remote entities again to get new UI pages and simple commands.
 
 ## Setup options
 
-After a change of the options, the Remote takes the new features of the media player: an open media player
-screen shows them after it is opened again. Add the media player and remote entities again to get new UI pages
-and simple commands.
-
-For each receiver, when you add it or choose _Configure a receiver_:
+The setup has these options for each receiver. It shows them when you add the receiver or choose _Configure a
+receiver_. After a change of the options, see
+[When to add the entities again](#when-to-add-the-entities-again).
 
 - _Show all sources_: the source select and the source list of the media player also show the sources that are
   turned off (not in use) in the receiver.
@@ -372,15 +458,16 @@ For each receiver, when you add it or choose _Configure a receiver_:
   or before it is read, this setting is used.
 - _Connection mode_: _Use Telnet connection_ or _Use HTTP connection_. See
   [HTTP connection mode](#http-connection-mode).
-  - A change to HTTP only removes the entities that need telnet from the entities that the integration
+  - A change to HTTP mode removes the entities that need telnet from the entities that the driver
     offers. If you added such entities on the Remote, they stay there as unavailable. Remove them in the web
     configurator of the Remote.
-- _Device supports Dirac_: the Dirac filter select, sensor, commands and buttons need it.
+- _Device supports Dirac_: the Dirac Live filter select, sensor, commands and buttons need it.
   - Its default comes from the receiver. If the receiver does not answer during the search, the default is
     off.
   - _Configure a receiver_ shows the saved value if the receiver does not answer.
 - _Receiver has an AM/FM tuner_: see [Which entities a receiver gets](#which-entities-a-receiver-gets).
-- _Volume step of the volume up and down commands_: 0.5 dB or 1 dB, for the media player and the remote.
+- _Volume step of the volume up and down commands_: 0.5 dB or 1 dB, for the media player and the remote
+  entity.
   The default is 0.5 dB.
   - The receiver changes the volume by 0.5 dB for each command. With 1 dB, the driver sends two commands.
   - If the second command fails, the log has a line and the Remote gets no error.
@@ -407,7 +494,7 @@ probe in HTTP mode.
 - Values that the receiver may not answer in its current state stay, for example a sound mode setting or a
   value of a zone that is off.
 - The probe needs the main zone on. If it is off, the setup asks you to turn the receiver on, or to skip the
-  check. The driver never turns the receiver on.
+  probe. The driver never turns the receiver on.
 - A new probe keeps the results of the earlier probes for the values that it cannot check.
 
 When a new probe runs:
@@ -438,7 +525,7 @@ Which connection the probe uses:
   - After the probe, the reads of the driver leave out the values that the receiver does not have.
 - While the driver connects, waits for its next connect, or its telnet connection is down, the setup waits up
   to 15 seconds for the telnet connection. Without it, the receiver is saved without the probe, and the driver
-  makes the check later if one is due.
+  makes the probe later if one is due.
 - The setup opens its own connection only when the driver does not want a telnet connection or does not run
   the receiver: in HTTP mode, while no Remote uses the receiver and the driver is not connected, for a new
   receiver, or for a receiver that the driver stopped after repeated internal errors.
@@ -448,10 +535,10 @@ Which connection the probe uses:
     that the result has the HEOS version. If the result has no HEOS version, the driver adds it when HEOS is
     ready.
   - The own connection needs the stored values of the receiver. For a receiver without them (from the Python
-    integration, before the driver connected to it), a new check on the configure page saves the receiver
+    integration, before the driver connected to it), a new probe on the configure page saves the receiver
     without the probe.
   - If the receiver refuses the connection, the receiver is saved without the probe, and the driver makes
-    the check later if one is due.
+    the probe later if one is due.
 
 ## Simple commands
 
@@ -471,7 +558,7 @@ column. A receiver gets only the commands that it has, see
 | IMAX | `SOUND_MODE_IMAX_*`, `IMAX_*` | `SOUND_MODE_IMAX_AUTO`, `IMAX_HPF_80HZ` | Turn IMAX on (auto) or off and change the IMAX audio settings. |
 | Auro-3D | `AUROMATIC_3D_*`, `AURO_3D_MODE_*` | `AUROMATIC_3D_PRESET_MOVIE`, `AURO_3D_MODE_DIRECT` | Change the Auro-Matic 3D preset and strength and the Auro-3D mode. |
 | MultEQ, Dynamic EQ and Dynamic Volume | `MULTIEQ_*`, `DYNAMIC_EQ_*`, `DYNAMIC_VOLUME_*`, `AUDYSSEY_*`, `REFERENCE_LEVEL_OFFSET_*`, `CONTAINMENT_AMOUNT_*` | `MULTIEQ_FLAT`, `DYNAMIC_VOLUME_LIGHT` | Change the MultEQ mode, Dynamic EQ, the reference level offset, Dynamic Volume, Audyssey LFC with its containment amount, and Audyssey DSX. |
-| Dirac Live | `DIRAC_LIVE_FILTER_*` | `DIRAC_LIVE_FILTER_SLOT1`, `DIRAC_LIVE_FILTER_OFF` | Select a Dirac Live filter slot or turn the filter off. For a receiver with Dirac. |
+| Dirac Live | `DIRAC_LIVE_FILTER_*` | `DIRAC_LIVE_FILTER_SLOT1`, `DIRAC_LIVE_FILTER_OFF` | Select a Dirac Live filter slot or turn the filter off. For a receiver with Dirac Live. |
 | Tone and audio | `ENABLE_TONE_CONTROL`, `DISABLE_TONE_CONTROL`, `BASS_UP`/`DOWN`, `TREBLE_UP`/`DOWN`, `GRAPHIC_EQ_*`, `HEADPHONE_EQ_*`, `AUDIO_RESTORER_*`, `MDAX_*` (Marantz), `DAC_FILTER_MODE_*` (Marantz), `DELAY_*` | `BASS_UP`, `GRAPHIC_EQ_TOGGLE` | Change the tone control, bass, treble, the graphic EQ, the headphone EQ, the audio restorer, `MDAX`, the DAC filter and the delay. |
 | Channel levels | `<channel>_UP`, `<channel>_DOWN`, `CHANNEL_VOLUMES_RESET` | `FRONT_LEFT_UP`, `SUB1_DOWN` | Step the level of one channel up or down, or reset the channel levels. Another name that ends with `_UP` or `_DOWN` is in the group of its first words. There are 33 channels, for example `CENTER`, `SURROUND_LEFT` and `TOP_FRONT_RIGHT`. |
 | Subwoofer and LFE | `SUBWOOFER*`, `LFE_*`, `BASS_SYNC_*` | `SUBWOOFER_TOGGLE`, `LFE_UP` | Turn the subwoofer or subwoofer level adjust on or off, step the subwoofer levels, the LFE level and bass sync, and set the LFE level of the 7.1 input. |
@@ -486,7 +573,8 @@ column. A receiver gets only the commands that it has, see
 | Network audio | `NETWORK_*`, but not `NETWORK_RESTART` | `NETWORK_NEXT`, `NETWORK_REPEAT_ALL` | Repeat, random, next, previous and page for network audio on receivers without HEOS. |
 
 - 19 of the commands with `TOGGLE` in the name need telnet. They have `telnet` in the second column of the file.
-- Text that is not a command name is sent to the receiver as it is, see [Features](#features).
+- Text that is not a command name is sent to the receiver as it is, see
+  [Command names and text](#command-names-and-text).
 
 The remote entity also has these simple commands: `play_pause`, `stop`, `next`, `previous`, `volume_up`,
 `volume_down`, `mute_toggle`, `mute`, `unmute`, `cursor_up`, `cursor_down`, `cursor_left`, `cursor_right`,
@@ -523,7 +611,11 @@ After the driver starts, add it on the Remote:
 
 1. Web configurator: Integrations > Add new > Add new integration.
 2. Wait until _Denon and Marantz AVR Network Receivers (Rust)_ shows up in the dialog, and choose it.
-3. The setup starts. Do it as in [Install on the Remote](#install-on-the-remote), from step 3.
+3. The setup starts. Do it as in [Install on the Remote](#install-on-the-remote), from step 5.
+
+### Environment variables
+
+The driver reads these environment variables:
 
 | Variable                         | Default           | Description                                                  |
 |----------------------------------|-------------------|--------------------------------------------------------------|
@@ -546,10 +638,6 @@ seconds, such as `5m`, counts as not set, with an error in the log. A `UC_PRESS_
 `1`, `true`, `0` or `false` leaves press-and-hold off, with a warning in the log. Ctrl-C stops the driver. On
 Linux and macOS, SIGTERM stops it too.
 
-With `UC_INTEGRATION_WEBSOCKET_TOKEN`, a Remote must send this token before it can use the driver, and the mDNS
-announcement says that a token is needed. The token is not logged. The variable is for a driver that runs on a
-computer.
-
 A level in `RUST_LOG` replaces the level of `UC_LOG_LEVEL`. A `RUST_LOG` with a part that is not valid is ignored
 with a warning in the log. A `UC_LOG_LEVEL` that is not a level gives `info`, with no warning. A log level that was
 chosen in the setup replaces the level of both variables, see [Debug log](#debug-log). mDNS lines below info level
@@ -560,7 +648,7 @@ The messages of `UC_API_MSG_TRACING` are debug lines with the target `ucr_integr
 them. They are logged when the log level has them: with a debug level from the setup or from `UC_LOG_LEVEL`, or
 with `RUST_LOG=info,ucr_integration::msg=debug`.
 
-Files in the configuration folder:
+### Files in the configuration folder
 
 - `config.json`: the receivers.
 - `log_level.json`: a log level that was chosen in the setup. A `log_level.json` that cannot be read is ignored
@@ -569,6 +657,12 @@ Files in the configuration folder:
   is kept with this name. `<time>` is the time in UTC, for example `20261219T101500Z`. A name that is taken gets
   `-1`, `-2` and so on. Only the newest 3 of these files are kept. Names with the Unix time in seconds, from
   earlier versions, count as older.
+
+### Security
+
+With `UC_INTEGRATION_WEBSOCKET_TOKEN`, a Remote must send this token before it can use the driver, and the mDNS
+announcement says that a token is needed. The token is not logged. The variable is for a driver that runs on a
+computer.
 
 Without `UC_INTEGRATION_WEBSOCKET_TOKEN`, the driver does not check who connects: each client that can reach the
 port can send commands, run the setup and read the backup. The connection is not encrypted, also with a token.
@@ -590,10 +684,10 @@ docker run -d --network host -v uc-intg-denonmarantz:/data henrikwidlund/uc-intg
   address of the receiver in the setup, because the search needs multicast.
 - The port is 9090. Set `UC_INTEGRATION_HTTP_PORT` to change it.
 - `UC_INTEGRATION_WEBSOCKET_TOKEN` sets a token that a Remote must send to connect. Without the variable, the
-  driver does not check who connects. See the note about the token in [Run on a computer](#run-on-a-computer).
+  driver does not check who connects. See [Security](#security).
 - The image runs as user `65532`. A named volume works as it is. For a folder on the host, give that user
   write access.
-- The image has no shell. Set the variables in the table above with `-e`.
+- The image has no shell. Set the [environment variables](#environment-variables) with `-e`.
 
 ## Troubleshooting
 
@@ -608,8 +702,9 @@ docker run -d --network host -v uc-intg-denonmarantz:/data henrikwidlund/uc-intg
 - **Tuner entities are missing or there are too many**: set "Receiver has an AM/FM tuner" in the setup. See
   [Which entities a receiver gets](#which-entities-a-receiver-gets).
 - **New UI pages or simple commands are missing after an update, or after the driver log says that the receiver
-  values changed**: add the media player and remote entities again.
-- **Entities are unavailable after a change to HTTP only**: they need telnet. Remove them in the web
+  values changed**: add the media player and remote entities again. See
+  [When to add the entities again](#when-to-add-the-entities-again).
+- **Entities are unavailable after a change to HTTP mode**: they need telnet. Remove them in the web
   configurator of the Remote.
 - **A button does nothing**: a receiver ignores a command that it does not have, so a button can do nothing on
   some models.
@@ -731,8 +826,8 @@ Commands with a number are sent as raw text with the remote entity:
 
 ### HTTP connection mode
 
-In the connection mode _Use HTTP connection_ the driver reads the receiver every 10 seconds and after each
-command.
+HTTP mode is the connection mode _Use HTTP connection_ of the setup. In HTTP mode the driver reads the
+receiver every 10 seconds and after each command.
 
 In both connection modes, when no port is stored, the first read of the web interface tries port 11080 (HTTP)
 and port 10443 (HTTPS, for example on the AVR-X2700H) at the same time. The driver stores the port that answers
@@ -749,7 +844,7 @@ no answer of the web interface between them, the driver stores that the web inte
 no page of it. New receiver values, for example after a firmware update, remove this, and so does a new
 setup. A connect that has to look the receiver up again removes it too: the web interface is then asked again.
 
-- All receivers have the media player and the remote. The selects, sensors, switches and numbers come only if
+- All receivers have the media player and the remote entity. The selects, sensors, switches and numbers come only if
   the library reports that the driver reads their value over HTTP.
 - Until the receiver is read for the first time, there are 6 selects (sound mode, input source, reference
   level, dynamic volume, dimmer, eco mode) and 7 sensors (volume in dB, absolute volume, sound mode, input
@@ -759,11 +854,12 @@ setup. A connect that has to look the receiver up again removes it too: the web 
   signal, sampling rate, HDMI video in and out, and the input and output channels.
 - Receivers with the older HTTP interface have no dimmer, reference level and dynamic volume. Receivers that
   list their values but not the Audyssey values have no reference level and dynamic volume.
-- The sensors of the signal web pages come too, for example HDR and color space, if the receiver has the pages.
+- The sensors of the signal pages of the web interface come too, for example HDR and color space, if the
+  receiver has the pages.
 - The signal info is read at the time of the signal check option, rounded up to a step of 10 seconds. With 0,
   only `AppCommand0300` is read every 10 seconds, on receivers that use it (Audyssey, HDMI output, audio
-  signal, sampling rate, HDMI signal and channels); the sensors of the signal web pages are not shown. Older
-  receivers do not show the option: they use 5, or the stored value.
+  signal, sampling rate, HDMI signal and channels); the sensors of the signal pages of the web interface are not
+  shown. Older receivers do not show the option: they use 5, or the stored value.
 - The sound mode select offers the sound mode groups that can be selected, for example `MOVIE`.
 - While the receiver is busy, mostly in the first seconds after a connect, a changed dimmer or eco mode can take
   up to 10 seconds to show.
@@ -921,10 +1017,10 @@ answer it saves the address: the receiver can be off.
   - It is not sent again after standby, a disconnect or a setup change that connects again.
   - When less than 1 second is left of the 9 seconds, or the connect still runs after the wait, it is not
     sent, and the log has a line.
-  - Remote commands with more than one step are not sent again.
+  - Commands of the remote entity with more than one step are not sent again.
 - HEOS commands:
   - A command that goes to HEOS is not sent again: HEOS may have received it.
-  - A command, or a step of a remote command, that HEOS refused because it is busy is sent once more after
+  - A command, or a step of a command of the remote entity, that HEOS refused because it is busy is sent once more after
     0.25 seconds. A later HEOS command waits until it is done, so HEOS commands keep their order.
   - A HEOS command ends after 5 seconds at the latest, with these waits.
 
@@ -955,156 +1051,40 @@ On Linux, the output can go to the systemd journal. systemd then sets `JOURNAL_S
 
 ## Build
 
-Needs Rust 1.100 or later. `rust-toolchain.toml` pins the version for builds and checks. Install it with
-`rustup toolchain install`.
-
-```shell
-cargo build --release
-```
-
-The release build for the Remote is a static binary for `aarch64-unknown-linux-musl`. It is built on an arm64
-Linux host with `RUSTFLAGS="-C target-cpu=cortex-a55"`, the CPU of the Remote Two and Remote 3. The C compiler is
-`musl-gcc` (`CC_aarch64_unknown_linux_musl=musl-gcc`). It needs no toolchain download. It is built with
-`--no-default-features`, which leaves out the mDNS announcement of the driver: the Remote turns the announcement
-off for a driver that it runs. The search for receivers with mDNS is not part of that feature and stays. See
-`.github/workflows/build.yml`.
+For developers. How to build the driver from the source code:
+[docs/development.md, Build](docs/development.md#build).
 
 ### Release
 
-- A version tag, for example `v1.2.0`, creates a GitHub release with the archive for the Remote and binaries for
-  Linux and Windows, for amd64 and arm64.
-- A tag with `-`, for example `v1.2.0-beta.1`, creates a pre-release.
-- The release notes are the section of the tag in `CHANGELOG.md`. The build fails when the section is missing or has
-  no text. Both workflows check it with `tools/release.sh --check-notes <tag>`.
-- The tag commit must be on `main`: push `main` before the tag.
-- The GitHub release is made, and the Docker image gets its tags, only when CI passed for the tag commit. The
-  release job and the job that tags the image wait for the CI run of the push to `main` with that commit as
-  its last commit, at most 20 minutes. They fail when there is no such run, when the run did not pass, or when the run is not done
-  in that time. Run the failed CI run again, then the failed jobs; a code fix needs a new tag. The
-  failed job needs the files of the first run, which are kept one day (Docker workflow) or three days (Build
-  & Release); after that, run the whole workflow again.
-- A tag that is not a version like `v1.2.0` or `v1.2.0-pre01`, or that is too long (see below), stops the
-  build, the GitHub release and the Docker images. Both workflows check it with
-  `tools/release.sh --check-tag <tag>`. Delete such a tag: while it exists, builds of later commits on `main` can
-  fail.
-- `tools/release.sh [--dry-run] <version>` does these steps: it moves `[Unreleased]` in `CHANGELOG.md` to a
-  section for the version, opens the editor, commits, adds the tag, and after a yes pushes `main` and the tag.
-  `--dry-run` shows the change to `CHANGELOG.md` and changes no file. It stops when the version is longer than
-  15 characters (pre-release) or 14 characters (stable), so that dev builds after the tag fit in 20 characters.
-- Push the tag with git and let the workflow create the release. Do not publish the release in the GitHub
-  release page: with immutable releases a published release takes no new files, so the workflow cannot add them.
-- The release is a draft until all files are uploaded, then it is published. This works with immutable
-  releases. If the job fails before the release is published, run it again: it uses the same draft.
+How a version tag makes a release: [docs/development.md, Release](docs/development.md#release).
 
 ### Version string
 
-Version and release date:
-
-- The Remote accepts a version of at most 20 characters, and all builds use this rule. `build.rs` counts bytes:
-  a version tag is ASCII, so each character is one byte. A commit after a tag gets `<tag>g<hash>` after a
-  pre-release tag (for example `0.0.9-pre01g84959f4`), or `<tag>-g<hash>` after a stable tag (for example
-  `0.0.9-g84959f4`). The hash is cut to fit. The build fails when fewer than 4 hash characters fit. A tagged
-  commit gets the tag. When `git describe` finds no version tag, the version is the commit hash; `build.rs` cuts
-  it to fit.
-- The version is `UC_VERSION` when it is set, without a leading `v`. The release workflow sets it for the Remote
-  build on each run with the rule above, and for the native builds on tag runs. The Docker workflow sets it to
-  the image version.
-- Without `UC_VERSION`, `build.rs` makes the version from `git describe` with the same rule. A build gets `+d`
-  at the end when the build inputs (`src`, `resources`, `locales`, `.cargo`, the Cargo files,
-  `rust-toolchain.toml` and the build scripts) have changes that are not committed, or files that git does not
-  track. Files that git ignores do not count. After a tag, the mark takes the room of hash characters and is
-  left out when fewer than 4 hash characters would be left. On a tagged commit, it is left out when the version
-  would be longer than 20 bytes.
-- A build without git data, for example in Docker, has the version `<Cargo.toml version>-non-git`.
-- A version that is longer than 20 bytes stops the build.
-- The release date comes from `UC_RELEASE_DATE` (`YYYY-MM-DD`). The release and Docker workflows set it to the
-  build date. Without it, the date in `resources/driver.json` is used.
+How a build gets its version and release date:
+[docs/development.md, Version string](docs/development.md#version-string).
 
 ### Development
 
-How the driver works: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
-
-Non-trivial work is planned as an [OpenSpec](https://openspec.dev) change before it is implemented, and architecture
-decisions are recorded as ADRs. See [docs/workflow.md](docs/workflow.md) and [docs/adr](docs/adr/README.md).
-
-Comments wrap at 100 columns. Stable rustfmt cannot do this, so `tools/fmt-comments.sh` formats the code and
-wraps the comments with nightly rustfmt of a fixed date. CI checks it. The pre-commit hook in `.githooks` checks
-it before each commit, once it is turned on with `git config core.hooksPath .githooks`.
-
-Install once:
-
-```shell
-rustup toolchain install
-rustup component add rustfmt clippy llvm-tools-preview
-rustup toolchain install "$(tools/fmt-comments.sh --toolchain)" --profile minimal --component rustfmt
-cargo install cargo-llvm-cov cargo-audit cargo-deny
-cargo install --locked --features cli "cargo-about@$(tools/third-party-licenses.sh --version)"
-git config core.hooksPath .githooks # optional: turns the pre-commit hook on
-```
-
-Checks:
-
-```shell
-test "$(sed -nE 's/^FROM rust:([0-9.]+)-.*/\1/p' Dockerfile)" = "$(sed -nE 's/^channel = "(.*)"/\1/p' rust-toolchain.toml)"
-tools/spdx-check.sh
-tools/release.sh --check-notes "v$(awk -F'[][]' '/^## \[[0-9]/ { print $2; exit }' CHANGELOG.md)" # newest release
-tools/third-party-licenses.sh --check
-cargo fmt --all --check
-tools/fmt-comments.sh --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo clippy --locked --all-targets --no-default-features -- -D warnings
-cargo clippy --locked --all-targets --features sensitive-logs -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items
-cargo test --locked --no-fail-fast
-cargo fmt --all --check --manifest-path tools/remote-sim/Cargo.toml
-cargo clippy --locked --all-targets --manifest-path tools/remote-sim/Cargo.toml -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items --manifest-path tools/remote-sim/Cargo.toml
-cargo test --locked --manifest-path tools/remote-sim/Cargo.toml --no-fail-fast
-cargo llvm-cov --locked --all-features --summary-only --ignore-filename-regex '(test_support|tests)\.rs' --fail-under-lines 89
-cargo deny --locked check
-cargo deny --locked --manifest-path tools/remote-sim/Cargo.toml check
-cargo audit
-cargo audit --file tools/remote-sim/Cargo.lock
-OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --changes --strict --no-interactive
-OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --specs --strict --no-interactive
-OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 schema validate spec-driven-with-adr
-python3 tools/openspec-version.py
-```
-
-These are the checks of CI. CI sets `RUSTFLAGS=-D warnings` for its jobs, in place of `-- -D warnings`. CI also
-runs the tests on the computer targets of the release, and `cargo check --locked --all-targets`
-with the minimum Rust version (`rust-version` in `Cargo.toml`). The `test` line checks that the Rust version of
-the `Dockerfile` is the one in `rust-toolchain.toml`. `cargo audit` and `cargo deny` run when a `Cargo.toml`, a
-`Cargo.lock` or `deny.toml` changes, and daily.
-
-With the `sensitive-logs` feature, the trace logs show the full telnet and HEOS lines, not only the
-command, and the HEOS debug logs show the text of JSON errors. Set
-`RUST_LOG=info,denon_marantz=trace,denon_marantz_heos=trace` to see them. These lines can hold titles and
-account names: use the feature only for tests, never in a release.
-
-The rules for writing tests are in [CONTRIBUTING.md](CONTRIBUTING.md#writing-tests): the entity definitions,
-the allocation tests, the waits in tests and the process test.
+The tools to install and the check commands:
+[docs/development.md, Development](docs/development.md#development).
 
 ### Device tests
 
-`tools/remote-sim` is a program that acts as the Remote and runs all tests that need no real Remote, with a
-real receiver. See [tools/remote-sim/README.md](tools/remote-sim/README.md).
-
-`tools/manual_test.sh` runs the tests that need a real Remote, one step at a time: the Remote finds the driver
-with mDNS, the setup pages, the entities on the Remote, the pages of the remote entity and a held button, the
-sleep and wake of the Remote, press-and-hold (optional, not with the driver on the Remote), a changed feature
-without adding the entity again, and, with the driver installed on the Remote, a log export from the Remote. The
-driver runs on the computer, in an IDE, or installed on the Remote (the script downloads the Remote package of
-HEAD with `gh`). It saves the results to `test-results/manual-test-results-<time>.md`. Run `tools/remote-sim`
-first: it tests everything else.
+The tests with a real receiver and a real Remote:
+[docs/development.md, Device tests](docs/development.md#device-tests).
 
 ## Links
 
+- [CHANGELOG.md](CHANGELOG.md): the changes of each version.
+- [docs/development.md](docs/development.md): build, release, checks and device tests.
 - [CONTRIBUTING.md](CONTRIBUTING.md): how to help.
+- [AGENTS.md](AGENTS.md): project rules for AI agents and developers.
 - [SECURITY.md](SECURITY.md): how to report a security problem.
 - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md): rules for the community.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): parts, states and data flow.
 - [docs/workflow.md](docs/workflow.md): how changes are planned and decisions are recorded.
+- [docs/adr/README.md](docs/adr/README.md): the architecture decision records (ADRs).
+- [openspec/README.md](openspec/README.md): how work is planned with OpenSpec.
 - [tools/remote-sim/README.md](tools/remote-sim/README.md): device tests without a Remote.
 
 ## Credits

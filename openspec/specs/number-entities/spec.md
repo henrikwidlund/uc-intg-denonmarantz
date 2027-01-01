@@ -2,8 +2,10 @@
 
 ## Purpose
 
-Defines the number entities of a receiver, the bass and treble levels of the main zone, and how
-set, increment and decrement commands change them.
+Defines the number entities of a receiver: the bass and treble levels and the numbers of the
+sound settings (subwoofer, center, dialog and LFE levels, dialog control, bass sync and audio
+delay). It says when a receiver gets each number and how set, increment and decrement commands
+change it. A number of a speaker setting is not changed while a Dirac Live filter is active.
 
 ## Requirements
 

@@ -115,8 +115,9 @@ rules:
       that fails without the fix.
     - A change to code that runs for each receiver event lists its allocation test.
     - Include the `CHANGELOG.md` entry as an explicit checkbox when users notice the change.
-    - Include the updates of the rustdoc, `README.md`, `docs/ARCHITECTURE.md` and
-      `tools/remote-sim/README.md` as explicit checkboxes, where the change touches them.
+    - Include the updates of the rustdoc, `README.md`, `docs/ARCHITECTURE.md`,
+      `docs/development.md` and `tools/remote-sim/README.md` as explicit checkboxes, where the
+      change touches them.
     - Device tests come last. First `tools/remote-sim` with a real receiver, then
       `tools/manual_test.sh` with a real Remote, only for what needs a real Remote.
 
