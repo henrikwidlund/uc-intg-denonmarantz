@@ -17,4 +17,4 @@
 
 - [x] 4.1 Full review rounds by fresh review agents until one finds nothing new.
 - [x] 4.2 The checks of the project context.
-- [ ] 4.3 `tools/remote-sim --only sound_mode,suspended_wake` against a real receiver: the sound mode pick and the wake still pass.
+- [x] 4.3 `tools/remote-sim --only sound_mode,suspended_wake` against a real receiver: the sound mode pick and the wake still pass. Run 1798801156: PASS; `sound_mode` started on `Dolby Atmos` and set it back.
