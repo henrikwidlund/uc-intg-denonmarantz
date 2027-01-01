@@ -35,24 +35,25 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
   starts one more fix round.
 - Build in the dev profile by default. Run the touched tests in one call per crate. A worktree uses
   the target folder of the main checkout.
-- A change that only touches `.md` files needs no build or test run. It still needs
-  `python3 tools/openspec-version.py`, a change to `CHANGELOG.md` also
-  `tools/release.sh --check-notes`, and a change under `openspec/` the OpenSpec validate commands
-  ([docs/development.md](docs/development.md#development)). A change of the Dirac Live reason
-  texts in `README.md` runs the test `each_reason_writes_its_text`.
-- A change that only touches comments in a `.rs` file still needs `tools/fmt-comments.sh --check`
-  (the wrap), `cargo clippy` and `cargo doc` (the lints and the links of doc comments), and
-  `cargo test` when the comment is in test code: `waits_use_the_wait_limit` checks the labels of
-  waits. A change to the header comment of a file also needs `tools/spdx-check.sh`.
-- A change that only touches comments or text in another file (a script, a workflow, a template)
-  needs no build or test run. It still needs `python3 tools/openspec-version.py`. A file under
-  `resources/` or `locales/` is compiled into the driver and counts as code. A change under
-  `openspec/` needs the OpenSpec validate commands, also in a `.yaml` file.
+- A change that only touches comments or docs needs no build or test run, except for the checks
+  in this table. Run the checks of each row that applies. The commands are in
+  [docs/development.md](docs/development.md#development). A file under `resources/` or `locales/`
+  is compiled into the driver and counts as code.
+
+  | The change touches | Run |
+  | --- | --- |
+  | A `.md` file, or comments or text in another file that is not a `.rs` file (for example a script, a workflow or a template) | `python3 tools/openspec-version.py` |
+  | `CHANGELOG.md` | `tools/release.sh --check-notes` |
+  | A file under `openspec/`, `.yaml` files included | The OpenSpec validate commands |
+  | The Dirac Live reason texts in `README.md` | The test `each_reason_writes_its_text` |
+  | A comment in a `.rs` file | `tools/fmt-comments.sh --check` (the wrap), `cargo clippy` and `cargo doc` (the lints and the links of doc comments) |
+  | A comment in test code | `cargo test`: `waits_use_the_wait_limit` checks the labels of waits |
+  | The header comment of a `.rs` file | `tools/spdx-check.sh` |
 
 ### Always
 
 - Keep changes small, focused, and traceable to a single feature, bug, or explicit request.
-- Match the style of the file you change.
+- Match the existing code style. The lints in `Cargo.toml` and `clippy.toml` must pass.
 - Keep allocations low on code that runs for each receiver event
   ([ADR 0037](docs/adr/0037-allocation-tests-guard-hot-paths.md)): its allocation test in
   `src/entities/alloc_tests.rs` keeps passing.
