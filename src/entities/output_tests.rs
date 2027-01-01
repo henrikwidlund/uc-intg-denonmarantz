@@ -1198,36 +1198,44 @@ fn the_sound_mode_list_has_the_groups_without_a_receiver_list() {
     assert!(!options.contains(&json!("ALL ZONE STEREO")), "{options:?}");
 }
 
-/// The audio output sensor shows the name of the sound mode list for the `MS` text when a name has
-/// the same words, and the text of the receiver otherwise. The audio information comes first.
+/// The audio output sensor shows the name that the library gives for the `MS` text, with and
+/// without a sound mode list, and the text of the receiver for a mode without a name. The audio
+/// information comes first.
 #[test]
 fn the_audio_output_sensor_shows_the_list_name_of_the_reported_mode() {
     let cfg = cfg();
-    let shown = |extra: &[&str]| {
+    let shown = |list: bool, extra: &[&str]| {
         let mut lines = vec!["PWON"];
-        lines.extend(SOUND_MODE_LIST);
+        if list {
+            lines.extend(SOUND_MODE_LIST);
+        }
         lines.extend(extra);
         sensor(&view(&state(&lines), &cfg), SensorKind::SoundMode)["value"].clone()
     };
     for (reported, value) in [
         ("MSPURE DIRECT", "Pure Direct"),
         ("MSMULTI CH IN", "Multi Ch In"),
-        // The list has no name with these words: no other mode of the group is shown.
-        ("MSMCH STEREO", "MCH STEREO"),
-        ("MSDOLBY ATMOS", "DOLBY ATMOS"),
+        // The list name has other words.
+        ("MSMCH STEREO", "Multi Ch Stereo"),
+        // A mode without a name stays as the receiver sends it.
+        ("MSDOLBY AUDIO-DSUR", "DOLBY AUDIO-DSUR"),
     ] {
-        assert_eq!(json!(value), shown(&[reported]), "{reported}");
+        assert_eq!(json!(value), shown(true, &[reported]), "{reported}");
     }
     assert_eq!(
         json!("Dolby Surround"),
-        shown(&["MSPURE DIRECT", "SYSMIDolby Surround"])
+        shown(true, &["MSPURE DIRECT", "SYSMIDolby Surround"])
     );
-    let state = state(&["PWON", "MSPURE DIRECT"]);
-    assert_eq!(
-        json!("PURE DIRECT"),
-        sensor(&view(&state, &cfg), SensorKind::SoundMode)["value"],
-        "without a list"
-    );
+    for (reported, value) in [
+        ("MSSTEREO", "Stereo"),
+        ("MSDOLBY AUDIO-DSUR", "DOLBY AUDIO-DSUR"),
+    ] {
+        assert_eq!(
+            json!(value),
+            shown(false, &[reported]),
+            "{reported}, without a list"
+        );
+    }
 }
 
 /// The sound mode list of a receiver with a multichannel input.

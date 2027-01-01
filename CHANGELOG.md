@@ -10,6 +10,18 @@ A section without text stops the release.
 
 ## [Unreleased]
 
+### Changed
+
+- The Audio Output sensor shows the normal name of a known sound mode (for example `Stereo`) also
+  while the receiver has not sent its sound mode list, for example for about 9 s after the Remote
+  wakes up. It showed the text of the receiver in capitals (`STEREO`). `MCH STEREO` shows
+  `Multi Ch Stereo`, the name of the sound mode list.
+
+### Fixed
+
+- The sound mode `Dolby Atmos` of the sound mode list can be selected. The Remote showed an error
+  (400), and the receiver got no command.
+
 ## [0.0.9-pre14] - 2026-12-31
 
 ### Changed

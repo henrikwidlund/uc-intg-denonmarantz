@@ -937,7 +937,7 @@ async fn the_sound_mode_select_keeps_the_last_mode_that_is_in_the_list() {
                             .find(|(k, _)| *k == kind)
                             .and_then(|(_, attrs)| attrs.get(name).cloned())
                     };
-                    (attr(sensor, "value") == Some("DOLBY ATMOS".into()))
+                    (attr(sensor, "value") == Some("Dolby Atmos".into()))
                         .then(|| attr(select, "current_option"))
                 }
                 _ => None,

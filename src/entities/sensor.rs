@@ -343,20 +343,16 @@ fn pick<T, R>(io: &InOut<T>, input: bool, f: impl FnOnce(&T) -> R) -> Option<R> 
     value.as_ref().map(f)
 }
 
-/// The sound mode of the `MS` event, with the name of the sound mode list when a name has the same
-/// words: `DOLBY ATMOS` shows `Dolby Atmos`, as the audio information of the receiver does. Without
-/// such a name it is the text of the receiver.
+/// The sound mode of the `MS` event, with the name that `SoundModeList::name_for` gives for it: a
+/// name of the sound mode list, or the name of a mode that the library knows, also before the list
+/// is read. So `DOLBY ATMOS` shows `Dolby Atmos`, as the audio information of the receiver does.
+/// Without a name it is the text of the receiver.
 fn sound_mode_name<'a>(
     device: &'a denon_marantz::DeviceState,
     zone: &'a denon_marantz::ZoneState,
 ) -> Option<&'a str> {
     let raw = zone.sound_mode.as_deref()?;
-    Some(
-        device
-            .sound_modes
-            .entry_named(raw)
-            .map_or(raw, |entry| entry.name.as_str()),
-    )
+    Some(device.sound_modes.name_for(raw).unwrap_or(raw))
 }
 
 /// Value and unit of a sensor. `None`: the value has no unit.
