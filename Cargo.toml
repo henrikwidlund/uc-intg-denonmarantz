@@ -104,6 +104,8 @@ lto = true
 codegen-units = 1
 opt-level = "s"
 strip = true
+# Keeps the paths of the build machine out of the binary.
+trim-paths = "object"
 
 [dev-dependencies]
 # Plays the Remote in tests of the driver on ucr-integration.
