@@ -150,13 +150,12 @@ fn held_op(held: PressAndHold) -> DeviceOp {
 /// than [`MAX_RAW_LEN`](media_player::MAX_RAW_LEN) is cut to what [`RemoteText`] writes, so that
 /// the log line stays the same.
 pub(crate) fn text_name(text: &str) -> Cow<'static, str> {
-    use strum::VariantNames;
     if let Some(entry) = simple_commands::get(text) {
         return Cow::Borrowed(entry.name);
     }
-    uc_api::MediaPlayerCommand::VARIANTS
+    lib::MediaPlayerCommand::NAMES
         .iter()
-        .chain(uc_api::intg::IntgRemoteCommand::VARIANTS)
+        .chain(lib::RemoteCommand::NAMES)
         .find(|name| **name == text)
         .map_or_else(
             || {

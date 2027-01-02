@@ -217,7 +217,6 @@ fn media_player_parameters_reach_the_action() {
 /// without a copy.
 #[test]
 fn a_media_player_command_id_is_an_action_or_blocked() {
-    use strum::VariantNames;
     const WITH_ACTION: &[&str] = &[
         "on",
         "off",
@@ -248,7 +247,7 @@ fn a_media_player_command_id_is_an_action_or_blocked() {
         "repeat",
         "shuffle",
     ];
-    let ids = uc_api::MediaPlayerCommand::VARIANTS;
+    let ids = lib::MediaPlayerCommand::NAMES;
     for name in WITH_ACTION {
         assert!(ids.contains(name), "{name}");
     }
@@ -338,7 +337,6 @@ fn group_and_transfer_commands_send_nothing() {
 /// of the API is a bad request as a name.
 #[test]
 fn a_command_name_that_needs_a_parameter_is_blocked_or_a_bad_request() {
-    use strum::VariantNames;
     const NO_COMMAND: [&str; 5] = ["join", "set_group", "group_volume", "seek", "play_media"];
     const BAD_REQUEST: [&str; 5] = [
         "volume",
@@ -377,7 +375,7 @@ fn a_command_name_that_needs_a_parameter_is_blocked_or_a_bad_request() {
             );
         }
     }
-    for name in uc_api::MediaPlayerCommand::VARIANTS {
+    for name in lib::MediaPlayerCommand::NAMES {
         let result = media_player::named(name);
         assert_eq!(
             BAD_REQUEST.contains(name),
@@ -1384,9 +1382,8 @@ mod props {
 
     /// A media player command name, printable ASCII, any ASCII, or any text.
     fn media_cmd_id() -> impl Strategy<Value = String> {
-        use strum::VariantNames;
         prop_oneof![
-            prop::sample::select(uc_api::MediaPlayerCommand::VARIANTS).prop_map(str::to_owned),
+            prop::sample::select(lib::MediaPlayerCommand::NAMES).prop_map(str::to_owned),
             "[ -~]{0,40}",
             "[\\x00-\\x7f]{0,40}",
             "\\PC{0,40}",

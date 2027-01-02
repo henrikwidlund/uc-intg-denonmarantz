@@ -2432,7 +2432,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-stream",
- "uc_api",
  "ucr-integration",
  "ucr-integration-testing",
 ]
@@ -2459,7 +2458,7 @@ dependencies = [
 [[package]]
 name = "ucr-integration"
 version = "0.1.0"
-source = "git+https://github.com/unfoldedcircle/integration-rust-sdk?rev=2bc94049f4853166fbf059e7f90e504ee112868a#2bc94049f4853166fbf059e7f90e504ee112868a"
+source = "git+https://github.com/unfoldedcircle/integration-rust-sdk?rev=b2ee909974b4c72162dd0050d423b329a0e19903#b2ee909974b4c72162dd0050d423b329a0e19903"
 dependencies = [
  "bytes",
  "formatjs_icu_messageformat",
@@ -2469,6 +2468,7 @@ dependencies = [
  "rust-fsm",
  "serde",
  "serde_json",
+ "strum",
  "thiserror",
  "tokio",
  "tokio-tungstenite",
@@ -2481,7 +2481,7 @@ dependencies = [
 [[package]]
 name = "ucr-integration-testing"
 version = "0.1.0"
-source = "git+https://github.com/unfoldedcircle/integration-rust-sdk?rev=2bc94049f4853166fbf059e7f90e504ee112868a#2bc94049f4853166fbf059e7f90e504ee112868a"
+source = "git+https://github.com/unfoldedcircle/integration-rust-sdk?rev=b2ee909974b4c72162dd0050d423b329a0e19903#b2ee909974b4c72162dd0050d423b329a0e19903"
 dependencies = [
  "futures-util",
  "serde_json",

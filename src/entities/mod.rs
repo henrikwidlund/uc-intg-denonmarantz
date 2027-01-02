@@ -31,7 +31,7 @@ use crate::device::state::Dirty;
 use crate::errors::ServiceError;
 use denon_marantz::State;
 use denon_marantz::heos::PlayerState;
-use uc_api::EntityType;
+use ucr_integration::entity as lib;
 
 /// What the entities show: the receiver state and the driver configuration.
 #[expect(
@@ -263,14 +263,14 @@ impl EntityKind {
         }
     }
 
-    pub const fn entity_type(self) -> EntityType {
+    pub const fn entity_type(self) -> &'static str {
         match self {
-            Self::MediaPlayer => EntityType::MediaPlayer,
-            Self::Remote => EntityType::Remote,
-            Self::Select(_) => EntityType::Select,
-            Self::Sensor(_) => EntityType::Sensor,
-            Self::Switch(_) => EntityType::Switch,
-            Self::Number(_) => EntityType::Number,
+            Self::MediaPlayer => lib::MediaPlayer::ENTITY_TYPE,
+            Self::Remote => lib::Remote::ENTITY_TYPE,
+            Self::Select(_) => lib::Select::ENTITY_TYPE,
+            Self::Sensor(_) => lib::Sensor::ENTITY_TYPE,
+            Self::Switch(_) => lib::Switch::ENTITY_TYPE,
+            Self::Number(_) => lib::Number::ENTITY_TYPE,
         }
     }
 
@@ -451,7 +451,6 @@ pub(crate) mod tests {
     use super::*;
     use proptest::prelude::*;
     use serde_json::{Map, Value};
-    use ucr_integration::entity as lib;
 
     /// `EntityKind::every` has each kind once.
     #[test]

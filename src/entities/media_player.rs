@@ -19,9 +19,8 @@ use denon_marantz::proto::Power;
 use denon_marantz::{State, ValueRange, Volume, Zone};
 use serde_json::Map;
 use std::borrow::Cow;
-use std::str::FromStr;
-use uc_api::{MediaContentType, MediaPlayerCommand as Cmd};
 use ucr_integration::entity as lib;
+use ucr_integration::media::MediaType as ContentType;
 
 /// Highest volume that the Remote can set: the volume in dB plus 80.
 const MAX_VOLUME: f32 = Volume::MAX.db_above_min();
@@ -477,11 +476,11 @@ fn whole_seconds(seconds: u64) -> u32 {
 }
 
 /// The media type of a HEOS item as the Remote shows it.
-fn content_type(media_type: MediaType) -> &'static str {
+const fn content_type(media_type: MediaType) -> &'static str {
     if is_radio(media_type) {
-        MediaContentType::Radio.as_str()
+        ContentType::Radio.as_str()
     } else {
-        MediaContentType::Music.as_str()
+        ContentType::Music.as_str()
     }
 }
 
@@ -546,9 +545,9 @@ fn non_blank(text: &str) -> Option<&str> {
     (!is_blank(text)).then_some(text)
 }
 
-fn media_type(v: &View<'_>) -> &'static str {
+const fn media_type(v: &View<'_>) -> &'static str {
     if v.state.device().now_playing.title.is_some() {
-        MediaContentType::Music.as_str()
+        ContentType::Music.as_str()
     } else {
         ""
     }
@@ -741,7 +740,7 @@ const NO_COMMAND_WITH_PARAMETER: [&str; 5] =
 pub fn named(name: &str) -> Result<Action, ServiceError> {
     // Not a command id of the API, or `stop_send`, which is also a command name of the remote
     // entity: the text is read here, so it is copied only for the receiver.
-    if matches!(Cmd::from_str(name), Err(_) | Ok(Cmd::StopSend)) {
+    if !lib::MediaPlayerCommand::NAMES.contains(&name) || name == "stop_send" {
         return match simple_text(name) {
             SimpleText::Entry(entry) => Ok(Action::Simple(entry)),
             SimpleText::Raw => Ok(Action::Raw(name.to_owned())),
@@ -870,13 +869,11 @@ enum SimpleText {
 }
 
 fn simple_text(name: &str) -> SimpleText {
-    use strum::VariantNames;
-    use uc_api::intg::IntgRemoteCommand as W;
     simple_commands::get(name).map_or_else(
         || {
-            if let Ok(W::SendCmd | W::SendCmdSequence | W::StopSend) = W::from_str(name) {
+            if matches!(name, "send_cmd" | "send_cmd_sequence" | "stop_send") {
                 // The static form of the name: the error needs no copy.
-                let name = W::VARIANTS
+                let name = lib::RemoteCommand::NAMES
                     .iter()
                     .find(|v| **v == name)
                     .map_or_else(|| Cow::Owned(name.to_owned()), |name| Cow::Borrowed(*name));
