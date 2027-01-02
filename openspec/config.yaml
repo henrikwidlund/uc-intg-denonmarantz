@@ -16,8 +16,8 @@ context: |
   Stack: Rust edition 2024, minimum supported Rust version in `rust-version` in Cargo.toml,
   Tokio with all tasks on one thread in a `LocalSet`. `ucr-integration`
   (https://github.com/unfoldedcircle/integration-rust-sdk) serves the Integration API and runs the
-  setup flow, the device store (`config.json`) and the log output. `uc_api`
-  (https://github.com/unfoldedcircle/api-model-rs) has the wire types. The `denon-marantz` library
+  setup flow, the device store (`config.json`) and the log output. It also has the names of the
+  Integration API; the driver has no `uc_api` dependency of its own. The `denon-marantz` library
   (https://github.com/henrikwidlund/rusty-denon-marantz) talks to the receiver over telnet, HTTP
   and HEOS. The driver logs with `log`, the libraries with `tracing`. A change that the libraries
   should make goes to their repositories; this repository only pins their versions.
